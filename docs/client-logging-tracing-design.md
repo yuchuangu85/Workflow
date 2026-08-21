@@ -79,7 +79,7 @@ flowchart TB
         P1["主进程模块<br/>fsm / pipeline / gate / git / sandbox"]
         P2["Agent 子系统<br/>router / agents.* / orchestrator"]
         P3["MCP 子系统<br/>manager / connection / router"]
-        P4["LLM Client<br/>chat / 重试 / 用量"]
+        P4["LLM Client<br/>chat / 重试 / 用量 / Provider 注册表"]
         P5["渲染进程<br/>console 劫持 → IPC"]
         P6["MCP 子进程<br/>jira-mcp-server 等 stdout"]
     end

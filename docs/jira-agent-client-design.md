@@ -56,7 +56,7 @@
 | D1 | 客户端形态 | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI + 本地 Web UI** 轻量形态 | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git） |
 | D2 | 分发方式 | npm 包 @mx/jira-agent-client，npm i -g 安装；Electron 壳用 electron-builder 打安装包 | npx @mx/jira-agent-client 即开即用 |
 | D3 | Jira 查询通道 | **MCP 客户端**（@modelcontextprotocol/sdk），stdio 拉起 jira-mcp-server，或连公司统一 MCP 网关（streamable HTTP） | 附件二进制下载多数 MCP Server 未暴露 → 用 **Jira REST + PAT** 兜底 |
-| D4 | LLM 接入 | OpenAI 兼容协议，指向公司内网 LLM 网关；支持本地模型（Ollama）兜底 | 不允许把源码/日志发送到外部 SaaS |
+| D4 | LLM 接入 | 多形态 Provider 注册表（多种可选）：① **本地 CLI 调起**（claude / codex / codebuddy，headless json 输出）；② **打包 SDK + 配置 key**（@anthropic-ai/sdk、@openai/codex、openai SDK）；③ 内网网关 / 本地推理（OpenAI 兼容 / Anthropic）；支持默认 + 运行期切换 + 故障降级链 | 不允许把源码/日志发送到外部 SaaS；官方 API 直连默认关闭、需显式同意（见 §10.4） |
 | D5 | Agent 框架 | **自研轻量编排**：Router(分类器) + AgentRegistry + 专用 Agent，基于统一 AgentContext 与工具总线 | LangGraph 可替代编排层；MVP 阶段自研更可控 |
 | D6 | 源码定位 | 源码配置支持**本地目录 / 在线仓库双端**与**多仓库**（项目 ↔ 仓库多对多映射）；每仓库建立索引：**AST 符号索引 + 向量检索 + git blame** 三层，跨仓库联合检索 | ctags/LSIF 可作 AST 索引替代；在线仓库默认不 clone（按需只读拉取），可选浅克隆（§11.1） |
 | D7 | 修复执行 | 在本地 git 工作副本上由 Agent 生成 patch，**sandbox 化文件写入**（仅限工作副本目录），diff 展示后人工确认 | 不允许直接写远端 |
@@ -64,6 +64,7 @@
 | D9 | Commit 格式 | 用户配置模板，默认 fix(JIRA-KEY): subject + body + Closes JIRA-KEY | 模板可含变量：{key} {type} {scope} {subject} {body} {coauthor}；已由 Skill 机制统一承载（见 D11） |
 | D10 | 走单 | 客户端「已验证」后人工点击，调 Jira REST POST /rest/api/3/issue/{key}/transitions，附 resolution/fixVersion/评论 | transition 名可配置（Resolve/Done/自定义） |
 | D11 | Skill 机制 | 提交与走单等节点支持**动态配置 Skill**（Prompt 模板 + 变量注入 + 确定性校验规则 + 模型参数）；三级覆盖：内置默认 < 用户级 < 项目级；运行期可切换、热加载 | 详见 §12.4；未来可扩展到方案生成、评论回写等节点 |
+| D12 | 报告导出 | 分析报告支持 **Markdown / HTML** 双格式导出并保存到本地；文件名**默认使用 Jira 单号**（如 MX-1234-analysis-report.md），可手动输入修改 | 默认保存到 ~/.mx-jira-agent/reports/<key>/，可另存为（见 §8 N18） |
 
 ---
 
@@ -97,7 +98,7 @@ flowchart TB
         G7["PerfAgent 性能"]
         G8["BusinessAgent 业务逻辑"]
         G9["GeneralAgent 兜底"]
-        G10["LLM Client（OpenAI 兼容 / 内网网关）"]
+        G10["LLM Client（Provider 注册表：CLI / SDK / 网关）"]
         G11["Prompt 模板库"]
     end
 
@@ -157,7 +158,7 @@ flowchart TB
 | Router | 智能层 | 依据日志分析结论做原因分类，选出目标 Agent | route(analysis) → agentId[] |
 | AgentRegistry | 智能层 | 注册/发现 Agent，管理 Agent 能力描述与适用条件 | resolve(category) |
 | 各专用 Agent | 智能层 | 针对特定故障域的分析/定位/方案生成 | analyze(ctx) → AnalysisReport |
-| LLM Client | 智能层 | 统一模型调用、重试、超时、用量统计 | chat(messages, opts) |
+| LLM Client | 智能层 | 统一模型调用、重试、超时、用量统计；Provider 注册表（本地 CLI / 打包 SDK / 网关）适配、切换与降级 | chat(messages, opts) |
 | MCP Client | 能力层 | MCP 生命周期（initialize/list_tools/call_tool），stdio/HTTP 双 transport | callTool(name, args) |
 | Jira REST Client | 能力层 | 附件下载、transition、comment、fields 更新 | downloadAttachment(id), transition(key, id) |
 | Git Service | 能力层 | 分支、diff、commit、push，全部可审计 | commit(msg), push(remote, branch) |
@@ -326,7 +327,7 @@ flowchart TD
 | 处理 | ① 读取全局配置 ~/.mx-jira-agent/config.json（Jira 实例地址、MCP 服务器定义、LLM 端点、commit 模板）；② 从系统钥匙串读取 Jira PAT 与 Git 凭证；③ 检查/拉起 MCP 服务器子进程（stdio）或拨测 MCP HTTP 端点；④ 加载「项目 → 源码仓库」映射表（多对多：工单所属项目可映射多个仓库，仓库支持本地目录或在线 URL 双端，§11.1）；⑤ 校验仓库可用性：本地目录存在性检查；在线仓库按 clone 配置处理——默认不 clone（按需只读拉取建索引），浅克隆模式同步到工作区后建索引（§11.2） |
 | 输出 | 就绪态；仪表盘通过 MCP 自动拉取并显示「我的待办」列表 |
 | 异常 | MCP 服务器启动失败 → 提示检查 npx jira-mcp-server 安装与配置；凭证缺失 → 引导 PAT 配置向导 |
-| 人机交互 | 首次安装的配置向导（实例地址 / PAT / LLM 端点 / 源码仓库配置：本地目录 + 在线仓库 + 多仓库映射） |
+| 人机交互 | 首次安装的配置向导（实例地址 / PAT / LLM 接入（Provider 注册表：本地 CLI / 打包 SDK + key / 网关） / 源码仓库配置：本地目录 + 在线仓库 + 多仓库映射） |
 
 ### N1 查询 Jira 工单
 
@@ -404,7 +405,7 @@ flowchart TD
 |---|---|
 | 输入 | 嫌疑点列表、日志证据、工单上下文 |
 | 处理 | Agent 产出：① **根因假设**（1~3 条，含证据链、置信度、排除项）；② **修复方案**（每方案给出：改哪些文件、diff 预览、影响面、风险、建议测试）；③ 方案对比（推荐其一并说明理由） |
-| 输出 | ANALYSIS_REPORT + FIX_PLAN（status=draft）+ PATCH_SET（diff 文本） |
+| 输出 | ANALYSIS_REPORT + FIX_PLAN（status=draft）+ PATCH_SET（diff 文本）；报告可随时导出为 Markdown / HTML 存本地（§8 N18） |
 | 异常 | Agent 无法给出可信方案 → 降级为「人工分析报告」并中止流程（进入 FAILED，供人工处理） |
 | 备注 | 方案必须引用源码行号与日志证据行，便于人工核对 |
 
@@ -504,9 +505,9 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 输入 | 走单成功 |
-| 处理 | 任务置 DONE；产出总结页：时间线（每节点耗时）、Agent 消耗、最终 commit、Jira 新状态；审计日志封存；工作区可选清理（保留日志副本 N 天可配置） |
+| 处理 | 任务置 DONE；自动生成分析报告并支持导出：**Markdown / HTML 双格式**，文件名**默认 <JIRA-KEY>**（如 MX-1234-analysis-report.md），可手动输入修改；默认保存到 ~/.mx-jira-agent/reports/<key>/，可另存为任意目录；报告内容含：工单信息、证据、根因假设、嫌疑点、修复方案、diff 摘要、验证结论、commit、走单结果、审计摘要；产出总结页：时间线（每节点耗时）、Agent 消耗、最终 commit、Jira 新状态；审计日志封存；工作区可选清理（保留日志副本 N 天可配置） |
 | 输出 | 归档任务 + 全量审计 |
-| 备注 | 总结页支持「一键复制复盘报告」用于周报/复盘 |
+| 备注 | 总结页支持「一键复制复盘报告」用于周报/复盘；CLI：jira-agent report export --format md|html --task <KEY> --name <文件名>；导出动作入审计 |
 
 ---
 
@@ -588,6 +589,35 @@ flowchart TB
 - **上下文**：AgentContext = { ticket, evidence(日志摘要/堆栈), sourceIndex, projectConfig, history(驳回意见) }，通过共享结构传递，Agent 间不共享对话。
 - **并行仲裁**：Router 输出多类时并行跑多个 Agent，各自产出报告；仲裁器（LLM）按「证据强度 + 方案自洽性 + 影响面」选主报告，落选报告存档供人工参考。
 - **工具白名单**：所有 Agent 只能调 Toolbox 的**只读工具**（查工单、读源码、检索、读日志）；写操作（写文件、git commit/push、走单）由编排层代执行，Agent 无权直调。
+
+### 10.4 LLM 接入形态（本地 CLI 调起 / 打包 SDK / 多 Provider 可选）
+
+| 形态 | 载体 | 支持 | key / 凭证 | 说明 |
+|---|---|---|---|---|
+| 本地 CLI 调起 | 子进程托管（同 MCP stdio） | **claude**（claude -p --output-format json）、**codex**（codex exec --json）、**codebuddy**（codebuddy -p --output-format json） | 环境变量注入（vault:// 引用）：ANTHROPIC_API_KEY / OPENAI_API_KEY / CodeBuddy 本地登录态 | CLI 自带工具循环，审计降级为进程级；受限环境运行 |
+| 打包 SDK + 配 key | 客户端内置依赖 | **@anthropic-ai/sdk**（Claude Messages）、**@openai/codex**（Codex SDK）、openai SDK（任意 OpenAI 兼容端点） | apiKey: vault://<条目>；baseUrl 可指向官方或内网网关 | 请求级可控、审计完整；codex SDK 支持自定义 provider，可指向本地 Ollama/vLLM 实现完全离线 |
+| 网关 / 本地推理 | HTTP 协议 | 内网 LLM 网关、vLLM、Ollama | 同上 | 默认主通道，数据不出内网 |
+
+- **provider 注册表（多种可选）**：config.json 的 llm.providers 段声明多套接入，llm.default 指定默认；UI/配置运行期切换；Agent 级覆盖用 descriptor.model.provider，skill 级覆盖用 skill.model.provider；支持故障降级链（primary → fallback，如 CLI 不可用自动切 SDK 或网关）。
+
+```json
+{
+  "llm": {
+    "default": "gw-internal",
+    "providers": [
+      { "id": "gw-internal",   "kind": "api", "protocol": "openai-compatible", "baseUrl": "https://llm-gw.example.com/v1", "apiKey": "vault://gw-key" },
+      { "id": "sdk-claude",    "kind": "sdk", "sdk": "@anthropic-ai/sdk", "apiKey": "vault://anthropic-key" },
+      { "id": "sdk-codex",     "kind": "sdk", "sdk": "@openai/codex", "apiKey": "vault://openai-key", "provider": "openai" },
+      { "id": "cli-claude",    "kind": "cli", "command": "claude",    "args": ["-p", "--output-format", "json"], "env": { "ANTHROPIC_API_KEY": "vault://anthropic-key" } },
+      { "id": "cli-codex",     "kind": "cli", "command": "codex",     "args": ["exec", "--json"], "env": { "OPENAI_API_KEY": "vault://openai-key" } },
+      { "id": "cli-codebuddy", "kind": "cli", "command": "codebuddy", "args": ["-p", "--output-format", "json"], "env": {} }
+    ]
+  }
+}
+```
+
+- **CLI 形态约束**：① 工具循环在 CLI 进程内部，审计粒度降级为进程级（命令、耗时、stdout 流摘要），逐步解析输出流还原步骤；② 受限环境运行（仅工作副本只读 + 无网络写入），危险写操作仍受编排层 Gate 管控；③ 仅在用户显式选择该 provider 时启用。
+- **合规开关（沿用 D4）**：官方 API 直连（含 CLI 默认连官方账号体系）默认关闭，需用户显式同意外发；内网网关 / 本地推理 / codex 指向本地模型无外发风险，默认可用。
 
 ---
 
@@ -724,6 +754,8 @@ Closes MX-1234
 | 热加载 | 保存即生效；切换只影响后续任务，不改变进行中任务 |
 | 版本 | skillManifest 版本化；校验失败逐字段定位（同配置校验） |
 
+> 可视化管理（列表 / 创建 / 导入导出 / 删除恢复 / 设默认）见 UI 分册 **docs/ui-design.md §10**。
+
 ---
 
 ## 13. Jira 状态同步与走单
@@ -838,12 +870,12 @@ sequenceDiagram
 │   │   ├── pipeline/           # 流程引擎
 │   │   ├── gate/               # 审批门禁
 │   │   ├── audit/              # 审计
-│   │   └── services/           # mcp-client / jira-rest / git / sandbox
+│   │   └── services/           # mcp-client / jira-rest / git / sandbox / report（md/html 导出）
 │   ├── agents/                 # 智能层
 │   │   ├── router/             # 分类器
 │   │   ├── registry/           # 注册表
 │   │   ├── builtin/            # Crash/ANR/Memory/Network/Perf/Business/General
-│   │   └── llm/                # LLM Client + Prompt 模板
+│   │   └── llm/                # LLM Client（Provider 注册表：CLI/SDK/网关）+ Prompt 模板
 │   ├── indexer/                # 源码索引（AST/向量/blame，多仓库/本地在线双端）
 │   ├── analyzer/               # 日志分析器
 │   ├── shared/                 # 类型、IPC 协议、配置 schema
@@ -908,5 +940,5 @@ interface Agent {
 
 ---
 
-*文档结束。待评审项：D1 客户端形态（Electron vs CLI+Web）、D4 LLM 端点选型、commit 模板规范、transition 目标状态与字段要求。*
+*文档结束。待评审项：D1 客户端形态（Electron vs CLI+Web）、D4 LLM Provider 默认选择与官方 API 外发开关默认值、commit 模板规范、transition 目标状态与字段要求、报告导出命名规则（单号+时间戳 vs 仅单号）。*
 
