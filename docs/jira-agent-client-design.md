@@ -333,8 +333,8 @@ flowchart TD
 
 | 项 | 内容 |
 |---|---|
-| 输入 | 通过 MCP search_issues（JQL 筛选器，默认「指派给我 + 未解决」）拉取的工单列表，用户从中选择；无任何手动输入单号 |
-| 处理 | ① 通过 MCP Client 调 search_issues(JQL) 拉取工单列表；② 用户在列表中选定目标工单；③ 调 get_issue(issueKey) 取核心字段；参数与返回均经 MCP 协议序列化；记录 MCP 调用审计事件（工具名/入参/耗时） |
+| 输入 | 通过 MCP search_issues（JQL 由列表页**多条件筛选面板**生成，支持 AND/OR 组合，默认「指派给我 + 未解决」）拉取的工单列表，用户从中选择；无任何手动输入单号 |
+| 处理 | ① 通过 MCP Client 调 search_issues(JQL) 拉取工单列表（JQL 由多条件筛选面板生成，UI 分册 §5.1）；② 用户在列表中选定目标工单；③ 调 get_issue(issueKey) 取核心字段；参数与返回均经 MCP 协议序列化；记录 MCP 调用审计事件（工具名/入参/耗时） |
 | 输出 | 工单核心字段：key、标题、类型（Bug/Task/Story）、状态、优先级、指派人、组件、标签 |
 | 异常 | 列表拉取失败 → 降级 REST search 兜底；选中工单不存在（已被他人修改）→ 刷新列表重选；401/403 → 提示 PAT 过期，引导重新授权 |
 | 备注 | 若 MCP 服务器未暴露 get_issue，则降级 REST GET /rest/api/3/issue/{key} |
@@ -539,7 +539,7 @@ flowchart LR
 | 添加评论 | add_comment | POST .../issue/{key}/comment | 双通道 |
 | 走单 | transition_issue（部分 Server 有） | POST .../issue/{key}/transitions | 双通道，REST 为准 |
 | 查工作流 | — | GET .../issue/{key}/transitions | **必须 REST** |
-| 批量查询 | search_issues (JQL) | GET /rest/api/3/search?jql= | 用于待办列表 |
+| 批量查询 | search_issues (JQL) | GET /rest/api/3/search?jql= | 用于待办列表；JQL 由多条件筛选面板生成（AND/OR 组合，UI 分册 §5.1） |
 
 ### 9.3 设计要点
 
