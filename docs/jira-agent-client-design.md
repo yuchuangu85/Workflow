@@ -58,11 +58,12 @@
 | D3 | Jira 查询通道 | **MCP 客户端**（@modelcontextprotocol/sdk），stdio 拉起 jira-mcp-server，或连公司统一 MCP 网关（streamable HTTP） | 附件二进制下载多数 MCP Server 未暴露 → 用 **Jira REST + PAT** 兜底 |
 | D4 | LLM 接入 | OpenAI 兼容协议，指向公司内网 LLM 网关；支持本地模型（Ollama）兜底 | 不允许把源码/日志发送到外部 SaaS |
 | D5 | Agent 框架 | **自研轻量编排**：Router(分类器) + AgentRegistry + 专用 Agent，基于统一 AgentContext 与工具总线 | LangGraph 可替代编排层；MVP 阶段自研更可控 |
-| D6 | 源码定位 | 首次导入源码目录建立索引：**AST 符号索引 + 向量检索 + git blame** 三层 | ctags/LSIF 可作 AST 索引替代 |
+| D6 | 源码定位 | 源码配置支持**本地目录 / 在线仓库双端**与**多仓库**（项目 ↔ 仓库多对多映射）；每仓库建立索引：**AST 符号索引 + 向量检索 + git blame** 三层，跨仓库联合检索 | ctags/LSIF 可作 AST 索引替代；在线仓库默认不 clone（按需只读拉取），可选浅克隆（§11.1） |
 | D7 | 修复执行 | 在本地 git 工作副本上由 Agent 生成 patch，**sandbox 化文件写入**（仅限工作副本目录），diff 展示后人工确认 | 不允许直接写远端 |
 | D8 | 凭证 | Jira PAT、Git 凭证存**系统钥匙串**（Electron safeStorage/keytar），不落明文 | 支持公司 SSO 预取 PAT |
-| D9 | Commit 格式 | 用户配置模板，默认 fix(JIRA-KEY): subject + body + Closes JIRA-KEY | 模板可含变量：{key} {type} {scope} {subject} {body} {coauthor} |
+| D9 | Commit 格式 | 用户配置模板，默认 fix(JIRA-KEY): subject + body + Closes JIRA-KEY | 模板可含变量：{key} {type} {scope} {subject} {body} {coauthor}；已由 Skill 机制统一承载（见 D11） |
 | D10 | 走单 | 客户端「已验证」后人工点击，调 Jira REST POST /rest/api/3/issue/{key}/transitions，附 resolution/fixVersion/评论 | transition 名可配置（Resolve/Done/自定义） |
+| D11 | Skill 机制 | 提交与走单等节点支持**动态配置 Skill**（Prompt 模板 + 变量注入 + 确定性校验规则 + 模型参数）；三级覆盖：内置默认 < 用户级 < 项目级；运行期可切换、热加载 | 详见 §12.4；未来可扩展到方案生成、评论回写等节点 |
 
 ---
 
@@ -194,7 +195,7 @@ erDiagram
         string ticketKey
         string phase "状态机当前相位"
         string workspace "工单工作目录"
-        string sourceRepo "源码仓库地址"
+        json sourceRepos "关联仓库列表（本地/在线双端，多仓库）"
         string branch "修复分支"
     }
     ANALYSIS_REPORT {
@@ -301,7 +302,7 @@ flowchart TD
     N10["N10 应用修复<br/>(Sandbox 写工作副本)"] --> N11
     N11{"N11 预检<br/>编译/单测/lint?"} -->|失败| N6
     N11 -->|通过| N12
-    N12["N12 按模板生成 commit 并本地提交<br/>(人工确认 commit message)"] --> N13
+    N12["N12 commit skill 渲染并本地提交<br/>(人工确认 commit message)"] --> N13
     N13["N13 Push 到远端<br/>(人工确认远端/分支)"] --> N14
     N14["N14 客户端标记已解决<br/>本地状态=待验证, 回写 Jira 评论"] --> N15
     N15{"N15 人工验证<br/>构建/测试/diff复核?"} -->|不通过| N6
@@ -322,10 +323,10 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 输入 | 用户启动命令（GUI 或 jira-agent CLI） |
-| 处理 | ① 读取全局配置 ~/.mx-jira-agent/config.json（Jira 实例地址、MCP 服务器定义、LLM 端点、commit 模板）；② 从系统钥匙串读取 Jira PAT 与 Git 凭证；③ 检查/拉起 MCP 服务器子进程（stdio）或拨测 MCP HTTP 端点；④ 加载「项目 → 源码目录」映射表（工单所属项目决定分析哪个源码仓）；⑤ 若源码目录未导入，提示用户导入并触发索引构建（§11） |
+| 处理 | ① 读取全局配置 ~/.mx-jira-agent/config.json（Jira 实例地址、MCP 服务器定义、LLM 端点、commit 模板）；② 从系统钥匙串读取 Jira PAT 与 Git 凭证；③ 检查/拉起 MCP 服务器子进程（stdio）或拨测 MCP HTTP 端点；④ 加载「项目 → 源码仓库」映射表（多对多：工单所属项目可映射多个仓库，仓库支持本地目录或在线 URL 双端，§11.1）；⑤ 校验仓库可用性：本地目录存在性检查；在线仓库按 clone 配置处理——默认不 clone（按需只读拉取建索引），浅克隆模式同步到工作区后建索引（§11.2） |
 | 输出 | 就绪态；仪表盘通过 MCP 自动拉取并显示「我的待办」列表 |
 | 异常 | MCP 服务器启动失败 → 提示检查 npx jira-mcp-server 安装与配置；凭证缺失 → 引导 PAT 配置向导 |
-| 人机交互 | 首次安装的配置向导（实例地址 / PAT / LLM 端点 / 源码目录映射） |
+| 人机交互 | 首次安装的配置向导（实例地址 / PAT / LLM 端点 / 源码仓库配置：本地目录 + 在线仓库 + 多仓库映射） |
 
 ### N1 查询 Jira 工单
 
@@ -393,8 +394,8 @@ flowchart TD
 |---|---|
 | 输入 | 分类结果、堆栈/关键帧、源码索引（§11） |
 | 处理 | 目标 Agent 执行定位：① 符号级：堆栈中的类/方法名 → AST 索引直接命中文件与行号；② 语义级：异常描述 → 向量检索相关模块；③ 证据关联：git blame 找出最近改动与关联 commit/Jira 单；④ Agent 读取嫌疑文件上下文（按行窗）理解逻辑 |
-| 输出 | 嫌疑点列表 { 文件, 行号, 函数, 命中方式(符号/语义/blame), 置信度, 理由 } |
-| 异常 | 符号未命中（混淆/脱糖）→ 用映射文件（mapping）还原；源码目录未导入 → 提示用户导入后重试 |
+| 输出 | 嫌疑点列表 { 仓库(repoId), 文件, 行号, 函数, 命中方式(符号/语义/blame), 置信度, 理由 } |
+| 异常 | 符号未命中（混淆/脱糖）→ 用映射文件（mapping）还原；仓库未配置或不可用 → 提示用户在「源码仓库配置」中添加本地目录或在线仓库后重试 |
 | 备注 | 定位结果必须带「证据溯源」，供 N9 人工审查与审计 |
 
 ### N8 生成根因报告 + 修复方案
@@ -426,6 +427,7 @@ flowchart TD
 | 输出 | 工作副本变更 + 变更文件清单 |
 | 异常 | patch 无法应用（上下文漂移）→ 转 Agent 重新生成并回 N9 |
 | 安全 | 禁止 Agent 执行任意命令；所有写文件路径白名单校验（必须在工作副本内，且不在 .git 下） |
+| 备注 | 在线仓库 clone: none 时，先经人工确认自动浅克隆到工作区（§11.1）再应用修复 |
 
 ### N11 预检（编译 / 单测 / lint）
 
@@ -442,7 +444,7 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 输入 | 变更文件 + 预检通过报告 |
-| 处理 | ① 按模板渲染 commit message（模板变量见 D9，默认 fix(MX-1234): ...，body 含根因与证据摘要，自动附 Closes MX-1234 或按项目规范）；② 展示 message 预览 + 变更统计，人工确认/修改；③ git commit 落本地分支 |
+| 处理 | ① 按 commit skill（§12.4，默认 commit.conventional，运行期可切换）渲染 commit message：变量注入 → prompt 渲染 → 规则校验（失败重试 1 次），body 含根因与证据摘要，自动附 Closes MX-1234 或按项目规范；② 展示 message 预览 + 变更统计，人工确认/修改（G2）；③ git commit 落本地分支 |
 | 输出 | COMMIT_RECORD（hash/message/branch） |
 | 异常 | commit 失败（hook 拒绝等）→ 展示 hook 输出，供人工处理 |
 | 人机交互 | G2：commit message 可编辑确认 |
@@ -482,7 +484,7 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 输入 | 验证通过状态 |
-| 处理 | 弹窗确认：目标 Jira 状态（如 Resolved / 自定义）、resolution 字段（Fixed/Done）、修复版本（可选）、追加评论（默认含 commit hash 与验证结论）、是否同时修改指派人（可选） |
+| 处理 | 由走单 skill（§13.2，动态可配置）预填 G4 弹窗：目标 Jira 状态（如 Resolved / 自定义）、resolution 字段（Fixed/Done）、修复版本（可选）、追加评论（默认含 commit hash 与验证结论）、是否同时修改指派人（可选）；人工可修改本次参数（不改 skill）后确认 |
 | 输出 | APPROVAL(kind=transition) 记录 |
 | 异常 | 用户取消 → 停留在 VERIFIED，可稍后再走 |
 | 备注 | transition 目标状态从 Jira 工作流 API 动态拉取（见 §13），展示**当前状态可达**的合法流转，防误走 |
@@ -492,7 +494,7 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 输入 | 走单确认参数 |
-| 处理 | ① 拉取可用 transition 列表校验目标合法；② 调 POST /rest/api/3/issue/{key}/transitions（带 fields：resolution、comment、fixVersion）；③ 轮询确认状态已变更；④ 全量记录 API 响应 |
+| 处理 | ① 执行走单 skill 规则校验；② 拉取可用 transition 列表校验目标合法；③ 调 POST /rest/api/3/issue/{key}/transitions（带 fields：resolution、comment、fixVersion）；④ 轮询确认状态已变更；⑤ 全量记录 API 响应 |
 | 输出 | 工单新状态 + 客户端状态 DONE |
 | 异常 | transition 失败（无权限/校验不通过）→ 展示服务端错误，状态回 VERIFIED 可重试；乐观锁冲突 → 重新拉取工作流 |
 | 备注 | 优先尝试 MCP transition_issue 工具（若服务器暴露），失败降级 REST；二者结果一致性以 REST 回查为准 |
@@ -591,11 +593,37 @@ flowchart TB
 
 ## 11. 源码定位方案
 
-### 11.1 索引构建（导入源码目录时）
+### 11.1 源码仓库配置（本地 / 在线双端 + 多仓库）
+
+| 端 | 配置 | 说明 |
+|---|---|---|
+| 本地 | kind: local, path: /Users/me/dev/main-app | 直接使用本机源码目录，实时反映工作区改动（含未提交修改），适合日常开发 |
+| 在线 | kind: remote, url: git@git.example.com:mx/main-app.git, branch: develop, auth: vault://git-cred, **clone: none(默认) / shallow** | **默认不 clone**（clone: none，索引与定位按需只读拉取）；可选**浅克隆**（clone: shallow，--depth 1 --single-branch 到工作区 ~/.mx-jira-agent/repos/<id>/，支持修复提交）；凭证走 vault，支持 HTTPS+token 或 SSH |
+
+- **多仓库**：项目 ↔ 仓库为**多对多映射**；工单所属项目可挂多个仓库（如主工程 + 组件库 + 协议仓库），定位阶段跨仓库联合检索（§11.3）。
+- 配置模型（config.json 的 repositories 段，与 projectRepoMapping 配套）：
+
+```json
+{
+  "repositories": [
+    { "id": "main-app", "name": "主工程", "kind": "local", "path": "/Users/me/dev/main-app", "projects": ["MX"] },
+    { "id": "net-sdk", "name": "网络 SDK", "kind": "remote", "url": "git@git.example.com:mx/net-sdk.git", "branch": "develop", "auth": "vault://git-cred", "clone": "none", "sync": "on-task", "projects": ["MX", "NET"] }
+  ],
+  "projectRepoMapping": { "MX": ["main-app", "net-sdk"] }
+}
+```
+
+- **clone 设置（在线仓库）**：默认 **none（不 clone）**——不建立工作副本，索引与定位按需只读拉取（fetch 指定 commit/文件或远端 API），磁盘占用最小；可选 **shallow（浅克隆）**——git clone --depth 1 --single-branch 到工作区，可定位、修复与提交。切换由用户在仓库配置中显式选择，默认不 clone。
+- 同步策略：clone: none → 每次定位按需拉取最新快照；clone: shallow → on-task（任务开始时 fetch 并检测落后）/ manual（手动按钮）/ schedule（定时，默认 30min）；同步只更新工作副本，**不自动修改任何源码**。
+- 修复触发：clone: none 的仓库在方案批准（G1）后需要落地修复时，提示「该仓库为在线只读模式」，经人工确认后自动浅克隆到工作区再应用修复（§8 N10）。
+- 离线降级：clone: none 且离线 → 无本地副本，定位暂停并提示联网或切换 shallow；clone: shallow 离线 → 使用本地副本继续定位，报告中标注「基于旧快照，落后 N 个提交」。
+- 修复执行仍发生在仓库工作副本（shallow 副本或本地目录），提交推送遵循 §12；任务分支与主分支隔离，避免污染在线仓库默认分支。
+
+### 11.2 索引构建（仓库导入时）
 
 ```mermaid
 flowchart LR
-    S["源码目录"] --> A["AST 符号索引<br/>(类/方法/文件:行号)"]
+    S["仓库（本地目录 / 在线 clone 副本）"] --> A["AST 符号索引<br/>(类/方法/文件:行号)"]
     S --> V["向量索引<br/>(函数级代码切片 embedding)"]
     S --> B["git 元数据<br/>(blame / 近期提交 / 关联单号)"]
     A & V & B --> IDX["Source Index Service<br/>本地持久化, 增量更新"]
@@ -607,10 +635,12 @@ flowchart LR
 | 向量索引 | 语义检索「鉴权失败逻辑在哪」 | 文件哈希变化时增量 embed |
 | git blame | 找出最近改动、关联提交、可疑回归点 | 按需实时计算（缓存） |
 
-### 11.2 定位流程
+> 每个仓库独立建立上述三层索引；多仓库场景由 Source Index Service 维护「仓库前缀」命名空间（repoId:file:line），跨仓库联合检索按项目映射展开候选集。
 
-1. **精确命中**：堆栈符号 → AST 索引（O(1) 查找），成功率最高，必须优先。
-2. **语义召回**：错误描述/日志关键词 → 向量检索 Top-K 候选（默认 20），Agent 逐个读上下文筛选。
+### 11.3 定位流程（跨仓库）
+
+1. **精确命中**：堆栈符号 → AST 索引（O(1) 查找）；多仓库时按项目映射在全部关联仓库的索引中查找，命中结果带仓库前缀（repoId）。
+2. **语义召回**：错误描述/日志关键词 → 跨仓库向量检索 Top-K 候选（默认 20，按项目映射限定仓库范围），Agent 逐个读上下文筛选。
 3. **回归关联**：git blame 命中嫌疑文件最近 N 次提交，若提交 message 关联其他 Jira 单 → 交叉引用，提示「可能是 XX 引入的回归」。
 4. **证据固化**：每一条嫌疑点必须带命中方式与证据引用，写入报告。
 
@@ -633,7 +663,7 @@ flowchart LR
 - 分支名默认 fix/{KEY}-{short-slug}，项目配置可改（如 Gerrit 单 commit 工作流）。
 - 一个工单一个工作副本，隔离互不干扰。
 
-### 12.2 Commit 模板
+### 12.2 Commit 模板（Skill 驱动，动态可配置）
 
 默认模板（可在项目配置覆盖）：
 
@@ -659,11 +689,40 @@ Closes MX-1234
 ```
 
 - 渲染后人工可编辑（G2 门禁），长度/格式可配 lint（如 commitlint 规则）。
+- **动态配置 Skill**：模板、变量与校验规则由 commit skill 承载（§12.4 通用机制），支持多套并存、运行期切换；内置默认 skill commit.conventional（即上例风格）。项目级覆盖示例（<workspace>/.mx-jira-agent/skills/commit-conventional.json）：
+
+```json
+{
+  "skillManifest": 1,
+  "id": "commit.conventional",
+  "name": "团队提交规范",
+  "bindTo": "n12.commit",
+  "prompt": "commit-system.md",
+  "variables": { "key": "$ticket.key", "summary": "$plan.summary", "hash": "$commit.hash" },
+  "rules": [
+    { "field": "subject", "pattern": "^fix\\([A-Z]+-\\d+\\)", "required": true, "error": "标题缺少单号前缀" },
+    { "field": "body", "required": true, "error": "正文必须包含根因与证据" }
+  ],
+  "model": { "temperature": 0.1 },
+  "requiresApproval": true
+}
+```
 
 ### 12.3 推送与远端集成
 
 - push 走 G3 门禁；支持 GitLab/GitHub/Gerrit（Gerrit 时用 git push origin HEAD:refs/for/{branch} + Change-Id 钩子，模板自动附 Change-Id）。
 - 项目配置为 PR 工作流时，push 后调 GitLab/GitHub API 创建 MR，并把 MR 链接回写 Jira 评论（可选开关）。
+
+### 12.4 Skill 动态配置机制（通用）
+
+| 项 | 设计 |
+|---|---|
+| 概念 | Skill = 绑定到特定节点的「Prompt 模板 + 变量注入 + 确定性校验规则 + 模型参数」，是节点行为（提交 / 走单，未来可扩展到方案生成、评论回写）的动态配置单元 |
+| 三级覆盖 | 内置默认 < 用户级 ~/.mx-jira-agent/skills/ < 项目级 <workspace>/.mx-jira-agent/skills/；合并规则 project > user > builtin（与 MCP 配置同策略），同 id 深度合并 |
+| 绑定 | bindTo 节点标识（n12.commit、n16.transition）；同一节点可注册多套 skill，运行期在 UI 切换 |
+| 运行时 | 加载 → 注入任务上下文变量（$ticket.key / $plan.summary / $commit.hash / $verify.verifier 等）→ 渲染 prompt → LLM 生成 → rules 确定性校验（失败自动重试 1 次，仍失败交人工）→ 人工门禁（G2/G4）→ 执行 |
+| 热加载 | 保存即生效；切换只影响后续任务，不改变进行中任务 |
+| 版本 | skillManifest 版本化；校验失败逐字段定位（同配置校验） |
 
 ---
 
@@ -699,6 +758,26 @@ sequenceDiagram
     C->>U: 完成, 生成复盘总结
 ```
 
+- **走单 skill（动态可配置，§12.4）**：G4 弹窗默认值由走单 skill 预填（目标状态、resolution、fixVersion、评论模板），人工可修改本次参数而不改 skill。内置默认 skill transition.default：
+
+```json
+{
+  "skillManifest": 1,
+  "id": "transition.default",
+  "name": "默认走单规范",
+  "bindTo": "n16.transition",
+  "variables": { "key": "$ticket.key", "hash": "$commit.hash", "branch": "$commit.branch", "verifier": "$verify.verifier" },
+  "defaults": { "targetStatus": "Resolved", "resolution": "Fixed", "fixVersionSource": "ticket" },
+  "commentTemplate": "已修复并验证：commit {{hash}}（分支 {{branch}}）。验证人：{{verifier}}",
+  "rules": [
+    { "field": "resolution", "required": true, "error": "必须选择解决结果" },
+    { "field": "targetStatus", "in": "$transitions.available", "error": "目标状态不在可达列表" }
+  ],
+  "requiresApproval": true
+}
+```
+
+- 校验链路：skill rules → Jira transitions API 可达性校验 → POST transition → 回查；任一环节失败不脏状态（保持 VERIFIED 可重试）。
 - 走单失败不脏状态：客户端保持 VERIFIED，展示服务端原始错误，允许重试。
 - 所有 transition 请求与响应入审计。
 
@@ -723,6 +802,8 @@ sequenceDiagram
 - LLM 出口：源码片段与日志只在「内网网关/本地模型」上分析；发送前按配置做敏感信息脱敏与文件头裁剪（默认每次 ≤ 上下文窗口，逐段发送）。
 
 ### 14.3 审计
+
+> 客户端自身开发日志与全链路追踪方案（结构化日志、trace/span、跨进程关联、崩溃诊断包）见 **docs/client-logging-tracing-design.md**。与业务审计互补：审计回答「做了什么」，开发日志回答「哪里出错、为什么慢」，两者共享 traceId 可互跳。
 
 - 事件流：{ts, actor(human|ai:agentId|system), action, payload, result} 全量落 SQLite；工具调用记录入参与出参（脱敏版）。
 - 支持按任务回放时间线；审计库只增不改，提供导出。
@@ -763,13 +844,15 @@ sequenceDiagram
 │   │   ├── registry/           # 注册表
 │   │   ├── builtin/            # Crash/ANR/Memory/Network/Perf/Business/General
 │   │   └── llm/                # LLM Client + Prompt 模板
-│   ├── indexer/                # 源码索引（AST/向量/blame）
+│   ├── indexer/                # 源码索引（AST/向量/blame，多仓库/本地在线双端）
 │   ├── analyzer/               # 日志分析器
 │   ├── shared/                 # 类型、IPC 协议、配置 schema
 │   └── renderer/               # React UI（Electron 形态）
-├── config/                     # 默认配置与模板
+├── config/                     # 默认配置与内置 skill
 │   ├── default-config.json
-│   └── commit-template.mustache
+│   └── skills/
+│       ├── commit-conventional.json
+│       └── transition-default.json
 └── docs/
 ```
 
