@@ -26,6 +26,12 @@
 | [builtin-agents-prompts.md](./builtin-agents-prompts.md) | **内置 Agent Prompt（P2）** | 7 Agent 的 match 规则/tools.allow/handoff/System Prompt 正文/领域知识注入、通用输出契约与证据溯源约束 |
 | [evaluation-benchmark.md](./evaluation-benchmark.md) | **评测集与评测方法（P2）** | 三大指标定义（路由/幻觉/仲裁）、三层评测集、四个套件执行流程、CI 门禁阈值、数据治理 |
 | [case-library-governance.md](./case-library-governance.md) | **案例库治理（P2）** | 冷启动（种子案例/空库降级）、质量评分入库、检索注入规则、过期与污染清理、可观测备份 |
+| [test-case-catalog.md](./test-case-catalog.md) | **测试用例清单（P3）** | 四层测试：单元 23 条（FSM/路由/确定性/队列）、集成 12 条（MCP/Jira/git/LLM/sandbox）、E2E 8 条、fixtures 与覆盖率门禁 |
+| [performance-compatibility.md](./performance-compatibility.md) | **性能预算与兼容矩阵（P3）** | OS/运行时/git/Jira/MCP 协议/LLM 支持矩阵、交互与处理性能预算、基准测试 CI 门禁 |
+| [error-code-spec.md](./error-code-spec.md) | **错误码规范（P3）** | 17 个错误码全表（文案/动作模板）、errId 贯穿 UI-日志-诊断包、UI 四形态组件、根因链 |
+| [upgrade-migration.md](./upgrade-migration.md) | **升级与迁移（P3）** | 版本对象清单、客户端升级与快照回滚、SQLite 只增不改迁移、配置 migrate 函数表、工作区兼容 |
+| [threat-model.md](./threat-model.md) | **威胁模型（P3）** | 六资产 STRIDE 分析、威胁-缓解-缺口映射、风险优先级、6 项缺口待办 |
+| [data-lifecycle.md](./data-lifecycle.md) | **数据生命周期（P3）** | 10 类数据对象保留期总表、自动/手动清理、抹除所有数据、dataLifecycle 配置段 |
 
 ---
 

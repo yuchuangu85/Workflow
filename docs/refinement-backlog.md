@@ -33,17 +33,28 @@
 
 ## P3 质量与发布
 
-- [ ] 13. 测试用例清单细化（development-plan S21）：FSM 全路径表、MCP mock 场景
-- [ ] 14. 性能预算与兼容性矩阵：OS / git 版本 / Jira 版本 / MCP 协议版本
-- [ ] 15. 错误码与错误信息规范：UI 展示与日志关联
-- [ ] 16. 升级与迁移策略：SQLite schema 版本、配置文件迁移
+- [x] 13. 测试用例清单细化（development-plan S21）：FSM 全路径表、MCP mock 场景 → 见 **docs/test-case-catalog.md**
+- [x] 14. 性能预算与兼容性矩阵：OS / git 版本 / Jira 版本 / MCP 协议版本 → 见 **docs/performance-compatibility.md**
+- [x] 15. 错误码与错误信息规范：UI 展示与日志关联 → 见 **docs/error-code-spec.md**（errId 三处贯穿机制）
+- [x] 16. 升级与迁移策略：SQLite schema 版本、配置文件迁移 → 见 **docs/upgrade-migration.md**
 
 ---
 
 ## P3 安全合规
 
-- [ ] 17. 威胁模型（STRIDE）：MCP 服务器投毒、prompt 注入、供应链风险
-- [ ] 18. 数据生命周期：日志 / 报告 / 案例库的保留与删除策略
+- [x] 17. 威胁模型（STRIDE）：MCP 服务器投毒、prompt 注入、供应链风险 → 见 **docs/threat-model.md**（产出 6 项缺口待办见下）
+- [x] 18. 数据生命周期：日志 / 报告 / 案例库的保留与删除策略 → 见 **docs/data-lifecycle.md**
+
+---
+
+## 安全缺口（P3-17 威胁模型产出）
+
+- [ ] S-1 项目级配置加载：首次确认 + 来源展示 + 审计
+- [ ] S-2 prompt 注入测试用例纳入 P2-11 评测集
+- [ ] S-3 诊断包上传端点端到端加密
+- [ ] S-4 出网流量审计（记录外发目标清单）
+- [ ] S-5 渲染进程 CSP 加固
+- [ ] S-6 MCP 服务器/插件签名校验（v2 预留）
 
 ---
 
