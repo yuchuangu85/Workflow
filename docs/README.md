@@ -14,6 +14,11 @@
 | [ui-design.md](./ui-design.md) | **UI 分册** | 信息架构与布局、双域搜索、工单列表/详情、流程可视化、多条件筛选与增量拉取、重复问题查找与 Jira 克隆、审批弹窗、状态同步与追溯、Skill 管理页、报告导出 |
 | [client-logging-tracing-design.md](./client-logging-tracing-design.md) | **日志分册**（主设计 §14.3 展开） | pino 结构化日志、trace/span 全链路追踪、跨进程关联、崩溃捕获与诊断包、脱敏 |
 | [development-plan.md](./development-plan.md) | **开发分步实施方案** | 10 阶段 22 步：每步的目标/包含内容/依赖/验收标准/关联文档，与里程碑对齐 |
+| [ipc-protocol-spec.md](./ipc-protocol-spec.md) | **IPC 契约（P0）** | main↔renderer channel 全集、req/res/evt 统一信封、事件主题、错误码、长任务与审批门禁链路、双形态传输 |
+| [toolbox-tools-spec.md](./toolbox-tools-spec.md) | **Toolbox 工具契约（P0）** | 16 个只读工具（jira/source/logs/git/memory）参数 Schema 与返回结构、默认权限矩阵、截断与错误约定 |
+| [config-schema-spec.md](./config-schema-spec.md) | **配置 Schema 契约（P0）** | 5 份 JSON Schema 全文（config/mcp-servers/skillManifest/llm.providers/repositories）、语义校验清单、版本迁移 |
+| [skill-variable-catalog.md](./skill-variable-catalog.md) | **Skill 变量目录（P0）** | 9 组 52 个模板变量（类型/示例/可用节点）、渲染规则（缺失/未知/数组 join）、走单评论渲染示例 |
+| [rest-api-endpoints.md](./rest-api-endpoints.md) | **REST 端点契约（P0）** | Jira/GitLab/GitHub/Gerrit 全部端点、认证与分页、写操作门禁与幂等、Jira 字段映射、错误重试策略 |
 
 ---
 
@@ -103,6 +108,11 @@ flowchart TD
 
 | 契约 | 定义位置 |
 |---|---|
+| IPC 协议（envelope / channel 全集 / 事件主题 / 错误码） | docs/ipc-protocol-spec.md |
+| Toolbox 只读工具全集（16 工具参数/返回/权限矩阵） | docs/toolbox-tools-spec.md |
+| 配置 JSON Schema 全集（5 份 + 语义校验 + 迁移） | docs/config-schema-spec.md |
+| Skill 变量目录全集（9 组 52 变量 + 渲染规则） | docs/skill-variable-catalog.md |
+| 外部 REST 端点清单（Jira/GitLab/GitHub/Gerrit + 字段映射） | docs/rest-api-endpoints.md |
 | Agent SPI（AgentDescriptor / Agent / AgentContext / AgentResult / MatchRule） | Agent 分册 §4.1 |
 | MCP 服务器配置字段表 | MCP 分册 §3.2 |
 | Skill manifest（skillManifest 字段） | 主设计 §12.4、UI 分册 §10 |

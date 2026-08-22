@@ -1,0 +1,58 @@
+# 待细化与补充清单（Refinement Backlog）
+
+> 对现有 6 份文档（主设计 / MCP / Agent / UI / 日志 / 开发计划）的缺口梳理。优先级：P0（开发前必须）→ P1（开发中）→ P2（M2 前）→ P3（发布前）；工程管理项贯穿始终。完成一项即在本文勾选并回填结论所在文档。
+
+---
+
+## P0 接口契约层（开发前必须补齐）
+
+- [x] 1. IPC 通道与消息协议规范：main↔renderer channel 清单、请求/响应/事件 envelope 格式 → 见 **docs/ipc-protocol-spec.md**
+- [x] 2. Toolbox 只读工具全集：jira/source/logs/git/memory 16 个工具的参数 Schema 与返回结构（Agent 提示词依赖）→ 见 **docs/toolbox-tools-spec.md**（已确认：纳入 memory.caseSearch、提供 jira.search）
+- [x] 3. 配置 JSON Schema 全集：config.json / mcp-servers.json / skillManifest / llm.providers / repositories 五份 → 见 **docs/config-schema-spec.md**（已确认：保持现状组织、additionalProperties 严格拒绝）
+- [x] 4. 外部 REST 端点清单：Jira / GitLab / GitHub / Gerrit 全部端点与字段映射 → 见 **docs/rest-api-endpoints.md**
+- [x] 5. Skill 变量目录全集：9 组 52 个变量（$ticket/$task/$analysis/$evidence/$plan/$commit/$verify/$transitions/$runtime）完整定义 → 见 **docs/skill-variable-catalog.md**（已确认：未知变量渲染为空+告警）
+
+---
+
+## P1 运行时细节（开发中会踩坑）
+
+- [ ] 6. 任务队列与并发：批量开始排队策略、并发上限、同仓库互斥锁
+- [ ] 7. 暂停/中止/恢复的精确语义：哪些节点可暂停、中止如何清理半成品
+- [ ] 8. 定时任务调度：增量拉取定时器、健康检查与任务的调度关系
+- [ ] 9. 大文件与资源预算：日志体积上限、索引构建耗时/内存、LLM 上下文量化预算
+
+---
+
+## P2 AI 质量（M2 前）
+
+- [ ] 10. 内置 7 Agent 的 Prompt 模板正文与工具集声明
+- [ ] 11. 评测集与评测方法：路由准确率、幻觉率（evidenceRefs 真实性）、仲裁一致性
+- [ ] 12. 案例库冷启动与治理：无历史数据策略、案例过期与污染清理
+
+---
+
+## P3 质量与发布
+
+- [ ] 13. 测试用例清单细化（development-plan S21）：FSM 全路径表、MCP mock 场景
+- [ ] 14. 性能预算与兼容性矩阵：OS / git 版本 / Jira 版本 / MCP 协议版本
+- [ ] 15. 错误码与错误信息规范：UI 展示与日志关联
+- [ ] 16. 升级与迁移策略：SQLite schema 版本、配置文件迁移
+
+---
+
+## P3 安全合规
+
+- [ ] 17. 威胁模型（STRIDE）：MCP 服务器投毒、prompt 注入、供应链风险
+- [ ] 18. 数据生命周期：日志 / 报告 / 案例库的保留与删除策略
+
+---
+
+## 工程管理（持续）
+
+- [ ] 19. 待评审项汇总 + ADR 决策日志：各文档末尾待评审项统一清单与决策记录
+- [ ] 20. 编码规范：命名 / 目录 / 错误处理约定
+
+---
+
+*优先级建议：P0（1-5）→ P1（6-9）→ P2（10-12）→ P3（13-18），19-20 贯穿始终。*
+
