@@ -35,6 +35,7 @@
 | ADR-011 | 中止后未提交改动 | 保留现场（分支与改动原样保留，提供手动清理按钮），不自动 reset | task-pause-abort-resume §4.1 |
 | ADR-012 | ABORTED 后恢复 | 不可恢复；ABORTED 为终态，继续须「重新开始」建新任务 | task-pause-abort-resume §4 |
 | ADR-013 | MCP 默认策略 | 新服务器 inspect 强制（工具默认禁用）；bareToolResolution=priority | MCP 分册 §3.2/§6 |
+| ADR-014 | 日志下载目录 | 默认系统 Download 文件夹（~/Downloads），以 Jira 单号为子目录命名；设置界面可指定路径 | 主设计 §8 N4、config-schema workspace.downloads.root |
 
 ---
 
@@ -150,7 +151,7 @@ flowchart LR
 ## 6. 验收标准
 
 - [ ] 全部文档末尾待评审项在本表 §3 有登记（无遗漏）
-- [ ] 13 篇已确认决策归档为 accepted
+- [ ] 14 篇已确认决策归档为 accepted
 - [ ] 每项待评审附推荐方案
 - [ ] 决策触发日历（§5）覆盖全部待评审项与安全缺口
 - [ ] 决策后回写文档流程可执行

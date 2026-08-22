@@ -366,8 +366,8 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 输入 | 待下载附件清单 |
-| 处理 | ① 优先尝试 MCP 附件工具（如 download_attachment），不存在则 **REST 兜底** GET /rest/api/3/attachment/content/{id}（带 PAT）；② 下载到工单工作区 ~/.mx-jira-agent/workspaces/{ticketKey}/logs/；③ 按扩展名解压（gz/zip/tar），统一为可读文本；④ 校验大小与校验和 |
-| 输出 | 本地日志文件集合 + 元数据（来源附件、原始名） |
+| 处理 | ① 优先尝试 MCP 附件工具（如 download_attachment），不存在则 **REST 兜底** GET /rest/api/3/attachment/content/{id}（带 PAT）；② 下载到**日志下载目录 <downloadRoot>/<ticketKey>/**——downloadRoot **默认系统 Download 文件夹**（~/Downloads），以 Jira 单号为子目录命名，可在**设置界面指定路径**（config workspace.downloads.root）；③ 按扩展名解压（gz/zip/tar），统一为可读文本；④ 校验大小与校验和 |
+| 输出 | 本地日志文件集合 + 元数据（来源附件、原始名）；下载路径 <downloadRoot>/<ticketKey>/ |
 | 异常 | 下载失败重试 3 次后标记失败；解压炸弹防护（限制展开大小）；二进制非文本文件转 hexdump 头部分析 |
 | 安全 | 解压使用受限目录，防路径穿越（zip-slip 防护） |
 

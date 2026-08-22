@@ -89,7 +89,14 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "root": { "type": "string", "default": "~/.mx-jira-agent" }
+        "root": { "type": "string", "default": "~/.mx-jira-agent" },
+        "downloads": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "root": { "type": "string", "default": "~/Downloads" }
+          }
+        }
       }
     }
   },
@@ -371,7 +378,7 @@
 ```
 
 - 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。
-- v1.1 补充：config.json 增加 budgets 段（软限/硬限两级，字段与默认值见 **docs/resource-budgets.md** §8），语义校验要求「软限 < 硬限」关系成立。
+- v1.1 补充：config.json 增加 budgets 段（软限/硬限两级，字段与默认值见 **docs/resource-budgets.md** §8），语义校验要求「软限 < 硬限」关系成立；workspace 段新增 downloads.root（日志下载根目录，默认 ~/Downloads，可在设置界面修改）。
 
 ---
 
