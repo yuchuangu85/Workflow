@@ -32,6 +32,8 @@
 | [upgrade-migration.md](./upgrade-migration.md) | **升级与迁移（P3）** | 版本对象清单、客户端升级与快照回滚、SQLite 只增不改迁移、配置 migrate 函数表、工作区兼容 |
 | [threat-model.md](./threat-model.md) | **威胁模型（P3）** | 六资产 STRIDE 分析、威胁-缓解-缺口映射、风险优先级、6 项缺口待办 |
 | [data-lifecycle.md](./data-lifecycle.md) | **数据生命周期（P3）** | 10 类数据对象保留期总表、自动/手动清理、抹除所有数据、dataLifecycle 配置段 |
+| [adr-decisions.md](./adr-decisions.md) | **ADR 决策日志（持续）** | ADR 规范与状态机、9 篇已确认决策归档、全部文档待评审项汇总（含推荐方案）、决策回写流程 |
+| [coding-conventions.md](./coding-conventions.md) | **编码规范（持续）** | 命名/错误处理分层（TypedError→UserError）/异步追踪/契约同步（schema→types 生成）/日志审计/提交规范 |
 
 ---
 
