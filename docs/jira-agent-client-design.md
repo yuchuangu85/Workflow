@@ -943,5 +943,5 @@ interface Agent {
 
 ---
 
-*文档结束。待评审项：D1 客户端形态（Electron vs CLI+Web）、D4 LLM Provider 默认选择与官方 API 外发开关默认值、commit 模板规范、transition 目标状态与字段要求、报告导出命名规则（单号+时间戳 vs 仅单号）。*
+*文档结束。待评审项：D1 客户端形态（**已决策 ADR-010：Electron 首发 + 三形态同构**）、D4 LLM Provider 默认选择与官方 API 外发开关默认值、commit 模板规范、transition 目标状态与字段要求、报告导出命名规则（单号+时间戳 vs 仅单号）。*
 

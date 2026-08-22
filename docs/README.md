@@ -50,10 +50,10 @@ flowchart LR
     MAIN --> AGENT
     MAIN --> UI
     MAIN --> LOG
-    MCP -. "引用 §9.2/§14.3" .-> MAIN
-    AGENT -. "引用 §10.4/§12.4" .-> MAIN
-    UI -. "引用 §5-§14 各节点" .-> MAIN
-    LOG -. "引用 §14.3" .-> MAIN
+    MCP -. "引用主设计 §9.2/§14.3" .-> MAIN
+    AGENT -. "引用主设计 §10.4/§12.4" .-> MAIN
+    UI -. "引用主设计 §5~§14 各节点" .-> MAIN
+    LOG -. "引用主设计 §14.3" .-> MAIN
     UI --- MCP
     UI --- AGENT
     LOG --- MCP
@@ -91,7 +91,7 @@ flowchart LR
 
 ## 5. 后续开发流程与依赖
 
-> 完整的开发分步步骤（22 步、每步内容与验收标准）见 **development-plan.md**；本节为依赖关系摘要。
+> 完整的开发分步步骤（22 步、每步内容与验收标准）见 **development-plan.md**；模块化划分（独立功能独立 module）与阶段门禁（验证通过才进入下一阶段）见 **development-plan.md §13** 与 **coding-conventions.md §8**；本节为依赖关系摘要。
 
 ### 5.1 模块依赖顺序（开发顺序自上而下）
 

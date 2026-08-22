@@ -81,7 +81,16 @@ class TypedError extends Error {
 
 ---
 
-## 8. 验收标准
+## 8. 模块化组织
+
+- **每个独立功能一个 module**：pnpm workspace packages/*，独立 package.json / tsconfig / README / 测试 / 契约引用。
+- **分层单向依赖**：shared → core → domain → app；禁止跨层上跳与循环依赖（模块清单见 development-plan §13.1）。
+- **跨模块只走契约**：IPC envelope / Toolbox 只读面 / Agent SPI / 配置 Schema；模块内部实现自由；模块接口变更 = 契约变更 → ADR。
+- 每个 module 的 README 必须写明：职责、依赖、对外契约、测试入口。
+
+---
+
+## 9. 验收标准
 
 - [ ] ESLint/Prettier 配置落仓且全绿
 - [ ] 禁止 any 与裸 throw 的规则配置生效

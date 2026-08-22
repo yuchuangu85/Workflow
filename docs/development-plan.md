@@ -322,5 +322,52 @@ flowchart TD
 
 ---
 
+## 13. 模块划分与阶段门禁
+
+### 13.1 模块化划分（每个独立功能一个 module）
+
+- 工程形态：pnpm workspace 的 packages/*，每个 module 独立 package.json / tsconfig / README / 测试 / 契约引用。
+- 依赖规则：分层单向依赖 **shared → core → domain → app**；禁止跨层上跳与循环依赖；模块接口变更 = 契约变更，必须走 ADR。
+- 跨模块通信只走契约：IPC envelope（app↔core）、Toolbox 只读面（agent→能力）、Agent SPI（内核↔Agent）、配置 Schema；模块内部实现自由。
+
+| 模块（package） | 层 | 对应步骤 | 依赖 |
+|---|---|---|---|
+| shared-ipc | shared | S0 | — |
+| shared-telemetry（logger/trace/redactor） | shared | S3 | shared-ipc |
+| core-config（配置+vault） | core | S1 | shared-telemetry |
+| core-storage（SQLite/审计/FTS） | core | S2 | shared-telemetry |
+| mcp-client | domain | S4~S5 | core-config、shared-telemetry |
+| jira-client（REST 兜底） | domain | S5、S14 | core-config、shared-telemetry |
+| source-index | domain | S7~S8 | core-config、shared-telemetry |
+| llm-client（多 Provider） | domain | S10 | core-config、shared-telemetry |
+| agent-runtime（SPI/registry/router/orchestrator） | domain | S9、S11、S12 | llm-client、source-index |
+| agent-builtins（内置 7 Agent） | domain | S11 | agent-runtime |
+| task-core（FSM/pipeline/gate/queue/scheduler） | domain | S12 | core-storage、agent-runtime、mcp-client、jira-client |
+| skills（渲染/校验） | domain | S18 | core-config、shared-telemetry |
+| report（md/html 导出） | domain | S19 | core-storage、shared-telemetry |
+| app-main（Electron 主进程/CLI 宿主） | app | S0、S22 | 全部 domain |
+| app-ui（renderer，React） | app | S15~S17 | app-main（经 IPC 契约） |
+
+### 13.2 阶段门禁（验证通过才进入下一阶段）
+
+每个 S 步骤 = 一个阶段，完成以 **Definition of Done（DoD）检查表** 全绿为准：
+
+| # | DoD 检查项 | 依据 |
+|---|---|---|
+| 1 | 代码实现覆盖步骤「包含内容」清单 | 本计划对应步骤 |
+| 2 | 对应单元用例全绿（U-*） | test-case-catalog §2 |
+| 3 | 契约测试全绿（不破坏已冻结契约） | P0 契约文档 |
+| 4 | lint / typecheck 全绿 | coding-conventions §1 |
+| 5 | 审计与日志约定抽查通过 | coding-conventions §6 |
+| 6 | 关联文档无冲突（同步更新） | 步骤「关联文档」 |
+| 7 | commit 符合规范（feat: 完成 Sx 或 docs:） | coding-conventions §7 |
+
+- **门禁执行**：每阶段末跑 DoD 检查 + 本步骤「验收标准」逐条核对；不通过 → 回本阶段修复，**不带病进入下一阶段**。
+- **里程碑门禁**：M1~M5 额外跑对应集成/E2E 套件与评测/性能门禁（test-case-catalog §3/§4、P2-11、P3-14）。
+- **并行组规则**（§0 A/B/C 组）：组内各模块各自过门禁；组间交接需双方契约测试全绿（组验收）。
+- **进度跟踪**：refinement-backlog 或项目看板按 S 步骤标注「开发中 / 已验证」，已验证步骤才进入下一阶段。
+
+---
+
 *文档结束。执行建议：先冻结 §9（Agent SPI）、§3.2（MCP 配置字段）、§5.1（日志字段）三份契约再并行开工 B/C 组。*
 
