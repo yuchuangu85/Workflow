@@ -19,6 +19,10 @@
 | [config-schema-spec.md](./config-schema-spec.md) | **配置 Schema 契约（P0）** | 5 份 JSON Schema 全文（config/mcp-servers/skillManifest/llm.providers/repositories）、语义校验清单、版本迁移 |
 | [skill-variable-catalog.md](./skill-variable-catalog.md) | **Skill 变量目录（P0）** | 9 组 52 个模板变量（类型/示例/可用节点）、渲染规则（缺失/未知/数组 join）、走单评论渲染示例 |
 | [rest-api-endpoints.md](./rest-api-endpoints.md) | **REST 端点契约（P0）** | Jira/GitLab/GitHub/Gerrit 全部端点、认证与分页、写操作门禁与幂等、Jira 字段映射、错误重试策略 |
+| [task-queue-concurrency.md](./task-queue-concurrency.md) | **任务队列与并发（P1）** | 队列模型（QUEUED/RUNNING/WAITING_LOCK）、并发上限 3、FIFO+手动置顶、仓库互斥锁、LLM 信号量、调度器规则 |
+| [task-pause-abort-resume.md](./task-pause-abort-resume.md) | **暂停/中止/恢复（P1）** | 节点可暂停性分类、暂停/中止/恢复精确语义、中止清理清单（保留现场）、状态机补充 PAUSED/ABORTED |
+| [task-scheduler-design.md](./task-scheduler-design.md) | **定时任务调度（P1）** | 统一 Scheduler 框架、9 个定时任务清单与周期、不重叠/重试/catch-up、降级策略、睡眠唤醒补偿 |
+| [resource-budgets.md](./resource-budgets.md) | **资源预算（P1）** | 软限/硬限两级预算：日志附件/源码索引/LLM 上下文/磁盘内存网络，超限统一行为，config budgets 段 |
 
 ---
 
