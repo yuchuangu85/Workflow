@@ -25,9 +25,9 @@
 
 ## P2 AI 质量（M2 前）
 
-- [ ] 10. 内置 7 Agent 的 Prompt 模板正文与工具集声明
-- [ ] 11. 评测集与评测方法：路由准确率、幻觉率（evidenceRefs 真实性）、仲裁一致性
-- [ ] 12. 案例库冷启动与治理：无历史数据策略、案例过期与污染清理
+- [x] 10. 内置 7 Agent 的 Prompt 模板正文与工具集声明 → 见 **docs/builtin-agents-prompts.md**
+- [x] 11. 评测集与评测方法：路由准确率、幻觉率（evidenceRefs 真实性）、仲裁一致性 → 见 **docs/evaluation-benchmark.md**
+- [x] 12. 案例库冷启动与治理：无历史数据策略、案例过期与污染清理 → 见 **docs/case-library-governance.md**（默认采用推荐：内置种子、降权不删除）
 
 ---
 

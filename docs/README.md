@@ -23,6 +23,9 @@
 | [task-pause-abort-resume.md](./task-pause-abort-resume.md) | **暂停/中止/恢复（P1）** | 节点可暂停性分类、暂停/中止/恢复精确语义、中止清理清单（保留现场）、状态机补充 PAUSED/ABORTED |
 | [task-scheduler-design.md](./task-scheduler-design.md) | **定时任务调度（P1）** | 统一 Scheduler 框架、9 个定时任务清单与周期、不重叠/重试/catch-up、降级策略、睡眠唤醒补偿 |
 | [resource-budgets.md](./resource-budgets.md) | **资源预算（P1）** | 软限/硬限两级预算：日志附件/源码索引/LLM 上下文/磁盘内存网络，超限统一行为，config budgets 段 |
+| [builtin-agents-prompts.md](./builtin-agents-prompts.md) | **内置 Agent Prompt（P2）** | 7 Agent 的 match 规则/tools.allow/handoff/System Prompt 正文/领域知识注入、通用输出契约与证据溯源约束 |
+| [evaluation-benchmark.md](./evaluation-benchmark.md) | **评测集与评测方法（P2）** | 三大指标定义（路由/幻觉/仲裁）、三层评测集、四个套件执行流程、CI 门禁阈值、数据治理 |
+| [case-library-governance.md](./case-library-governance.md) | **案例库治理（P2）** | 冷启动（种子案例/空库降级）、质量评分入库、检索注入规则、过期与污染清理、可观测备份 |
 
 ---
 
