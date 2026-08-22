@@ -65,6 +65,7 @@
 | D10 | 走单 | 客户端「已验证」后人工点击，调 Jira REST POST /rest/api/3/issue/{key}/transitions，附 resolution/fixVersion/评论 | transition 名可配置（Resolve/Done/自定义） |
 | D11 | Skill 机制 | 提交与走单等节点支持**动态配置 Skill**（Prompt 模板 + 变量注入 + 确定性校验规则 + 模型参数）；三级覆盖：内置默认 < 用户级 < 项目级；运行期可切换、热加载 | 详见 §12.4；未来可扩展到方案生成、评论回写等节点 |
 | D12 | 报告导出 | 分析报告支持 **Markdown / HTML** 双格式导出并保存到本地；文件名**默认使用 Jira 单号**（如 MX-1234-analysis-report.md），可手动输入修改 | 默认保存到 ~/.mx-jira-agent/reports/<key>/，可另存为（见 §8 N18） |
+| D13 | 重复问题检测 | **一键获取重复问题 / 按单号查找重复**；跨项目、跨版本；AI 语义分析以**标题 + 中间描述 + 修复时添加的问题原因（或解决步骤）**为依据（向量召回 + LLM 逐对判定 + 人工确认）；支持 **Jira 克隆整理**（创建副本单 + 可选关联链接） | 搜索范围复用 §5.1 全部筛选条件，默认不选 = 全库（UI 分册 §5.3） |
 
 ---
 
@@ -333,8 +334,8 @@ flowchart TD
 
 | 项 | 内容 |
 |---|---|
-| 输入 | 通过 MCP search_issues（JQL 由列表页**多条件筛选面板**生成，支持 AND/OR 组合，默认「指派给我 + 未解决」）拉取的工单列表，用户从中选择；无任何手动输入单号 |
-| 处理 | ① 通过 MCP Client 调 search_issues(JQL) 拉取工单列表（JQL 由多条件筛选面板生成，UI 分册 §5.1）；② 用户在列表中选定目标工单；③ 调 get_issue(issueKey) 取核心字段；参数与返回均经 MCP 协议序列化；记录 MCP 调用审计事件（工具名/入参/耗时） |
+| 输入 | 通过 MCP search_issues（JQL 由列表页**多条件筛选面板**生成：时间段（年月日~年月日）/ 人名 / 邮箱 / 项目 / 多状态（动态增加）等字段，多字段 AND 同时满足；**不设置默认不选择**，空条件全量拉取；**增量拉取接着上次游标继续**（UI 分册 §5.1/§5.2））拉取的工单列表，用户从中选择；无任何手动输入单号 |
+| 处理 | ① 通过 MCP Client 调 search_issues(JQL) 拉取工单列表（JQL 由多条件筛选面板生成；按游标增量拉取，每次接着上次进度继续，UI 分册 §5.1/§5.2）；② 用户在列表中选定目标工单；③ 调 get_issue(issueKey) 取核心字段；参数与返回均经 MCP 协议序列化；记录 MCP 调用审计事件（工具名/入参/耗时） |
 | 输出 | 工单核心字段：key、标题、类型（Bug/Task/Story）、状态、优先级、指派人、组件、标签 |
 | 异常 | 列表拉取失败 → 降级 REST search 兜底；选中工单不存在（已被他人修改）→ 刷新列表重选；401/403 → 提示 PAT 过期，引导重新授权 |
 | 备注 | 若 MCP 服务器未暴露 get_issue，则降级 REST GET /rest/api/3/issue/{key} |
@@ -348,6 +349,7 @@ flowchart TD
 | 输出 | 本地 TICKET 记录；附件元数据列表；结构化上下文注入 Agent 上下文 |
 | 异常 | 富文本转换失败 → 保留原文降级；超大描述截断并标注 |
 | 备注 | 环境类字段对 Agent 分类非常关键（如「Android 14 折叠屏」），需保留原始字段 ID 供分类器使用 |
+| 关联 | 重复问题查找（一键获取 / 按单号，跨项目跨版本；依据标题/中间描述/问题原因/解决步骤 AI 分析）与 Jira 克隆见 D13 与 UI 分册 §5.3 |
 
 ### N3 日志附件判断
 
@@ -539,7 +541,8 @@ flowchart LR
 | 添加评论 | add_comment | POST .../issue/{key}/comment | 双通道 |
 | 走单 | transition_issue（部分 Server 有） | POST .../issue/{key}/transitions | 双通道，REST 为准 |
 | 查工作流 | — | GET .../issue/{key}/transitions | **必须 REST** |
-| 批量查询 | search_issues (JQL) | GET /rest/api/3/search?jql= | 用于待办列表；JQL 由多条件筛选面板生成（AND/OR 组合，UI 分册 §5.1） |
+| 批量查询 | search_issues (JQL) | GET /rest/api/3/search?jql= | 用于待办列表；JQL 由多条件筛选面板生成（时间段/人名/邮箱/多状态等，AND 组合，UI 分册 §5.1）；startAt 游标支持增量拉取（§5.2） |
+| 创建/克隆工单 | 部分 Server 暴露 create_issue | POST /rest/api/3/issue | 重复问题克隆整理（UI 分册 §5.3） |
 
 ### 9.3 设计要点
 

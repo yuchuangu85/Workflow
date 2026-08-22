@@ -1,11 +1,128 @@
-# jira 故障自愈 Agent 客户端
+# Jira 故障自愈 Agent 客户端 — 文档总览与开发依赖
 
-## 文档
+> 本仓库为设计文档仓库。5 册文档互相关联：**主设计是总纲**，四个分册分别展开 MCP、Agent、UI、日志追踪。本 README 是文档枢纽与后续开发流程依赖索引。
 
-Jira-agent-client-design.md
+---
 
-* ui-design.md
-* mcp-multi-sever-design.md
-* agent-routing-orchestration-design.md
+## 1. 文档体系
 
-​	
+| 文档 | 定位 | 核心内容 |
+|---|---|---|
+| [jira-agent-client-design.md](./jira-agent-client-design.md) | **主设计（总纲）** | 需求与设计原则、关键决策 D1~D13、五层架构、任务状态机、主流程 N0~N18 及节点细节、MCP/Agent 概要、源码仓库配置（本地/在线/多仓库）、提交与走单、Skill 动态配置、报告导出、重复问题检测、安全门禁与审计、里程碑 |
+| [mcp-multi-server-design.md](./mcp-multi-server-design.md) | **MCP 分册**（主设计 §9 展开） | 多服务器并发、三种传输（stdio/http/sse）、手动配置三渠道、连接状态机与自愈、工具命名空间、路由与降级链、安全与审计 |
+| [agent-routing-orchestration-design.md](./agent-routing-orchestration-design.md) | **Agent 分册**（主设计 §10 展开） | 主流多智能体方案调研、Agent SPI 与三种扩展方式、两级路由、四种编排模式（Pipeline/并行仲裁/Handoff/迭代）、黑板上下文、长期记忆 |
+| [ui-design.md](./ui-design.md) | **UI 分册** | 信息架构与布局、双域搜索、工单列表/详情、流程可视化、多条件筛选与增量拉取、重复问题查找与 Jira 克隆、审批弹窗、状态同步与追溯、Skill 管理页、报告导出 |
+| [client-logging-tracing-design.md](./client-logging-tracing-design.md) | **日志分册**（主设计 §14.3 展开） | pino 结构化日志、trace/span 全链路追踪、跨进程关联、崩溃捕获与诊断包、脱敏 |
+| [development-plan.md](./development-plan.md) | **开发分步实施方案** | 10 阶段 22 步：每步的目标/包含内容/依赖/验收标准/关联文档，与里程碑对齐 |
+
+---
+
+## 2. 文档关联图
+
+```mermaid
+flowchart LR
+    MAIN["主设计<br/>jira-agent-client-design.md<br/>（总纲：决策/架构/流程/节点）"]
+    MCP["MCP 分册<br/>mcp-multi-server-design.md<br/>（§9 展开）"]
+    AGENT["Agent 分册<br/>agent-routing-orchestration-design.md<br/>（§10 展开）"]
+    UI["UI 分册<br/>ui-design.md<br/>（界面与交互）"]
+    LOG["日志分册<br/>client-logging-tracing-design.md<br/>（§14.3 展开）"]
+    MAIN --> MCP
+    MAIN --> AGENT
+    MAIN --> UI
+    MAIN --> LOG
+    MCP -. "引用 §9.2/§14.3" .-> MAIN
+    AGENT -. "引用 §10.4/§12.4" .-> MAIN
+    UI -. "引用 §5-§14 各节点" .-> MAIN
+    LOG -. "引用 §14.3" .-> MAIN
+    UI --- MCP
+    UI --- AGENT
+    LOG --- MCP
+    LOG --- AGENT
+```
+
+---
+
+## 3. 交叉引用清单（维护时需同步更新的位置）
+
+| 主文档章节 | 分册 | 分册位置 |
+|---|---|---|
+| §9 MCP 集成设计（概要） | MCP 分册 | 全文 |
+| §10 Agent 路由与多智能体（概要） | Agent 分册 | 全文 |
+| §10.4 LLM 接入形态 | Agent 分册 §1.2 / 日志分册 §4 | 非目标与 LLM Client 标注 |
+| §12.4 Skill 动态配置 | UI 分册 | §10 Skill 管理页 |
+| §14.3 审计 | 日志分册 | 全文 |
+| §8 N1 查询工单 / §9.2 批量查询 | UI 分册 | §5.1 多条件筛选、§5.2 增量拉取 |
+| D13 重复问题检测 / §8 N2 | UI 分册 | §5.3 重复问题查找与 Jira 克隆 |
+| §8 N18 完成归档 / D12 报告导出 | UI 分册 | §7.5 报告导出 |
+
+---
+
+## 4. 阅读指引（按角色）
+
+| 角色 | 建议顺序 |
+|---|---|
+| 需求 / 产品 | 主设计 §1~§2 → §6 状态机 → §7~§8 流程节点 → UI 分册 §4~§9 |
+| 后端 / 编排开发 | 主设计 §3~§6 → MCP 分册全文 → Agent 分册全文 → 日志分册全文 |
+| 前端开发 | UI 分册全文 → 主设计 §6/§8 → 日志分册 §8 开发期体验 |
+| 安全评审 | 主设计 §14 → MCP 分册 §7 → Agent 分册 §9 → 日志分册 §10 |
+| 测试 / QA | 主设计 §6/§8（节点输入输出）→ UI 分册 §8 追溯 → 主设计 §15 异常回滚 |
+
+---
+
+## 5. 后续开发流程与依赖
+
+> 完整的开发分步步骤（22 步、每步内容与验收标准）见 **development-plan.md**；本节为依赖关系摘要。
+
+### 5.1 模块依赖顺序（开发顺序自上而下）
+
+```mermaid
+flowchart TD
+    F1["① 基础设施：配置 / 凭证 vault / 工作区 / 审计库<br/>主设计 §2 §5 §14，日志分册 §7"] --> F2
+    F2["② 日志追踪：pino + trace/span + 脱敏<br/>日志分册全文"] --> F3
+    F3["③ MCP 子系统：多服务器 / 三传输 / 路由降级<br/>MCP 分册全文"] --> F4
+    F4["④ 源码索引：仓库配置（本地/在线/多仓库）/ AST+向量+blame<br/>主设计 §11"] --> F5
+    F5["⑤ Agent 运行时：SPI + 注册表 + 内置 7 Agent + Router<br/>Agent 分册 §3~§5"] --> F6
+    F6["⑥ 编排层：FSM / Pipeline / Gate 门禁<br/>主设计 §6 §8 §14.1"] --> F7
+    F7["⑦ UI 壳：布局 / 双域搜索 / 列表 / 详情 / 多条件筛选<br/>UI 分册 §2~§6"] --> F8
+    F8["⑧ 流程可视化 + 审批弹窗 + 状态追溯<br/>UI 分册 §7~§9"] --> F9
+    F9["⑨ 提交 / 走单 + Skill 动态配置<br/>主设计 §12 §13，UI 分册 §10"] --> F10
+    F10["⑩ 报告导出 / 重复问题 / Jira 克隆<br/>主设计 D12 D13，UI 分册 §5.3 §7.5"]
+```
+
+### 5.2 里程碑 → 依赖文档映射
+
+| 里程碑 | 依赖文档章节 |
+|---|---|
+| M1 地基（主设计 M1 / 日志 M1 / MCP M1） | 主设计 §5/§14/§16、日志分册 §5~§7、MCP 分册 §3~§4 |
+| M2 分析（主设计 M2 / Agent M1~M2） | Agent 分册 §4~§5、主设计 §11 |
+| M3 修复闭环（主设计 M3 / UI M3） | 主设计 §8 N9~N13、UI 分册 §7 §9 |
+| M4 走单闭环（主设计 M4 / UI M4） | 主设计 §13、UI 分册 §8 |
+| M5 规模化（各分册 M5+） | Agent 分册 §6~§7、MCP 分册 §6、UI 分册 §5.1~§5.3 §10 |
+
+### 5.3 关键契约清单（开发以此为准，改动必须同步文档）
+
+| 契约 | 定义位置 |
+|---|---|
+| Agent SPI（AgentDescriptor / Agent / AgentContext / AgentResult / MatchRule） | Agent 分册 §4.1 |
+| MCP 服务器配置字段表 | MCP 分册 §3.2 |
+| Skill manifest（skillManifest 字段） | 主设计 §12.4、UI 分册 §10 |
+| LLM Provider 注册表字段 | 主设计 §10.4 |
+| 源码仓库配置（repositories / clone: none|shallow） | 主设计 §11.1 |
+| 报告导出格式与命名规则 | 主设计 D12 / §8 N18、UI 分册 §7.5 |
+| 日志记录字段（ts/level/logger/traceId/spanId/phase） | 日志分册 §5.1 |
+| 筛选条件模型与拉取游标 | UI 分册 §5.1 / §5.2 |
+| 重复判定依据（标题/中间描述/问题原因或解决步骤） | 主设计 D13、UI 分册 §5.3 |
+
+---
+
+## 6. 文档维护规范
+
+- **主设计是唯一总纲**：新决策先落 D 表（D1~D13 顺延编号）；章节编号稳定不重排；分册只做展开，不重复定义。
+- **交叉引用格式**：见 **docs/<分册>.md §X**；引用方与被引用方需同步更新（对照 §3 清单）。
+- **一次功能变更同步三处**：主设计（决策/节点表）、对应分册、本 README 索引（若影响契约）。
+- **commit 规范**（参照主设计 §12.2 Skill）：docs: <主题>，body 逐条列变更点；单次提交聚焦一个主题。
+
+---
+
+*文档枢纽 v1.0。当前状态：设计阶段完成，等待评审后进入 M1 开发。*
+
