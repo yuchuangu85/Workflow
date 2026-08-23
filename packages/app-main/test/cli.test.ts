@@ -7,7 +7,7 @@ import { banner, tailLogs } from "../src/cli";
 describe("CLI（S0 + S3）", () => {
   it("banner 包含包名与版本", () => {
     expect(banner()).toContain("@mx/app-main v0.1.0");
-    expect(banner()).toContain("S0");
+    expect(banner()).toContain("Jira 故障自愈 Agent");
   });
 
   it("logs tail 输出目录内日志尾部", () => {

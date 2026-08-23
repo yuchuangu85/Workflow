@@ -6,4 +6,6 @@ coverage/
 .npm-cache/
 .npm-logs/
 .pnpm-store/
+dist-packages/
+release/
 

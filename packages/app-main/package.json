@@ -13,7 +13,10 @@
     "test": "vitest run",
     "lint": "eslint src test",
     "typecheck": "tsc --noEmit",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "dist:mac": "npm run build && electron-builder --mac --config electron-builder.yml",
+    "dist:win": "npm run build && electron-builder --win --config electron-builder.yml",
+    "dist:linux": "npm run build && electron-builder --linux --config electron-builder.yml"
   },
   "dependencies": {
     "@mx/core-config": "workspace:*",
@@ -31,5 +34,9 @@
     "electron": "^37.0.0",
     "tsx": "^4.19.0",
     "vitest": "^3.0.0"
-  }
+  },
+  "files": [
+    "dist/**/*",
+    "package.json"
+  ]
 }

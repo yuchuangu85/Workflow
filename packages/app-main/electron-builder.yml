@@ -1,0 +1,18 @@
+# Electron 打包配置（S22；electron 二进制与 electron-builder 在用户机安装时拉取）。
+appId: com.mx.jira-agent-client
+productName: Jira 故障自愈 Agent
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+  - "!dist/**/*.map"
+asar: true
+mac:
+  target: dmg
+  category: public.app-category.developer-tools
+win:
+  target: nsis
+linux:
+  target: AppImage
+npmRebuild: false

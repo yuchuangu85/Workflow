@@ -1,4 +1,5 @@
-// CLI 形态入口（S0 空壳 + S3 logs tail 雏形）。
+#!/usr/bin/env node
+// CLI 形态入口（S0 空壳 + S3 logs tail 雏形；S22 shebang 供 npm bin 直接执行）。
 // 其余命令体系（mcp/skill/report/diag/eval）在对应 S 步骤接入。
 import * as fs from "fs";
 import * as path from "path";
@@ -13,7 +14,7 @@ import { buildReportDataFromDb } from "./handlers";
 import * as pkg from "../package.json";
 
 export function banner(): string {
-  return pkg.name + " v" + pkg.version + "（S0 空壳：三形态骨架已就绪）";
+  return pkg.name + " v" + pkg.version + "（Jira 故障自愈 Agent：查单/分析/修复/走单全链路）";
 }
 
 export interface TailOptions {

@@ -1,0 +1,86 @@
+# Jira 故障自愈 Agent 客户端
+
+> 单号 → 下载日志 → AI 分析 → 按原因路由 Agent → 结合本地源码定位根因 → 修复方案 → 人工确认 → 修复 → 按 commit 模板提交 → push → 标记已解决 → 人工验证 → 点击走单同步 Jira。
+
+## 三形态
+
+| 形态             | 入口                                                     | 说明                                              |
+| ---------------- | -------------------------------------------------------- | ------------------------------------------------- |
+| 桌面（Electron） | `pnpm --filter @mx/app-main dev:electron`（构建见下）    | 完整 UI：列表/筛选/流程可视化/Skill 管理/报告导出 |
+| CLI              | `pnpm --filter @mx/app-main dev:cli` 或 `npx jira-agent` | 脚本化：logs tail / mcp / skill / report / diag   |
+| Web dev          | `pnpm dev:web`                                           | 渲染层开发（需主进程桥）                          |
+
+## 快速开始
+
+```bash
+# 0) 引导 pnpm（无全局权限环境）
+npm install --cache "$PWD/.npm-cache" --logs-dir "$PWD/.npm-logs"
+./node_modules/.bin/pnpm install --store-dir "$PWD/.pnpm-store"
+
+# 1) 测试 / lint / typecheck
+./node_modules/.bin/pnpm -r test      # 264 tests
+./node_modules/.bin/pnpm -r lint
+./node_modules/.bin/pnpm -r typecheck
+
+# 2) 覆盖率（核心 8 包 ≥80%，S21 验收）
+./node_modules/.bin/pnpm --filter @mx/task-core --filter @mx/core-storage --filter @mx/agent-runtime --filter @mx/shared-telemetry --filter @mx/skill-engine --filter @mx/duplicate-detector --filter @mx/report-engine --filter @mx/app-main test:coverage
+
+# 3) CLI 分发验证（pack + 临时安装 + 冒烟）
+bash scripts/pack-cli.sh
+
+# 4) Electron 安装包（用户机完整安装 electron 后）
+./node_modules/.bin/pnpm --filter @mx/app-main dist:mac     # dmg
+./node_modules/.bin/pnpm --filter @mx/app-main dist:win     # nsis exe
+./node_modules/.bin/pnpm --filter @mx/app-main dist:linux   # AppImage
+```
+
+> 注意：开发机以 `ELECTRON_SKIP_BINARY_DOWNLOAD=1` 跳过 electron 二进制；打包需在完整安装环境执行（electron-builder 经 npx 自动拉取）。
+
+## CLI 用法
+
+```bash
+jira-agent mcp list | add <json> | remove <id> | test <json>
+jira-agent logs tail [--lines N] [-f]
+jira-agent skill list | import <file> | export <id>
+jira-agent report export --format md|html --task <taskId> [--name <文件名>]
+```
+
+兼容矩阵见 **docs/performance-compatibility.md**（macOS 13+/Win10/11/Linux；CLI Node ≥18；Electron 内置 Node ≥20；git ≥2.30）。
+
+## 架构
+
+```text
+packages/
+  shared-ipc        # 协议/错误码/channel/筛选契约
+  shared-telemetry  # 日志/脱敏/追踪/文件轮转
+  core-config       # 配置 Schema/vault/工作区路径
+  core-storage      # SQLite(node:sqlite) 迁移/DAO/审计/FTS
+  mcp-client        # MCP 多服务器/9 状态连接机/路由降级
+  jira-client       # Jira REST 兜底/走单闭环/JQL 编译
+  source-index      # 源码索引(符号/blame/向量/git)
+  llm-client        # LLM 多 Provider + 本地 CLI
+  agent-runtime     # Agent SPI/路由/内置 7 Agent
+  task-core         # TaskFSM/门禁/流水线/沙箱/日志分析
+  skill-engine      # Skill 三级覆盖/渲染引擎/内置 skill
+  report-engine     # 报告 md/html 渲染
+  duplicate-detector# 重复问题召回/判定/聚类
+  app-main          # 主进程 handlers/任务运行时/CLI
+  app-ui            # React 渲染层（列表/流程/Skill/报告）
+```
+
+## 里程碑
+
+| 里程碑      | 步骤        | 状态                                      |
+| ----------- | ----------- | ----------------------------------------- |
+| M1 地基     | S0~S6       | ✅ 查单/附件/MCP 管理/审计日志            |
+| M2 分析     | S7~S11      | ✅ 单号 → 报告 + 嫌疑点                   |
+| M3 修复闭环 | S12~S17     | ✅ 单号 → 人工确认 → 代码进远端           |
+| M4 走单闭环 | S14+S18+S21 | ✅ E2E 主路径自动化（e2e-main-path.test） |
+| M5 规模化   | S19~S22     | ✅ 报告/重复/质量门禁/分发                |
+
+## 文档
+
+- 设计：[docs/jira-agent-client-design.md](docs/jira-agent-client-design.md)（主设计总纲）
+- 分册：[MCP](docs/mcp-multi-server-design.md) · [Agent 路由](docs/agent-routing-orchestration-design.md) · [UI](docs/ui-design.md) · [日志追踪](docs/client-logging-tracing-design.md)
+- 契约：[IPC](docs/ipc-protocol-spec.md) · [配置 Schema](docs/config-schema-spec.md) · [Skill 变量目录](docs/skill-variable-catalog.md) · [REST 端点](docs/rest-api-endpoints.md)
+- 工程：[开发计划](docs/development-plan.md) · [ADR](docs/adr-decisions.md) · [编码规范](docs/coding-conventions.md) · [威胁模型](docs/threat-model.md) · [测试目录](docs/test-case-catalog.md)

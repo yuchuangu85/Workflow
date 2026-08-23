@@ -37,6 +37,7 @@ import {
   findDuplicatesBatch,
 } from "@mx/duplicate-detector";
 import type { FindResult, TicketFeature } from "@mx/duplicate-detector";
+import { redactObject } from "@mx/shared-telemetry";
 import {
   SkillStore,
   renderAndValidate,
@@ -825,6 +826,82 @@ function sanitizeFileName(name: string, fallback: string): string {
   const clean = name.replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.\./g, "_");
   const base = clean || fallback;
   return base;
+}
+
+// —— S22 诊断包（IPC 契约 §5.6 diag.export；日志分册 §9 崩溃诊断联调）——
+export interface DiagHandlersDeps {
+  audit: AuditWriter;
+  homeRoot: string;
+  dbPath: string;
+  logsDir: string;
+  diagDir: string;
+}
+
+export function createDiagHandlers(deps: DiagHandlersDeps) {
+  return {
+    /** 诊断包：脱敏配置视图 + DB 表计数 + 日志尾行 + 版本，落盘 diag 目录。 */
+    export(): { path: string } {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const dir = path.join(deps.diagDir, "diag-" + stamp);
+      fs.mkdirSync(dir, { recursive: true });
+      // 1) 脱敏配置视图（vault 引用只保留条目名，主设计 §2 D8）。
+      let configView: unknown = null;
+      try {
+        const cfg = JSON.parse(
+          fs.readFileSync(path.join(deps.homeRoot, "config.json"), "utf8"),
+        ) as unknown;
+        configView = redactObject(cfg);
+      } catch {
+        configView = null;
+      }
+      // 2) DB 表计数（只读摘要）。
+      const tableCounts: Record<string, number> = {};
+      try {
+        const db = openDatabase(deps.dbPath);
+        const tables = [
+          "ticket",
+          "task_session",
+          "analysis_report",
+          "fix_plan",
+          "commit_record",
+          "verification",
+          "approval",
+          "audit_event",
+        ];
+        for (const t of tables) {
+          const row = db.prepare("SELECT COUNT(*) AS n FROM " + t).get() as { n: number };
+          tableCounts[t] = Number(row.n ?? 0);
+        }
+        db.close();
+      } catch {
+        // DB 打不开不阻断诊断包。
+      }
+      // 3) 日志尾行（每文件最多 200 行）。
+      const logTails: Record<string, string[]> = {};
+      try {
+        for (const f of fs
+          .readdirSync(deps.logsDir)
+          .filter((x) => x.endsWith(".log"))
+          .slice(0, 20)) {
+          const content = fs.readFileSync(path.join(deps.logsDir, f), "utf8");
+          logTails[f] = content.split("\n").filter(Boolean).slice(-200);
+        }
+      } catch {
+        // 无日志目录。
+      }
+      const summary = {
+        generatedAt: new Date().toISOString(),
+        version: "0.1.0",
+        platform: { os: process.platform, arch: process.arch, node: process.version },
+        config: configView,
+        tables: tableCounts,
+        logTails,
+      };
+      fs.writeFileSync(path.join(dir, "diag.json"), JSON.stringify(summary, null, 2));
+      deps.audit.append({ actor: "human", action: "diag.exported", payload: { path: dir } });
+      return { path: dir };
+    },
+  };
 }
 
 export function createReportHandlers(deps: ReportHandlersDeps) {
