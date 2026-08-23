@@ -17,8 +17,9 @@ export class TicketSearch {
 
   private ensureFts(): boolean {
     try {
+      // trigram 分词：支持 CJK 子串检索（unicode61 会把整段中文当单 token，子串查询会落空）。
       this.db.exec(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS ticket_fts USING fts5(key, title, description_md, tags)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS ticket_fts USING fts5(key, title, description_md, tags, tokenize='trigram')",
       );
       this.db.exec(
         "CREATE TRIGGER IF NOT EXISTS ticket_fts_ai AFTER INSERT ON ticket BEGIN " +
@@ -47,7 +48,8 @@ export class TicketSearch {
   }
 
   search(q: string, limit = 20): SearchResult[] {
-    if (this.ftsEnabled) {
+    // trigram 最小 3 字符；短查询走 LIKE。
+    if (this.ftsEnabled && q.length >= 3) {
       return this.db
         .prepare(
           "SELECT t.key, t.title, t.status, snippet(ticket_fts, 1, '<b>', '</b>', '...', 12) AS snippet " +

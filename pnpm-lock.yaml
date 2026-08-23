@@ -35,6 +35,12 @@ importers:
       '@mx/core-config':
         specifier: workspace:*
         version: link:../core-config
+      '@mx/core-storage':
+        specifier: workspace:*
+        version: link:../core-storage
+      '@mx/jira-client':
+        specifier: workspace:*
+        version: link:../jira-client
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc

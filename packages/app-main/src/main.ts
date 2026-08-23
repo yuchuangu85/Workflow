@@ -1,7 +1,8 @@
 // Electron 主进程骨架（S0 空壳）。
 // 白名单 IPC handler 与编排层在 S1~S12 逐步接入。
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, ipcMain } from "electron";
 import * as path from "path";
+import { registerIpcHandlers } from "./handlers";
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -23,6 +24,7 @@ function createWindow(): void {
 }
 
 void app.whenReady().then(() => {
+  registerIpcHandlers(ipcMain);
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
