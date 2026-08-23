@@ -163,3 +163,78 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(topics.has("task.node")).toBe(true);
   });
 });
+
+// —— S18 验收：切换 commit skill 后提交格式变化 ——
+import { SkillStore } from "@mx/skill-engine";
+import type { SkillManifest } from "@mx/skill-engine";
+
+describe("TaskRunner commit skill 渲染（S18 验收）", () => {
+  const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-skill-runner-"));
+  const skillStore = new SkillStore({
+    userDir: path.join(skillDir, "user"),
+    stateFile: path.join(skillDir, "state.json"),
+  });
+  const registry2 = new TaskRegistry({
+    tickets,
+    tasks,
+    audit,
+    gate,
+    jira: fakeJira,
+    workflow,
+    downloadRoot: path.join(dir, "downloads"),
+    onEvent: (topic, payload) =>
+      events.push({ topic, payload: payload as Record<string, unknown> }),
+    upsertTicket: (t) =>
+      tickets.upsert({
+        ...t,
+        components: JSON.stringify(t.components),
+        labels: JSON.stringify(t.labels),
+        fix_versions: JSON.stringify(t.fixVersions),
+        affects_versions: JSON.stringify(t.affectsVersions),
+        description_md: t.descriptionMd,
+        created_at: t.createdAt,
+        updated_at: t.updatedAt,
+      }),
+    skillStore,
+  });
+
+  async function runToCommit(key: string): Promise<Record<string, unknown>> {
+    const runner = await registry2.create(key);
+    await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.state.phase === "COMMITTED" && runner.pending?.gate === "G2");
+    // G2 批准后 N11 提交节点执行 commit skill 渲染。
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.state.phase === "RESOLVED_LOCAL" && runner.pending?.gate === "G3");
+    return runner.output.commit as Record<string, unknown>;
+  }
+
+  it("内置 commit.conventional 默认渲染 fix(JIRA-KEY): 前缀", async () => {
+    const commit = await runToCommit("MX-10");
+    expect(String(commit.message)).toContain("fix(MX-10)");
+    const cs = registry2.byTicket("MX-10")!.output.commitSkill as { id: string; ok: boolean };
+    expect(cs).toMatchObject({ id: "commit.conventional", ok: true });
+  });
+
+  it("切换默认 commit skill 后提交格式变化（验收）", async () => {
+    const custom: SkillManifest = {
+      skillManifest: 1,
+      id: "commit.team",
+      name: "团队提交规范",
+      version: "1.0.0",
+      bindTo: "n12.commit",
+      prompt: "chore: $plan.summary",
+      variables: { summary: "$plan.summary" },
+      rules: [],
+      requiresApproval: true,
+    };
+    skillStore.save(custom, "user");
+    skillStore.setEnabled("commit.team", true);
+    skillStore.setDefault("n12.commit", "commit.team");
+    const commit = await runToCommit("MX-11");
+    expect(String(commit.message)).toContain("chore:");
+    expect(String(commit.message)).not.toContain("fix(MX-11)");
+    // 回退内置默认，不影响后续任务。
+    skillStore.setDefault("n12.commit", "commit.conventional");
+  });
+});

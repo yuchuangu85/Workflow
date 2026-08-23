@@ -4,6 +4,7 @@ import { createBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
 import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
+import { SkillPage } from "./pages/SkillPage";
 import { TicketDetailPage } from "./pages/TicketDetailPage";
 import { TicketListPage } from "./pages/TicketListPage";
 
@@ -36,6 +37,8 @@ export function App(): JSX.Element {
     >
       {page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
+      ) : page === "Skill 管理" ? (
+        <SkillPage bridge={bridge} />
       ) : page === "工单中心" ? (
         <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
       ) : page === "工单详情" && openKey ? (

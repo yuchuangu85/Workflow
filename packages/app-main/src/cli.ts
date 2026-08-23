@@ -5,6 +5,7 @@ import * as path from "path";
 import { agentHome, workspacePaths } from "@mx/core-config";
 import { McpConfigStore, McpManager } from "@mx/mcp-client";
 import type { McpServerConfig } from "@mx/mcp-client";
+import { SkillStore } from "@mx/skill-engine";
 import * as pkg from "../package.json";
 
 export function banner(): string {
@@ -103,9 +104,47 @@ export function mcpCommand(args: string[], print: (t: string) => void): void {
   print("用法：jira-agent mcp list | add <json> | remove <id> | test <json>");
 }
 
+// S18 Skill CLI（UI §10.3：与 UI 同源）：list / import <json> / export <id>。
+export function skillCommand(args: string[], print: (t: string) => void): void {
+  const home = agentHome();
+  const paths = workspacePaths(home);
+  const store = new SkillStore({
+    userDir: paths.skills,
+    stateFile: path.join(paths.root, "skills-state.json"),
+  });
+  if (args[0] === "list") {
+    for (const e of store.list()) {
+      print(
+        e.id + "\t" + e.bindTo + "\t" + e.level + "\t" + e.status + (e.isDefault ? "\t默认" : ""),
+      );
+    }
+    return;
+  }
+  if (args[0] === "export" && args[1]) {
+    print(store.export(args[1]));
+    return;
+  }
+  if (args[0] === "import" && args[1]) {
+    const content = fs.readFileSync(args[1], "utf8");
+    const res = store.import(content);
+    print(
+      "导入 " +
+        res.imported +
+        " 个" +
+        (res.conflicts.length > 0 ? "；冲突：" + res.conflicts.map((c) => c.id).join(",") : ""),
+    );
+    return;
+  }
+  print("用法：jira-agent skill list | import <file> | export <id>");
+}
+
 function main(args: string[]): void {
   if (args[0] === "mcp") {
     mcpCommand(args.slice(1), (t) => console.log(t));
+    return;
+  }
+  if (args[0] === "skill") {
+    skillCommand(args.slice(1), (t) => console.log(t));
     return;
   }
   if (args[0] === "logs" && args[1] === "tail") {
@@ -117,7 +156,9 @@ function main(args: string[]): void {
     return;
   }
   console.log(banner());
-  console.log("用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f]");
+  console.log(
+    "用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f] · jira-agent skill list|import <file>|export <id>",
+  );
 }
 
 if (typeof require !== "undefined" && require.main === module) {

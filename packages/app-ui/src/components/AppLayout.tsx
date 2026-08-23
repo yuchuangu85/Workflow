@@ -11,7 +11,7 @@ interface Props {
   children: React.ReactNode;
 }
 
-const NAV = ["工单中心", "任务中心", "历史归档", "MCP 管理", "设置"] as const;
+const NAV = ["工单中心", "任务中心", "历史归档", "MCP 管理", "Skill 管理", "设置"] as const;
 
 export function AppLayout({
   bridge,

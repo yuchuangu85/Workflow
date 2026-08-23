@@ -21,6 +21,7 @@
     "@mx/mcp-client": "workspace:*",
     "@mx/shared-ipc": "workspace:*",
     "@mx/shared-telemetry": "workspace:*",
+    "@mx/skill-engine": "workspace:*",
     "@mx/task-core": "workspace:*"
   },
   "devDependencies": {

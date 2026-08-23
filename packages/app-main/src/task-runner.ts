@@ -16,6 +16,8 @@ import type {
   TaskState,
   WalkOrderRequest,
 } from "@mx/task-core";
+import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
+import type { RenderContext, SkillStore } from "@mx/skill-engine";
 
 const log = createLogger("app.task");
 
@@ -31,6 +33,8 @@ export interface TaskRuntimeDeps {
   downloadRoot: string;
   onEvent: TaskEventSink;
   upsertTicket: (t: JiraTicket) => void;
+  /** S18：commit/transition skill 渲染（缺失时回退内置格式）。 */
+  skillStore?: SkillStore;
 }
 
 export interface PendingApproval {
@@ -157,6 +161,30 @@ export class TaskRunner {
     this.pending = { approvalId: rec.approvalId, gate: kind, payload };
   }
 
+  /** 任务上下文 → Skill 渲染变量目录（skill-variable-catalog P0-5）。 */
+  private skillContext(): RenderContext {
+    const key = this.state.ticketKey;
+    const ticket = this.output.ticket as JiraTicket | undefined;
+    const plan = this.output.plan as Record<string, unknown> | undefined;
+    const evidence = this.output.evidence as { summary?: string } | undefined;
+    const commit = this.output.commit as Record<string, unknown> | undefined;
+    const summary = typeof plan?.summary === "string" ? plan.summary : "修复完成";
+    return {
+      ticket: ticket ?? { key },
+      plan: {
+        summary,
+        rootCause: typeof plan?.rootCause === "string" ? plan.rootCause : "dev 占位根因（M4 接入）",
+        files: plan?.files ?? [],
+      },
+      evidence: { summary: evidence?.summary ?? "dev 占位证据", refs: [] },
+      verify: { verifier: "dev", testResult: "dev 占位", passed: true },
+      commit: commit ?? {},
+      runtime: { now: new Date().toISOString(), user: "dev", clientVersion: "0.1.0" },
+      // 提交规则字段（commit skill rules 引用 subject）
+      subject: "fix(" + key + "): " + summary,
+    };
+  }
+
   private buildNodes(): PipelineNode[] {
     const jira = (): JiraRestClient => {
       if (!this.deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
@@ -277,11 +305,42 @@ export class TaskRunner {
           return { nextPhase: "COMMITTED", waitingHuman: true };
         },
       },
-      // N11 提交完成（COMMITTED → PUSHED）：dev 记录 commit 元数据。
+      // N11 提交完成（COMMITTED → PUSHED）：commit skill 渲染 message + rules 校验。
       {
         name: "N11 提交",
         run: async () => {
-          this.output.commit = { hash: "dev-" + Date.now().toString(36), branch: "fix/" + key };
+          const ctx = this.skillContext();
+          const skill = this.deps.skillStore?.resolve("n12.commit");
+          let message: string;
+          if (skill) {
+            const rendered = renderAndValidate(skill, ctx);
+            this.output.commitSkill = {
+              id: skill.id,
+              ok: rendered.ok,
+              attempts: rendered.attempts,
+              errors: rendered.errors,
+            };
+            if (!rendered.ok) {
+              throw new TypedError(
+                "E_VALIDATION",
+                "commit skill 校验失败: " +
+                  rendered.errors.map((e) => e.field + ":" + e.message).join("; "),
+              );
+            }
+            message = rendered.output;
+          } else {
+            const planOut = this.output.plan as { summary?: string } | undefined;
+            message = "fix(" + key + "): " + (planOut?.summary ?? "修复完成");
+          }
+          const subject = message.split("\n")[0] ?? "";
+          const hash = "dev-" + Date.now().toString(36);
+          this.output.commit = {
+            hash,
+            shortHash: hash.slice(0, 8),
+            subject,
+            message,
+            branch: "fix/" + key,
+          };
           return { nextPhase: "PUSHED" };
         },
       },
@@ -314,16 +373,27 @@ export class TaskRunner {
           return { nextPhase: "VERIFIED", waitingHuman: true };
         },
       },
-      // N15 走单（VERIFIED → TRANSITIONING，G4 门禁）
+      // N15 走单（VERIFIED → TRANSITIONING，G4 门禁；走单 skill 预填表单）
       {
         name: "N15 走单确认(G4)",
         run: async () => {
           const transitions = await jira().getTransitions(key);
+          const skill = this.deps.skillStore?.resolve("n16.transition");
+          const prefill = skill
+            ? {
+                skillId: skill.id,
+                targetStatus: skill.defaults?.targetStatus,
+                resolution: skill.defaults?.resolution ?? "Fixed",
+                fixVersionSource: skill.defaults?.fixVersionSource ?? "ticket",
+                comment: renderCommentTemplate(skill, this.skillContext()).text,
+              }
+            : null;
           this.gateRequest("G4", {
             gate: "G4",
             title: "走单",
             key,
             transitions,
+            prefill,
           });
           return { nextPhase: "TRANSITIONING", waitingHuman: true };
         },

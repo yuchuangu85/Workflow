@@ -69,6 +69,9 @@ importers:
       '@mx/shared-telemetry':
         specifier: workspace:*
         version: link:../shared-telemetry
+      '@mx/skill-engine':
+        specifier: workspace:*
+        version: link:../skill-engine
       '@mx/task-core':
         specifier: workspace:*
         version: link:../task-core
@@ -217,6 +220,22 @@ importers:
       pino:
         specifier: ^9.5.0
         version: 9.14.0
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.1)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/skill-engine:
+    dependencies:
+      '@mx/shared-ipc':
+        specifier: workspace:*
+        version: link:../shared-ipc
+      '@mx/shared-telemetry':
+        specifier: workspace:*
+        version: link:../shared-telemetry
+      ajv:
+        specifier: ^8.17.1
+        version: 8.20.0
     devDependencies:
       vitest:
         specifier: ^3.0.0

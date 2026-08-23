@@ -282,11 +282,15 @@ function ApprovalDialog(props: {
     title?: string;
     transitions?: Array<{ id: string; name: string }>;
     checklist?: string[];
+    prefill?: { targetStatus?: string; resolution?: string; comment?: string };
     [k: string]: unknown;
   };
-  const [transitionId, setTransitionId] = useState("");
-  const [resolution, setResolution] = useState("Fixed");
-  const [comment, setComment] = useState("");
+  // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
+  const prefillTransitionId =
+    p.transitions?.find((t) => t.name === p.prefill?.targetStatus)?.id ?? "";
+  const [transitionId, setTransitionId] = useState(prefillTransitionId);
+  const [resolution, setResolution] = useState(p.prefill?.resolution ?? "Fixed");
+  const [comment, setComment] = useState(p.prefill?.comment ?? "");
   const [busy, setBusy] = useState(false);
 
   const decide = async (decision: "approve" | "reject"): Promise<void> => {

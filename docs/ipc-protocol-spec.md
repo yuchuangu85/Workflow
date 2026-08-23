@@ -141,6 +141,8 @@ interface IpcError {
 | mcp.test | { draftConfig } | { protocolVersion, tools, latencyMs } | 测试连接 |
 | mcp.enableTool / disableTool | { serverId, tool } | { ok } | 工具级开关 |
 | skill.list / save / delete / restore | { manifest? } | skills / { ok } | Skill 管理（UI §10） |
+| skill.purge | { id } | { ok } | 回收站永久删除（仅自定义 skill） |
+| skill.setEnabled | { id, enabled } | { ok } | 启用/禁用（新创建默认禁用，人工启用生效） |
 | skill.import / export | { content? / ids? } | 结果 / json | 导入导出 |
 | skill.setDefault | { node, id } | { ok } | 每节点默认 skill |
 | skill.testRender | { id, sampleContext? } | { output, ruleResults[] } | 测试渲染 |

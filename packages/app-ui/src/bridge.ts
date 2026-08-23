@@ -152,6 +152,77 @@ export function taskApi(bridge: IpcBridge): TaskApi {
   };
 }
 
+export interface SkillEntryView {
+  id: string;
+  name: string;
+  bindTo: string;
+  version: string;
+  level: "builtin" | "user" | "project";
+  status: "enabled" | "disabled" | "trashed";
+  isDefault: boolean;
+  effective: boolean;
+  manifest: {
+    skillManifest: 1;
+    id: string;
+    name: string;
+    version: string;
+    bindTo: string;
+    prompt?: string;
+    variables?: Record<string, string>;
+    rules?: Array<{
+      field: string;
+      pattern?: string;
+      required?: boolean;
+      in?: string[];
+      maxLen?: number;
+      error?: string;
+    }>;
+    defaults?: { targetStatus?: string; resolution?: string; fixVersionSource?: string };
+    commentTemplate?: string;
+    requiresApproval?: boolean;
+  };
+}
+
+export interface TestRenderResult {
+  schemaIssues: Array<{ path: string; message: string }>;
+  output: string;
+  warnings: string[];
+  ruleResults: Array<{ field: string; message: string }>;
+  ok: boolean;
+  comment?: string;
+}
+
+export interface SkillApi {
+  list(): Promise<SkillEntryView[]>;
+  save(payload: { manifest: unknown; level: string }): Promise<{ id: string }>;
+  delete(id: string): Promise<{ ok: true }>;
+  restore(id: string): Promise<{ ok: true }>;
+  purge(id: string): Promise<{ ok: true }>;
+  setDefault(bindTo: string, id: string): Promise<{ ok: true }>;
+  setEnabled(id: string, enabled: boolean): Promise<{ ok: true }>;
+  export(id: string): Promise<string>;
+  import(content: string): Promise<{ imported: number; conflicts: Array<{ id: string }> }>;
+  testRender(payload: {
+    manifest: unknown;
+    context?: Record<string, unknown>;
+  }): Promise<TestRenderResult>;
+}
+
+export function skillApi(bridge: IpcBridge): SkillApi {
+  return {
+    list: () => unwrap(bridge.invoke("skill.list", {})),
+    save: (payload) => unwrap(bridge.invoke("skill.save", payload)),
+    delete: (id) => unwrap(bridge.invoke("skill.delete", { id })),
+    restore: (id) => unwrap(bridge.invoke("skill.restore", { id })),
+    purge: (id) => unwrap(bridge.invoke("skill.purge", { id })),
+    setDefault: (bindTo, id) => unwrap(bridge.invoke("skill.setDefault", { bindTo, id })),
+    setEnabled: (id, enabled) => unwrap(bridge.invoke("skill.setEnabled", { id, enabled })),
+    export: (id) => unwrap(bridge.invoke("skill.export", { id })),
+    import: (content) => unwrap(bridge.invoke("skill.import", { content })),
+    testRender: (payload) => unwrap(bridge.invoke("skill.testRender", payload)),
+  };
+}
+
 export interface FilterApi {
   save(payload: {
     name: string;

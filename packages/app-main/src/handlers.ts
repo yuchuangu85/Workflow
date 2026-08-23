@@ -27,6 +27,8 @@ import { GateManager, JiraWorkflowService } from "@mx/task-core";
 import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
 import { TaskRegistry } from "./task-runner";
 import type { TaskRunner } from "./task-runner";
+import { SkillStore, renderAndValidate, renderCommentTemplate, validateManifest } from "@mx/skill-engine";
+import type { RenderContext, SkillEntry, SkillLevel, SkillManifest } from "@mx/skill-engine";
 
 export interface SearchResult {
   key: string;
@@ -625,6 +627,92 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
   };
 }
 
+// —— S18 Skill handlers（IPC 契约 §5.6 skill.*，UI §10 管理页）——
+export interface SkillHandlersDeps {
+  store: SkillStore;
+}
+
+export function createSkillHandlers(deps: SkillHandlersDeps) {
+  return {
+    list(): SkillEntry[] {
+      return deps.store.list();
+    },
+    save(payload: unknown): { id: string } {
+      const p = (payload ?? {}) as { manifest?: SkillManifest; level?: SkillLevel };
+      if (!p.manifest || !p.level) throw new TypedError("E_VALIDATION", "缺少 manifest 或 level");
+      return deps.store.save(p.manifest, p.level);
+    },
+    delete(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { id?: string };
+      if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
+      deps.store.delete(p.id);
+      return { ok: true };
+    },
+    restore(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { id?: string };
+      if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
+      deps.store.restore(p.id);
+      return { ok: true };
+    },
+    purge(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { id?: string };
+      if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
+      deps.store.purge(p.id);
+      return { ok: true };
+    },
+    setDefault(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { bindTo?: string; id?: string };
+      if (!p.bindTo || !p.id) throw new TypedError("E_VALIDATION", "缺少节点或 skill id");
+      deps.store.setDefault(p.bindTo, p.id);
+      return { ok: true };
+    },
+    setEnabled(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { id?: string; enabled?: boolean };
+      if (!p.id || typeof p.enabled !== "boolean") {
+        throw new TypedError("E_VALIDATION", "缺少 skill id 或启用状态");
+      }
+      deps.store.setEnabled(p.id, p.enabled);
+      return { ok: true };
+    },
+    export(payload: unknown): string {
+      const p = (payload ?? {}) as { id?: string };
+      if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
+      return deps.store.export(p.id);
+    },
+    import(payload: unknown): { imported: number; conflicts: Array<{ id: string }> } {
+      const p = (payload ?? {}) as { content?: string };
+      if (!p.content) throw new TypedError("E_VALIDATION", "缺少导入内容");
+      return deps.store.import(p.content);
+    },
+    /** 测试渲染（UI §10.2）：样例上下文渲染 prompt + rules + 走单评论，逐字段定位。 */
+    testRender(payload: unknown): {
+      schemaIssues: Array<{ path: string; message: string }>;
+      output: string;
+      warnings: string[];
+      ruleResults: Array<{ field: string; message: string }>;
+      ok: boolean;
+      comment?: string;
+    } {
+      const p = (payload ?? {}) as { manifest?: SkillManifest; context?: RenderContext };
+      if (!p.manifest) throw new TypedError("E_VALIDATION", "缺少 manifest");
+      const schemaIssues = validateManifest(p.manifest);
+      const ctx = p.context ?? {};
+      const rendered = renderAndValidate(p.manifest, ctx);
+      const comment = p.manifest.commentTemplate
+        ? renderCommentTemplate(p.manifest, ctx).text
+        : undefined;
+      return {
+        schemaIssues,
+        output: rendered.output,
+        warnings: rendered.warnings,
+        ruleResults: rendered.errors.map((e) => ({ field: e.field, message: e.message })),
+        ok: schemaIssues.length === 0 && rendered.ok,
+        comment,
+      };
+    },
+  };
+}
+
 // MCP 管理 handlers（纯函数，供单测；electron 薄封装）。
 export interface McpHandlersDeps {
   store: McpConfigStore;
@@ -747,6 +835,13 @@ export function registerIpcHandlers(
   });
   const filter = createFilterHandlers({ filters: new FilterDao(db) });
 
+  // S18 SkillStore（三级覆盖 + 热加载；用户级目录 = 工作区 skills/）。
+  const skillStore = new SkillStore({
+    userDir: paths.skills,
+    stateFile: path.join(paths.root, "skills-state.json"),
+  });
+  const skill = createSkillHandlers({ store: skillStore });
+
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
   const registry = new TaskRegistry({
@@ -759,6 +854,7 @@ export function registerIpcHandlers(
     downloadRoot: path.join(os.homedir(), "Downloads"),
     onEvent: broadcast,
     upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
+    skillStore,
   });
   const task = createTaskHandlers({ registry, tasks: taskDao, audit });
 
@@ -801,6 +897,16 @@ export function registerIpcHandlers(
   ipcMain.handle("task.approve", (_e, payload: unknown) => task.approve(payload));
   ipcMain.handle("task.retry", (_e, payload: unknown) => task.retry(payload));
   ipcMain.handle("task.overrideRoute", (_e, payload: unknown) => task.overrideRoute(payload));
+  ipcMain.handle("skill.list", () => skill.list());
+  ipcMain.handle("skill.save", (_e, payload: unknown) => skill.save(payload));
+  ipcMain.handle("skill.delete", (_e, payload: unknown) => skill.delete(payload));
+  ipcMain.handle("skill.restore", (_e, payload: unknown) => skill.restore(payload));
+  ipcMain.handle("skill.purge", (_e, payload: unknown) => skill.purge(payload));
+  ipcMain.handle("skill.setDefault", (_e, payload: unknown) => skill.setDefault(payload));
+  ipcMain.handle("skill.setEnabled", (_e, payload: unknown) => skill.setEnabled(payload));
+  ipcMain.handle("skill.import", (_e, payload: unknown) => skill.import(payload));
+  ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
+  ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
