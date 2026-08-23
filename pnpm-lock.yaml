@@ -234,6 +234,9 @@ importers:
       '@mx/agent-runtime':
         specifier: workspace:*
         version: link:../agent-runtime
+      '@mx/jira-client':
+        specifier: workspace:*
+        version: link:../jira-client
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc

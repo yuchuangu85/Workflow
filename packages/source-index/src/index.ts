@@ -6,3 +6,4 @@ export * from "./symbols";
 export * from "./blame";
 export * from "./vector";
 export * from "./service";
+export * from "./git-service";

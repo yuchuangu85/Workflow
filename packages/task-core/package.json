@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@mx/agent-runtime": "workspace:*",
+    "@mx/jira-client": "workspace:*",
     "@mx/shared-ipc": "workspace:*",
     "@mx/shared-telemetry": "workspace:*"
   },
