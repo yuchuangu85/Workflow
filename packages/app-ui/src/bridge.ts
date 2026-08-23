@@ -223,6 +223,60 @@ export function skillApi(bridge: IpcBridge): SkillApi {
   };
 }
 
+export interface DupGroupView {
+  id: string;
+  representative: string;
+  members: string[];
+  confidence: number;
+}
+
+export interface DupDecisionView {
+  a: string;
+  b: string;
+  relation: "duplicate" | "related" | "unrelated";
+  confidence: number;
+  reason: string;
+  differences: string[];
+}
+
+export interface DupResultView {
+  groups: DupGroupView[];
+  decisions: DupDecisionView[];
+  candidates: Array<{
+    base: string;
+    items: Array<{
+      key: string;
+      similarity: number;
+      ruleBonus: number;
+      totalScore: number;
+      reasons: string[];
+    }>;
+  }>;
+}
+
+export interface DuplicateApi {
+  find(payload: {
+    mode: string;
+    key?: string;
+    conditions?: Array<{ id: string; field: string; op: string; value: string | string[] }>;
+    logic?: string;
+  }): Promise<{ jobId: string }>;
+  result(jobId: string): Promise<DupResultView | null>;
+  confirm(payload: {
+    groupId: string;
+    action: string;
+    params?: { sourceKey?: string; overrides?: Record<string, unknown> };
+  }): Promise<{ ok: true; newKey?: string }>;
+}
+
+export function duplicateApi(bridge: IpcBridge): DuplicateApi {
+  return {
+    find: (payload) => unwrap(bridge.invoke("ticket.duplicate.find", payload)),
+    result: (jobId) => unwrap(bridge.invoke("ticket.duplicate.result", { jobId })),
+    confirm: (payload) => unwrap(bridge.invoke("ticket.duplicate.confirm", payload)),
+  };
+}
+
 export interface ReportApi {
   export(payload: {
     taskId: string;

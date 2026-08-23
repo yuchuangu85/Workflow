@@ -5,6 +5,7 @@ import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import type { IpcBridge } from "../bridge";
 import { filterApi, taskApi, ticketApi } from "../bridge";
 import type { PullStats, SearchResult } from "../types";
+import { DuplicatePanel } from "../components/DuplicatePanel";
 import { FilterPanel } from "../components/FilterPanel";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -38,6 +39,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
   const [pullStats, setPullStats] = useState<PullStats | null>(null);
   const [pulling, setPulling] = useState(false);
   const [error, setError] = useState("");
+  const [showDup, setShowDup] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -132,6 +134,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         >
           批量导入
         </button>
+        <button onClick={() => setShowDup(true)}>重复查找</button>
         <button onClick={() => void startPull()} disabled={pulling} aria-label="增量拉取">
           {pulling ? "拉取中…" : "增量拉取"}
         </button>
@@ -275,6 +278,17 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           拉取进度: 已拉 {pullStats.totalFetched} 条{" "}
           {pullStats.finished ? "（已完成）" : "（继续中）"}
         </p>
+      )}
+
+      {showDup && (
+        <DuplicatePanel
+          bridge={bridge}
+          mode="batch"
+          conditions={conditions}
+          logic={logic}
+          onClose={() => setShowDup(false)}
+          onOpenTicket={onOpen}
+        />
       )}
     </div>
   );

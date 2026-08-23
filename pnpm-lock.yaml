@@ -57,6 +57,9 @@ importers:
       '@mx/core-storage':
         specifier: workspace:*
         version: link:../core-storage
+      '@mx/duplicate-detector':
+        specifier: workspace:*
+        version: link:../duplicate-detector
       '@mx/jira-client':
         specifier: workspace:*
         version: link:../jira-client
@@ -153,6 +156,22 @@ importers:
       '@mx/shared-telemetry':
         specifier: workspace:*
         version: link:../shared-telemetry
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.1)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/duplicate-detector:
+    dependencies:
+      '@mx/shared-ipc':
+        specifier: workspace:*
+        version: link:../shared-ipc
+      '@mx/shared-telemetry':
+        specifier: workspace:*
+        version: link:../shared-telemetry
+      '@mx/source-index':
+        specifier: workspace:*
+        version: link:../source-index
     devDependencies:
       vitest:
         specifier: ^3.0.0

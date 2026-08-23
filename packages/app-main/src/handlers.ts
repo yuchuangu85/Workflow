@@ -31,6 +31,13 @@ import { renderHtml, renderMarkdown } from "@mx/report-engine";
 import { defaultReportFileName } from "@mx/report-engine";
 import type { ReportData } from "@mx/report-engine";
 import {
+  defaultEmbedding,
+  extractFeature,
+  findDuplicates,
+  findDuplicatesBatch,
+} from "@mx/duplicate-detector";
+import type { FindResult, TicketFeature } from "@mx/duplicate-detector";
+import {
   SkillStore,
   renderAndValidate,
   renderCommentTemplate,
@@ -855,6 +862,134 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
   };
 }
 
+// —— S20 重复问题 handlers（IPC 契约 §5.3 duplicate.*，UI §5.3）——
+export interface DuplicateHandlersDeps {
+  tickets: TicketDao;
+  workflow?: JiraWorkflowService;
+  audit: AuditWriter;
+  onEvent?: (topic: string, payload: unknown) => void;
+}
+
+export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
+  const jobs = new Map<string, FindResult>();
+  const requireWorkflow = (): JiraWorkflowService => {
+    if (!deps.workflow) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+    return deps.workflow;
+  };
+  return {
+    /** 重复查找（异步 AI 判定 → jobId；结果经 duplicate.result 查询，进度经 task.progress）。 */
+    find(payload: unknown): { jobId: string } {
+      const p = (payload ?? {}) as {
+        mode?: string;
+        key?: string;
+        conditions?: FilterCondition[];
+        logic?: FilterLogic;
+      };
+      const rows =
+        Array.isArray(p.conditions) && p.conditions.length > 0
+          ? deps.tickets.filter(p.conditions, p.logic ?? "AND", { limit: 500 }).rows
+          : deps.tickets.list(500);
+      const jobId = "dup_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+      void (async () => {
+        try {
+          const raw = rows.map((r) => ({
+            key: r.key,
+            title: r.title,
+            descriptionMd: r.description_md,
+            components: decodeJson<string[]>(r.components),
+            labels: decodeJson<string[]>(r.labels),
+          }));
+          const emb = defaultEmbedding();
+          const features = raw.map((r) => extractFeature(r));
+          const vectors = await emb.embed(features.map((f) => f.title + "\n" + f.description));
+          const pool: TicketFeature[] = features.map((f, i) => ({
+            ...f,
+            vector: vectors[i] ?? [],
+          }));
+          let result: FindResult;
+          if (p.mode === "byKey" && p.key) {
+            const base = pool.find((f) => f.key === p.key);
+            if (!base) throw new TypedError("E_NOT_FOUND", "本地库无该单: " + p.key);
+            result = await findDuplicates(base, pool);
+          } else {
+            result = await findDuplicatesBatch(pool);
+          }
+          jobs.set(jobId, result);
+          deps.audit.append({
+            actor: "system",
+            action: "dup.find",
+            payload: { jobId, mode: p.mode ?? "batch", groups: result.groups.length },
+          });
+          deps.onEvent?.("task.progress", {
+            jobId,
+            phase: "done",
+            percent: 100,
+            message: "重复查找完成：" + result.groups.length + " 组",
+          });
+        } catch (err) {
+          deps.onEvent?.("task.progress", {
+            jobId,
+            phase: "failed",
+            percent: 0,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+      return { jobId };
+    },
+    /** 异步结果查询（S20 增补 channel）。 */
+    result(payload: unknown): FindResult | null {
+      const p = (payload ?? {}) as { jobId?: string };
+      if (!p.jobId) throw new TypedError("E_VALIDATION", "缺少 jobId");
+      return jobs.get(p.jobId) ?? null;
+    },
+    /** 人工确认（UI §5.3）：link 写 duplicate 链接 / unrelated 负反馈 / clone 创建新单。 */
+    async confirm(payload: unknown): Promise<{ ok: true; newKey?: string }> {
+      const p = (payload ?? {}) as {
+        groupId?: string;
+        action?: string;
+        params?: { sourceKey?: string; overrides?: Record<string, unknown> };
+      };
+      if (!p.groupId || !p.action) throw new TypedError("E_VALIDATION", "缺少组 id 或动作");
+      const wf = requireWorkflow();
+      const members = p.groupId.split("_").slice(1);
+      if (p.action === "link") {
+        // 成员 duplicates 代表单（重复链接方向，S14 markDuplicate）。
+        const rep = members[0];
+        for (const m of members.slice(1)) {
+          await wf.markDuplicate(m, rep);
+        }
+        deps.audit.append({
+          actor: "human",
+          action: "dup.confirmed",
+          payload: { groupId: p.groupId, action: "link" },
+        });
+        return { ok: true };
+      }
+      if (p.action === "unrelated") {
+        // 负反馈入审计（偏好学习数据源，主设计 D13）。
+        deps.audit.append({
+          actor: "human",
+          action: "dup.unrelated",
+          payload: { groupId: p.groupId, members },
+        });
+        return { ok: true };
+      }
+      if (p.action === "clone") {
+        if (!p.params?.sourceKey) throw new TypedError("E_VALIDATION", "克隆缺少源单号");
+        const res = await wf.clone(p.params.sourceKey, p.params.overrides ?? {});
+        deps.audit.append({
+          actor: "human",
+          action: "dup.clone",
+          payload: { sourceKey: p.params.sourceKey, newKey: res.key },
+        });
+        return { ok: true, newKey: res.key };
+      }
+      throw new TypedError("E_VALIDATION", "未知动作: " + p.action);
+    },
+  };
+}
+
 // MCP 管理 handlers（纯函数，供单测；electron 薄封装）。
 export interface McpHandlersDeps {
   store: McpConfigStore;
@@ -1007,6 +1142,14 @@ export function registerIpcHandlers(
     reportsRoot: paths.reports,
   });
 
+  // S20 重复问题查找与克隆（UI §5.3）。
+  const duplicate = createDuplicateHandlers({
+    tickets: deps.tickets,
+    workflow,
+    audit,
+    onEvent: broadcast,
+  });
+
   // MCP 管理面（S6）：McpManager + 配置 store 装配。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
   const mcpManager = new McpManager(mcpStore);
@@ -1057,6 +1200,9 @@ export function registerIpcHandlers(
   ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
   ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
   ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));
+  ipcMain.handle("ticket.duplicate.find", (_e, payload: unknown) => duplicate.find(payload));
+  ipcMain.handle("ticket.duplicate.result", (_e, payload: unknown) => duplicate.result(payload));
+  ipcMain.handle("ticket.duplicate.confirm", (_e, payload: unknown) => duplicate.confirm(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());

@@ -29,6 +29,7 @@ export const CHANNELS = {
     comment: "ticket.comment",
     duplicateFind: "ticket.duplicate.find",
     duplicateConfirm: "ticket.duplicate.confirm",
+    duplicateResult: "ticket.duplicate.result",
     clone: "ticket.clone",
   },
   task: {

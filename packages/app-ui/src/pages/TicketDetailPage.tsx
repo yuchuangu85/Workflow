@@ -4,6 +4,7 @@ import type { IpcBridge } from "../bridge";
 import { taskApi, ticketApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import type { TicketDetail } from "../types";
+import { DuplicatePanel } from "../components/DuplicatePanel";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface Props {
@@ -26,6 +27,7 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
   const [task, setTask] = useState<TaskView | null>(null);
   const [error, setError] = useState("");
   const [downloads, setDownloads] = useState<Record<string, string>>({});
+  const [showDup, setShowDup] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -84,6 +86,7 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
         </h2>
         <StatusBadge text={detail.status ?? "—"} tone="blue" />
         <button onClick={() => void load()}>刷新</button>
+        <button onClick={() => setShowDup(true)}>查找重复问题</button>
       </div>
       {error && <p style={{ color: "red" }}>{error}</p>}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: 16 }}>
@@ -178,6 +181,15 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
           <p style={{ color: "#888", fontSize: 12 }}>状态驱动按钮与时间线缩略见流程页（S17）。</p>
         </div>
       </div>
+
+      {showDup && (
+        <DuplicatePanel
+          bridge={bridge}
+          mode="byKey"
+          baseKey={key}
+          onClose={() => setShowDup(false)}
+        />
+      )}
     </div>
   );
 }

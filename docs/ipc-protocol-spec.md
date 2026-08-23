@@ -105,6 +105,7 @@ interface IpcError {
 | ticket.transition | { key, transitionId, fields, approvalId, idempotencyKey } | { newStatus } | **G4 门禁** |
 | ticket.comment | { key, body, approvalId? } | { commentId } | 评论回写 |
 | ticket.duplicate.find | { mode: "byKey" \| "batch", key?, conditions? } | { jobId } | 重复查找（AI 判定异步） |
+| ticket.duplicate.result | { jobId } | FindResult（组/判定/候选） | 异步结果查询（S20 增补） |
 | ticket.duplicate.confirm | { groupId, action: "link" \| "unrelated" \| "clone", params? } | result | 人工确认 |
 | ticket.clone | { key, overrides } | { newKey } | Jira 克隆 |
 
