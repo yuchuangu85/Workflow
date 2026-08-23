@@ -80,6 +80,33 @@ export class McpConnection extends EventEmitter {
     return this.tools;
   }
 
+  // tools/call 调用（结果取 text 内容拼接，无 content 时返回原始 result）。
+  async callTool(name: string, args?: unknown): Promise<unknown> {
+    const result = (await this.request("tools/call", { name, arguments: args ?? {} })) as {
+      content?: Array<{ type: string; text?: string }>;
+      isError?: boolean;
+    };
+    if (result.isError) throw new Error("工具返回错误: " + name);
+    if (Array.isArray(result.content)) {
+      return result.content.map((c) => c.text ?? "").join("");
+    }
+    return result;
+  }
+
+  // 刷新工具清单（心跳探测复用，MCP 分册 §4.3）。
+  async refreshTools(): Promise<McpToolInfo[]> {
+    const listResult = (await this.request("tools/list", {})) as { tools: McpToolInfo[] };
+    this.tools = listResult.tools ?? [];
+    return this.tools;
+  }
+
+  // 健康失败强制重启：关闭传输走自动重连路径。
+  forceRestart(reason: string): void {
+    void this.transport?.close();
+    this.transport = null;
+    this.onTransportClosed(new Error(reason));
+  }
+
   get initialized(): InitResult | null {
     return this.initResult;
   }

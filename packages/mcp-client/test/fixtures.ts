@@ -17,6 +17,14 @@ rl.on("line", (line) => {
     console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_issue", description: "mock 工具" }] } }));
     return;
   }
+  if (msg.method === "tools/call") {
+    if (process.env.MOCK_TOOL_ERROR === "1") {
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: "boom" }] } }));
+      return;
+    }
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "mcp-ok " + msg.params.name }] } }));
+    return;
+  }
   console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
 });
 `;

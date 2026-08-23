@@ -6,3 +6,6 @@ export * from "./transport/stdio";
 export * from "./transport/http";
 export * from "./transport/sse";
 export * from "./connection";
+export * from "./registry";
+export * from "./router";
+export * from "./manager";
