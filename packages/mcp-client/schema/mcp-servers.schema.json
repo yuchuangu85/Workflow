@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mx.example.com/schemas/mcp-servers.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 1 },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timeout": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "connectMs": { "type": "integer", "minimum": 500, "default": 10000 },
+            "requestMs": { "type": "integer", "minimum": 500, "default": 60000 }
+          }
+        },
+        "retry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max": { "type": "integer", "minimum": 0, "default": 3 },
+            "backoffMs": { "type": "integer", "minimum": 100, "default": 500 }
+          }
+        },
+        "healthCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "intervalMs": { "type": "integer", "minimum": 5000, "default": 30000 }
+          }
+        }
+      }
+    },
+    "servers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+          "name": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "transport": { "enum": ["stdio", "http", "sse"] },
+          "command": { "type": "string" },
+          "args": { "type": "array", "items": { "type": "string" } },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "envFile": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "auth": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
+          "namespace": { "type": "string", "pattern": "^[a-z][a-z0-9._-]*$" },
+          "toolPolicy": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mode": { "enum": ["allow", "deny"] },
+              "list": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["mode"]
+          },
+          "status": { "enum": ["active", "inspect"], "default": "inspect" },
+          "timeout": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "connectMs": { "type": "integer", "minimum": 500 },
+              "requestMs": { "type": "integer", "minimum": 500 }
+            }
+          },
+          "retry": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "max": { "type": "integer", "minimum": 0 },
+              "backoffMs": { "type": "integer", "minimum": 100 }
+            }
+          },
+          "healthCheck": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "intervalMs": { "type": "integer", "minimum": 5000 }
+            }
+          },
+          "priority": { "type": "integer", "minimum": 0, "default": 100 },
+          "fallbackFor": { "type": "array", "items": { "type": "string" } },
+          "tags": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["id", "enabled", "transport"],
+        "allOf": [
+          {
+            "if": {
+              "properties": { "transport": { "const": "stdio" } },
+              "required": ["transport"]
+            },
+            "then": { "properties": { "command": {} }, "required": ["command"] }
+          },
+          {
+            "if": { "properties": { "transport": { "const": "http" } }, "required": ["transport"] },
+            "then": { "properties": { "url": {} }, "required": ["url"] }
+          },
+          {
+            "if": { "properties": { "transport": { "const": "sse" } }, "required": ["transport"] },
+            "then": { "properties": { "url": {} }, "required": ["url"] }
+          }
+        ]
+      }
+    }
+  },
+  "required": ["version", "servers"]
+}

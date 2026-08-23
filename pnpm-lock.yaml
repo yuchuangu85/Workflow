@@ -115,6 +115,31 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.1)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
 
+  packages/mcp-client:
+    dependencies:
+      '@mx/core-config':
+        specifier: workspace:*
+        version: link:../core-config
+      '@mx/shared-ipc':
+        specifier: workspace:*
+        version: link:../shared-ipc
+      '@mx/shared-telemetry':
+        specifier: workspace:*
+        version: link:../shared-telemetry
+      ajv:
+        specifier: ^8.17.1
+        version: 8.20.0
+      ajv-formats:
+        specifier: ^3.0.1
+        version: 3.0.1(ajv@8.20.0)
+      chokidar:
+        specifier: ^4.0.0
+        version: 4.0.3
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.1)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
   packages/shared-ipc:
     devDependencies:
       vitest:
