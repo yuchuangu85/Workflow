@@ -32,6 +32,9 @@ importers:
 
   packages/app-main:
     dependencies:
+      '@mx/core-config':
+        specifier: workspace:*
+        version: link:../core-config
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc

@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@mx/core-config": "workspace:*",
     "@mx/shared-ipc": "workspace:*"
   },
   "devDependencies": {

@@ -1,11 +1,74 @@
-// CLI 形态入口（S0 空壳）：仅打印版本横幅。
-// 命令体系（mcp/skill/report/logs/diag/eval）在对应 S 步骤接入。
+// CLI 形态入口（S0 空壳 + S3 logs tail 雏形）。
+// 其余命令体系（mcp/skill/report/diag/eval）在对应 S 步骤接入。
+import * as fs from "fs";
+import * as path from "path";
+import { agentHome, workspacePaths } from "@mx/core-config";
 import * as pkg from "../package.json";
 
 export function banner(): string {
-  return `${pkg.name} v${pkg.version}（S0 空壳：三形态骨架已就绪）`;
+  return pkg.name + " v" + pkg.version + "（S0 空壳：三形态骨架已就绪）";
+}
+
+export interface TailOptions {
+  lines: number;
+  follow: boolean;
+  print: (text: string) => void;
+}
+
+// 读取目录内全部 *.log 的尾部 N 行；follow 时持续输出新增内容（日志分册 §8.1 CLI tail 雏形）。
+export function tailLogs(dir: string, opts: TailOptions): void {
+  const files = fs.existsSync(dir)
+    ? fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith(".log"))
+        .map((f) => path.join(dir, f))
+    : [];
+  if (files.length === 0) {
+    opts.print("无日志文件：" + dir);
+    return;
+  }
+  const sizes = new Map<string, number>();
+  const emit = (file: string, from: number): void => {
+    const content = fs.readFileSync(file, "utf8");
+    const lines = content.split("\n").filter(Boolean);
+    const start = Math.max(0, lines.length - opts.lines);
+    for (const line of lines.slice(start)) {
+      opts.print("[" + path.basename(file) + "] " + line);
+    }
+    sizes.set(file, content.length);
+    void from;
+  };
+  for (const f of files) emit(f, 0);
+  if (opts.follow) {
+    const tick = (): void => {
+      for (const f of files) {
+        const size = fs.statSync(f).size;
+        const prev = sizes.get(f) ?? 0;
+        if (size > prev) {
+          const content = fs.readFileSync(f, "utf8").slice(prev);
+          for (const line of content.split("\n").filter(Boolean))
+            opts.print("[" + path.basename(f) + "] " + line);
+          sizes.set(f, size);
+        }
+      }
+    };
+    setInterval(tick, 1000).unref();
+  }
+}
+
+function main(args: string[]): void {
+  if (args[0] === "logs" && args[1] === "tail") {
+    const linesIdx = args.indexOf("--lines");
+    const lines = linesIdx >= 0 ? Number(args[linesIdx + 1] ?? "20") : 20;
+    const follow = args.includes("-f");
+    const dir = workspacePaths(agentHome()).logs;
+    tailLogs(dir, { lines, follow, print: (t) => console.log(t) });
+    return;
+  }
+  console.log(banner());
+  console.log("用法：jira-agent logs tail [--lines N] [-f]");
 }
 
 if (typeof require !== "undefined" && require.main === module) {
-  console.log(banner());
+  main(process.argv.slice(2));
 }
