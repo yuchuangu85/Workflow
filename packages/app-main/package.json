@@ -12,7 +12,8 @@
     "dev:electron": "npm run build && electron dist/main.js",
     "test": "vitest run",
     "lint": "eslint src test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
     "@mx/core-config": "workspace:*",

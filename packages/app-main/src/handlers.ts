@@ -3,7 +3,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { agentHome, workspacePaths } from "@mx/core-config";
+import { agentHome, FileVault, workspacePaths } from "@mx/core-config";
 import {
   AuditWriter,
   decodeJson,
@@ -1074,17 +1074,22 @@ export function registerIpcHandlers(
     search: new TicketSearch(db),
     tickets: new TicketDao(db),
   };
-  // Jira 客户端：读配置 jira.instanceUrl；PAT 待 S16 配置向导接入 vault。
+  // Jira 客户端：读配置 jira.instanceUrl；PAT 从 vault 条目 jira-pat 解析（凭证不入配置）。
   const configFile = paths.userConfigFile;
   if (fs.existsSync(configFile)) {
     const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
       jira?: { instanceUrl?: string };
     };
     if (cfg.jira?.instanceUrl) {
+      const vault = new FileVault(paths.vaultDir);
       deps.jira = new JiraRestClient({
         baseUrl: cfg.jira.instanceUrl.replace(/\/$/, ""),
         tokenProvider: async () => {
-          throw new TypedError("E_AUTH", "PAT 未配置（S16 配置向导接入）");
+          try {
+            return await vault.get("jira-pat");
+          } catch {
+            throw new TypedError("E_AUTH", "Jira PAT 未配置（设置页 vault 向导写入条目 jira-pat）");
+          }
         },
       });
     }
