@@ -32,6 +32,9 @@ importers:
 
   packages/agent-runtime:
     dependencies:
+      '@mx/llm-client':
+        specifier: workspace:*
+        version: link:../llm-client
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc
