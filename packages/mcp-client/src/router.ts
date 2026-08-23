@@ -220,7 +220,7 @@ export class ToolRouter {
     }
 
     // 4) MCP 执行（熔断/降级到候选链与能力链）。
-    let result = await callMcp(ctx, entry, req.args);
+    const result = await callMcp(ctx, entry, req.args);
     if (result.ok) return result;
     if (
       result.error?.code === "E_NOT_FOUND" ||

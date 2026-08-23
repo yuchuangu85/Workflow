@@ -30,6 +30,22 @@ importers:
         specifier: ^8.15.0
         version: 8.67.0(eslint@9.39.5(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3)
 
+  packages/agent-runtime:
+    dependencies:
+      '@mx/shared-ipc':
+        specifier: workspace:*
+        version: link:../shared-ipc
+      '@mx/shared-telemetry':
+        specifier: workspace:*
+        version: link:../shared-telemetry
+      ajv:
+        specifier: ^8.17.1
+        version: 8.20.0
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.1)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
   packages/app-main:
     dependencies:
       '@mx/core-config':

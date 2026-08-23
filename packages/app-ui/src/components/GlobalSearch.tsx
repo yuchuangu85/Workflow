@@ -28,7 +28,6 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
     return () => {
       if (timer.current) clearTimeout(timer.current);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q, domain]);
 
   const runLocal = async (): Promise<void> => {

@@ -54,7 +54,6 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     void refresh();
     const off = bridge.on("mcp.status_changed", () => void refresh());
     return off;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const add = async (): Promise<void> => {

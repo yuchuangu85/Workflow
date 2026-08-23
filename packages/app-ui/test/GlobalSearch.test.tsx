@@ -32,7 +32,6 @@ describe("GlobalSearch（S15）", () => {
     const local: SearchResult[] = [
       { key: "MX-1", title: "启动崩溃", status: "Open", source: "local" },
     ];
-    let mode = "jira";
     const b = bridge({
       invoke: vi.fn(async (_c: string, payload: unknown) => {
         const p = payload as { query?: string; mode?: string };
@@ -40,7 +39,6 @@ describe("GlobalSearch（S15）", () => {
         return { ok: true, data: local };
       }),
     });
-    void mode;
     render(<GlobalSearch bridge={b} onSelect={() => undefined} />);
     fireEvent.change(screen.getByLabelText("搜索域"), { target: { value: "jira" } });
     fireEvent.change(screen.getByLabelText("搜索框"), { target: { value: "崩溃" } });

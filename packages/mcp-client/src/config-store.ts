@@ -1,5 +1,6 @@
 // McpConfigStore：三渠道同源（UI/CLI/文件）、用户级+项目级合并、热加载 diff（MCP 分册 §3.1/§3.5）。
 import * as fs from "fs";
+import * as path from "path";
 import { EventEmitter } from "events";
 import { watch, type FSWatcher } from "chokidar";
 import { createLogger } from "@mx/shared-telemetry";
@@ -68,7 +69,7 @@ export class McpConfigStore extends EventEmitter {
     if (issues.length > 0) {
       throw new Error("配置校验失败: " + issues.map((i) => i.path + " " + i.message).join("; "));
     }
-    fs.mkdirSync(require("path").dirname(this.userFile), { recursive: true });
+    fs.mkdirSync(path.dirname(this.userFile), { recursive: true });
     fs.writeFileSync(this.userFile, JSON.stringify(next, null, 2));
     const diff: string[] = [];
     for (const k of new Set([...Object.keys(prev), ...Object.keys(next)])) {

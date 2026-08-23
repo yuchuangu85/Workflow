@@ -1,5 +1,6 @@
 // IPC handlers（S15 首批）：ticket.searchLocal / ticket.searchJira / app.getState。
 // electron 注册为薄封装；纯函数 createSearchHandlers 供单测。
+import * as fs from "fs";
 import * as path from "path";
 import { agentHome, workspacePaths } from "@mx/core-config";
 import { openDatabase, TicketDao, TicketSearch } from "@mx/core-storage";
@@ -142,8 +143,8 @@ export function registerIpcHandlers(
   };
   // Jira 客户端：读配置 jira.instanceUrl；PAT 待 S16 配置向导接入 vault。
   const configFile = paths.userConfigFile;
-  if (require("fs").existsSync(configFile)) {
-    const cfg = JSON.parse(require("fs").readFileSync(configFile, "utf8")) as {
+  if (fs.existsSync(configFile)) {
+    const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
       jira?: { instanceUrl?: string };
     };
     if (cfg.jira?.instanceUrl) {

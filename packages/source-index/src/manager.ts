@@ -1,6 +1,7 @@
 // RepoManager：本地/在线双端 + 多仓库（主设计 §11.1）。
 // local：直读本机目录；remote clone=none：无工作副本缓存按需 fetch（git show 读取）；
 // remote clone=shallow：浅克隆工作副本（修复执行地）；离线降级：旧快照 + stale 标记。
+import { execFileSync } from "node:child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { TypedError } from "@mx/shared-ipc";
@@ -204,6 +205,5 @@ export class RepoManager {
 }
 
 function execGitSyncHead(dir: string, ref: string): string {
-  const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
   return execFileSync("git", ["rev-parse", ref], { cwd: dir, encoding: "utf8" }).trim();
 }

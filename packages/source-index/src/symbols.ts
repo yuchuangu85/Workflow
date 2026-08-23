@@ -26,7 +26,7 @@ const EXT_PATTERNS: Record<string, RegExp[]> = {
   ],
   ".java": [
     /(?:class|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/g,
-    /(?:public|private|protected)?\s*[A-Za-z0-9_<>, ?\[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{/g,
+    /(?:public|private|protected)?\s*[A-Za-z0-9_<>, ?[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{/g,
   ],
   ".ts": [
     /export (?:class|interface|function|const)\s+([A-Za-z_][A-Za-z0-9_]*)/g,

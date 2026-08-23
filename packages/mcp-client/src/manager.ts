@@ -6,8 +6,8 @@ import type { McpServerConfig, McpToolInfo, TestConnectionResult } from "./types
 import type { McpConfigStore } from "./config-store";
 import { ToolRegistry } from "./registry";
 import {
-  CircuitBreaker,
   ToolRouter,
+  type CircuitBreaker,
   type RestProvider,
   type RouterContext,
   type ToolCallRequest,

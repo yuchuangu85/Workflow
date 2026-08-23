@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { McpConfigStore } from "../src/config-store";
 import { McpManager } from "../src/manager";
 import type { RestProvider } from "../src/router";
@@ -61,8 +61,4 @@ describe("McpManager（S5 Bridge 面）", () => {
     expect(manager.listTools().some((t) => t.source === "rest")).toBe(true);
     await manager.closeAll();
   }, 15000);
-
-  afterAll(() => {
-    // 清理临时文件
-  });
 });

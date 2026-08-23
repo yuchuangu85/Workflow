@@ -9,6 +9,7 @@ import type { McpServerConfig } from "../src/types";
 import { STDIO_MOCK_SCRIPT } from "./fixtures";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-router-"));
+void dir;
 
 const cfg = (id: string, extra: Partial<McpServerConfig> = {}): McpServerConfig => ({
   id,

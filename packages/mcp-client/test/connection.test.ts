@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { McpConnection, testConnection } from "../src/connection";
 import type { McpServerConfig } from "../src/types";
 import { STDIO_MOCK_SCRIPT } from "./fixtures";
