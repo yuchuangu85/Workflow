@@ -76,3 +76,65 @@ describe("CLI skill 命令（S18）", () => {
     expect(JSON.parse(out.join("")).id).toBe("commit.conventional");
   });
 });
+
+// —— S19 report CLI ——
+import { reportCommand } from "../src/cli";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
+
+describe("CLI report 命令（S19）", () => {
+  beforeAll(() => {
+    process.env.MX_AGENT_HOME = cliHome;
+  });
+  afterAll(() => {
+    if (origHome === undefined) delete process.env.MX_AGENT_HOME;
+    else process.env.MX_AGENT_HOME = origHome;
+  });
+
+  it("export 从持久化任务导出 md", () => {
+    // 先造一条任务与工单数据（DB 路径 = cliHome/storage.db）。
+    const db = openDatabase(path.join(cliHome, "storage.db"));
+    const nowIso = new Date().toISOString();
+    new TicketDao(db).upsert({
+      key: "MX-30",
+      title: "CLI 报告单",
+      type: "Bug",
+      status: "Resolved",
+      priority: null,
+      assignee: null,
+      reporter: null,
+      project: "MX",
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "",
+      environment: null,
+      url: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    new TaskDao(db).upsert({
+      id: "task_cli_1",
+      ticket_key: "MX-30",
+      phase: "DONE",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    new AuditWriter(db).append({
+      actor: "system",
+      action: "node.finished",
+      taskId: "task_cli_1",
+      payload: {},
+    });
+    db.close();
+    const out: string[] = [];
+    reportCommand(["export", "--format", "md", "--task", "task_cli_1"], (t) => out.push(t));
+    expect(out[0]).toContain("已导出:");
+    expect(out[0]).toContain("MX-30-analysis-report.md");
+    expect(fs.existsSync(out[0].replace("已导出: ", ""))).toBe(true);
+  });
+});

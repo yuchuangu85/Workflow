@@ -5,7 +5,11 @@ import * as path from "path";
 import { agentHome, workspacePaths } from "@mx/core-config";
 import { McpConfigStore, McpManager } from "@mx/mcp-client";
 import type { McpServerConfig } from "@mx/mcp-client";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
+import { renderHtml, renderMarkdown } from "@mx/report-engine";
+import { defaultReportFileName } from "@mx/report-engine";
 import { SkillStore } from "@mx/skill-engine";
+import { buildReportDataFromDb } from "./handlers";
 import * as pkg from "../package.json";
 
 export function banner(): string {
@@ -138,6 +142,50 @@ export function skillCommand(args: string[], print: (t: string) => void): void {
   print("用法：jira-agent skill list | import <file> | export <id>");
 }
 
+// S19 CLI：jira-agent report export --format md|html --task <taskId> --name <文件名>（主设计 N18）。
+export function reportCommand(args: string[], print: (t: string) => void): void {
+  if (args[0] !== "export") {
+    print("用法：jira-agent report export --format md|html --task <taskId> [--name <文件名>]");
+    return;
+  }
+  const get = (flag: string): string | undefined => {
+    const i = args.indexOf(flag);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const taskId = get("--task");
+  if (!taskId) {
+    print("缺少 --task <taskId>");
+    return;
+  }
+  const format = get("--format") === "html" ? "html" : "md";
+  const home = agentHome();
+  const paths = workspacePaths(home);
+  const db = openDatabase(path.join(paths.root, "storage.db"));
+  const tasks = new TaskDao(db);
+  const tickets = new TicketDao(db);
+  const audit = new AuditWriter(db);
+  const data = buildReportDataFromDb(taskId, tasks, tickets, audit);
+  if (!data) {
+    print("任务不存在: " + taskId);
+    db.close();
+    return;
+  }
+  const fileName = get("--name") ?? defaultReportFileName(data.ticketKey, format);
+  const destDir = path.join(paths.reports, data.ticketKey);
+  fs.mkdirSync(destDir, { recursive: true });
+  const full = path.join(destDir, path.basename(fileName));
+  const content = format === "html" ? renderHtml(data) : renderMarkdown(data);
+  fs.writeFileSync(full, content);
+  audit.append({
+    actor: "cli",
+    action: "report.exported",
+    taskId,
+    payload: { format, path: full },
+  });
+  print("已导出: " + full);
+  db.close();
+}
+
 function main(args: string[]): void {
   if (args[0] === "mcp") {
     mcpCommand(args.slice(1), (t) => console.log(t));
@@ -145,6 +193,10 @@ function main(args: string[]): void {
   }
   if (args[0] === "skill") {
     skillCommand(args.slice(1), (t) => console.log(t));
+    return;
+  }
+  if (args[0] === "report") {
+    reportCommand(args.slice(1), (t) => console.log(t));
     return;
   }
   if (args[0] === "logs" && args[1] === "tail") {
@@ -157,7 +209,7 @@ function main(args: string[]): void {
   }
   console.log(banner());
   console.log(
-    "用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f] · jira-agent skill list|import <file>|export <id>",
+    "用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f] · jira-agent skill list|import <file>|export <id> · jira-agent report export --format md|html --task <taskId>",
   );
 }
 

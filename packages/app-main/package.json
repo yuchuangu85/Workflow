@@ -19,6 +19,7 @@
     "@mx/core-storage": "workspace:*",
     "@mx/jira-client": "workspace:*",
     "@mx/mcp-client": "workspace:*",
+    "@mx/report-engine": "workspace:*",
     "@mx/shared-ipc": "workspace:*",
     "@mx/shared-telemetry": "workspace:*",
     "@mx/skill-engine": "workspace:*",

@@ -1,7 +1,7 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { IpcBridge } from "../bridge";
-import { taskApi } from "../bridge";
+import { reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -51,11 +51,17 @@ const NODE_TONES: Record<NodeState, string> = {
 
 export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   const tasks = taskApi(bridge);
+  const reports = reportApi(bridge);
   const [view, setView] = useState<TaskView | null>(null);
   const [records, setRecords] = useState<RecordItem[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [source, setSource] = useState("全部");
+  const [showExport, setShowExport] = useState(false);
+  const [exportFormat, setExportFormat] = useState<"md" | "html">("md");
+  const [exportName, setExportName] = useState("");
+  const [exportResult, setExportResult] = useState("");
+  const [copied, setCopied] = useState(false);
   const seq = useRef(0);
 
   const push = useCallback((actor: string, text: string) => {
@@ -133,6 +139,39 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
 
+  const doExport = async (): Promise<void> => {
+    try {
+      const res = await reports.export({
+        taskId,
+        format: exportFormat,
+        fileName: exportName.trim() || undefined,
+      });
+      setExportResult("已导出: " + res.path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setShowExport(false);
+    }
+  };
+
+  const copySummary = async (): Promise<void> => {
+    const commit = view.output.commit as Record<string, unknown> | undefined;
+    const walkOrder = view.output.walkOrder as Record<string, unknown> | undefined;
+    const route = view.output.route as Record<string, unknown> | undefined;
+    const text = [
+      "【复盘报告】" + view.ticketKey,
+      "Agent: " + String(route?.agent ?? "—"),
+      "最终 commit: " + String(commit?.hash ?? "—") + "（" + String(commit?.branch ?? "") + "）",
+      "Jira 新状态: " + String(walkOrder?.status ?? "—"),
+      "验证结论: dev 占位（M4 接入）",
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      setError("复制失败：浏览器未授权剪贴板");
+    }
+  };
+
   return (
     <div>
       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
@@ -156,6 +195,15 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
           {view.phase === "FAILED" && (
             <button onClick={() => void tasks.retry(taskId)}>重试</button>
           )}
+          <button
+            onClick={() => {
+              setShowExport(true);
+              setExportResult("");
+              setExportName(view.ticketKey + "-analysis-report." + exportFormat);
+            }}
+          >
+            ⤓ 导出报告
+          </button>
         </span>
       </div>
       {error && <p style={{ color: "red" }}>{error}</p>}
@@ -258,6 +306,29 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
         </div>
       </div>
 
+      {/* DONE 总结页（主设计 N18：时间线/Agent 消耗/commit/Jira 新状态） */}
+      {view.phase === "DONE" && (
+        <div
+          style={{
+            border: "1px solid #2e7d32",
+            borderRadius: 6,
+            padding: 12,
+            marginTop: 12,
+            background: "#f1f8e9",
+          }}
+        >
+          <strong>任务完成总结</strong>
+          <p>
+            最终 commit:{" "}
+            {String((view.output.commit as Record<string, unknown> | undefined)?.hash ?? "—")} ·
+            Jira 新状态:{" "}
+            {String((view.output.walkOrder as Record<string, unknown> | undefined)?.status ?? "—")}
+          </p>
+          <button onClick={() => void copySummary()}>一键复制复盘报告</button>
+          {copied && <span style={{ color: "#2e7d32" }}> 已复制</span>}
+        </div>
+      )}
+
       {/* 审批弹窗（task.waiting_human） */}
       {view.pending && (
         <ApprovalDialog
@@ -266,6 +337,70 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
           pending={view.pending}
           onDone={() => void load()}
         />
+      )}
+
+      {/* 导出对话框（UI §7.5：格式单选/文件名默认 <JIRA-KEY>/路径） */}
+      {showExport && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.3)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <div style={{ background: "#fff", borderRadius: 8, padding: 16, width: 420 }}>
+            <h3>导出报告</h3>
+            <p>
+              格式:
+              <label>
+                <input
+                  type="radio"
+                  name="fmt"
+                  checked={exportFormat === "md"}
+                  onChange={() => {
+                    setExportFormat("md");
+                    setExportName(view.ticketKey + "-analysis-report.md");
+                  }}
+                />
+                Markdown
+              </label>
+              <label style={{ marginLeft: 12 }}>
+                <input
+                  type="radio"
+                  name="fmt"
+                  checked={exportFormat === "html"}
+                  onChange={() => {
+                    setExportFormat("html");
+                    setExportName(view.ticketKey + "-analysis-report.html");
+                  }}
+                />
+                HTML（自包含单文件）
+              </label>
+            </p>
+            <p>
+              文件名:
+              <input
+                value={exportName}
+                onChange={(e) => setExportName(e.target.value)}
+                aria-label="导出文件名"
+                style={{ width: "100%" }}
+              />
+            </p>
+            <p style={{ color: "#888", fontSize: 12 }}>
+              默认保存到 ~/.mx-jira-agent/reports/&lt;单号&gt;/（可另存为任意目录）
+            </p>
+            {exportResult && <p style={{ color: "#2e7d32", fontSize: 12 }}>{exportResult}</p>}
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button onClick={() => setShowExport(false)}>关闭</button>
+              <button disabled={!exportName.trim()} onClick={() => void doExport()}>
+                导出
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

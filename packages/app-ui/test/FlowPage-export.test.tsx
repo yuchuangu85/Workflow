@@ -1,0 +1,74 @@
+// FlowPage 导出对话框测试（S19：格式单选联动文件名/导出调用/总结卡）。
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { IpcBridge, TaskView } from "../src/bridge";
+import { FlowPage } from "../src/pages/FlowPage";
+
+function makeBridge(view: TaskView): {
+  bridge: IpcBridge;
+  calls: Array<{ channel: string; payload: unknown }>;
+} {
+  const calls: Array<{ channel: string; payload: unknown }> = [];
+  const bridge: IpcBridge = {
+    invoke: async (channel, payload) => {
+      calls.push({ channel, payload });
+      if (channel === "task.get") return { ok: true, data: view };
+      if (channel === "report.export")
+        return {
+          ok: true,
+          data: { path: "/tmp/MX-1-analysis-report.md", fileName: "MX-1-analysis-report.md" },
+        };
+      return { ok: true, data: {} };
+    },
+    on: () => () => undefined,
+  };
+  return { bridge, calls };
+}
+
+const baseView: TaskView = {
+  taskId: "t1",
+  ticketKey: "MX-1",
+  phase: "DONE",
+  status: "RUNNING",
+  nodeIndex: 16,
+  updatedAt: "2026-02-04T00:00:00.000Z",
+  output: {
+    commit: { hash: "a1b2c3d", branch: "fix/MX-1" },
+    walkOrder: { status: "Resolved" },
+    route: { agent: "crash-agent" },
+  },
+  pending: null,
+};
+
+describe("FlowPage 导出（S19）", () => {
+  it("导出对话框：格式切换联动文件名 + 导出调用", async () => {
+    const { bridge, calls } = makeBridge(baseView);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    await screen.findByText("⤓ 导出报告");
+    fireEvent.click(screen.getByText("⤓ 导出报告"));
+    expect(await screen.findByText("导出报告")).toBeTruthy();
+    const nameInput = screen.getByLabelText("导出文件名") as HTMLInputElement;
+    expect(nameInput.value).toBe("MX-1-analysis-report.md");
+    fireEvent.click(screen.getByText("HTML（自包含单文件）"));
+    expect((screen.getByLabelText("导出文件名") as HTMLInputElement).value).toBe(
+      "MX-1-analysis-report.html",
+    );
+    fireEvent.click(screen.getByText("导出"));
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.channel === "report.export")).toBe(true);
+    });
+    const exp = calls.find((c) => c.channel === "report.export");
+    expect(exp?.payload).toMatchObject({ taskId: "t1", format: "html" });
+  });
+
+  it("DONE 总结卡：一键复制复盘报告", async () => {
+    const { bridge } = makeBridge(baseView);
+    Object.assign(navigator, { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    expect(await screen.findByText("任务完成总结")).toBeTruthy();
+    fireEvent.click(screen.getByText("一键复制复盘报告"));
+    await vi.waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenCalled();
+    });
+  });
+});

@@ -223,6 +223,21 @@ export function skillApi(bridge: IpcBridge): SkillApi {
   };
 }
 
+export interface ReportApi {
+  export(payload: {
+    taskId: string;
+    format: "md" | "html";
+    fileName?: string;
+    destDir?: string;
+  }): Promise<{ path: string; fileName: string }>;
+}
+
+export function reportApi(bridge: IpcBridge): ReportApi {
+  return {
+    export: (payload) => unwrap(bridge.invoke("report.export", payload)),
+  };
+}
+
 export interface FilterApi {
   save(payload: {
     name: string;

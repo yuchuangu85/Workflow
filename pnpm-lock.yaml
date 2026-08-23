@@ -63,6 +63,9 @@ importers:
       '@mx/mcp-client':
         specifier: workspace:*
         version: link:../mcp-client
+      '@mx/report-engine':
+        specifier: workspace:*
+        version: link:../report-engine
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc
@@ -204,6 +207,16 @@ importers:
       chokidar:
         specifier: ^4.0.0
         version: 4.0.3
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.1)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/report-engine:
+    dependencies:
+      '@mx/shared-telemetry':
+        specifier: workspace:*
+        version: link:../shared-telemetry
     devDependencies:
       vitest:
         specifier: ^3.0.0

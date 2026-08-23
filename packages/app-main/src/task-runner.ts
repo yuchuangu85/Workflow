@@ -264,12 +264,17 @@ export class TaskRunner {
       {
         name: "N6 修复方案(G1)",
         run: async () => {
+          const hypotheses = ["dev 占位假设（M4 接入 LLM 分析）"];
+          const planSummary = "dev 占位方案（M4 接入 LLM 生成）";
+          // 方案数据落 output（报告导出/后续节点消费）。
+          this.output.hypotheses = hypotheses;
+          this.output.plan = { summary: planSummary, rootCause: hypotheses[0], files: [] };
           this.gateRequest("G1", {
             gate: "G1",
             title: "修复方案审批",
             route: this.output.route,
-            hypotheses: ["dev 占位假设（M4 接入 LLM 分析）"],
-            plan: "dev 占位方案（M4 接入 LLM 生成）",
+            hypotheses,
+            plan: planSummary,
           });
           return { nextPhase: "PLAN_READY", waitingHuman: true };
         },

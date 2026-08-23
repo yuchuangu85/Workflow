@@ -27,7 +27,15 @@ import { GateManager, JiraWorkflowService } from "@mx/task-core";
 import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
 import { TaskRegistry } from "./task-runner";
 import type { TaskRunner } from "./task-runner";
-import { SkillStore, renderAndValidate, renderCommentTemplate, validateManifest } from "@mx/skill-engine";
+import { renderHtml, renderMarkdown } from "@mx/report-engine";
+import { defaultReportFileName } from "@mx/report-engine";
+import type { ReportData } from "@mx/report-engine";
+import {
+  SkillStore,
+  renderAndValidate,
+  renderCommentTemplate,
+  validateManifest,
+} from "@mx/skill-engine";
 import type { RenderContext, SkillEntry, SkillLevel, SkillManifest } from "@mx/skill-engine";
 
 export interface SearchResult {
@@ -713,6 +721,140 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
   };
 }
 
+// —— S19 报告导出 handlers（IPC 契约 §5.6 report.export，主设计 N18/UI §7.5）——
+export interface ReportHandlersDeps {
+  registry: TaskRegistry;
+  audit: AuditWriter;
+  /** 默认报告目录（~/.mx-jira-agent/reports/）。 */
+  reportsRoot: string;
+}
+
+export function buildReportData(runner: TaskRunner, audit: AuditWriter): ReportData {
+  const o = runner.output;
+  const rows = audit.query({ taskId: runner.state.id, limit: 200 });
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.action, (counts.get(r.action) ?? 0) + 1);
+  return {
+    ticketKey: runner.state.ticketKey,
+    generatedAt: new Date().toISOString(),
+    task: {
+      id: runner.state.id,
+      phase: runner.state.phase,
+      status: runner.state.status,
+      updatedAt: runner.state.updatedAt,
+      lastError: runner.state.lastError,
+    },
+    ticket: o.ticket as Record<string, unknown> | undefined,
+    evidence: o.evidence as Record<string, unknown> | undefined,
+    hypotheses: (o.hypotheses as string[] | undefined) ?? [],
+    suspects: o.suspects as unknown[] | undefined,
+    plan: o.plan as Record<string, unknown> | undefined,
+    fileChanges: o.fileChanges as unknown[] | undefined,
+    diffStat: o.diffStat as string | undefined,
+    verification: o.verify as Record<string, unknown> | undefined,
+    commit: o.commit as Record<string, unknown> | undefined,
+    walkOrder: o.walkOrder as Record<string, unknown> | undefined,
+    route: o.route as Record<string, unknown> | undefined,
+    timeline: rows.map((r) => ({
+      ts: r.ts,
+      action: r.action,
+      text: JSON.parse(r.payload)["node"] ?? r.action,
+    })),
+    auditSummary: {
+      total: rows.length,
+      actions: [...counts.entries()].map(([action, count]) => ({ action, count })),
+    },
+  };
+}
+
+/** 从持久化层组装报告（CLI 独立进程无内存 registry 时用）。 */
+export function buildReportDataFromDb(
+  taskId: string,
+  tasks: TaskDao,
+  tickets: TicketDao,
+  audit: AuditWriter,
+): ReportData | null {
+  const taskRow = tasks.get(taskId);
+  if (!taskRow) return null;
+  const ticketRow = tickets.get(taskRow.ticket_key);
+  const rows = audit.query({ taskId, limit: 200 });
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.action, (counts.get(r.action) ?? 0) + 1);
+  return {
+    ticketKey: taskRow.ticket_key,
+    generatedAt: new Date().toISOString(),
+    task: {
+      id: taskRow.id,
+      phase: taskRow.phase,
+      status: taskRow.queue_state,
+      updatedAt: taskRow.updated_at,
+    },
+    ticket: ticketRow
+      ? {
+          key: ticketRow.key,
+          title: ticketRow.title,
+          type: ticketRow.type,
+          status: ticketRow.status,
+          priority: ticketRow.priority,
+          project: ticketRow.project,
+          assignee: ticketRow.assignee,
+          reporter: ticketRow.reporter,
+        }
+      : undefined,
+    hypotheses: [],
+    timeline: rows.map((r) => ({
+      ts: r.ts,
+      action: r.action,
+      text: r.action,
+    })),
+    auditSummary: {
+      total: rows.length,
+      actions: [...counts.entries()].map(([action, count]) => ({ action, count })),
+    },
+  };
+}
+
+function sanitizeFileName(name: string, fallback: string): string {
+  const clean = name.replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.\./g, "_");
+  const base = clean || fallback;
+  return base;
+}
+
+export function createReportHandlers(deps: ReportHandlersDeps) {
+  return {
+    /** 导出报告（UI §7.5）：格式单选、文件名默认 <JIRA-KEY>、默认目录 reports/<key>/。 */
+    export(payload: unknown): { path: string; fileName: string } {
+      const p = (payload ?? {}) as {
+        taskId?: string;
+        format?: string;
+        fileName?: string;
+        destDir?: string;
+      };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      const runner = deps.registry.get(p.taskId);
+      if (!runner) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
+      const format = p.format === "html" ? "html" : "md";
+      const fileName = sanitizeFileName(
+        p.fileName ?? "",
+        defaultReportFileName(runner.state.ticketKey, format),
+      );
+      const destDir = p.destDir ?? path.join(deps.reportsRoot, runner.state.ticketKey);
+      fs.mkdirSync(destDir, { recursive: true });
+      const data = buildReportData(runner, deps.audit);
+      const content = format === "html" ? renderHtml(data) : renderMarkdown(data);
+      const full = path.join(destDir, fileName);
+      fs.writeFileSync(full, content);
+      deps.audit.append({
+        actor: "human",
+        action: "report.exported",
+        taskId: runner.state.id,
+        payload: { format, path: full },
+      });
+      return { path: full, fileName };
+    },
+  };
+}
+
 // MCP 管理 handlers（纯函数，供单测；electron 薄封装）。
 export interface McpHandlersDeps {
   store: McpConfigStore;
@@ -858,6 +1000,13 @@ export function registerIpcHandlers(
   });
   const task = createTaskHandlers({ registry, tasks: taskDao, audit });
 
+  // S19 报告导出（默认目录 reports/<key>/，UI §7.5）。
+  const report = createReportHandlers({
+    registry,
+    audit,
+    reportsRoot: paths.reports,
+  });
+
   // MCP 管理面（S6）：McpManager + 配置 store 装配。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
   const mcpManager = new McpManager(mcpStore);
@@ -907,6 +1056,7 @@ export function registerIpcHandlers(
   ipcMain.handle("skill.import", (_e, payload: unknown) => skill.import(payload));
   ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
   ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
+  ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
