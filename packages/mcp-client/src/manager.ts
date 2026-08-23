@@ -104,6 +104,10 @@ export class McpManager extends EventEmitter {
     return this.registry.list(filter);
   }
 
+  setToolEnabled(qualifiedName: string, enabled: boolean): void {
+    this.registry.setToolEnabled(qualifiedName, enabled);
+  }
+
   registerRestProvider(provider: RestProvider, tools: McpToolInfo[]): void {
     this.restProviders.set(provider.id, provider);
     this.registry.registerRest(provider.id, tools);

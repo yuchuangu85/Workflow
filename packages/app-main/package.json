@@ -18,6 +18,7 @@
     "@mx/core-config": "workspace:*",
     "@mx/core-storage": "workspace:*",
     "@mx/jira-client": "workspace:*",
+    "@mx/mcp-client": "workspace:*",
     "@mx/shared-ipc": "workspace:*"
   },
   "devDependencies": {

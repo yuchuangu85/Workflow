@@ -41,6 +41,9 @@ importers:
       '@mx/jira-client':
         specifier: workspace:*
         version: link:../jira-client
+      '@mx/mcp-client':
+        specifier: workspace:*
+        version: link:../mcp-client
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc

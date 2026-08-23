@@ -3,6 +3,8 @@
 import * as fs from "fs";
 import * as path from "path";
 import { agentHome, workspacePaths } from "@mx/core-config";
+import { McpConfigStore, McpManager } from "@mx/mcp-client";
+import type { McpServerConfig } from "@mx/mcp-client";
 import * as pkg from "../package.json";
 
 export function banner(): string {
@@ -56,7 +58,56 @@ export function tailLogs(dir: string, opts: TailOptions): void {
   }
 }
 
+// MCP CLI 命令（MCP 分册 §3.5）：list/add/remove/test。
+export function mcpCommand(args: string[], print: (t: string) => void): void {
+  const store = new McpConfigStore(path.join(agentHome(), "mcp-servers.json"));
+  const manager = new McpManager(store);
+  manager.sync();
+  if (args[0] === "list") {
+    for (const s of manager.listServers()) {
+      print(s.id + "\t" + s.state + "\t工具 " + s.toolsCount);
+    }
+    return;
+  }
+  if (args[0] === "add" && args[1]) {
+    const cfg = JSON.parse(args[1]) as McpServerConfig;
+    store.upsertServer(cfg);
+    manager.sync();
+    print("已添加 " + cfg.id);
+    return;
+  }
+  if (args[0] === "remove" && args[1]) {
+    store.removeServer(args[1]);
+    manager.sync();
+    print("已移除 " + args[1]);
+    return;
+  }
+  if (args[0] === "test" && args[1]) {
+    const cfg = JSON.parse(args[1]) as McpServerConfig;
+    void manager
+      .test(cfg)
+      .then((r) =>
+        print(
+          "协议 " +
+            r.protocolVersion +
+            " · 工具 " +
+            r.tools.length +
+            " · 延迟 " +
+            r.latencyMs +
+            "ms",
+        ),
+      )
+      .catch((err: Error) => print("测试失败: " + err.message));
+    return;
+  }
+  print("用法：jira-agent mcp list | add <json> | remove <id> | test <json>");
+}
+
 function main(args: string[]): void {
+  if (args[0] === "mcp") {
+    mcpCommand(args.slice(1), (t) => console.log(t));
+    return;
+  }
   if (args[0] === "logs" && args[1] === "tail") {
     const linesIdx = args.indexOf("--lines");
     const lines = linesIdx >= 0 ? Number(args[linesIdx + 1] ?? "20") : 20;
@@ -66,7 +117,7 @@ function main(args: string[]): void {
     return;
   }
   console.log(banner());
-  console.log("用法：jira-agent logs tail [--lines N] [-f]");
+  console.log("用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f]");
 }
 
 if (typeof require !== "undefined" && require.main === module) {

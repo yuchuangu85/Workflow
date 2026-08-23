@@ -23,8 +23,20 @@ function createWindow(): void {
   }
 }
 
+function broadcast(topic: string, payload: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    win.webContents.send(topic, {
+      kind: "evt",
+      eventId: crypto.randomUUID(),
+      topic,
+      payload,
+      meta: { ts: Date.now() },
+    });
+  }
+}
+
 void app.whenReady().then(() => {
-  registerIpcHandlers(ipcMain);
+  registerIpcHandlers(ipcMain, broadcast);
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

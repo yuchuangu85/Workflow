@@ -1,9 +1,12 @@
 // IPC handlers（S15 首批）：ticket.searchLocal / ticket.searchJira / app.getState。
 // electron 注册为薄封装；纯函数 createSearchHandlers 供单测。
+import * as path from "path";
 import { agentHome, workspacePaths } from "@mx/core-config";
 import { openDatabase, TicketDao, TicketSearch } from "@mx/core-storage";
 import { JiraRestClient } from "@mx/jira-client";
 import type { JiraTicket } from "@mx/jira-client";
+import { McpConfigStore, McpManager } from "@mx/mcp-client";
+import type { McpServerConfig, TestConnectionResult } from "@mx/mcp-client";
 import { TypedError } from "@mx/shared-ipc";
 
 export interface SearchResult {
@@ -53,11 +56,86 @@ export function createSearchHandlers(deps: SearchHandlersDeps) {
   };
 }
 
+// MCP 管理 handlers（纯函数，供单测；electron 薄封装）。
+export interface McpHandlersDeps {
+  store: McpConfigStore;
+  manager: McpManager;
+}
+
+export interface McpListItem {
+  id: string;
+  name?: string;
+  state: string;
+  toolsCount: number;
+}
+
+export function createMcpHandlers(deps: McpHandlersDeps) {
+  return {
+    list(): McpListItem[] {
+      const status = deps.manager.listServers();
+      const cfg = deps.store.load().config;
+      return status.map((s) => {
+        const server = cfg.servers.find((x) => x.id === s.id);
+        return { id: s.id, name: server?.name, state: s.state, toolsCount: s.toolsCount };
+      });
+    },
+    tools(): Array<{
+      qualifiedName: string;
+      serverId: string;
+      description?: string;
+      enabled: boolean;
+      source: string;
+    }> {
+      return deps.manager.listTools().map((t) => ({
+        qualifiedName: t.qualifiedName,
+        serverId: t.serverId,
+        description: t.description,
+        enabled: t.enabled,
+        source: t.source,
+      }));
+    },
+    add(payload: unknown): { id: string } {
+      const p = payload as McpServerConfig;
+      deps.store.upsertServer(p);
+      deps.manager.sync();
+      return { id: p.id };
+    },
+    update(payload: unknown): { id: string } {
+      const p = payload as McpServerConfig;
+      deps.store.upsertServer(p);
+      deps.manager.sync();
+      return { id: p.id };
+    },
+    remove(payload: unknown): { id: string } {
+      const p = payload as { id: string };
+      deps.store.removeServer(p.id);
+      deps.manager.sync();
+      return { id: p.id };
+    },
+    async test(payload: unknown): Promise<TestConnectionResult> {
+      return deps.manager.test(payload as McpServerConfig);
+    },
+    enableTool(payload: unknown): { ok: true } {
+      const p = payload as { tool: string };
+      deps.manager.setToolEnabled(p.tool, true);
+      return { ok: true };
+    },
+    disableTool(payload: unknown): { ok: true } {
+      const p = payload as { tool: string };
+      deps.manager.setToolEnabled(p.tool, false);
+      return { ok: true };
+    },
+  };
+}
+
 // Electron 组装：工作区 DB + 配置里的 Jira 实例（凭证经 vault 解析，S15 无凭证时返回 E_AUTH 提示）。
-export function registerIpcHandlers(ipcMain: Electron.IpcMain): void {
+export function registerIpcHandlers(
+  ipcMain: Electron.IpcMain,
+  broadcast: (topic: string, payload: unknown) => void,
+): void {
   const home = agentHome();
   const paths = workspacePaths(home);
-  const db = openDatabase(require("path").join(paths.root, "storage.db"));
+  const db = openDatabase(path.join(paths.root, "storage.db"));
   const deps: SearchHandlersDeps = {
     search: new TicketSearch(db),
     tickets: new TicketDao(db),
@@ -78,7 +156,25 @@ export function registerIpcHandlers(ipcMain: Electron.IpcMain): void {
     }
   }
   const handlers = createSearchHandlers(deps);
+
+  // MCP 管理面（S6）：McpManager + 配置 store 装配。
+  const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
+  const mcpManager = new McpManager(mcpStore);
+  mcpManager.sync();
+  const mcp = createMcpHandlers({ store: mcpStore, manager: mcpManager });
+  mcpManager.on("serverStateChanged", (e: { id: string; to: string }) => {
+    broadcast("mcp.status_changed", { serverId: e.id, state: e.to });
+  });
+
   ipcMain.handle("ticket.searchLocal", (_e, payload: unknown) => handlers.searchLocal(payload));
   ipcMain.handle("ticket.searchJira", (_e, payload: unknown) => handlers.searchJira(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
+  ipcMain.handle("mcp.list", () => mcp.list());
+  ipcMain.handle("mcp.tools", () => mcp.tools());
+  ipcMain.handle("mcp.add", (_e, payload: unknown) => mcp.add(payload));
+  ipcMain.handle("mcp.update", (_e, payload: unknown) => mcp.update(payload));
+  ipcMain.handle("mcp.remove", (_e, payload: unknown) => mcp.remove(payload));
+  ipcMain.handle("mcp.test", (_e, payload: unknown) => mcp.test(payload));
+  ipcMain.handle("mcp.enableTool", (_e, payload: unknown) => mcp.enableTool(payload));
+  ipcMain.handle("mcp.disableTool", (_e, payload: unknown) => mcp.disableTool(payload));
 }
