@@ -60,8 +60,8 @@ export function analyzeLogs(dir: string, maxFileBytes = 100 * 1024 * 1024): Anal
   // 摘要：首条 FATAL/EXCEPTION 行。
   const firstFatal = evidence.summary;
   evidence.summary = firstFatal || "已分析 " + files.length + " 个日志文件";
-  if (evidence.keywords.length > 0)
-    evidence.summary += " | 关键字: " + [...new Set(evidence.keywords)].join(",");
+  const keywords = evidence.keywords ?? [];
+  if (keywords.length > 0) evidence.summary += " | 关键字: " + [...new Set(keywords)].join(",");
   return { evidence, files, extracted };
 }
 

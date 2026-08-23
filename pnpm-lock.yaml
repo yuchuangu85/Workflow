@@ -66,6 +66,9 @@ importers:
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc
+      '@mx/task-core':
+        specifier: workspace:*
+        version: link:../task-core
     devDependencies:
       electron:
         specifier: ^37.0.0

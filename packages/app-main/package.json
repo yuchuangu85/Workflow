@@ -19,7 +19,8 @@
     "@mx/core-storage": "workspace:*",
     "@mx/jira-client": "workspace:*",
     "@mx/mcp-client": "workspace:*",
-    "@mx/shared-ipc": "workspace:*"
+    "@mx/shared-ipc": "workspace:*",
+    "@mx/task-core": "workspace:*"
   },
   "devDependencies": {
     "electron": "^37.0.0",
