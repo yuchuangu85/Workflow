@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mx.example.com/schemas/config.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 1 },
+    "jira": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "instanceUrl": { "type": "string", "format": "uri" },
+        "defaultProject": { "type": "string" }
+      },
+      "required": ["instanceUrl"]
+    },
+    "llm": { "$ref": "#/$defs/llm" },
+    "repositories": { "type": "array", "items": { "$ref": "#/$defs/repository" } },
+    "projectRepoMapping": {
+      "type": "object",
+      "additionalProperties": { "type": "array", "items": { "type": "string" } }
+    },
+    "logging": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "levels": {
+          "type": "object",
+          "additionalProperties": { "enum": ["trace", "debug", "info", "warn", "error", "fatal"] }
+        },
+        "retentionDays": { "type": "integer", "minimum": 1, "default": 7 },
+        "maxDirMb": { "type": "integer", "minimum": 100, "default": 500 }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bareToolResolution": { "enum": ["priority", "strict"], "default": "priority" },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "providers": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "^(mcp|rest):[A-Za-z0-9._-]+$" }
+              }
+            },
+            "required": ["providers"]
+          }
+        }
+      }
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approvalTtlSeconds": { "type": "integer", "minimum": 60, "default": 3600 }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root": { "type": "string", "default": "~/.mx-jira-agent" },
+        "downloads": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "root": { "type": "string", "default": "~/Downloads" }
+          }
+        }
+      }
+    }
+  },
+  "required": ["version", "jira"],
+  "$defs": {
+    "llm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": { "type": "string" },
+        "allowExternalApi": { "type": "boolean", "default": false },
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+              "kind": { "enum": ["api", "sdk", "cli"] },
+              "protocol": { "enum": ["openai-compatible", "anthropic"] },
+              "sdk": { "enum": ["@anthropic-ai/sdk", "@openai/codex", "openai"] },
+              "baseUrl": { "type": "string", "format": "uri" },
+              "apiKey": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
+              "provider": { "type": "string" },
+              "command": { "type": "string" },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "env": { "type": "object", "additionalProperties": { "type": "string" } },
+              "model": { "type": "string" },
+              "timeoutMs": { "type": "integer", "minimum": 1000, "default": 60000 },
+              "maxTokens": { "type": "integer", "minimum": 256, "default": 8000 },
+              "temperature": { "type": "number", "minimum": 0, "maximum": 2 }
+            },
+            "required": ["id", "kind"],
+            "allOf": [
+              {
+                "if": { "properties": { "kind": { "const": "api" } }, "required": ["kind"] },
+                "then": {
+                  "properties": { "apiKey": {} },
+                  "required": ["apiKey"],
+                  "anyOf": [
+                    { "properties": { "baseUrl": {} }, "required": ["baseUrl"] },
+                    {
+                      "properties": { "protocol": { "const": "anthropic" } },
+                      "required": ["protocol"]
+                    }
+                  ]
+                }
+              },
+              {
+                "if": { "properties": { "kind": { "const": "sdk" } }, "required": ["kind"] },
+                "then": { "properties": { "sdk": {}, "apiKey": {} }, "required": ["sdk", "apiKey"] }
+              },
+              {
+                "if": { "properties": { "kind": { "const": "cli" } }, "required": ["kind"] },
+                "then": { "properties": { "command": {} }, "required": ["command"] }
+              }
+            ]
+          }
+        }
+      },
+      "required": ["default", "providers"]
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "name": { "type": "string" },
+        "kind": { "enum": ["local", "remote"] },
+        "enabled": { "type": "boolean", "default": true },
+        "path": { "type": "string" },
+        "url": { "type": "string", "format": "uri" },
+        "branch": { "type": "string", "default": "develop" },
+        "auth": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "clone": { "enum": ["none", "shallow"], "default": "none" },
+        "sync": { "enum": ["on-task", "manual", "schedule"], "default": "on-task" },
+        "scheduleIntervalMin": { "type": "integer", "minimum": 5, "default": 30 },
+        "projects": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "kind"],
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "local" } }, "required": ["kind"] },
+          "then": { "properties": { "path": {} }, "required": ["path"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "remote" } }, "required": ["kind"] },
+          "then": { "properties": { "url": {} }, "required": ["url"] }
+        }
+      ]
+    }
+  }
+}

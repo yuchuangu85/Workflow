@@ -1,0 +1,81 @@
+// 与 schema/config.schema.json 对齐的配置类型（契约 config-schema-spec §2）。
+export type LogLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
+export type ProviderKind = "api" | "sdk" | "cli";
+export type RepositoryKind = "local" | "remote";
+export type CloneMode = "none" | "shallow";
+export type SyncMode = "on-task" | "manual" | "schedule";
+
+export interface JiraConfig {
+  instanceUrl: string;
+  defaultProject?: string;
+}
+
+export interface LlmProvider {
+  id: string;
+  kind: ProviderKind;
+  protocol?: "openai-compatible" | "anthropic";
+  sdk?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  provider?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  model?: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export interface LlmConfig {
+  default: string;
+  allowExternalApi?: boolean;
+  providers: LlmProvider[];
+}
+
+export interface RepositoryConfig {
+  id: string;
+  name?: string;
+  kind: RepositoryKind;
+  enabled?: boolean;
+  path?: string;
+  url?: string;
+  branch?: string;
+  auth?: string;
+  clone?: CloneMode;
+  sync?: SyncMode;
+  scheduleIntervalMin?: number;
+  projects?: string[];
+}
+
+export interface LoggingConfig {
+  levels?: Record<string, LogLevel>;
+  retentionDays?: number;
+  maxDirMb?: number;
+}
+
+export interface RoutingConfig {
+  bareToolResolution?: "priority" | "strict";
+  capabilities?: Record<string, { providers: string[] }>;
+}
+
+export interface GateConfig {
+  approvalTtlSeconds?: number;
+}
+
+export interface WorkspaceConfig {
+  root?: string;
+  downloads?: { root?: string };
+}
+
+export interface AppConfig {
+  version: 1;
+  jira: JiraConfig;
+  llm?: LlmConfig;
+  repositories?: RepositoryConfig[];
+  projectRepoMapping?: Record<string, string[]>;
+  logging?: LoggingConfig;
+  routing?: RoutingConfig;
+  gate?: GateConfig;
+  workspace?: WorkspaceConfig;
+}
