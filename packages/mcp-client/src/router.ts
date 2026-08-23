@@ -236,7 +236,6 @@ export class ToolRouter {
   }
 
   private priorityOf(ctx: RouterContext, serverId: string): number {
-    const conn = ctx.connections.get(serverId);
     // 连接层不持有配置优先级：由 manager 注入 priority 映射。
     return (
       (ctx as RouterContext & { priorities?: Map<string, number> }).priorities?.get(serverId) ?? 100
