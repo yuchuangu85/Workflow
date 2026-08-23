@@ -1,0 +1,21 @@
+{
+  "name": "@mx/task-core",
+  "version": "0.1.0",
+  "private": true,
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@mx/agent-runtime": "workspace:*",
+    "@mx/shared-ipc": "workspace:*",
+    "@mx/shared-telemetry": "workspace:*"
+  },
+  "devDependencies": {
+    "vitest": "^3.0.0"
+  }
+}
