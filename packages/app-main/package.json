@@ -1,0 +1,25 @@
+{
+  "name": "@mx/app-main",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "bin": {
+    "jira-agent": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev:cli": "tsx src/cli.ts",
+    "dev:electron": "npm run build && electron dist/main.js",
+    "test": "vitest run",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@mx/shared-ipc": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "tsx": "^4.19.0",
+    "vitest": "^3.0.0"
+  }
+}

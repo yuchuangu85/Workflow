@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+
+allowBuilds:
+  electron: false
+  esbuild: true
+
+onlyBuiltDependencies:
+  - esbuild

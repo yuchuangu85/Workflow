@@ -1,0 +1,6 @@
+# @mx/shared-ipc
+
+- 职责：main↔renderer IPC 协议唯一事实源（信封/错误码/channel/事件主题常量）
+- 依赖：无
+- 对外契约：docs/ipc-protocol-spec.md §3/§5/§7
+- 测试：pnpm --filter @mx/shared-ipc test
