@@ -157,7 +157,7 @@ export class TaskDao {
   private readonly getStmt: StatementSync;
   private readonly byTicketStmt: StatementSync;
 
-  constructor(db: Db) {
+  constructor(private readonly db: Db) {
     this.upsertStmt = db.prepare(
       `INSERT INTO task_session (id, ticket_key, phase, queue_state, workspace, source_repos, branch, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -191,6 +191,12 @@ export class TaskDao {
 
   latestByTicket(key: string): TaskSessionRow | undefined {
     return this.byTicketStmt.get(key) as unknown as TaskSessionRow | undefined;
+  }
+
+  list(limit = 100): TaskSessionRow[] {
+    return this.db
+      .prepare("SELECT * FROM task_session ORDER BY updated_at DESC LIMIT ?")
+      .all(limit) as unknown as TaskSessionRow[];
   }
 }
 

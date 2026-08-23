@@ -1,0 +1,377 @@
+// 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { IpcBridge } from "../bridge";
+import { taskApi } from "../bridge";
+import type { TaskView } from "../bridge";
+import { StatusBadge } from "../components/StatusBadge";
+
+interface Props {
+  bridge: IpcBridge;
+  taskId: string;
+  onBack: () => void;
+}
+
+const STAGES: Array<{ title: string; nodes: string[] }> = [
+  { title: "获取", nodes: ["N1 拉取工单", "N2 下载日志", "N3 日志分析"] },
+  { title: "分析", nodes: ["N4 路由", "N5 源码定位", "N6 修复方案(G1)"] },
+  {
+    title: "修复",
+    nodes: [
+      "N7 进入修复",
+      "N8 应用修复",
+      "N9 修复完成",
+      "N10 确认提交(G2)",
+      "N11 提交",
+      "N12 确认推送(G3)",
+    ],
+  },
+  {
+    title: "验证走单",
+    nodes: ["N13 标记已解决", "N14 人工验证", "N15 走单确认(G4)", "N16 同步走单"],
+  },
+];
+
+type NodeState = "pending" | "running" | "done" | "waiting" | "failed" | "paused";
+
+interface RecordItem {
+  id: number;
+  ts: string;
+  actor: string;
+  text: string;
+}
+
+const NODE_TONES: Record<NodeState, string> = {
+  pending: "gray",
+  running: "blue",
+  done: "green",
+  waiting: "orange",
+  failed: "red",
+  paused: "yellow",
+};
+
+export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
+  const tasks = taskApi(bridge);
+  const [view, setView] = useState<TaskView | null>(null);
+  const [records, setRecords] = useState<RecordItem[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [source, setSource] = useState("全部");
+  const seq = useRef(0);
+
+  const push = useCallback((actor: string, text: string) => {
+    seq.current += 1;
+    const item: RecordItem = { id: seq.current, ts: new Date().toLocaleTimeString(), actor, text };
+    setRecords((prev) => [...prev.slice(-199), item]);
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const v = await tasks.get(taskId);
+      setView(v);
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [tasks, taskId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // 事件订阅：状态/节点/审批，实时刷新（IPC 推送优先，UI §8.2）。
+  useEffect(() => {
+    const offs = [
+      bridge.on("task.state_changed", (p) => {
+        const e = p as { taskId: string; phase: string; status: string };
+        if (e.taskId === taskId) {
+          push("system", "状态 → " + e.phase + "（" + e.status + "）");
+          void load();
+        }
+      }),
+      bridge.on("task.node", (p) => {
+        const e = p as { taskId: string; nodeId: string; state: string; durationMs?: number };
+        if (e.taskId === taskId) {
+          push(
+            "system",
+            e.nodeId +
+              " " +
+              e.state +
+              (e.durationMs !== undefined ? "（" + e.durationMs + "ms）" : ""),
+          );
+          void load();
+        }
+      }),
+      bridge.on("task.waiting_human", (p) => {
+        const e = p as { taskId: string; gate: string };
+        if (e.taskId === taskId) {
+          push("human", "等待审批：" + e.gate);
+          void load();
+        }
+      }),
+    ];
+    return () => offs.forEach((off) => off());
+  }, [bridge, taskId, load, push]);
+
+  if (!view) {
+    return (
+      <div>
+        <button onClick={onBack}>← 回列表</button>
+        {error ? <p style={{ color: "red" }}>{error}</p> : <p>加载任务中…</p>}
+      </div>
+    );
+  }
+
+  const nodeState = (node: string): NodeState => {
+    const idx = STAGES.flatMap((s) => s.nodes).indexOf(node);
+    if (view.phase === "FAILED" && idx === view.nodeIndex) return "failed";
+    if (view.status === "PAUSED" && idx === view.nodeIndex) return "paused";
+    if (view.pending && idx === view.nodeIndex) return "waiting";
+    if (idx < view.nodeIndex || view.phase === "DONE") return "done";
+    if (idx === view.nodeIndex) return "running";
+    return "pending";
+  };
+
+  const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+        <button onClick={onBack}>← 回列表</button>
+        <h2 style={{ margin: 0 }}>{view.ticketKey} 分析流程</h2>
+        <StatusBadge
+          text={view.phase}
+          tone={view.phase === "FAILED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
+        />
+        {view.lastError && <span style={{ color: "red" }}>{view.lastError}</span>}
+        <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+          {view.status === "RUNNING" && (
+            <button onClick={() => void tasks.pause(taskId)}>⏸ 暂停</button>
+          )}
+          {view.status === "PAUSED" && (
+            <button onClick={() => void tasks.resume(taskId)}>▶ 恢复</button>
+          )}
+          {view.status !== "ABORTED" && (
+            <button onClick={() => void tasks.abort(taskId)}>⏹ 中止</button>
+          )}
+          {view.phase === "FAILED" && (
+            <button onClick={() => void tasks.retry(taskId)}>重试</button>
+          )}
+        </span>
+      </div>
+      {error && <p style={{ color: "red" }}>{error}</p>}
+
+      {/* 流程管道：4 阶段 16 节点 */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+        {STAGES.map((stage) => (
+          <div
+            key={stage.title}
+            style={{
+              flex: 1,
+              minWidth: 200,
+              border: "1px solid #e0e0e0",
+              borderRadius: 6,
+              padding: 8,
+            }}
+          >
+            <strong>{stage.title}</strong>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+              {stage.nodes.map((n) => {
+                const st = nodeState(n);
+                return (
+                  <button
+                    key={n}
+                    onClick={() => setSelected(n)}
+                    style={{
+                      textAlign: "left",
+                      cursor: "pointer",
+                      border: "1px solid #ddd",
+                      borderRadius: 4,
+                      padding: "4px 6px",
+                      background: selected === n ? "#e3f2fd" : "#fff",
+                    }}
+                  >
+                    <StatusBadge
+                      text={st}
+                      tone={
+                        NODE_TONES[st] as "gray" | "blue" | "green" | "orange" | "red" | "yellow"
+                      }
+                    />{" "}
+                    {n}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 320px", gap: 12 }}>
+        {/* 记录流（实时）+ 状态时间线 */}
+        <div style={{ border: "1px solid #e0e0e0", borderRadius: 6, padding: 8 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
+            <strong>记录流</strong>
+            <select
+              value={source}
+              onChange={(e) => setSource(e.target.value)}
+              aria-label="记录来源"
+            >
+              <option>全部</option>
+              <option>system</option>
+              <option>human</option>
+            </select>
+          </div>
+          <div style={{ maxHeight: 360, overflow: "auto", fontSize: 13 }}>
+            {filtered.length === 0 && <p style={{ color: "#888" }}>暂无记录（事件实时追加）</p>}
+            {filtered.map((r) => (
+              <div
+                key={r.id}
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  padding: "2px 0",
+                  borderBottom: "1px solid #f5f5f5",
+                }}
+              >
+                <span style={{ color: "#888", flexShrink: 0 }}>{r.ts}</span>
+                <span style={{ flexShrink: 0 }}>[{r.actor}]</span>
+                <span>{r.text}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 节点详情 */}
+        <div style={{ border: "1px solid #e0e0e0", borderRadius: 6, padding: 8 }}>
+          <strong>节点详情</strong>
+          {!selected ? (
+            <p style={{ color: "#888", fontSize: 13 }}>点击流程节点查看详情与证据</p>
+          ) : (
+            <div style={{ fontSize: 13 }}>
+              <p>
+                <strong>{selected}</strong>
+              </p>
+              <p style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                {JSON.stringify(view.output, null, 2)}
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 审批弹窗（task.waiting_human） */}
+      {view.pending && (
+        <ApprovalDialog
+          bridge={bridge}
+          taskId={taskId}
+          pending={view.pending}
+          onDone={() => void load()}
+        />
+      )}
+    </div>
+  );
+}
+
+function ApprovalDialog(props: {
+  bridge: IpcBridge;
+  taskId: string;
+  pending: NonNullable<TaskView["pending"]>;
+  onDone: () => void;
+}): JSX.Element {
+  const tasks = taskApi(props.bridge);
+  const p = props.pending.payload as {
+    title?: string;
+    transitions?: Array<{ id: string; name: string }>;
+    checklist?: string[];
+    [k: string]: unknown;
+  };
+  const [transitionId, setTransitionId] = useState("");
+  const [resolution, setResolution] = useState("Fixed");
+  const [comment, setComment] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const decide = async (decision: "approve" | "reject"): Promise<void> => {
+    setBusy(true);
+    try {
+      await tasks.approve({
+        taskId: props.taskId,
+        approvalId: props.pending.approvalId,
+        decision,
+        payload: props.pending.gate === "G4" ? { transitionId, resolution, comment } : undefined,
+      });
+      props.onDone();
+    } catch (err) {
+      setBusy(false);
+      // 错误提示由页面 error 区展示；此处直接结束弹窗避免卡死。
+      void err;
+      props.onDone();
+    }
+  };
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        background: "rgba(0,0,0,0.3)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <div style={{ background: "#fff", borderRadius: 8, padding: 16, width: 420 }}>
+        <h3>
+          {p.title ?? props.pending.gate}（{props.pending.gate}）
+        </h3>
+        {props.pending.gate === "G4" && Array.isArray(p.transitions) ? (
+          <div>
+            <p>目标状态（当前可达流转，防误走）：</p>
+            <select
+              value={transitionId}
+              onChange={(e) => setTransitionId(e.target.value)}
+              aria-label="目标流转"
+            >
+              <option value="">请选择</option>
+              {p.transitions.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <p>
+              resolution:
+              <input
+                value={resolution}
+                onChange={(e) => setResolution(e.target.value)}
+                aria-label="resolution"
+              />
+            </p>
+            <p>
+              评论:
+              <textarea
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+                style={{ width: "100%" }}
+                aria-label="走单评论"
+              />
+            </p>
+          </div>
+        ) : (
+          <pre style={{ whiteSpace: "pre-wrap", fontSize: 12, maxHeight: 200, overflow: "auto" }}>
+            {JSON.stringify(p, null, 2)}
+          </pre>
+        )}
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+          <button disabled={busy} onClick={() => void decide("reject")}>
+            驳回
+          </button>
+          <button
+            disabled={busy || (props.pending.gate === "G4" && !transitionId)}
+            onClick={() => void decide("approve")}
+          >
+            批准
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

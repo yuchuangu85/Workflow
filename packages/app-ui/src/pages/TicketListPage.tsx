@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { compileJql } from "@mx/shared-ipc";
 import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import type { IpcBridge } from "../bridge";
-import { filterApi, ticketApi } from "../bridge";
+import { filterApi, taskApi, ticketApi } from "../bridge";
 import type { PullStats, SearchResult } from "../types";
 import { FilterPanel } from "../components/FilterPanel";
 import { StatusBadge } from "../components/StatusBadge";
@@ -11,6 +11,8 @@ import { StatusBadge } from "../components/StatusBadge";
 interface Props {
   bridge: IpcBridge;
   onOpen: (key: string) => void;
+  /** 开始分析后跳转流程页。 */
+  onStartTask: (taskId: string) => void;
 }
 
 type GroupKey = "all" | "human" | "active" | "done" | "failed";
@@ -23,8 +25,9 @@ const GROUPS: Array<{ key: GroupKey; label: string }> = [
   { key: "failed", label: "失败" },
 ];
 
-export function TicketListPage({ bridge, onOpen }: Props): JSX.Element {
+export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Element {
   const tickets = ticketApi(bridge);
+  const tasks = taskApi(bridge);
   const filters = filterApi(bridge);
   const [rows, setRows] = useState<SearchResult[]>([]);
   const [conditions, setConditions] = useState<FilterCondition[]>([]);
@@ -247,6 +250,13 @@ export function TicketListPage({ bridge, onOpen }: Props): JSX.Element {
               <td>{r.assignee ?? "—"}</td>
               <td>
                 <button onClick={() => onOpen(r.key)}>查看</button>
+                <button
+                  onClick={() => {
+                    void tasks.create(r.key).then(({ taskId }) => onStartTask(taskId));
+                  }}
+                >
+                  开始
+                </button>
               </td>
             </tr>
           ))}

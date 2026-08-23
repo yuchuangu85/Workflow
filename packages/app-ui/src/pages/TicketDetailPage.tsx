@@ -1,7 +1,8 @@
 // 工单详情页（UI 分册 §6）：字段/描述/附件下载（默认 Downloads/<KEY>/）/评论/任务卡缩略/状态驱动按钮。
 import { useCallback, useEffect, useState } from "react";
 import type { IpcBridge } from "../bridge";
-import { ticketApi } from "../bridge";
+import { taskApi, ticketApi } from "../bridge";
+import type { TaskView } from "../bridge";
 import type { TicketDetail } from "../types";
 import { StatusBadge } from "../components/StatusBadge";
 
@@ -9,6 +10,7 @@ interface Props {
   bridge: IpcBridge;
   key: string;
   onBack: () => void;
+  onOpenFlow: (taskId: string) => void;
 }
 
 function formatBytes(n: number): string {
@@ -17,20 +19,27 @@ function formatBytes(n: number): string {
   return (n / 1024 / 1024).toFixed(1) + " MB";
 }
 
-export function TicketDetailPage({ bridge, key, onBack }: Props): JSX.Element {
+export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JSX.Element {
   const tickets = ticketApi(bridge);
+  const tasks = taskApi(bridge);
   const [detail, setDetail] = useState<TicketDetail | null>(null);
+  const [task, setTask] = useState<TaskView | null>(null);
   const [error, setError] = useState("");
   const [downloads, setDownloads] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     try {
       setDetail(await tickets.get(key));
+      const list = await tasks.list();
+      const mine = list
+        .filter((t) => t.ticketKey === key)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      setTask(mine[0] ?? null);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [tickets, key]);
+  }, [tickets, tasks, key]);
 
   useEffect(() => {
     void load();
@@ -140,17 +149,33 @@ export function TicketDetailPage({ bridge, key, onBack }: Props): JSX.Element {
         </div>
         <div style={{ borderLeft: "1px solid #e0e0e0", paddingLeft: 12 }}>
           <h3>本地任务卡</h3>
-          <p>当前: 无任务</p>
-          <button
-            disabled={mainButton === "开始分析"}
-            onClick={() => void 0}
-            title="S17 接入任务创建"
-          >
-            {mainButton}
-          </button>
-          <p style={{ color: "#888", fontSize: 12 }}>
-            状态驱动按钮与时间线缩略在 S17 流程可视化接入。
-          </p>
+          {task ? (
+            <>
+              <p>
+                当前: {task.phase}（{task.status}）
+              </p>
+              {task.lastError && <p style={{ color: "red", fontSize: 12 }}>{task.lastError}</p>}
+              <button onClick={() => onOpenFlow(task.taskId)}>▶ 继续查看流程</button>
+              {task.phase === "FAILED" && (
+                <button onClick={() => void tasks.retry(task.taskId)}>重试</button>
+              )}
+              {task.pending && (
+                <p style={{ color: "#ef6c00", fontSize: 12 }}>等待审批：{task.pending.gate}</p>
+              )}
+            </>
+          ) : (
+            <>
+              <p>当前: 无任务</p>
+              <button
+                onClick={() => {
+                  void tasks.create(key).then(({ taskId }) => onOpenFlow(taskId));
+                }}
+              >
+                {mainButton}
+              </button>
+            </>
+          )}
+          <p style={{ color: "#888", fontSize: 12 }}>状态驱动按钮与时间线缩略见流程页（S17）。</p>
         </div>
       </div>
     </div>

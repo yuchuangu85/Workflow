@@ -105,6 +105,53 @@ export interface TicketApi {
   }): Promise<unknown>;
 }
 
+export interface TaskView {
+  taskId: string;
+  ticketKey: string;
+  phase: string;
+  status: string;
+  nodeIndex: number;
+  updatedAt: string;
+  lastError?: string;
+  output: Record<string, unknown>;
+  pending: { approvalId: string; gate: string; payload: unknown } | null;
+}
+
+export interface TaskApi {
+  create(key: string): Promise<{ taskId: string }>;
+  queue(keys: string[]): Promise<{ queued: string[] }>;
+  list(): Promise<TaskView[]>;
+  get(taskId: string): Promise<TaskView>;
+  pause(taskId: string): Promise<{ ok: true }>;
+  abort(taskId: string, reason?: string): Promise<{ ok: true }>;
+  resume(taskId: string): Promise<{ ok: true }>;
+  approve(payload: {
+    taskId: string;
+    approvalId: string;
+    decision: "approve" | "reject";
+    payload?: unknown;
+    note?: string;
+  }): Promise<{ ok: true }>;
+  retry(taskId: string): Promise<{ ok: true }>;
+  overrideRoute(taskId: string, agentIds: string[]): Promise<{ ok: true }>;
+}
+
+export function taskApi(bridge: IpcBridge): TaskApi {
+  return {
+    create: (key) => unwrap(bridge.invoke("task.create", { key })),
+    queue: (keys) => unwrap(bridge.invoke("task.queue", { keys })),
+    list: () => unwrap(bridge.invoke("task.list", {})),
+    get: (taskId) => unwrap(bridge.invoke("task.get", { taskId })),
+    pause: (taskId) => unwrap(bridge.invoke("task.pause", { taskId })),
+    abort: (taskId, reason) => unwrap(bridge.invoke("task.abort", { taskId, reason })),
+    resume: (taskId) => unwrap(bridge.invoke("task.resume", { taskId })),
+    approve: (payload) => unwrap(bridge.invoke("task.approve", payload)),
+    retry: (taskId) => unwrap(bridge.invoke("task.retry", { taskId })),
+    overrideRoute: (taskId, agentIds) =>
+      unwrap(bridge.invoke("task.overrideRoute", { taskId, agentIds })),
+  };
+}
+
 export interface FilterApi {
   save(payload: {
     name: string;

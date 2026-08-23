@@ -75,12 +75,13 @@ export class Pipeline {
         try {
           const r = await node.run(ctx);
           ok = true;
+          // 先应用相位迁移：等待人工的节点（如方案审批）相位也应推进到目标态。
+          if (r?.nextPhase) {
+            this.fsm.transition(r.nextPhase as never, node.name);
+          }
           if (r?.waitingHuman) {
             events?.onWaitingHuman?.(node.name, ctx);
             return this.fsm.state; // 等待人工：挂起（审批走 Gate 后由外部驱动继续）
-          }
-          if (r?.nextPhase) {
-            this.fsm.transition(r.nextPhase as never, node.name);
           }
         } catch (err) {
           lastErr = err instanceof Error ? err : new Error(String(err));

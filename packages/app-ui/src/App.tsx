@@ -1,7 +1,8 @@
-// UI 壳（S15/S16）：全局布局 + 双域搜索 + 工单列表/详情 + MCP 管理页。
+// UI 壳（S15~S17）：全局布局 + 双域搜索 + 工单列表/详情 + 分析流程可视化 + MCP 管理页。
 import { useState } from "react";
 import { createBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
+import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
 import { TicketDetailPage } from "./pages/TicketDetailPage";
 import { TicketListPage } from "./pages/TicketListPage";
@@ -10,10 +11,16 @@ export function App(): JSX.Element {
   const bridge = createBridge();
   const [page, setPage] = useState("工单中心");
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [flowTaskId, setFlowTaskId] = useState<string | null>(null);
 
   const openTicket = (key: string): void => {
     setOpenKey(key);
     setPage("工单详情");
+  };
+
+  const openFlow = (taskId: string): void => {
+    setFlowTaskId(taskId);
+    setPage("分析流程");
   };
 
   return (
@@ -22,6 +29,7 @@ export function App(): JSX.Element {
       active={page}
       onNavigate={(item) => {
         setOpenKey(null);
+        setFlowTaskId(null);
         setPage(item);
       }}
       onSearchSelect={openTicket}
@@ -29,9 +37,16 @@ export function App(): JSX.Element {
       {page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "工单中心" ? (
-        <TicketListPage bridge={bridge} onOpen={openTicket} />
+        <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
       ) : page === "工单详情" && openKey ? (
-        <TicketDetailPage bridge={bridge} key={openKey} onBack={() => setPage("工单中心")} />
+        <TicketDetailPage
+          bridge={bridge}
+          key={openKey}
+          onBack={() => setPage("工单中心")}
+          onOpenFlow={openFlow}
+        />
+      ) : page === "分析流程" && flowTaskId ? (
+        <FlowPage bridge={bridge} taskId={flowTaskId} onBack={() => setPage("工单中心")} />
       ) : (
         <h2>{page}</h2>
       )}

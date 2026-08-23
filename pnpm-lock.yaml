@@ -66,6 +66,9 @@ importers:
       '@mx/shared-ipc':
         specifier: workspace:*
         version: link:../shared-ipc
+      '@mx/shared-telemetry':
+        specifier: workspace:*
+        version: link:../shared-telemetry
       '@mx/task-core':
         specifier: workspace:*
         version: link:../task-core

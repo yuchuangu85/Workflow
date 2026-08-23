@@ -20,6 +20,7 @@
     "@mx/jira-client": "workspace:*",
     "@mx/mcp-client": "workspace:*",
     "@mx/shared-ipc": "workspace:*",
+    "@mx/shared-telemetry": "workspace:*",
     "@mx/task-core": "workspace:*"
   },
   "devDependencies": {

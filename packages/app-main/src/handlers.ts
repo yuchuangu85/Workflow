@@ -11,6 +11,7 @@ import {
   FilterDao,
   openDatabase,
   PullStateDao,
+  TaskDao,
   TicketDao,
   TicketSearch,
 } from "@mx/core-storage";
@@ -24,6 +25,8 @@ import { filterFingerprint, TypedError } from "@mx/shared-ipc";
 import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import { GateManager, JiraWorkflowService } from "@mx/task-core";
 import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
+import { TaskRegistry } from "./task-runner";
+import type { TaskRunner } from "./task-runner";
 
 export interface SearchResult {
   key: string;
@@ -488,6 +491,140 @@ export function createFilterHandlers(deps: FilterHandlersDeps) {
   };
 }
 
+// —— S17 任务域 handlers（IPC 契约 §5.4 task.*）——
+export interface TaskHandlersDeps {
+  registry: TaskRegistry;
+  tasks: TaskDao;
+  audit: AuditWriter;
+}
+
+export interface TaskView {
+  taskId: string;
+  ticketKey: string;
+  phase: string;
+  status: string;
+  nodeIndex: number;
+  updatedAt: string;
+  lastError?: string;
+  output: Record<string, unknown>;
+  pending: { approvalId: string; gate: string; payload: unknown } | null;
+}
+
+function toView(r: TaskRunner): TaskView {
+  return {
+    taskId: r.state.id,
+    ticketKey: r.state.ticketKey,
+    phase: r.state.phase,
+    status: r.state.status,
+    nodeIndex: r.state.nodeIndex,
+    updatedAt: r.state.updatedAt,
+    lastError: r.state.lastError,
+    output: r.output,
+    pending: r.pending
+      ? { approvalId: r.pending.approvalId, gate: r.pending.gate, payload: r.pending.payload }
+      : null,
+  };
+}
+
+export function createTaskHandlers(deps: TaskHandlersDeps) {
+  const requireRunner = (taskId: string): TaskRunner => {
+    const r = deps.registry.get(taskId);
+    if (!r) throw new TypedError("E_NOT_FOUND", "任务不存在: " + taskId);
+    return r;
+  };
+  return {
+    /** 开始分析（N0 创建任务并异步驱动）。 */
+    async create(payload: unknown): Promise<{ taskId: string }> {
+      const p = (payload ?? {}) as { key?: string };
+      if (!p.key) throw new TypedError("E_VALIDATION", "缺少工单 key");
+      const runner = await deps.registry.create(p.key);
+      deps.audit.append({
+        actor: "human",
+        action: "task.created",
+        taskId: runner.state.id,
+        payload: { ticket: p.key },
+      });
+      return { taskId: runner.state.id };
+    },
+    /** 批量入队（逐个创建，进入任务队列）。 */
+    async queue(payload: unknown): Promise<{ queued: string[] }> {
+      const p = (payload ?? {}) as { keys?: string[] };
+      const keys = Array.isArray(p.keys)
+        ? p.keys.filter((k): k is string => typeof k === "string")
+        : [];
+      const queued: string[] = [];
+      for (const key of keys) {
+        try {
+          queued.push((await deps.registry.create(key)).state.id);
+        } catch {
+          // 已有进行中任务等冲突：跳过（契约冲突语义由 create 单独抛出）。
+        }
+      }
+      return { queued };
+    },
+    list(): TaskView[] {
+      return deps.registry.list().map(toView);
+    },
+    get(payload: unknown): TaskView {
+      const p = (payload ?? {}) as { taskId?: string };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      return toView(requireRunner(p.taskId));
+    },
+    pause(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: string };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      requireRunner(p.taskId).pause();
+      return { ok: true };
+    },
+    abort(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: string; reason?: string };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      requireRunner(p.taskId).abort(p.reason ?? "用户中止");
+      return { ok: true };
+    },
+    async resume(payload: unknown): Promise<{ ok: true }> {
+      const p = (payload ?? {}) as { taskId?: string };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      await requireRunner(p.taskId).resume();
+      return { ok: true };
+    },
+    /** G1~G4 统一审批（+ 人工验证）：approve/reject 驱动续跑。 */
+    async approve(payload: unknown): Promise<{ ok: true }> {
+      const p = (payload ?? {}) as {
+        taskId?: string;
+        approvalId?: string;
+        decision?: string;
+        payload?: unknown;
+        note?: string;
+      };
+      if (!p.taskId || !p.approvalId || (p.decision !== "approve" && p.decision !== "reject")) {
+        throw new TypedError("E_VALIDATION", "缺少任务 id/审批凭证/决定");
+      }
+      await requireRunner(p.taskId).decide(p.approvalId, p.decision, p.payload, p.note);
+      return { ok: true };
+    },
+    /** 失败重试：回 QUERYING 重跑。 */
+    retry(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: string };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      requireRunner(p.taskId).retry();
+      return { ok: true };
+    },
+    /** 人工改派路由（dev：记录审计，M4 接入真实改派）。 */
+    overrideRoute(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: string; agentIds?: string[] };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      deps.audit.append({
+        actor: "human",
+        action: "route.overridden",
+        taskId: p.taskId,
+        payload: { agentIds: p.agentIds ?? [] },
+      });
+      return { ok: true };
+    },
+  };
+}
+
 // MCP 管理 handlers（纯函数，供单测；electron 薄封装）。
 export interface McpHandlersDeps {
   store: McpConfigStore;
@@ -610,6 +747,21 @@ export function registerIpcHandlers(
   });
   const filter = createFilterHandlers({ filters: new FilterDao(db) });
 
+  // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
+  const taskDao = new TaskDao(db);
+  const registry = new TaskRegistry({
+    tickets: deps.tickets,
+    tasks: taskDao,
+    audit,
+    gate,
+    jira: deps.jira,
+    workflow,
+    downloadRoot: path.join(os.homedir(), "Downloads"),
+    onEvent: broadcast,
+    upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
+  });
+  const task = createTaskHandlers({ registry, tasks: taskDao, audit });
+
   // MCP 管理面（S6）：McpManager + 配置 store 装配。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
   const mcpManager = new McpManager(mcpStore);
@@ -639,6 +791,16 @@ export function registerIpcHandlers(
   ipcMain.handle("filter.delete", (_e, payload: unknown) => filter.delete(payload));
   ipcMain.handle("filter.export", (_e, payload: unknown) => filter.export(payload));
   ipcMain.handle("filter.import", (_e, payload: unknown) => filter.import(payload));
+  ipcMain.handle("task.create", (_e, payload: unknown) => task.create(payload));
+  ipcMain.handle("task.queue", (_e, payload: unknown) => task.queue(payload));
+  ipcMain.handle("task.list", () => task.list());
+  ipcMain.handle("task.get", (_e, payload: unknown) => task.get(payload));
+  ipcMain.handle("task.pause", (_e, payload: unknown) => task.pause(payload));
+  ipcMain.handle("task.abort", (_e, payload: unknown) => task.abort(payload));
+  ipcMain.handle("task.resume", (_e, payload: unknown) => task.resume(payload));
+  ipcMain.handle("task.approve", (_e, payload: unknown) => task.approve(payload));
+  ipcMain.handle("task.retry", (_e, payload: unknown) => task.retry(payload));
+  ipcMain.handle("task.overrideRoute", (_e, payload: unknown) => task.overrideRoute(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
