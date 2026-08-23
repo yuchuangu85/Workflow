@@ -39,6 +39,7 @@ describe("core-storage（S2）", () => {
       description_md: "复现步骤",
       environment: "Android 14",
       url: "https://jira.example.com/browse/MX-1234",
+      created_at: now,
       updated_at: now,
     });
     expect(dao.get("MX-1234")?.title).toBe("启动偶发崩溃");

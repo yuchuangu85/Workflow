@@ -1,21 +1,37 @@
-// UI 壳（S15/S16）：全局布局 + 双域搜索 + MCP 管理页。
+// UI 壳（S15/S16）：全局布局 + 双域搜索 + 工单列表/详情 + MCP 管理页。
 import { useState } from "react";
 import { createBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
 import { McpPage } from "./pages/McpPage";
+import { TicketDetailPage } from "./pages/TicketDetailPage";
+import { TicketListPage } from "./pages/TicketListPage";
 
 export function App(): JSX.Element {
   const bridge = createBridge();
   const [page, setPage] = useState("工单中心");
+  const [openKey, setOpenKey] = useState<string | null>(null);
+
+  const openTicket = (key: string): void => {
+    setOpenKey(key);
+    setPage("工单详情");
+  };
+
   return (
-    <AppLayout bridge={bridge} active={page} onNavigate={setPage}>
+    <AppLayout
+      bridge={bridge}
+      active={page}
+      onNavigate={(item) => {
+        setOpenKey(null);
+        setPage(item);
+      }}
+      onSearchSelect={openTicket}
+    >
       {page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "工单中心" ? (
-        <>
-          <h2>工单中心</h2>
-          <p>S15 骨架：双域搜索已可用（顶部）；工单列表与详情在 S16 接入。</p>
-        </>
+        <TicketListPage bridge={bridge} onOpen={openTicket} />
+      ) : page === "工单详情" && openKey ? (
+        <TicketDetailPage bridge={bridge} key={openKey} onBack={() => setPage("工单中心")} />
       ) : (
         <h2>{page}</h2>
       )}

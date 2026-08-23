@@ -138,6 +138,9 @@ importers:
 
   packages/core-storage:
     dependencies:
+      '@mx/shared-ipc':
+        specifier: workspace:*
+        version: link:../shared-ipc
       '@mx/shared-telemetry':
         specifier: workspace:*
         version: link:../shared-telemetry

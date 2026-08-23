@@ -1,4 +1,13 @@
-// IPC 桥（IPC 契约 §2 双形态）：Electron 走 preload 暴露的 mxBridge；Web dev 无桥时降级空实现。
+// 类型化 IPC 桥（S15/S16）：ticket / filter 域封装（IPC 契约 §5.3/§5.5）。
+import type {
+  FilterCondition,
+  FilterLogic,
+  FilterPresetView,
+  PullResult,
+  SearchResult,
+  TicketDetail,
+} from "./types";
+
 export interface BridgeInvokeResult {
   ok: boolean;
   data?: unknown;
@@ -48,5 +57,89 @@ export function createBridge(): IpcBridge {
       error: { code: "E_CHANNEL_UNKNOWN", message: "Web 形态未接入主进程桥" },
     }),
     on: () => () => undefined,
+  };
+}
+
+// —— S16 类型化域封装 ——
+
+async function unwrap<T>(res: Promise<BridgeInvokeResult>): Promise<T> {
+  const r = await res;
+  if (!r.ok) {
+    const err = new Error(r.error?.message ?? "IPC 调用失败");
+    (err as Error & { code?: string }).code = r.error?.code;
+    throw err;
+  }
+  return r.data as T;
+}
+
+export interface TicketApi {
+  searchLocal(payload: {
+    query?: string;
+    filter?: { conditions?: FilterCondition[]; logic?: FilterLogic };
+  }): Promise<SearchResult[]>;
+  searchJira(payload: {
+    mode?: string;
+    jql?: string;
+    conditions?: { text?: string };
+  }): Promise<SearchResult[]>;
+  get(key: string): Promise<TicketDetail>;
+  pull(payload: {
+    jql?: string;
+    filterId?: string;
+    conditions?: FilterCondition[];
+    logic?: FilterLogic;
+    cursor?: number;
+    pageSize?: number;
+    reset?: boolean;
+  }): Promise<PullResult>;
+  import(keys: string[]): Promise<{ imported: string[]; failed: string[] }>;
+  refreshStatus(key: string): Promise<unknown>;
+  attachmentDownload(key: string, attachmentId: string): Promise<{ jobId: string }>;
+  transition(payload: unknown): Promise<unknown>;
+  comment(payload: { key: string; body: string }): Promise<{ commentId: string }>;
+  clone(payload: { sourceKey: string; overrides?: Record<string, unknown> }): Promise<unknown>;
+  duplicateConfirm(payload: {
+    fromKey: string;
+    toKey: string;
+    relation?: string;
+  }): Promise<unknown>;
+}
+
+export interface FilterApi {
+  save(payload: {
+    name: string;
+    conditions: FilterCondition[];
+    logic: FilterLogic;
+  }): Promise<{ filterId: string }>;
+  list(): Promise<FilterPresetView[]>;
+  delete(filterId: string): Promise<{ ok: true }>;
+  export(filterIds?: string[]): Promise<string>;
+  import(content: string): Promise<{ imported: number; conflicts: Array<{ name: string }> }>;
+}
+
+export function ticketApi(bridge: IpcBridge): TicketApi {
+  return {
+    searchLocal: (payload) => unwrap(bridge.invoke("ticket.searchLocal", payload)),
+    searchJira: (payload) => unwrap(bridge.invoke("ticket.searchJira", payload)),
+    get: (key) => unwrap(bridge.invoke("ticket.get", { key })),
+    pull: (payload) => unwrap(bridge.invoke("ticket.pull", payload)),
+    import: (keys) => unwrap(bridge.invoke("ticket.import", { keys })),
+    refreshStatus: (key) => unwrap(bridge.invoke("ticket.refreshStatus", { key })),
+    attachmentDownload: (key, attachmentId) =>
+      unwrap(bridge.invoke("ticket.attachment.download", { key, attachmentId })),
+    transition: (payload) => unwrap(bridge.invoke("ticket.transition", payload)),
+    comment: (payload) => unwrap(bridge.invoke("ticket.comment", payload)),
+    clone: (payload) => unwrap(bridge.invoke("ticket.clone", payload)),
+    duplicateConfirm: (payload) => unwrap(bridge.invoke("ticket.duplicateConfirm", payload)),
+  };
+}
+
+export function filterApi(bridge: IpcBridge): FilterApi {
+  return {
+    save: (payload) => unwrap(bridge.invoke("filter.save", payload)),
+    list: () => unwrap(bridge.invoke("filter.list", {})),
+    delete: (filterId) => unwrap(bridge.invoke("filter.delete", { filterId })),
+    export: (filterIds) => unwrap(bridge.invoke("filter.export", { filterIds })),
+    import: (content) => unwrap(bridge.invoke("filter.import", { content })),
   };
 }

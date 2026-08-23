@@ -1,7 +1,15 @@
 // 业务表 DAO（主设计 §5）。JSON 列以字符串存储；node:sqlite 位置参数绑定。
 import type { SQLInputValue, StatementSync } from "node:sqlite";
 import { encodeJson } from "./entities";
-import type { ApprovalRow, TaskSessionRow, TicketRow } from "./entities";
+import type {
+  ApprovalRow,
+  FilterPresetRow,
+  PullStateRow,
+  TaskSessionRow,
+  TicketRow,
+} from "./entities";
+import { compileFilterSql } from "./filter";
+import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import type { Db } from "./db";
 
 export class TicketDao {
@@ -9,17 +17,19 @@ export class TicketDao {
   private readonly getStmt: StatementSync;
   private readonly listStmt: StatementSync;
 
-  constructor(db: Db) {
+  constructor(private readonly db: Db) {
     this.upsertStmt = db.prepare(
       `INSERT INTO ticket (key, title, type, status, priority, assignee, reporter, project,
-        components, labels, fix_versions, affects_versions, description_md, environment, url, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        components, labels, fix_versions, affects_versions, description_md, environment, url,
+        created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
         title=excluded.title, type=excluded.type, status=excluded.status, priority=excluded.priority,
         assignee=excluded.assignee, reporter=excluded.reporter, project=excluded.project,
         components=excluded.components, labels=excluded.labels, fix_versions=excluded.fix_versions,
         affects_versions=excluded.affects_versions, description_md=excluded.description_md,
-        environment=excluded.environment, url=excluded.url, updated_at=excluded.updated_at`,
+        environment=excluded.environment, url=excluded.url,
+        created_at=COALESCE(excluded.created_at, ticket.created_at), updated_at=excluded.updated_at`,
     );
     this.getStmt = db.prepare("SELECT * FROM ticket WHERE key = ?");
     this.listStmt = db.prepare("SELECT * FROM ticket ORDER BY updated_at DESC LIMIT ?");
@@ -42,6 +52,7 @@ export class TicketDao {
       t.description_md,
       t.environment,
       t.url,
+      t.created_at,
       t.updated_at,
     );
   }
@@ -52,6 +63,92 @@ export class TicketDao {
 
   list(limit = 100): TicketRow[] {
     return this.listStmt.all(limit) as unknown as TicketRow[];
+  }
+
+  // 多条件过滤（UI 分册 §5.1 本地域）：SQL 编译 + 位置绑定，返回分页结果与总数。
+  filter(
+    conditions: FilterCondition[],
+    logic: FilterLogic,
+    opts: { limit?: number; offset?: number } = {},
+  ): { rows: TicketRow[]; total: number } {
+    const { where, params } = compileFilterSql(conditions, logic);
+    const limit = opts.limit ?? 100;
+    const offset = opts.offset ?? 0;
+    const totalRow = this.db
+      .prepare("SELECT COUNT(*) AS n FROM ticket " + where)
+      .get(...(params as SQLInputValue[])) as { n: number };
+    const rows = this.db
+      .prepare("SELECT * FROM ticket " + where + " ORDER BY updated_at DESC LIMIT ? OFFSET ?")
+      .all(...(params as SQLInputValue[]), limit, offset) as unknown as TicketRow[];
+    return { rows, total: Number(totalRow.n ?? 0) };
+  }
+}
+
+// —— S16 收藏筛选器（IPC 契约 §5.5 filter.*）——
+export class FilterDao {
+  private readonly upsertStmt: StatementSync;
+  private readonly getStmt: StatementSync;
+  private readonly deleteStmt: StatementSync;
+
+  constructor(private readonly db: Db) {
+    this.upsertStmt = db.prepare(
+      `INSERT INTO filter_preset (id, name, logic, conditions, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+        name=excluded.name, logic=excluded.logic, conditions=excluded.conditions,
+        updated_at=excluded.updated_at`,
+    );
+    this.getStmt = db.prepare("SELECT * FROM filter_preset WHERE id = ?");
+    this.deleteStmt = db.prepare("DELETE FROM filter_preset WHERE id = ?");
+  }
+
+  upsert(p: FilterPresetRow): void {
+    this.upsertStmt.run(p.id, p.name, p.logic, p.conditions, p.updated_at);
+  }
+
+  list(): FilterPresetRow[] {
+    return this.db
+      .prepare("SELECT * FROM filter_preset ORDER BY updated_at DESC")
+      .all() as unknown as FilterPresetRow[];
+  }
+
+  get(id: string): FilterPresetRow | undefined {
+    return this.getStmt.get(id) as unknown as FilterPresetRow | undefined;
+  }
+
+  delete(id: string): void {
+    this.deleteStmt.run(id);
+  }
+}
+
+// —— S16 增量拉取状态（UI §5.2：条件指纹 → 游标/进度）——
+export class PullStateDao {
+  private readonly upsertStmt: StatementSync;
+  private readonly getStmt: StatementSync;
+  private readonly deleteStmt: StatementSync;
+
+  constructor(db: Db) {
+    this.upsertStmt = db.prepare(
+      `INSERT INTO pull_state (fingerprint, cursor, last_updated_at, total_fetched, finished)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(fingerprint) DO UPDATE SET
+        cursor=excluded.cursor, last_updated_at=excluded.last_updated_at,
+        total_fetched=excluded.total_fetched, finished=excluded.finished`,
+    );
+    this.getStmt = db.prepare("SELECT * FROM pull_state WHERE fingerprint = ?");
+    this.deleteStmt = db.prepare("DELETE FROM pull_state WHERE fingerprint = ?");
+  }
+
+  upsert(p: PullStateRow): void {
+    this.upsertStmt.run(p.fingerprint, p.cursor, p.last_updated_at, p.total_fetched, p.finished);
+  }
+
+  get(fingerprint: string): PullStateRow | undefined {
+    return this.getStmt.get(fingerprint) as unknown as PullStateRow | undefined;
+  }
+
+  delete(fingerprint: string): void {
+    this.deleteStmt.run(fingerprint);
   }
 }
 

@@ -172,6 +172,8 @@ flowchart TB
 
 ## 5. 数据模型
 
+> S16 补充：除任务域 ER 外，客户端 UI 状态另有两张轻量表（migration v2，不参与任务域关系）：`pull_state`（条件指纹→拉取游标/进度，UI §5.2）与 `filter_preset`（收藏筛选器，UI §5.1）。
+
 ```mermaid
 erDiagram
     TICKET ||--o| TASK_SESSION : "对应"

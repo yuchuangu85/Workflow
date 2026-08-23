@@ -9,9 +9,9 @@ describe("迁移（S2）", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-mig-"));
     const file = path.join(dir, "a.db");
     const db = openDatabase(file);
-    expect(schemaVersion(db)).toBe(1);
+    expect(schemaVersion(db)).toBe(2);
     const again = openDatabase(file);
-    expect(schemaVersion(again)).toBe(1);
+    expect(schemaVersion(again)).toBe(2);
     db.close();
     again.close();
   });

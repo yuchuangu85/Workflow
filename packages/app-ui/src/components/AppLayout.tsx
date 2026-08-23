@@ -7,12 +7,19 @@ interface Props {
   bridge: IpcBridge;
   active: string;
   onNavigate: (item: string) => void;
+  onSearchSelect?: (key: string) => void;
   children: React.ReactNode;
 }
 
 const NAV = ["工单中心", "任务中心", "历史归档", "MCP 管理", "设置"] as const;
 
-export function AppLayout({ bridge, active, onNavigate, children }: Props): JSX.Element {
+export function AppLayout({
+  bridge,
+  active,
+  onNavigate,
+  onSearchSelect,
+  children,
+}: Props): JSX.Element {
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
       <header
@@ -25,7 +32,7 @@ export function AppLayout({ bridge, active, onNavigate, children }: Props): JSX.
         }}
       >
         <strong>Jira 故障自愈 Agent 客户端</strong>
-        <GlobalSearch bridge={bridge} onSelect={(key) => console.log("选择工单", key)} />
+        <GlobalSearch bridge={bridge} onSelect={(key) => onSearchSelect?.(key)} />
         <span style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center" }}>
           <StatusBadge text="MCP" tone="gray" />
         </span>

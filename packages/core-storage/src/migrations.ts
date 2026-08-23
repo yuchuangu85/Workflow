@@ -95,4 +95,22 @@ export const MIGRATIONS: string[] = [
     "CREATE INDEX IF NOT EXISTS idx_audit_task ON audit_event(task_id);",
     "CREATE INDEX IF NOT EXISTS idx_task_ticket ON task_session(ticket_key);",
   ].join("\n"),
+  // v2（S16）：工单创建时间列 + 拉取状态表 + 收藏筛选器表（只增不改）。
+  [
+    "ALTER TABLE ticket ADD COLUMN created_at TEXT;",
+    "CREATE TABLE IF NOT EXISTS pull_state (",
+    "  fingerprint TEXT PRIMARY KEY,",
+    "  cursor INTEGER NOT NULL DEFAULT 0,",
+    "  last_updated_at TEXT,",
+    "  total_fetched INTEGER NOT NULL DEFAULT 0,",
+    "  finished INTEGER NOT NULL DEFAULT 0",
+    ");",
+    "CREATE TABLE IF NOT EXISTS filter_preset (",
+    "  id TEXT PRIMARY KEY,",
+    "  name TEXT NOT NULL,",
+    "  logic TEXT NOT NULL DEFAULT 'AND',",
+    "  conditions TEXT NOT NULL DEFAULT '[]',",
+    "  updated_at TEXT NOT NULL",
+    ");",
+  ].join("\n"),
 ];

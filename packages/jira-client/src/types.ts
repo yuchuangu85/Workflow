@@ -14,6 +14,7 @@ export interface JiraTicket {
   descriptionMd: string;
   environment: string | null;
   url: string;
+  createdAt: string | null;
   updatedAt: string;
 }
 

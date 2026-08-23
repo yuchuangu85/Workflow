@@ -51,7 +51,7 @@ export class JiraRestClient {
       "GET",
       "/rest/api/3/issue/" +
         key +
-        "?fields=summary,issuetype,status,priority,assignee,reporter,project,components,labels,fixVersions,versions,description,attachment,comment",
+        "?fields=summary,issuetype,status,priority,assignee,reporter,project,components,labels,fixVersions,versions,description,attachment,comment,created",
     );
     return this.mapTicket(raw);
   }
@@ -372,6 +372,7 @@ export class JiraRestClient {
       descriptionMd: text(f.description),
       environment: typeof f.environment === "string" ? f.environment : null,
       url: String(raw.self ?? "").replace("/rest/api/3/issue/", "/browse/"),
+      createdAt: typeof f.created === "string" ? f.created : null,
       updatedAt: String(f.updated ?? ""),
     };
   }

@@ -15,6 +15,7 @@ export interface TicketRow {
   description_md: string | null;
   environment: string | null;
   url: string | null;
+  created_at: string | null;
   updated_at: string;
 }
 
@@ -57,4 +58,20 @@ export function encodeJson(v: unknown): string {
 
 export function decodeJson<T>(s: string): T {
   return JSON.parse(s) as T;
+}
+// —— S16 筛选/拉取状态 ——
+export interface FilterPresetRow {
+  id: string;
+  name: string;
+  logic: string;
+  conditions: string;
+  updated_at: string;
+}
+
+export interface PullStateRow {
+  fingerprint: string;
+  cursor: number;
+  last_updated_at: string | null;
+  total_fetched: number;
+  finished: number;
 }

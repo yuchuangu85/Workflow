@@ -1,22 +1,27 @@
 // IPC handlers（S15/S14）：ticket.searchLocal / ticket.searchJira / app.getState + ticket 业务闭环。
 // electron 注册为薄封装；纯函数 create*Handlers 供单测。
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { agentHome, workspacePaths } from "@mx/core-config";
 import {
   AuditWriter,
   decodeJson,
   encodeJson,
+  FilterDao,
   openDatabase,
+  PullStateDao,
   TicketDao,
   TicketSearch,
 } from "@mx/core-storage";
-import type { TicketRow } from "@mx/core-storage";
+import type { FilterPresetRow, TicketRow } from "@mx/core-storage";
 import { JiraRestClient } from "@mx/jira-client";
-import type { JiraTicket } from "@mx/jira-client";
+import { compileJql } from "@mx/jira-client";
+import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
 import { McpConfigStore, McpManager } from "@mx/mcp-client";
 import type { McpServerConfig, TestConnectionResult } from "@mx/mcp-client";
-import { TypedError } from "@mx/shared-ipc";
+import { filterFingerprint, TypedError } from "@mx/shared-ipc";
+import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import { GateManager, JiraWorkflowService } from "@mx/task-core";
 import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
 
@@ -25,6 +30,10 @@ export interface SearchResult {
   title: string;
   status: string | null;
   source: "local" | "jira";
+  type?: string | null;
+  priority?: string | null;
+  assignee?: string | null;
+  localStatus?: string | null;
   updatedAt?: string;
 }
 
@@ -36,15 +45,36 @@ export interface SearchHandlersDeps {
 
 export function createSearchHandlers(deps: SearchHandlersDeps) {
   return {
+    /** 本地查询（IPC 契约 §5.3）：FTS 关键词 + 结构化条件过滤（S16 多条件筛选）。 */
     async searchLocal(payload: unknown): Promise<SearchResult[]> {
-      const p = (payload ?? {}) as { query?: string };
-      if (!p.query) return [];
-      return deps.search.search(p.query, 20).map((r) => ({
-        key: r.key,
-        title: r.title,
-        status: r.status,
-        source: "local" as const,
-      }));
+      const p = (payload ?? {}) as {
+        query?: string;
+        filter?: { conditions?: FilterCondition[]; logic?: FilterLogic };
+      };
+      const conditions = Array.isArray(p.filter?.conditions) ? p.filter.conditions : [];
+      const logic: FilterLogic = p.filter?.logic === "OR" ? "OR" : "AND";
+      let rows: TicketRow[];
+      if (conditions.length > 0) {
+        rows = deps.tickets.filter(conditions, logic, { limit: 500 }).rows;
+      } else {
+        rows = deps.tickets.list(500);
+      }
+      let keys: Set<string> | null = null;
+      if (p.query) {
+        keys = new Set(deps.search.search(p.query, 50).map((r) => r.key));
+      }
+      return rows
+        .filter((r) => (keys ? keys.has(r.key) : true))
+        .map((r) => ({
+          key: r.key,
+          title: r.title,
+          status: r.status,
+          source: "local" as const,
+          type: r.type,
+          priority: r.priority,
+          assignee: r.assignee,
+          updatedAt: r.updated_at,
+        }));
     },
     async searchJira(payload: unknown): Promise<SearchResult[]> {
       const p = (payload ?? {}) as { mode?: string; jql?: string; conditions?: { text?: string } };
@@ -61,6 +91,9 @@ export function createSearchHandlers(deps: SearchHandlersDeps) {
         title: t.title,
         status: t.status,
         source: "jira" as const,
+        type: t.type,
+        priority: t.priority,
+        assignee: t.assignee,
         updatedAt: t.updatedAt,
       }));
     },
@@ -86,6 +119,7 @@ function ticketToRow(t: JiraTicket): TicketRow {
     description_md: t.descriptionMd,
     environment: t.environment,
     url: t.url,
+    created_at: t.createdAt,
     updated_at: t.updatedAt,
   };
 }
@@ -94,6 +128,29 @@ export interface TicketHandlersDeps {
   tickets: TicketDao;
   jira?: JiraRestClient;
   workflow?: JiraWorkflowService;
+  /** S16：增量拉取状态（条件指纹 → 游标/进度）。 */
+  pullState?: PullStateDao;
+  /** S16：收藏筛选器存储。 */
+  filters?: FilterDao;
+  /** S16：附件下载落盘根目录（ADR-014 默认 ~/Downloads/<JIRA-KEY>/）。 */
+  downloadRoot?: string;
+  /** 事件推送（ticket.pulled / task.progress）。 */
+  onEvent?: (topic: string, payload: unknown) => void;
+}
+
+/** IPC 契约 §5.3 ticket.get 的 TicketDetail（工单 + 附件元数据 + 评论）。 */
+export interface TicketDetail extends JiraTicket {
+  attachments: JiraAttachment[];
+  comments: JiraComment[];
+}
+
+/** ticket.pull 响应：分页 + 拉取状态（UI §5.2 列表底部进度）。 */
+export interface PullResult extends PullPageResult {
+  stats: {
+    fingerprint: string;
+    totalFetched: number;
+    finished: boolean;
+  };
 }
 
 export function createTicketHandlers(deps: TicketHandlersDeps) {
@@ -102,13 +159,13 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
     return deps.workflow;
   };
   return {
-    /** 工单详情：本地优先，缺失时远程兜底并 upsert 本地库。 */
-    async get(payload: unknown): Promise<JiraTicket> {
+    /** 工单详情（IPC 契约 §5.3）：本地字段 + 远程附件元数据/评论 enrich。 */
+    async get(payload: unknown): Promise<TicketDetail> {
       const p = (payload ?? {}) as { key?: string };
       if (!p.key) throw new TypedError("E_VALIDATION", "缺少工单 key");
       const local = deps.tickets.get(p.key);
       if (local) {
-        return {
+        const base: JiraTicket = {
           key: local.key,
           title: local.title,
           type: local.type,
@@ -124,21 +181,158 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
           descriptionMd: local.description_md ?? "",
           environment: local.environment,
           url: local.url ?? "",
+          createdAt: local.created_at,
           updatedAt: local.updated_at,
         };
+        if (!deps.jira) return { ...base, attachments: [], comments: [] };
+        // 远程 enrich（附件元数据/评论；单条失败不阻断详情）。
+        const [remote, attachments, comments] = await Promise.all([
+          deps.jira.getIssue(p.key).catch(() => null),
+          deps.jira.listAttachments(p.key).catch(() => []),
+          deps.jira.listComments(p.key).catch(() => []),
+        ]);
+        if (remote) deps.tickets.upsert(ticketToRow(remote));
+        return { ...(remote ?? base), attachments, comments };
       }
       if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
-      const remote = await deps.jira.getIssue(p.key);
+      const [remote, attachments, comments] = await Promise.all([
+        deps.jira.getIssue(p.key),
+        deps.jira.listAttachments(p.key).catch(() => []),
+        deps.jira.listComments(p.key).catch(() => []),
+      ]);
       deps.tickets.upsert(ticketToRow(remote));
-      return remote;
+      return { ...remote, attachments, comments };
     },
-    /** 增量拉取（契约 rest-api §1：startAt 游标），拉到的单入库。 */
-    async pull(payload: unknown): Promise<PullPageResult> {
-      const p = (payload ?? {}) as { jql?: string; cursor?: number; pageSize?: number };
-      if (!p.jql) throw new TypedError("E_VALIDATION", "缺少 JQL");
-      const page = await requireWorkflow().pullPage(p.jql, p.cursor ?? 0, p.pageSize ?? 50);
+    /** 增量拉取（UI §5.2）：条件/筛选器 → JQL → 单页游标 → 本地库 + 游标状态持久化。 */
+    async pull(payload: unknown): Promise<PullResult> {
+      const p = (payload ?? {}) as {
+        jql?: string;
+        filterId?: string;
+        conditions?: FilterCondition[];
+        logic?: FilterLogic;
+        cursor?: number;
+        pageSize?: number;
+        reset?: boolean;
+      };
+      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      let conditions = Array.isArray(p.conditions) ? p.conditions : [];
+      const logic: FilterLogic = p.logic === "OR" ? "OR" : "AND";
+      if (p.filterId) {
+        if (!deps.filters) throw new TypedError("E_VALIDATION", "筛选器存储未初始化");
+        const preset = deps.filters.get(p.filterId);
+        if (!preset) throw new TypedError("E_NOT_FOUND", "筛选器不存在: " + p.filterId);
+        conditions = decodeJson<FilterCondition[]>(preset.conditions);
+      }
+      const fingerprint = p.filterId ?? filterFingerprint(conditions, logic);
+      let jql = p.jql;
+      if (!jql) {
+        const compiled = compileJql(conditions, logic);
+        jql = compiled.jql ?? ""; // 全条件本地专属时全量拉取
+      }
+      let state = deps.pullState?.get(fingerprint);
+      if (p.reset) {
+        deps.pullState?.delete(fingerprint);
+        state = undefined;
+      }
+      let cursor = p.cursor;
+      if (cursor === undefined) {
+        if (state && !state.finished) {
+          cursor = state.cursor; // 未完成：接上次游标（验收：二次拉取接上次游标）
+        } else {
+          cursor = 0;
+          // 已完成的历史条件集：增量拉取变更单（updated >= 上次完成时间）。
+          if (state?.last_updated_at) {
+            jql += (jql ? " AND " : "") + 'updated >= "' + state.last_updated_at + '"';
+          }
+        }
+      }
+      const pageSize = Math.min(p.pageSize ?? 50, 50);
+      const page = await deps.jira.searchPage(jql, { startAt: cursor, maxResults: pageSize });
       for (const t of page.issues) deps.tickets.upsert(ticketToRow(t));
-      return page;
+      const finished = page.isLast;
+      const nextCursor = finished ? null : page.startAt + page.issues.length;
+      const totalFetched = (state?.total_fetched ?? 0) + page.issues.length;
+      deps.pullState?.upsert({
+        fingerprint,
+        cursor: nextCursor ?? 0,
+        last_updated_at: finished ? new Date().toISOString() : (state?.last_updated_at ?? null),
+        total_fetched: totalFetched,
+        finished: finished ? 1 : 0,
+      });
+      deps.onEvent?.("ticket.pulled", { cursor: nextCursor, count: page.issues.length });
+      return {
+        issues: page.issues,
+        nextCursor,
+        total: page.total,
+        stats: { fingerprint, totalFetched, finished },
+      };
+    },
+    /** 导入指定单号到本地库（ticket.import）。 */
+    async import(payload: unknown): Promise<{ imported: string[]; failed: string[] }> {
+      const p = (payload ?? {}) as { keys?: string[] };
+      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      const keys = Array.isArray(p.keys)
+        ? p.keys.filter((k): k is string => typeof k === "string")
+        : [];
+      const imported: string[] = [];
+      const failed: string[] = [];
+      for (const key of keys) {
+        try {
+          const t = await deps.jira.getIssue(key);
+          deps.tickets.upsert(ticketToRow(t));
+          imported.push(key);
+        } catch {
+          failed.push(key);
+        }
+      }
+      return { imported, failed };
+    },
+    /** 附件下载长任务（IPC 契约 §5.3）：jobId + task.progress 进度事件。 */
+    async attachmentDownload(payload: unknown): Promise<{ jobId: string }> {
+      const p = (payload ?? {}) as { key?: string; attachmentId?: string };
+      if (!p.key || !p.attachmentId) {
+        throw new TypedError("E_VALIDATION", "缺少工单 key 或附件 id");
+      }
+      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      const jobId = "dl_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+      const root = deps.downloadRoot ?? path.join(os.homedir(), "Downloads");
+      const ticketKey = p.key;
+      const attachmentId = p.attachmentId;
+      const jira = deps.jira;
+      const destDir = path.join(root, ticketKey);
+      void (async () => {
+        try {
+          deps.onEvent?.("task.progress", {
+            jobId,
+            phase: "downloading",
+            percent: 10,
+            message: "下载附件中",
+          });
+          const atts = await jira.listAttachments(ticketKey);
+          const att = atts.find((a) => a.id === attachmentId);
+          // 文件名防路径穿越（仅取 basename）。
+          const filename = path.basename(att?.filename ?? attachmentId);
+          const data = await jira.downloadAttachment(attachmentId);
+          if (!data) throw new TypedError("E_SERVER", "附件内容为空");
+          fs.mkdirSync(destDir, { recursive: true });
+          const saved = path.join(destDir, filename);
+          fs.writeFileSync(saved, data);
+          deps.onEvent?.("task.progress", {
+            jobId,
+            phase: "done",
+            percent: 100,
+            message: saved,
+          });
+        } catch (err) {
+          deps.onEvent?.("task.progress", {
+            jobId,
+            phase: "failed",
+            percent: 0,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+      return { jobId };
     },
     /** 刷新单条状态：远程回查并更新本地。 */
     async refreshStatus(payload: unknown): Promise<JiraTicket> {
@@ -180,6 +374,116 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       if (p.relation === "duplicate") return wf.markDuplicate(p.fromKey, p.toKey);
       // 默认重复（渠道契约 duplicateConfirm 主语义）。
       return wf.markDuplicate(p.fromKey, p.toKey);
+    },
+  };
+}
+
+// —— S16 收藏筛选器 handlers（IPC 契约 §5.5 filter.*）——
+export interface FilterHandlersDeps {
+  filters: FilterDao;
+}
+
+interface FilterPresetJson {
+  id?: string;
+  name?: string;
+  logic?: string;
+  conditions?: FilterCondition[];
+}
+
+export function createFilterHandlers(deps: FilterHandlersDeps) {
+  return {
+    save(payload: unknown): { filterId: string } {
+      const p = (payload ?? {}) as {
+        name?: string;
+        conditions?: FilterCondition[];
+        logic?: FilterLogic;
+      };
+      if (!p.name) throw new TypedError("E_VALIDATION", "缺少筛选器名称");
+      if (!Array.isArray(p.conditions)) throw new TypedError("E_VALIDATION", "缺少条件列表");
+      const existing = deps.filters.list().find((f) => f.name === p.name);
+      const id =
+        existing?.id ??
+        "flt_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+      deps.filters.upsert({
+        id,
+        name: p.name,
+        logic: p.logic === "OR" ? "OR" : "AND",
+        conditions: encodeJson(p.conditions),
+        updated_at: new Date().toISOString(),
+      });
+      return { filterId: id };
+    },
+    list(): FilterPresetRow[] {
+      return deps.filters.list();
+    },
+    delete(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { filterId?: string };
+      if (!p.filterId) throw new TypedError("E_VALIDATION", "缺少筛选器 id");
+      deps.filters.delete(p.filterId);
+      return { ok: true };
+    },
+    /** 导出备份（全部或指定 id，JSON）。 */
+    export(payload: unknown): string {
+      const p = (payload ?? {}) as { filterIds?: string[] };
+      const rows = deps.filters.list();
+      const selected =
+        p.filterIds && p.filterIds.length > 0
+          ? rows.filter((r) => p.filterIds?.includes(r.id))
+          : rows;
+      return JSON.stringify(
+        { version: 1, exportedAt: new Date().toISOString(), filters: selected },
+        null,
+        2,
+      );
+    },
+    /** 导入恢复：同名/同 id 冲突逐项列冲突清单（跳过，不覆盖）。 */
+    import(payload: unknown): { imported: number; conflicts: Array<{ name: string }> } {
+      const p = (payload ?? {}) as { content?: string };
+      if (!p.content) throw new TypedError("E_VALIDATION", "缺少备份内容");
+      let parsed: { filters?: FilterPresetJson[] };
+      try {
+        parsed = JSON.parse(p.content) as { filters?: FilterPresetJson[] };
+      } catch {
+        throw new TypedError("E_VALIDATION", "筛选器备份格式无效");
+      }
+      const incoming = Array.isArray(parsed.filters) ? parsed.filters : [];
+      const existing = deps.filters.list();
+      let imported = 0;
+      const conflicts: Array<{ name: string }> = [];
+      for (const f of incoming) {
+        const name = typeof f.name === "string" ? f.name : "";
+        // conditions 兼容两种形态：本工具导出的 JSON 字符串 / 外部备份的条件数组。
+        let conds: FilterCondition[];
+        if (typeof f.conditions === "string") {
+          try {
+            conds = decodeJson<FilterCondition[]>(f.conditions);
+          } catch {
+            continue;
+          }
+        } else if (Array.isArray(f.conditions)) {
+          conds = f.conditions;
+        } else {
+          continue;
+        }
+        if (!name || !Array.isArray(conds)) continue;
+        const clash = existing.some((x) => x.name === name || (f.id && x.id === f.id));
+        if (clash) {
+          conflicts.push({ name });
+          continue;
+        }
+        deps.filters.upsert({
+          id:
+            typeof f.id === "string" && f.id
+              ? f.id
+              : "flt_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8),
+          name,
+          logic: f.logic === "OR" ? "OR" : "AND",
+          conditions: encodeJson(conds),
+          updated_at: new Date().toISOString(),
+        });
+        imported += 1;
+      }
+      return { imported, conflicts };
     },
   };
 }
@@ -299,7 +603,12 @@ export function registerIpcHandlers(
     tickets: deps.tickets,
     jira: deps.jira,
     workflow,
+    pullState: new PullStateDao(db),
+    filters: new FilterDao(db),
+    downloadRoot: path.join(os.homedir(), "Downloads"),
+    onEvent: broadcast,
   });
+  const filter = createFilterHandlers({ filters: new FilterDao(db) });
 
   // MCP 管理面（S6）：McpManager + 配置 store 装配。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
@@ -314,6 +623,10 @@ export function registerIpcHandlers(
   ipcMain.handle("ticket.searchJira", (_e, payload: unknown) => handlers.searchJira(payload));
   ipcMain.handle("ticket.get", (_e, payload: unknown) => ticket.get(payload));
   ipcMain.handle("ticket.pull", (_e, payload: unknown) => ticket.pull(payload));
+  ipcMain.handle("ticket.import", (_e, payload: unknown) => ticket.import(payload));
+  ipcMain.handle("ticket.attachment.download", (_e, payload: unknown) =>
+    ticket.attachmentDownload(payload),
+  );
   ipcMain.handle("ticket.refreshStatus", (_e, payload: unknown) => ticket.refreshStatus(payload));
   ipcMain.handle("ticket.transition", (_e, payload: unknown) => ticket.transition(payload));
   ipcMain.handle("ticket.comment", (_e, payload: unknown) => ticket.comment(payload));
@@ -321,6 +634,11 @@ export function registerIpcHandlers(
   ipcMain.handle("ticket.duplicateConfirm", (_e, payload: unknown) =>
     ticket.duplicateConfirm(payload),
   );
+  ipcMain.handle("filter.save", (_e, payload: unknown) => filter.save(payload));
+  ipcMain.handle("filter.list", () => filter.list());
+  ipcMain.handle("filter.delete", (_e, payload: unknown) => filter.delete(payload));
+  ipcMain.handle("filter.export", (_e, payload: unknown) => filter.export(payload));
+  ipcMain.handle("filter.import", (_e, payload: unknown) => filter.import(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
