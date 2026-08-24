@@ -11,10 +11,12 @@ describe("App 壳（S15/S16）", () => {
     expect(screen.getByText("增量拉取")).toBeTruthy();
   });
 
-  it("从侧边栏进入设置并显示主题选项", () => {
+  it("从侧边栏进入设置并打开外观子模块", () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: /设置/ }));
     expect(screen.getByRole("heading", { name: "设置" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /外观/ }));
     expect(screen.getByRole("radio", { name: /跟随系统/ })).toBeTruthy();
     expect(screen.getByRole("radio", { name: /亮色模式/ })).toBeTruthy();
     expect(screen.getByRole("radio", { name: /暗色模式/ })).toBeTruthy();

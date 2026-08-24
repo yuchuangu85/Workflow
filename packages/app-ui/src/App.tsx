@@ -41,7 +41,7 @@ export function App(): JSX.Element {
       ) : page === "Skill 管理" ? (
         <SkillPage bridge={bridge} />
       ) : page === "设置" ? (
-        <SettingsPage />
+        <SettingsPage onNavigate={setPage} />
       ) : page === "工单中心" ? (
         <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
       ) : page === "工单详情" && openKey ? (

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPage } from "../src/pages/SettingsPage";
 import { applyThemePreference, readThemePreference, THEME_STORAGE_KEY } from "../src/theme";
 
@@ -12,6 +12,7 @@ describe("主题设置", () => {
 
   it("默认跟随系统，并允许切换及持久化亮色/暗色模式", () => {
     render(<SettingsPage />);
+    fireEvent.click(screen.getByRole("button", { name: /外观/ }));
 
     expect(screen.getByRole("radio", { name: /跟随系统/ })).toHaveProperty("checked", true);
 
@@ -32,5 +33,20 @@ describe("主题设置", () => {
     applyThemePreference("dark");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.documentElement.style.colorScheme).toBe("dark");
+  });
+
+  it("点击设置子模块时切换对应视图", () => {
+    const onNavigate = vi.fn();
+    render(<SettingsPage onNavigate={onNavigate} />);
+
+    expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /数据与隐私/ }));
+    expect(screen.getByRole("heading", { name: "数据与隐私" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "通用" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /集成/ }));
+    expect(screen.getByRole("heading", { name: "集成" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "打开 MCP 管理" }));
+    expect(onNavigate).toHaveBeenCalledWith("MCP 管理");
   });
 });
