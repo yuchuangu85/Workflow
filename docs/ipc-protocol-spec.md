@@ -2,7 +2,10 @@
 
 > 定义客户端主进程（编排层/能力层）与渲染进程（UI）之间的全部通信契约：统一信封、channel 清单、事件主题、错误码、长任务与审批链路。Electron 与 Web 双形态共用同一套协议（仅传输层不同）。
 >
-> 状态：契约 v1（冻结后开发可并行）　关联：UI 分册 §12、日志分册 §6.3 跨进程关联、主设计 §14 门禁
+> 文档类型：实现契约（v1）
+> 实现状态：信封、16 个错误码及 Channel/Topic 常量已落地；Electron 主进程只注册其中一部分 Channel，常量全集不等于 handler 全集。双传输、补发、负载限制与 preload 白名单仍未完整实现。
+> 验证依据：`packages/shared-ipc/src/protocol.ts`、`packages/shared-ipc/src/channels.ts`、`packages/app-main/src/handlers.ts`。
+> 关联：UI 分册 §12、日志分册 §6.3 跨进程关联、主设计 §14 门禁
 
 ---
 
@@ -139,6 +142,7 @@ interface IpcError {
 | channel | 请求 | 响应 | 说明 |
 |---|---|---|---|
 | mcp.list / add / update / remove | { config? } | servers / { ok } | MCP 管理（MCP 分册 §10） |
+| mcp.importConfig | `{ version: 1, defaults?, servers: McpServerConfig[] }` | `{ imported, updated, total, ids }` | 校验后合并 JSON 配置；同 id 更新，其余保留 |
 | mcp.test | { draftConfig } | { protocolVersion, tools, latencyMs } | 测试连接 |
 | mcp.enableTool / disableTool | { serverId, tool } | { ok } | 工具级开关 |
 | skill.list / save / delete / restore | { manifest? } | skills / { ok } | Skill 管理（UI §10） |
@@ -198,6 +202,8 @@ interface IpcError {
 | E_PAYLOAD_TOO_LARGE | 单消息超 1MB | 转流式/分页 |
 | E_ABORTED | 任务被中止 | 展示中止原因 |
 | E_INTERNAL | 未预期错误 | 写日志 + 生成诊断包入口 |
+| E_SANDBOX_DENIED | 写入被沙箱策略拒绝 | 检查目标路径与授权范围 |
+| E_DISK_FULL | 磁盘空间不足 | 清理工作区或降低资源占用 |
 
 ---
 
@@ -229,7 +235,7 @@ sequenceDiagram
 
 ## 10. 安全与约束
 
-- preload 只暴露白名单 channel（§5 全表即白名单），不暴露 ipcRenderer 原始对象。
+- **planned**：preload 只暴露白名单 channel/topic，不暴露 ipcRenderer 原始对象；当前实现状态见 §11.2。
 - payload 双向经 Redactor 脱敏（日志分册 §10）；vault 值只进不出。
 - WebSocket 形态：随机端口 + 一次性 token（启动时打印/注入），仅绑定 127.0.0.1。
 - 所有 req/evt 的 meta 与结果入审计与开发日志（traceId 贯通）。
@@ -239,12 +245,38 @@ sequenceDiagram
 ## 11. 代码位置
 
 ```text
-src/shared/ipc/protocol.ts      # 信封/通道常量/事件主题/错误码（唯一事实源）
-src/main/ipc/handlers/          # 每域一个 handler 模块（ticket/task/filter/mcp/skill/...）
-src/main/ipc/router.ts          # 白名单校验 + 超时 + 幂等 + 审计
-src/renderer/preload/index.ts   # contextBridge 白名单暴露
-src/renderer/ipc/bridge.ts      # IpcBridge 双形态实现（Electron / WebSocket）
+packages/shared-ipc/src/protocol.ts  # 信封、错误类型与 16 个错误码（事实源）
+packages/shared-ipc/src/channels.ts  # Channel 与 Topic 常量（事实源）
+packages/app-main/src/handlers.ts    # 当前主进程 handler 注册
+packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 ```
+
+本节只列当前仓库实际路径；Electron preload 与 WebSocket 双形态的目标结构不应被理解为已存在的文件。
+
+### 11.1 常量、handler 与事件发送覆盖（当前源码快照）
+
+`CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
+`packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
+
+- 常量中未注册 handler：app.notify, app.openPath, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.add, repo.list, repo.remove, repo.sync, vault.delete, vault.list, vault.set
+- 已注册但未进入 CHANNELS：mcp.tools, ticket.duplicateConfirm
+- TOPICS 中尚无生产发送点：filter.applied, logs.entry, queue.changed, task.done
+- 已有生产发送点但未进入 TOPICS：无
+
+按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp` 的常量项及 `report.export` 已注册；
+`app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`
+尚未注册。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
+`task.waiting_human`、`ticket.pulled`、`mcp.status_changed`。
+
+已注册但未进入 `CHANNELS` 的两项是当前实现漂移：`mcp.tools` 为 UI 使用中的附加 handler；
+`ticket.duplicateConfirm` 是旧命名，另有规范内的 `ticket.duplicate.confirm` handler。后续应通过代码变更消除，而不是把它们默认为稳定协议。
+
+### 11.2 preload 白名单状态
+
+当前 `packages/app-main/src/preload.ts` 的 `invoke(channel: string, ...)` 与 `on(topic: string, ...)`
+接受任意字符串，没有使用 `CHANNELS`/`TOPICS` 做白名单校验。因此 §10 的“preload 只暴露白名单”
+是 **planned 安全约束**，不是当前保证；在白名单落地前，`invoke` 仅由主进程已注册 handler 限制，
+`on` 也可订阅任意 topic 名称（是否收到事件取决于主进程发送点）。
 
 ---
 
@@ -259,4 +291,3 @@ src/renderer/ipc/bridge.ts      # IpcBridge 双形态实现（Electron / WebSock
 ---
 
 *契约 v1。变更走 §4 版本规则；本文由 P0-1 任务产出，结论回填 refinement-backlog。*
-

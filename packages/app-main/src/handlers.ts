@@ -3,7 +3,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { agentHome, FileVault, workspacePaths } from "@mx/core-config";
+import { agentHome, ensureWorkspace, FileVault, workspacePaths } from "@mx/core-config";
 import {
   AuditWriter,
   decodeJson,
@@ -20,7 +20,7 @@ import { JiraRestClient } from "@mx/jira-client";
 import { compileJql } from "@mx/jira-client";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
 import { McpConfigStore, McpManager } from "@mx/mcp-client";
-import type { McpServerConfig, TestConnectionResult } from "@mx/mcp-client";
+import type { McpConfig, McpServerConfig, TestConnectionResult } from "@mx/mcp-client";
 import { filterFingerprint, TypedError } from "@mx/shared-ipc";
 import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import { GateManager, JiraWorkflowService } from "@mx/task-core";
@@ -1117,6 +1117,51 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       deps.manager.sync();
       return { id: p.id };
     },
+    importConfig(payload: unknown): {
+      imported: number;
+      updated: number;
+      total: number;
+      ids: string[];
+    } {
+      const p = payload as Partial<McpConfig>;
+      if (p.version !== 1 || !Array.isArray(p.servers) || p.servers.length === 0) {
+        throw new TypedError("E_VALIDATION", "MCP JSON 配置必须包含 version: 1 和非空 servers");
+      }
+      const current = deps.store.load().config;
+      const byId = new Map(current.servers.map((server) => [server.id, server]));
+      const incomingIds = new Set<string>();
+      let imported = 0;
+      let updated = 0;
+      for (const server of p.servers) {
+        if (!server || typeof server.id !== "string" || server.id.length === 0) {
+          throw new TypedError("E_VALIDATION", "MCP JSON 配置包含无效服务器 id");
+        }
+        if (incomingIds.has(server.id)) {
+          throw new TypedError("E_VALIDATION", `MCP JSON 配置包含重复服务器 id: ${server.id}`);
+        }
+        incomingIds.add(server.id);
+        if (byId.has(server.id)) updated += 1;
+        else imported += 1;
+        byId.set(server.id, server);
+      }
+      try {
+        const patch: Partial<McpConfig> = { servers: [...byId.values()] };
+        if (p.defaults !== undefined) patch.defaults = p.defaults;
+        deps.store.save(patch);
+      } catch (error) {
+        throw new TypedError(
+          "E_VALIDATION",
+          error instanceof Error ? error.message : "MCP JSON 配置校验失败",
+        );
+      }
+      deps.manager.sync();
+      return {
+        imported,
+        updated,
+        total: byId.size,
+        ids: p.servers.map((server) => server.id),
+      };
+    },
     remove(payload: unknown): { id: string } {
       const p = payload as { id: string };
       deps.store.removeServer(p.id);
@@ -1146,6 +1191,7 @@ export function registerIpcHandlers(
 ): void {
   const home = agentHome();
   const paths = workspacePaths(home);
+  ensureWorkspace(paths);
   const db = openDatabase(path.join(paths.root, "storage.db"));
   const deps: SearchHandlersDeps = {
     search: new TicketSearch(db),
@@ -1290,6 +1336,7 @@ export function registerIpcHandlers(
   ipcMain.handle("mcp.tools", () => mcp.tools());
   ipcMain.handle("mcp.add", (_e, payload: unknown) => mcp.add(payload));
   ipcMain.handle("mcp.update", (_e, payload: unknown) => mcp.update(payload));
+  ipcMain.handle("mcp.importConfig", (_e, payload: unknown) => mcp.importConfig(payload));
   ipcMain.handle("mcp.remove", (_e, payload: unknown) => mcp.remove(payload));
   ipcMain.handle("mcp.test", (_e, payload: unknown) => mcp.test(payload));
   ipcMain.handle("mcp.enableTool", (_e, payload: unknown) => mcp.enableTool(payload));

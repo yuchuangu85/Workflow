@@ -2,7 +2,10 @@
 
 > 定义 Skill 模板可引用的全部上下文变量：类型、示例、可用节点、渲染规则。prompt 模板内用 `$ticket.key` 写法，commentTemplate 内用 `{{ticket.key}}` 写法——两者指向同一目录、语义等价。config-schema 语义校验（variables 字段）以本目录为唯一依据。
 >
-> 状态：契约 v1　已确认决策：**未知变量渲染为空 + 告警（测试渲染标红）**
+> 文档类型：实现契约（v1）
+> 实现状态：9 组、60 个变量及渲染/校验逻辑已落地；目录提供 scope 查询，但生产 Manifest 验证与渲染路径尚未强制节点 scope。
+> 验证依据：`packages/skill-engine/src/catalog.ts`、`render.ts`、`validate.ts` 及对应测试。
+> 已确认决策：**未知变量渲染为空 + 告警（测试渲染标红）**
 
 ---
 
@@ -15,11 +18,12 @@
 | 类型渲染 | string 直出；string[] 默认 ", " 连接；number/bool 转字符串；object 不可直接渲染（必须取子字段） |
 | 缺失值 | 任务无该值（如 n12.commit 阶段无 $commit.hash）→ 渲染为空字符串；rules.required 引用缺失 → 校验失败并提示 |
 | 未知变量 | 目录外变量 → **渲染为空 + 告警**（已确认）；测试渲染页标红定位 |
+| scope | `all` / `commit` / `transition` 与源码一致；`isVariableAvailable` 可查询，但当前生产 `validateManifest`/渲染调用未按节点强制 scope，调用方仍需遵守本文可用节点 |
 | 过滤器 | v1 不提供（数组 join 为默认行为）；v2 预留 |join / |upper / |truncate |
 
 ---
 
-## 2. $ticket（工单）— 全部节点可用
+## 2. $ticket（工单）— 全部节点可用（scope=all）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -41,7 +45,7 @@
 
 ---
 
-## 3. $task（任务）— 全部节点可用
+## 3. $task（任务）— 全部节点可用（scope=all）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -54,7 +58,7 @@
 
 ---
 
-## 4. $analysis（分析结论）— n12.commit / n16.transition
+## 4. $analysis（分析结论）— 仅 n12.commit（scope=commit）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -68,7 +72,7 @@
 
 ---
 
-## 5. $evidence（证据）— n12.commit / n16.transition
+## 5. $evidence（证据）— 仅 n12.commit（scope=commit）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -78,7 +82,7 @@
 
 ---
 
-## 6. $plan（修复方案）— n12.commit / n16.transition
+## 6. $plan（修复方案）— 仅 n12.commit（scope=commit）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -93,7 +97,7 @@
 
 ---
 
-## 7. $commit（提交）— 仅 n16.transition（n12.commit 阶段尚未提交，渲染为空）
+## 7. $commit（提交）— 仅 n16.transition（scope=transition；n12.commit 阶段尚未提交）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -108,7 +112,7 @@
 
 ---
 
-## 8. $verify（验证）— 仅 n16.transition
+## 8. $verify（验证）— 仅 n16.transition（scope=transition）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -122,7 +126,7 @@
 
 ---
 
-## 9. $transitions（走单上下文）— 仅 n16.transition
+## 9. $transitions（走单上下文）— 仅 n16.transition（scope=transition）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -132,7 +136,7 @@
 
 ---
 
-## 10. $runtime（运行时）— 全部节点可用
+## 10. $runtime（运行时）— 全部节点可用（scope=all）
 
 | 变量 | 类型 | 说明 | 示例 |
 |---|---|---|---|
@@ -162,13 +166,13 @@ commentTemplate（主设计 §13.2）：
 
 ## 12. 验收标准
 
-- [x] 目录内全部变量可查（类型/示例/可用节点齐全），共 9 组 52 个变量（S18 catalog.ts 落地，共 60 条含全部 9 组）
+- [x] 目录内全部变量可查（类型/示例/可用节点齐全），共 9 组 60 个变量（与 `VARIABLE_CATALOG` 一致）
 - [x] 未知变量渲染为空且告警；测试渲染页标红定位（S18 SkillPage 测试渲染展示告警）
 - [x] 缺失变量渲染为空；rules.required 引用缺失给出校验错误（S18 render.ts）
 - [x] 数组默认 ", " join；{{}} 与 $ 两种写法等价（S18 render 单测）
 - [x] config-schema 的 variables 校验以本目录为唯一依据（S18 validate.ts 语义校验）
+- [ ] 生产 Manifest 验证与渲染入口按 bindTo 强制 scope（当前只有目录查询函数与单元能力）
 
 ---
 
 *契约 v1。本文由 P0-5 任务产出（已确认：未知变量渲染为空+告警），结论回填 refinement-backlog。*
-

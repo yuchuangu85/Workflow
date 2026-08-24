@@ -1,12 +1,27 @@
 # 错误码与错误信息规范（P3-15）
 
-> 以 IPC 契约 §7 的 15 个错误码为准展开为完整规范：每码的触发域、用户文案模板、建议动作、日志/审计关联；补充 2 个运行时错误码（v1.1 纳入 IPC）。核心机制：**errId 贯穿**——每个错误实例生成唯一 ID，UI 展示、开发日志、诊断包三处同键，支持一键追溯。
+> 以 IPC 源码中的 **16 个错误码**为准，展开触发域、用户文案模板与建议动作。IPC 当前只传输 `code/message/detail`；`errId`、三层用户文案和根因链是上层展示目标，不是当前 IPC 字段。
 >
-> 状态：契约 v1　关联：IPC 契约 §7、日志分册 §5、UI 分册 §10 通知
+> 文档类型：实现契约 + 展示设计（v1）
+> 实现状态：16 个 IPC 错误码已落地；`UserError` 增强模型及 errId 三处贯穿尚未完整实现。
+> 验证依据：`packages/shared-ipc/src/protocol.ts` 的 `IpcErrorCode`、`IpcError`、`IPC_ERROR_CODES`。
+> 关联：IPC 契约 §7、日志分册 §5、UI 分册 §10 通知
 
 ---
 
-## 1. 错误结构（用户可见三层）
+## 1. 错误结构
+
+### 1.1 当前 IPC 结构（已实现）
+
+```ts
+interface IpcError {
+  code: IpcErrorCode;
+  message: string;
+  detail?: string;
+}
+```
+
+### 1.2 用户可见三层（planned）
 
 ```ts
 interface UserError {
@@ -28,7 +43,7 @@ interface UserError {
 
 ---
 
-## 2. 错误码全表（15 + 2 补充）
+## 2. 错误码全表（16）
 
 | code | 触发域 | title 模板 | action 模板 |
 |---|---|---|---|
@@ -46,14 +61,14 @@ interface UserError {
 | E_PAYLOAD_TOO_LARGE | 消息/附件 | 内容过大 | 改用流式/分页获取 |
 | E_ABORTED | 任务中止 | 任务已中止 | 查看中止原因或重新开始 |
 | E_INTERNAL | 未预期 | 发生内部错误 | 复制错误 ID 并导出诊断包 |
-| E_SANDBOX_DENIED（补充） | 沙箱 | 写入被安全策略拒绝 | 检查目标路径范围 |
-| E_DISK_FULL（补充） | 磁盘 | 磁盘空间不足 | 清理工作区或调整预算 |
+| E_SANDBOX_DENIED | 沙箱 | 写入被安全策略拒绝 | 检查目标路径范围 |
+| E_DISK_FULL | 磁盘 | 磁盘空间不足 | 清理工作区或调整预算 |
 
-- 补充码随 IPC 契约 v1.1 纳入（当前 IPC §7 表不含此两项）。
+上述 16 项均已纳入当前 IPC 类型与运行时校验数组，不再区分“补充码”。
 
 ---
 
-## 3. errId 贯穿机制（UI ↔ 日志 ↔ 诊断包）
+## 3. errId 贯穿机制（planned：UI ↔ 日志 ↔ 诊断包）
 
 ```mermaid
 flowchart LR
@@ -85,7 +100,7 @@ flowchart LR
 
 ## 5. 验收标准
 
-- [ ] 17 个错误码全表落代码常量并复用（禁止散落字符串）
+- [x] 16 个错误码落入 IPC 类型与常量数组
 - [ ] 每个错误实例生成 errId 且 UI/日志/诊断包三处可互查
 - [ ] 文案长度与脱敏规则校验通过（title/message/action）
 - [ ] 连锁错误展示 causeChain，根因链完整
@@ -94,4 +109,3 @@ flowchart LR
 ---
 
 *契约 v1。本文由 P3-15 任务产出，结论回填 refinement-backlog。*
-

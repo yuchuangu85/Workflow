@@ -2,7 +2,9 @@
 
 > 定义批量任务的排队、并发上限与资源互斥：任务队列模型、调度策略、仓库互斥锁、LLM provider 信号量、与状态机/IPC 的联动。已确认决策：**并发上限 3**、**FIFO + 手动置顶**。
 >
-> 状态：契约 v1　关联：主设计 §6 状态机、development-plan S12、IPC 契约 §5.4 task.queue、UI 分册 §5 批量开始
+> 状态：目标契约 v1（planned，尚未完整实现）　关联：主设计 §6 状态机、development-plan S12、IPC 契约 §5.4 task.queue、UI 分册 §5 批量开始
+>
+> **当前实现状态（截至 2026-08-24）**：`task.queue` 已注册，但当前实现只是逐项创建并立即驱动任务；尚无全局并发槽、FIFO 队列、手动置顶/移除、仓库锁、provider 信号量或重启后队列恢复。`task_session.queue_state` 当前写入的是 `TaskStatus`（`RUNNING | PAUSED | ABORTED`），不能视为本文目标队列态已落地。以下未特别标注的内容均为目标设计。
 
 ---
 
@@ -15,7 +17,7 @@
 
 ---
 
-## 2. 队列模型
+## 2. 目标队列模型（planned）
 
 ```mermaid
 stateDiagram-v2
@@ -37,6 +39,8 @@ stateDiagram-v2
 | WAITING_LOCK | 等仓库写锁 | 显示占用者 taskId |
 | RUNNING | 执行中（内部状态机相位照常流转） | 运行徽标 |
 | PAUSED_BY_USER | 用户暂停（不占并发槽） | 暂停徽标 |
+
+> `QueueState` 与 `TaskStatus` 是两个正交维度：本文目标 `QueueState` 表示调度位置（如 `QUEUED/WAITING_LOCK/RUNNING/PAUSED_BY_USER`）；源码中的 `TaskStatus` 表示任务控制状态（`RUNNING/PAUSED/ABORTED`），任务相位另由 `TaskPhase` 表示。当前数据库列名 `queue_state` 实际保存 `TaskStatus`，属于待迁移的命名/模型债务，不应据此推断目标队列状态机已经实现。
 
 ---
 
@@ -76,7 +80,7 @@ stateDiagram-v2
 
 ---
 
-## 6. 调度器规则
+## 6. 目标调度规则（planned）
 
 1. 每 500ms 或事件驱动（任务结束/锁释放/入队）执行一次调度轮。
 2. 放行条件：并发槽有空 && 队首任务无锁冲突（WAITING_LOCK 队列单独判锁）。
@@ -90,7 +94,8 @@ stateDiagram-v2
 
 | 项 | 联动 |
 |---|---|
-| IPC | task.queue 入队 → 返回 queued[]；queue.changed 事件推送 { queued, running, waitingLock }；task.moveToFront / task.removeFromQueue / task.pauseInQueue |
+| IPC（当前已有） | `task.queue` → `{ queued: taskId[] }`；事件主题常量 `queue.changed` 已声明，但当前未形成完整队列快照推送 |
+| IPC（planned） | `task.moveToFront` / `task.removeFromQueue` / `task.pauseInQueue` 尚未进入 `shared-ipc` channel 常量或主进程 handler；实现前不得作为可调用接口。后续引入时须先更新 IPC 契约、类型、handler 与契约测试 |
 | 状态机 | 队列态与任务相位独立并存；进入写阶段前由编排层申请仓库锁（申请失败 → 任务挂起于 WAITING_LOCK，相位不前进） |
 | 审计 | queue.enqueue / queue.schedule / queue.move / queue.remove / lock.acquire / lock.release / lock.wait 全事件 |
 | 日志 | 调度轮与锁事件带 taskId/traceId 入开发日志（日志分册） |
@@ -121,5 +126,4 @@ stateDiagram-v2
 
 ---
 
-*契约 v1。本文由 P1-6 任务产出（已确认：并发上限 3、FIFO+手动置顶），结论回填 refinement-backlog。*
-
+*目标契约 v1。并发上限 3、FIFO+手动置顶是已确认设计决策，不代表队列、锁和相关 IPC 已实现。*

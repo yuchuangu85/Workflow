@@ -2,7 +2,9 @@
 
 > 定义任务三种人工干预操作（pause / abort / resume）的精确语义：可暂停节点分类、中止清理清单、恢复规则，以及与状态机/队列/仓库锁的联动。
 >
-> 状态：契约 v1　**已确认（ADR-011 / ADR-012）：中止保留现场；ABORTED 为终态、继续须重新开始**
+> 状态：核心语义已实现、资源联动部分 planned　**已确认（ADR-011 / ADR-012）：中止保留现场；ABORTED 为终态、继续须重新开始**
+>
+> **当前实现状态（截至 2026-08-24）**：`TaskFSM` 已实现 `RUNNING | PAUSED | ABORTED`、暂停恢复校验、ABORTED 禁止恢复以及断点 JSON 序列化；`task.pause/task.resume/task.abort` handler 已注册。节点安全点协作、并发槽释放、仓库锁持有/重申请、审批卡关闭、LLM 取消和逐项清理审计尚未完整实现。下文相关规则是目标契约，不能据此假定资源编排已经落地。
 
 ---
 
@@ -31,8 +33,8 @@
 | 生效点 | 当前原子节点完成后的**节点边界**；长任务在当前调用边界停住 |
 | 状态 | 任务 → PAUSED（新增状态，入 TaskFSM） |
 | LLM | 不再发起新调用；进行中的单次调用等待其完成（≤60s）或超时丢弃 |
-| 并发槽 | 释放（P1-6）；队首任务自动补位 |
-| 仓库锁 | **不释放**（写阶段 N10~N13 暂停时保留工作副本一致性） |
+| 并发槽（planned） | 释放（P1-6）；队首任务自动补位 |
+| 仓库锁（planned） | **不释放**（写阶段 N10~N13 暂停时保留工作副本一致性） |
 | UI | 暂停徽标 + 「恢复」按钮；可选填写暂停原因（入审计） |
 
 ---
@@ -50,7 +52,7 @@
 
 | 资源 | 动作 | 说明 |
 |---|---|---|
-| fix 分支 | 保留 | 不删除，供人工查看/继续 |
+| fix 分支 | 保留 | 不删除，供人工查看；如需继续须由新任务显式复用现场，而不是恢复 ABORTED 任务 |
 | 工作副本改动 | **保留**（不自动 reset baseSha，推荐默认） | UI 提供「清理回 baseSha」手动按钮 |
 | 未推送 commit | 保留在本地分支 | 标记 unpushed，人工决定 |
 | 日志/证据/报告草稿 | 保留 + 标记 aborted | 复盘可查 |
@@ -62,19 +64,19 @@
 
 ---
 
-## 5. 恢复（resume）语义
+## 5. 恢复（resume）语义（仅适用于 PAUSED）
 
 | 项 | 规则 |
 |---|---|
 | 从哪恢复 | PAUSED 前最后完成的节点边界（断点续跑，主设计 §6）；客户端重启后的 RUNNING 任务同样按此恢复 |
-| 并发槽 | 重新申请；无空闲 → 回 QUEUED（保持原队列序） |
-| 仓库锁 | 写阶段恢复时重新申请（若被他人占用 → WAITING_LOCK） |
+| 并发槽（planned） | 重新申请；无空闲 → 回 QUEUED（保持原队列序） |
+| 仓库锁（planned） | 同一进程内暂停若仍持锁，恢复时先校验所有权；重启或锁已失效时重新申请（若被他人占用 → WAITING_LOCK） |
 | 数据校验 | 恢复前校验断点数据完整（证据/黑板/方案）；校验失败 → 提示重新开始 |
 | 与中止区别 | ABORTED 不提供恢复；FAILED 提供「重试」（回 QUEUED，P1-6） |
 
 ---
 
-## 6. 状态机补充（TaskFSM 新增两状态）
+## 6. 状态机补充（TaskStatus 已实现）
 
 ```mermaid
 stateDiagram-v2
@@ -86,7 +88,8 @@ stateDiagram-v2
     ABORTED --> [*] : 归档
 ```
 
-- 原主设计 §6 的 FAILED 保持不变；PAUSED/ABORTED 加入状态徽标颜色规范（UI 分册 §8.1 补充：PAUSED 灰蓝、ABORTED 深红）。
+- `FAILED` 是 `TaskPhase`，`PAUSED/ABORTED` 是独立的 `TaskStatus`；二者不可混为同一枚举。PAUSED/ABORTED 的状态徽标颜色规范见 UI 分册 §8.1（PAUSED 灰蓝、ABORTED 深红）。
+- `resume` 只接受 `PAUSED`；`ABORTED` 是终态，不存在 `ABORTED → RUNNING` 路径。用户继续处理同一工单时必须创建新任务。
 
 ---
 
@@ -95,8 +98,8 @@ stateDiagram-v2
 | 项 | 联动 |
 |---|---|
 | IPC | task.pause / task.resume / task.abort { reason } 已有通道；事件 task.state_changed（from/to/by） |
-| 队列 | 暂停释放槽、中止移除占位并补位、恢复重新排队（P1-6 §6） |
-| 审计 | task.paused / task.resumed / task.aborted { reason, cleanup[] }；清理动作逐条入审计 |
+| 队列（planned） | 暂停释放槽、中止移除占位并补位、恢复重新排队（P1-6 §6） |
+| 审计（部分实现） | 基础任务状态可持久化；`task.paused / task.resumed / task.aborted { reason, cleanup[] }` 与清理动作逐条审计仍待补齐 |
 | 日志 | pause/abort/resume 事件带 traceId；中止时的资源释放顺序入开发日志 |
 
 ---
@@ -110,7 +113,7 @@ stateDiagram-v2
 | 等待审批时暂停 | 关闭审批卡保持 waiting_human；恢复后审批卡按原 approvalId 重新弹出（未过期则有效） |
 | 暂停时 LLM 调用挂起 | 单次调用最长等 60s；超时丢弃该调用结果，断点回退到调用前 |
 | 批量中止 | 队列「全部中止」按钮：逐个走中止流程，逐项审计 |
-| 中止后同单重新开始 | 检测旧 ABORTED 任务的工作副本未清理 → 提示先查看/清理或复用现场 |
+| 中止后同单重新开始 | 创建新的 taskId；检测旧 ABORTED 任务的工作副本未清理 → 提示先查看/清理或由新任务显式复用现场，旧任务状态保持 ABORTED |
 
 ---
 
@@ -126,4 +129,3 @@ stateDiagram-v2
 ---
 
 *契约 v1（中止保留现场、ABORTED 不可恢复已确认：ADR-011 / ADR-012）。本文由 P1-7 任务产出，结论回填 refinement-backlog。*
-

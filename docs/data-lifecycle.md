@@ -2,7 +2,10 @@
 
 > 定义全部本地数据的保留期与清理机制。原则：**用户数据（报告/审计/案例）默认不自动删；技术数据（日志/临时工作区）自动清理**；删除需确认；提供一键彻底清除。
 >
-> 状态：契约 v1　关联：日志分册 §7、P2-12 案例治理、P3-16 升级备份、P1-8 调度器
+> 文档类型：目标设计（planned）
+> 实现状态：本文的统一 `dataLifecycle` 配置、清理调度与存储管理 UI 尚未完整实现；不得将目标保留期理解为当前运行时保证。
+> 验证依据：`packages/core-config/schema/config.schema.json`（当前根级字段事实源）。
+> 关联：日志分册 §7、P2-12 案例治理、P3-16 升级备份、P1-8 调度器
 
 ---
 
@@ -55,9 +58,10 @@
 
 ---
 
-## 4. 配置归属
+## 4. 配置归属（planned）
 
-- config.json dataLifecycle 段（v1.1，与 budgets 同批）：workspaceRetentionDays=30、backupsKeep=3、ticketRetentionDays=0（0=永久）、autoCleanup=true。
+- 后续 Schema 版本拟增加 config.json `dataLifecycle` 段（与 `budgets` 同批）：`workspaceRetentionDays=30`、`backupsKeep=3`、`ticketRetentionDays=0`（0=永久）、`autoCleanup=true`。
+- 当前 v1 Schema 没有 `dataLifecycle`，且根对象设置 `additionalProperties: false`；现在写入该字段会校验失败。开放前需同时补齐 Schema、类型、迁移、调度与清理实现。
 
 ---
 
@@ -72,4 +76,3 @@
 ---
 
 *契约 v1。本文由 P3-18 任务产出，结论回填 refinement-backlog。*
-

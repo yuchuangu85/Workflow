@@ -55,6 +55,7 @@ export const CHANNELS = {
     list: "mcp.list",
     add: "mcp.add",
     update: "mcp.update",
+    importConfig: "mcp.importConfig",
     remove: "mcp.remove",
     test: "mcp.test",
     enableTool: "mcp.enableTool",

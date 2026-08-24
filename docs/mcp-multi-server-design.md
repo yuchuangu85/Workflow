@@ -2,7 +2,9 @@
 
 > 主设计文档《Jira 故障自愈 Agent 客户端》§9「MCP 集成设计」的展开方案。目标：客户端可同时接入**多个 MCP 服务器**（stdio / Streamable HTTP / SSE 三种传输），全部支持**手动配置**、连接测试、工具白名单、命名空间路由、能力降级链、熔断自愈与全量审计。
 >
-> 版本：v1.0（草案）　状态：待评审
+> 版本：v1.0　状态：部分实现（设计基线）
+>
+> **当前实现状态（截至 2026-08-24）**：`@mx/mcp-client` 已实现配置存储、stdio、基础 HTTP JSON-RPC POST 和基础 SSE transport、连接状态机、多服务器管理、工具注册/路由、熔断与健康探测方法，并在 UI/CLI 暴露基础管理能力；UI 已支持表单和 JSON 批量导入。当前 `http` 适配器每次 POST 后一次性读取完整响应，可解析 JSON 或已缓冲完毕的 SSE 文本；尚不支持完整 Streamable HTTP 会话、真正增量流式消费、会话 ID/协议头管理或断线恢复。健康 timer 尚未接入应用启动流程；基础 SSE 也不等同于完整 legacy SSE endpoint 协商。工具 `requiresApproval` 策略、配额、完整管理页日志抽屉仍待补齐。
 
 ---
 
@@ -31,7 +33,7 @@
 | 编号 | 目标 | 说明 |
 |---|---|---|
 | G1 | 多服务器并发接入 | 同时维护 N 个 MCP 连接，单个服务器故障不影响其他服务器 |
-| G2 | 三种传输 | stdio（本地子进程）、Streamable HTTP、SSE（兼容旧网关） |
+| G2 | 三种传输 | 目标：stdio、完整 Streamable HTTP、legacy SSE。当前：stdio；基础 HTTP JSON-RPC POST（JSON/缓冲 SSE 响应）；基础 SSE 双通道。完整 HTTP 会话/流式/恢复和 legacy 握手均 planned |
 | G3 | 手动配置 | UI 表单 / CLI / 直接编辑 JSON 三渠道同源，保存即热加载 |
 | G4 | 统一工具命名空间 | 跨服务器工具目录、命名空间隔离、冲突检测 |
 | G5 | 智能路由与降级 | 全限定调用、裸名解析、能力 fallback 链（MCP → REST） |
@@ -70,7 +72,7 @@ flowchart TB
 
     subgraph EXT["外部 MCP 服务器"]
         E1["jira-mcp-server<br/>(stdio 子进程)"]
-        E2["gitlab-mcp<br/>(Streamable HTTP)"]
+        E2["gitlab-mcp<br/>(HTTP；完整 Streamable 会话 planned)"]
         E3["公司统一 MCP 网关<br/>(HTTP)"]
         E4["任意自定义 MCP<br/>(stdio / SSE)"]
     end
@@ -92,8 +94,8 @@ flowchart TB
 |---|---|---|
 | MCPConfigStore | 配置唯一事实源，读写/校验/合并/迁移，变更广播热加载事件 | 三渠道（UI/CLI/文件）全部落此 |
 | ConnectionManager | 服务器集合的增删启停、连接编排、状态汇总 | 一个服务器一个连接对象 |
-| MCPConnection | 单服务器状态机（§4），协议会话管理 | 状态迁移全部事件化入审计 |
-| Transport 适配器 | stdio / http / sse 三种传输的编解码与握手 | 差异封装在适配器内，连接层无感知 |
+| MCPConnection | 单服务器状态机（§4），initialize 与请求管理 | 完整 HTTP 会话/恢复仍为 planned；状态迁移目标为全部事件化入审计 |
+| Transport 适配器 | stdio / http / sse 三种传输的编解码与握手 | 差异封装在适配器内；`http` 与 `sse` 是不同配置值，前者不是 SSE 的别名 |
 | ToolRegistry | list_tools 结果缓存、命名空间、冲突检测 | 工具目录是路由与 Agent 提示词的唯一来源 |
 | ToolRouter | 全限定/裸名解析、优先级、歧义处理、降级链 | 每笔调用记录实际命中的服务器 |
 | HealthMonitor | 心跳、自动重启、熔断半开 | 不干扰业务调用路径 |
@@ -216,9 +218,11 @@ flowchart LR
 | 渠道 | 命令 / 入口 | 适用场景 |
 |---|---|---|
 | UI | 管理页「添加服务器」向导 | 日常使用、可视化测试连接 |
+| UI JSON | 管理页「JSON 配置」 | 批量导入；支持通用 `mcpServers` 与本项目 `version/servers` 格式 |
 | CLI | jira-agent mcp add / list / edit / remove / enable / disable / test / import / export | 脚本化、批量导入、CI 预置 |
 | 文件 | 直接编辑 mcp-servers.json（含 import/export） | 团队共享配置、版本化管理 |
 
+- UI JSON 导入还接受服务器数组和单服务器对象；缺省 `transport` 时根据 `command`/`url` 推断，`disabled` 会转换为 `enabled`。导入在完整 Schema 校验后一次写入：同 id 更新，其余现有服务器保留，任一条非法则整批不生效。
 - 三渠道全部落 MCPConfigStore 同一写入路径：任何渠道修改 → 校验 → 持久化 → 广播热加载 → 按 diff 增量生效（新增服务器建连接、删除服务器断开、修改服务器重建连接）。
 - 热加载失败（如新配置非法）→ 回滚保持旧配置并弹错误定位（文件+行号/字段）。
 
@@ -438,6 +442,8 @@ interface ToolResult {
 
 ## 11. 目录结构
 
+> 下列为逻辑结构。当前仓库的实际实现位于 `packages/mcp-client/src/{config-store,connection,manager,registry,router,transport}/`，管理页位于 `packages/app-ui/src/pages/McpPage.tsx`，CLI 宿主位于 `packages/app-main/src/cli.ts`；不要按旧的单包 `src/main/services/mcp` 路径查找源码。
+
 ```text
 src/main/services/mcp/
 ├── config/
@@ -450,7 +456,7 @@ src/main/services/mcp/
 │   ├── connection.ts        # MCPConnection：单服务器状态机
 │   ├── transport/
 │   │   ├── stdio.ts         # spawn 子进程 + JSON-RPC 编解码
-│   │   ├── http.ts          # Streamable HTTP transport
+│   │   ├── http.ts          # 当前为基础 HTTP POST；完整 Streamable HTTP planned
 │   │   └── sse.ts           # SSE transport（兼容旧网关）
 │   ├── registry.ts          # ToolRegistry：工具目录 + 冲突检测
 │   ├── router.ts            # ToolRouter：裸名解析 / 歧义 / 降级链
@@ -509,10 +515,10 @@ cli/
 
 | 项 | stdio | http / sse |
 |---|---|---|
-| 处理 | spawn(command, args, {env})，子进程 stdout 走 JSON-RPC 行协议 | 建立连接，http 为 POST 流式会话，sse 为 SSE 流 |
+| 处理 | spawn(command, args, {env})，子进程 stdout 走 JSON-RPC 行协议 | `http` 当前：POST JSON-RPC，完整缓冲响应后解析 JSON 或 SSE 文本；完整 Streamable HTTP 会话、增量流式与恢复 planned。`sse` 当前：基础版 GET 事件流接收 + 向同一 URL POST；完整 legacy endpoint 协商 planned |
 | 超时 | connectMs 内未就绪 → 重试 | 同左 |
 | 异常 | 命令不存在 / 退出码非 0 / stdout 非 JSON-RPC | DNS/TLS/404/401/协议不支持 |
-| 清理 | kill 子进程并回收 | 关闭会话 |
+| 清理 | kill 子进程并回收 | 当前关闭适配器；完整 HTTP 会话清理 planned |
 
 ### N5 initialize 与能力协商
 
@@ -574,13 +580,12 @@ cli/
 
 | 阶段 | 范围 | 验收标准 |
 |---|---|---|
-| M1 | ConfigStore + 单服务器 stdio + 连接状态机 + 管理页列表/表单/测试连接 | 手动添加 jira-mcp-server 并成功 list_tools |
-| M2 | http/sse 传输 + 多服务器并发 + ToolRegistry 命名空间与冲突检测 | 3 个异构服务器并存，工具目录无冲突 |
-| M3 | ToolRouter 路由/歧义 + 能力降级链 + 熔断与自动重启 | 断网演练：自动降级 REST、恢复后自动回切 |
-| M4 | vault 凭证引用 + inspect 模式 + 白名单 + requiresApproval + 脱敏审计 | 安全评审通过；无明文凭证落盘 |
-| M5 | CLI 全家桶 + 项目级配置覆盖 + 配额 + 管理页工具浏览/日志抽屉 | 团队配置可版本化共享，日常全 UI 化操作 |
+| M1（已实现基线） | ConfigStore + 单服务器 stdio + 连接状态机 + 管理页列表/表单/测试连接 | 手动添加 jira-mcp-server 并成功 list_tools |
+| M2（部分实现） | 基础 HTTP POST/SSE + 多服务器 + ToolRegistry 已有代码；完整 Streamable HTTP 会话/流式/恢复与 legacy SSE 握手仍 planned | 3 个异构服务器并存，工具目录无冲突 |
+| M3（部分实现） | ToolRouter 路由/歧义 + 能力降级链 + 熔断与自动重启已具备代码与单测；真实断网演练仍需验收 | 断网演练：自动降级 REST、恢复后自动回切 |
+| M4（部分实现） | inspect/白名单与脱敏已有基础；vault 引用可进入配置但端到端解析/注入、`requiresApproval` 完整执行链仍 planned | 安全评审通过；无明文凭证落盘 |
+| M5（部分实现） | CLI/项目级覆盖已有基础；配额、完整工具浏览和日志抽屉仍 planned | 团队配置可版本化共享，日常全 UI 化操作 |
 
 ---
 
-*文档结束。待评审项：默认 toolPolicy 策略（**已决策 ADR-013：inspect 强制**）、bareToolResolution 默认值（**已决策 ADR-013：priority**）、SSE 支持是否随协议版本 2 下线。*
-
+*文档结束。已决策：默认 toolPolicy 为 inspect、bareToolResolution 为 priority（ADR-013）。待评审/实现项：完整 Streamable HTTP 会话/流式/恢复、完整 legacy SSE 握手及其后续下线策略、requiresApproval 执行链、配额和完整管理 UI。*

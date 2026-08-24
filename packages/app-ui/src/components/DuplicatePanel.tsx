@@ -89,6 +89,7 @@ export function DuplicatePanel(props: Props): JSX.Element {
 
   return (
     <div
+      className="modal-backdrop"
       style={{
         position: "fixed",
         inset: 0,
@@ -99,6 +100,7 @@ export function DuplicatePanel(props: Props): JSX.Element {
       }}
     >
       <div
+        className="modal-sheet"
         style={{
           background: "#fff",
           borderRadius: 8,
@@ -121,12 +123,12 @@ export function DuplicatePanel(props: Props): JSX.Element {
             关闭
           </button>
         </p>
-        {progress && <p style={{ color: "#1565c0", fontSize: 13 }}>{progress}</p>}
-        {error && <p style={{ color: "red", fontSize: 13 }}>{error}</p>}
-        {cloneResult && <p style={{ color: "#2e7d32", fontSize: 13 }}>{cloneResult}</p>}
+        {progress && <p className="info-message">{progress}</p>}
+        {error && <p className="error-message">{error}</p>}
+        {cloneResult && <p className="success-message">{cloneResult}</p>}
 
         {result && result.groups.length === 0 && (
-          <p style={{ color: "#888" }}>未发现重复组（相似 bug 未成组）</p>
+          <p className="muted">未发现重复组（相似 bug 未成组）</p>
         )}
         {result?.groups.map((g) => (
           <div

@@ -2,7 +2,9 @@
 
 > 四层测试：单元（FSM/路由/规则引擎/脱敏/筛选编译/Skill 渲染/队列/调度器）、集成（MCP mock、Jira wiremock、git fixture、LLM mock）、E2E（主路径 + 异常）、AI 评测（P2-11，独立运行）。每类列关键用例、前置 mock、预期结果。
 >
-> 状态：契约 v1　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
+> 状态：测试设计清单（部分已实现）　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
+>
+> 实现校准：仓库当前测试以 Vitest 为主；未发现 Playwright 配置/脚本、WireMock fixture 或 eval CLI。下表列出的 Playwright、WireMock、完整队列/调度与 AI 评测用例均为 planned，不应解释为现有测试覆盖。
 
 ---
 
@@ -11,9 +13,9 @@
 | 层 | 框架 | 运行 | 前置 mock |
 |---|---|---|---|
 | 单元 | vitest | 每次提交 CI | 无（纯函数） |
-| 集成 | vitest + mock server | 每次合并 | MCP mock 进程 / Jira wiremock / git fixture 仓 / LLM 确定性 mock |
-| E2E | Playwright | 每日/发版前 | 真实 MCP stub + wiremock + 本地 git 仓 |
-| AI 评测 | eval CLI（P2-11） | CI + 周度 | 评测 provider |
+| 集成 | vitest + mock server（部分已实现） | 当前按 package 测试执行 | 目标含 MCP mock 进程 / Jira WireMock / git fixture 仓 / LLM 确定性 mock；WireMock 尚未落地 |
+| E2E | Playwright（planned；当前存在 Vitest 主路径测试） | 目标：每日/发版前 | 真实 MCP stub + WireMock + 本地 git 仓，尚未落地 |
+| AI 评测 | eval CLI（planned，P2-11） | 目标：CI + 周度 | 评测 provider，尚未落地 |
 
 ---
 
@@ -65,7 +67,7 @@
 
 ---
 
-## 3. 集成用例（MCP mock / Jira wiremock / git fixture / LLM mock）
+## 3. 集成用例目标（MCP mock / Jira WireMock / git fixture / LLM mock）
 
 | # | 场景 | 前置 | 预期 |
 |---|---|---|---|
@@ -83,7 +85,7 @@
 
 ---
 
-## 4. E2E 场景（Playwright）
+## 4. E2E 场景（Playwright，planned）
 
 | # | 场景 | 步骤 | 预期 |
 |---|---|---|---|
@@ -123,13 +125,12 @@
 
 ## 7. 验收标准
 
-- [ ] 2.1~2.4 四组单元用例（23 条）全部落代码并绿
-- [ ] 集成用例（12 条）全部落代码并绿
-- [ ] E2E 8 条落脚本，冒烟集接入 CI
+- [ ] 2.1~2.4 四组单元用例（24 条）全部落代码并绿
+- [ ] 集成用例（11 条）全部落代码并绿
+- [ ] E2E用例（8 条）落 Playwright 脚本，冒烟集接入 CI
 - [ ] fixtures 齐全（日志/小仓/wiremock/MCP mock/LLM mock）
 - [ ] 覆盖率门禁接入 CI
 
 ---
 
 *契约 v1。本文由 P3-13 任务产出，结论回填 refinement-backlog。*
-

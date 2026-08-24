@@ -95,10 +95,11 @@ export function SkillPage({ bridge }: Props): JSX.Element {
   };
 
   return (
-    <div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+    <section className="page">
+      <div className="page-toolbar">
         <h2 style={{ margin: 0 }}>Skill 管理</h2>
         <button
+          className="primary"
           onClick={() => {
             setEditing("new");
             setDraft({ ...EMPTY_MANIFEST, rules: [], variables: {} });
@@ -109,7 +110,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
         </button>
         <button onClick={() => void load()}>刷新</button>
       </div>
-      {error && <p style={{ color: "red" }}>{error}</p>}
+      {error && <p className="error-message">{error}</p>}
 
       {BIND_TO.map((b) => (
         <div key={b.value} style={{ marginBottom: 16 }}>
@@ -254,6 +255,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
 
       {confirmDelete && (
         <div
+          className="modal-backdrop"
           style={{
             position: "fixed",
             inset: 0,
@@ -263,7 +265,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
             justifyContent: "center",
           }}
         >
-          <div style={{ background: "#fff", borderRadius: 8, padding: 16, width: 380 }}>
+          <div className="modal-sheet" style={{ width: 380 }}>
             <h3>确认删除（二次确认）</h3>
             <p>
               {confirmDelete.name}（{confirmDelete.id}）
@@ -272,14 +274,16 @@ export function SkillPage({ bridge }: Props): JSX.Element {
               绑定节点 {confirmDelete.bindTo}：删除后该节点回退到下一个可用 skill
               {confirmDelete.level === "builtin" && "（内置 skill 将进回收站，可一键恢复）"}
             </p>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <div className="modal-actions">
               <button onClick={() => setConfirmDelete(null)}>取消</button>
-              <button onClick={() => void doDelete()}>确认删除</button>
+              <button className="danger" onClick={() => void doDelete()}>
+                确认删除
+              </button>
             </div>
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -302,6 +306,7 @@ function SkillEditor(props: {
   }>;
   return (
     <div
+      className="modal-backdrop"
       style={{
         position: "fixed",
         inset: 0,
@@ -312,6 +317,7 @@ function SkillEditor(props: {
       }}
     >
       <div
+        className="modal-sheet"
         style={{
           background: "#fff",
           borderRadius: 8,
@@ -455,7 +461,9 @@ function SkillEditor(props: {
 
         <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
           <button onClick={props.onTest}>测试渲染</button>
-          <button onClick={props.onSave}>保存（保存即热加载）</button>
+          <button className="primary" onClick={props.onSave}>
+            保存（保存即热加载）
+          </button>
           <button onClick={props.onCancel}>取消</button>
         </div>
 

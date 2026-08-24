@@ -1,8 +1,11 @@
-# Toolbox 只读工具全集（P0-2 契约）
+# Toolbox 只读工具设计目录（P0-2）
 
 > 定义 Agent 可调用的全部只读工具：命名、参数 JSON Schema、返回结构、默认权限矩阵、截断与错误约定。Agent 分册 §4.1 的 ToolboxRead 即本全集；Agent 通过 descriptor.tools.allow 引用全限定名收窄。写操作（文件/git 写/走单）不在本全集内，由编排层代执行。
 >
-> 状态：契约 v1　关联：Agent 分册 §4/§10、主设计 §10.3 工具白名单、日志分册 §6.4
+> 文档类型：目标设计（planned）
+> 实现状态：仓库中尚无独立 Toolbox 注册表、统一 `ToolResult` 调度层或本表 16 个工具的完整实现；本表不得作为已交付能力清单。
+> 验证依据：当前 `packages/` 源码未提供与本目录对应的 Toolbox 模块；后续落地时应以注册表与契约测试为事实源。
+> 关联：Agent 分册 §4/§10、主设计 §10.3 工具白名单、日志分册 §6.4
 
 ---
 
@@ -200,12 +203,16 @@ interface ToolError {
 | source.locate / readFile / symbols | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | logs.query / raw / timeline | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | git.blame / log / show | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| git.diff | 动态授予（仅预检失败迭代时，当前 Agent） |
+| git.diff | 目标策略：仅预检失败迭代时动态授予当前 Agent；**当前未实现** |
 | memory.caseSearch | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ---
 
 ## 8. 边界说明
+
+以下均为实现边界与目标约束；除非有对应源码与测试，不表示能力已经落地。
+
+- **动态授权状态**：`git.diff` 的“预检失败后授予”需要明确的授权主体、授权范围（task/agent/repo）、TTL、撤销时机和审计记录。当前仓库没有该授权生命周期实现，因此不得在运行时假定可动态获得权限。
 
 - **特权工具不入 Toolbox**：符号还原（mapping）、线程状态解析器、内存图表解析、抓包摘要解析、业务日志解析等（Agent 分册 §10.2）作为各 Agent **内置解析器**实现，不占用 Toolbox 协议面。
 - **写操作边界**：文件写（Sandbox）、git commit/push、Jira transition/comment/create 全部由编排层代执行（IPC 契约 §5.3/§5.4），Agent 无对应工具。
@@ -224,4 +231,3 @@ interface ToolError {
 ---
 
 *契约 v1。本文由 P0-2 任务产出（已确认：纳入 memory.caseSearch、提供 jira.search），结论回填 refinement-backlog。*
-

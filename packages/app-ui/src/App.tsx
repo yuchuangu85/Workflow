@@ -4,6 +4,7 @@ import { createBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
 import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { SkillPage } from "./pages/SkillPage";
 import { TicketDetailPage } from "./pages/TicketDetailPage";
 import { TicketListPage } from "./pages/TicketListPage";
@@ -39,6 +40,8 @@ export function App(): JSX.Element {
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (
         <SkillPage bridge={bridge} />
+      ) : page === "设置" ? (
+        <SettingsPage />
       ) : page === "工单中心" ? (
         <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
       ) : page === "工单详情" && openKey ? (
@@ -51,7 +54,14 @@ export function App(): JSX.Element {
       ) : page === "分析流程" && flowTaskId ? (
         <FlowPage bridge={bridge} taskId={flowTaskId} onBack={() => setPage("工单中心")} />
       ) : (
-        <h2>{page}</h2>
+        <section className="page">
+          <div className="page-toolbar">
+            <h2>{page}</h2>
+          </div>
+          <div className="empty-state">
+            <p>此功能正在建设中</p>
+          </div>
+        </section>
       )}
     </AppLayout>
   );

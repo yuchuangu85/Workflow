@@ -50,4 +50,37 @@ describe("McpPage（S6）", () => {
     fireEvent.click(screen.getByText("测试连接"));
     await waitFor(() => expect(screen.getByText(/协议 2024-11-05/)).toBeTruthy());
   });
+
+  it("支持使用常见 mcpServers JSON 导入配置", async () => {
+    const b = bridge({
+      "mcp.list": async () => [],
+      "mcp.tools": async () => [],
+      "mcp.importConfig": async () => ({ imported: 1, updated: 0, total: 1 }),
+    });
+    render(<McpPage bridge={b} />);
+    await waitFor(() => expect(b.invoke).toHaveBeenCalledWith("mcp.list", {}));
+
+    fireEvent.click(screen.getByRole("button", { name: "JSON 配置" }));
+    fireEvent.change(screen.getByLabelText("MCP JSON 配置"), {
+      target: {
+        value: `{"mcpServers":{"filesystem":{"command":"npx","args":["server"]}}}`,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "导入配置" }));
+
+    await waitFor(() =>
+      expect(b.invoke).toHaveBeenCalledWith("mcp.importConfig", {
+        version: 1,
+        servers: [
+          expect.objectContaining({
+            id: "filesystem",
+            enabled: true,
+            transport: "stdio",
+            command: "npx",
+          }),
+        ],
+      }),
+    );
+    expect(await screen.findByText("已导入 1 个服务器，更新 0 个，当前共 1 个。")).toBeTruthy();
+  });
 });

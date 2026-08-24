@@ -116,8 +116,8 @@ export function FilterPanel({ conditions, logic, onChange, onSave, onClear }: Pr
   };
 
   return (
-    <div style={{ border: "1px solid #e0e0e0", borderRadius: 6, padding: 12, marginBottom: 12 }}>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+    <div className="filter-panel">
+      <div className="page-toolbar">
         <button onClick={() => onChange([...conditions, newCondition()], logic)}>
           ＋ 添加条件
         </button>
@@ -133,9 +133,7 @@ export function FilterPanel({ conditions, logic, onChange, onSave, onClear }: Pr
           </select>
         </span>
       </div>
-      {conditions.length === 0 && (
-        <p style={{ color: "#888" }}>空条件 = 不过滤，全量拉取（UI §5.1）</p>
-      )}
+      {conditions.length === 0 && <p className="muted">空条件 = 不过滤，全量拉取（UI §5.1）</p>}
       {conditions.map((c) => (
         <div key={c.id} style={{ display: "flex", gap: 6, marginBottom: 6 }} role="row">
           <select

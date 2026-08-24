@@ -62,12 +62,11 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
   };
 
   return (
-    <div style={{ position: "relative", width: 420 }}>
-      <div style={{ display: "flex", gap: 8 }}>
+    <div className="search-container">
+      <div className="search-control">
         <select
           value={domain}
           onChange={(e) => setDomain(e.target.value as "local" | "jira")}
-          style={{ fontSize: 13 }}
           aria-label="搜索域"
         >
           <option value="local">本地</option>
@@ -80,36 +79,15 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
           onKeyDown={(e) => {
             if (e.key === "Enter" && domain === "jira") void runJira();
           }}
-          style={{ flex: 1, fontSize: 13, padding: "4px 8px" }}
           aria-label="搜索框"
         />
       </div>
-      {busy && <div style={{ fontSize: 12, color: "#666" }}>搜索中…</div>}
-      {error && <div style={{ fontSize: 12, color: "#c62828" }}>{error}</div>}
+      {busy && <div className="caption">搜索中…</div>}
+      {error && <div className="error-message caption">{error}</div>}
       {results.length > 0 && (
-        <ul
-          style={{
-            position: "absolute",
-            top: 34,
-            left: 0,
-            right: 0,
-            margin: 0,
-            padding: 4,
-            listStyle: "none",
-            background: "#fff",
-            border: "1px solid #ddd",
-            maxHeight: 360,
-            overflowY: "auto",
-            zIndex: 10,
-          }}
-          role="listbox"
-        >
+        <ul className="search-results" role="listbox">
           {results.map((r) => (
-            <li
-              key={r.key}
-              onClick={() => onSelect(r.key)}
-              style={{ padding: "6px 8px", cursor: "pointer", borderBottom: "1px solid #f0f0f0" }}
-            >
+            <li key={r.key} onClick={() => onSelect(r.key)} className="search-result">
               <strong>{r.key}</strong> {r.title}
               <span
                 style={{

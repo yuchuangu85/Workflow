@@ -67,10 +67,10 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
 
   if (!detail) {
     return (
-      <div>
+      <section className="page">
         <button onClick={onBack}>← 返回</button>
-        {error ? <p style={{ color: "red" }}>{error}</p> : <p>加载中…</p>}
-      </div>
+        {error ? <p className="error-message">{error}</p> : <p className="muted">加载中…</p>}
+      </section>
     );
   }
 
@@ -78,8 +78,8 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
     detail.status === "Verified" || detail.status === "Resolved" ? "走单" : "开始分析";
 
   return (
-    <div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+    <section className="page">
+      <div className="page-toolbar">
         <button onClick={onBack}>← 返回</button>
         <h2 style={{ margin: 0 }}>
           {detail.key} {detail.title}
@@ -88,9 +88,9 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
         <button onClick={() => void load()}>刷新</button>
         <button onClick={() => setShowDup(true)}>查找重复问题</button>
       </div>
-      {error && <p style={{ color: "red" }}>{error}</p>}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: 16 }}>
-        <div>
+      {error && <p className="error-message">{error}</p>}
+      <div className="split-grid">
+        <div className="card">
           <h3>描述</h3>
           <p style={{ whiteSpace: "pre-wrap" }}>{detail.descriptionMd || "（无描述）"}</p>
           <h3>字段</h3>
@@ -150,7 +150,7 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
             </div>
           ))}
         </div>
-        <div style={{ borderLeft: "1px solid #e0e0e0", paddingLeft: 12 }}>
+        <aside className="card inspector-panel">
           <h3>本地任务卡</h3>
           {task ? (
             <>
@@ -170,6 +170,7 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
             <>
               <p>当前: 无任务</p>
               <button
+                className="primary"
                 onClick={() => {
                   void tasks.create(key).then(({ taskId }) => onOpenFlow(taskId));
                 }}
@@ -179,7 +180,7 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
             </>
           )}
           <p style={{ color: "#888", fontSize: 12 }}>状态驱动按钮与时间线缩略见流程页（S17）。</p>
-        </div>
+        </aside>
       </div>
 
       {showDup && (
@@ -190,6 +191,6 @@ export function TicketDetailPage({ bridge, key, onBack, onOpenFlow }: Props): JS
           onClose={() => setShowDup(false)}
         />
       )}
-    </div>
+    </section>
   );
 }

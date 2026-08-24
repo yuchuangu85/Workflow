@@ -51,6 +51,45 @@ describe("McpManager（S5 Bridge 面）", () => {
     expect(r.ok).toBe(true);
     expect(r.serverId).toBe("mock");
 
+    // 同 id 修改需要重建连接，并清理旧命名空间中的工具。
+    store.upsertServer({
+      id: "mock",
+      enabled: true,
+      transport: "stdio",
+      command: process.execPath,
+      args: ["-e", STDIO_MOCK_SCRIPT],
+      namespace: "updated",
+      status: "active",
+      retry: { max: 2, backoffMs: 100 },
+    });
+    const reconnected = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("重连超时")), 5000);
+      manager.on("serverStateChanged", (event: { id: string; to: string }) => {
+        if (event.id === "mock" && event.to === "READY") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    manager.sync();
+    await reconnected;
+    expect(manager.listTools().some((tool) => tool.qualifiedName === "jira.get_issue")).toBe(false);
+    expect(manager.listTools().some((tool) => tool.qualifiedName === "updated.get_issue")).toBe(
+      true,
+    );
+
+    // 禁用配置保留在列表中，但不维持连接。
+    store.upsertServer({
+      id: "disabled",
+      enabled: false,
+      transport: "stdio",
+      command: "unused",
+    });
+    manager.sync();
+    expect(manager.listServers().find((server) => server.id === "disabled")?.state).toBe(
+      "DISABLED",
+    );
+
     // 注册 REST 兜底 provider（能力链在配置 routing.capabilities 时生效）。
     const restStub: RestProvider = {
       id: "jira-rest",

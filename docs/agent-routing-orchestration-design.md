@@ -2,7 +2,9 @@
 
 > 主设计文档《Jira 故障自愈 Agent 客户端》§10「Agent 路由与多智能体设计」的展开方案。目标：① 完整支持已内置的 7 个 Agent（Crash / ANR / Memory / Network / Perf / Business / General）；② 以**稳定接口 + 注册表 + 三种扩展方式**保证后续可无限新增 Agent；③ 参考主流多智能体设计（LangGraph / OpenAI Swarm / CrewAI / AutoGen / Microsoft 多智能体模式）形成适合「故障诊断 + 人在环上」场景的编排范式。
 >
-> 版本：v1.0（草案）　状态：待评审
+> 版本：v1.0（设计基线）　状态：部分实现；案例库、完整编排与逐嫌疑点引用仍为 planned
+>
+> 实现校准：当前 `AgentResult` 已包含报告级 `evidenceRefs`，`Hypothesis` 包含逐假设引用；`Suspect` 当前仅有 `evidence: string`，没有 `evidenceRefs`。本文其余更完整的上下文、案例库 RAG、仲裁和恢复能力属于目标设计，不能据此推断已落地。
 
 ---
 
@@ -169,7 +171,7 @@ interface AgentResult {
   planDraft?: FixPlanDraft;          // 修复方案草稿（可选）
   handoffRequest?: HandoffRequest;   // 请求移交控制权（可选）
   confidence: number;                // 0~1
-  evidenceRefs: EvidenceRef[];       // 每个结论的证据溯源（**必填**）
+  evidenceRefs: EvidenceRef[];       // 报告级证据引用聚合（必填）
 }
 
 interface HandoffRequest {
@@ -414,7 +416,7 @@ sequenceDiagram
 
 | 记忆 | 内容 | 写入时机 | 使用 |
 |---|---|---|---|
-| 案例库 | 已解决任务蒸馏：{证据签名, 路由决策, 最终根因, 方案摘要, 结果} | 任务 DONE 时自动蒸馏入库（向量化） | 路由时召回 Top-K 相似案例注入 few-shot；仲裁时做相似度维度 |
+| 案例库（planned） | 已解决任务蒸馏：{证据签名, 路由决策, 最终根因, 方案摘要, 结果} | 目标：任务 DONE 时自动蒸馏入库（向量化） | 目标：路由时召回 Top-K 相似案例注入 few-shot；仲裁时做相似度维度 |
 | 路由偏好 | 人工改派记录 {证据模式 → 目标 Agent} | 每次改派 | L1 引擎优先应用 |
 | 项目知识 | 项目配置注入的业务规则/规范 | 配置导入 | BusinessAgent 等领域知识 |
 
@@ -450,8 +452,8 @@ stateDiagram-v2
 | 层面 | 措施 |
 |---|---|
 | 工具权限 | Agent 只读（ToolboxRead）；descriptor.tools.allow 再收窄；requiresApproval 工具走 Gate |
-| 输出校验 | AgentResult 经 JSON Schema 校验；**evidenceRefs 为空或引用不存在的结论判无效**，整份报告打回 |
-| 幻觉防护 | 证据引用回查：Arbitrator/编排层抽查 evidenceRefs 指向的证据是否真实存在于日志摘录 |
+| 输出校验 | 当前运行时校验结构与基本字段；目标门禁为：hypothesis/报告级 evidenceRefs 为空或引用不存在时判报告无效。逐 suspect 引用需先扩展类型 |
+| 幻觉防护（planned） | 证据引用回查：Arbitrator/编排层抽查 evidenceRefs 指向的证据是否真实存在于日志摘录 |
 | 插件安全 | 代码插件默认禁用 + 权限声明（读哪些工具）+ 可选签名校验；加载用受限运行环境（无网络、无 fs 写） |
 | 提示注入 | 工单描述中的「用户指令」用分隔标记包裹并系统提示隔离，禁止其覆盖任务指令 |
 | 预算与超时 | 每 Agent token 预算 + 单次 analyze 超时（默认 180s）+ 重试 1 次（退避） |
@@ -484,7 +486,7 @@ stateDiagram-v2
 
 ### 10.3 结论溯源
 
-- 报告中每个根因假设、嫌疑点、方案都带 **agentId + evidenceRefs**，UI 可点击跳回日志摘录与源码行；复盘页按「结论 → 出处」反查，全程可解释。
+- 当前报告通过顶层 `agentId`、报告级 `evidenceRefs` 与 hypothesis 级 `evidenceRefs` 溯源；suspect 使用 `evidence` 摘要。逐嫌疑点/方案的可点击 `evidenceRefs` 是 planned，需类型、校验器与 UI 同步扩展后启用。
 
 ---
 
@@ -619,7 +621,7 @@ src/agents/
 | 输出 | 通过 / 打回 |
 | 异常 | 打回附带原因，Agent 修正 1 次；再失败转人工 |
 
-### N11 案例库沉淀
+### N11 案例库沉淀（planned）
 
 | 项 | 内容 |
 |---|---|
@@ -667,4 +669,3 @@ src/agents/
 ---
 
 *文档结束。待评审项：L1 阈值与 L2 置信度阈值默认值、并行 Agent 数量上限（默认 3）、handoff 链长上限（默认 3）、仲裁五维权重是否按项目可配置。*
-

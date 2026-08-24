@@ -1,8 +1,11 @@
-# 配置 JSON Schema 全集（P0-3 契约）
+# 配置 JSON Schema 契约与字段索引（P0-3）
 
-> 5 份配置的完整 JSON Schema（draft 2020-12）：① config.json（含 llm.providers 与 repositories 两个 $defs，同时作为独立 schema id 引用）② mcp-servers.json ③ skillManifest。已确认决策：**保持现状落盘组织**；**additionalProperties 一律 false（严格拒绝）**。
+> 描述 5 个逻辑 Schema 面（draft 2020-12）：① config.json ② config 内嵌的 llm ③ config 内嵌的 repository ④ mcp-servers.json ⑤ skillManifest。实际载体为 **2 个 JSON Schema 文件 + 1 个 Skill 内联校验器**。固定结构拒绝未知字段；显式 map 结构允许受值 Schema 约束的动态键。
 >
-> 状态：契约 v1　关联：主设计 §2/§10.4/§11.1/§12.4、MCP 分册 §3、Agent 分册 §4、UI 分册 §10
+> 文档类型：实现契约（v1）
+> 实现状态：`config.json`、`mcp-servers.json` 与 Skill Manifest Schema 已落地；`budgets`、`dataLifecycle` 尚未进入 v1。
+> 验证依据：`packages/core-config/schema/config.schema.json`、`packages/mcp-client/schema/mcp-servers.schema.json`、`packages/skill-engine/src/validate.ts`（以源码为事实源）。
+> 关联：主设计 §2/§10.4/§11.1/§12.4、MCP 分册 §3、Agent 分册 §4、UI 分册 §10
 
 ---
 
@@ -11,7 +14,7 @@
 | 约定 | 规则 |
 |---|---|
 | 方言 | JSON Schema draft 2020-12（ajv 实现） |
-| 严格度 | 所有对象 additionalProperties: false（已确认）；扩展字段必须升 version |
+| 严格度 | 固定字段对象使用 `additionalProperties: false`；显式 map（如 `projectRepoMapping`、`logging.levels`）使用 `additionalProperties: <value schema>` 允许动态键 |
 | vault 引用 | 凭证类字段 pattern: ^vault://[A-Za-z0-9][A-Za-z0-9._-]*$ |
 | 敏感键告警 | env/headers/auth/apiKey 出现**明文**值（非 vault:// 前缀）→ Schema 校验后语义告警，UI 红标 |
 | 版本 | 每文件 version: const 1；变更走 §7 迁移表 |
@@ -22,92 +25,25 @@
 
 ## 2. Schema 1：config.json（主配置）
 
-```json
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mx.example.com/schemas/config.schema.json",
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "version": { "const": 1 },
-    "jira": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "instanceUrl": { "type": "string", "format": "uri" },
-        "defaultProject": { "type": "string" }
-      },
-      "required": ["instanceUrl"]
-    },
-    "llm": { "$ref": "#/$defs/llm" },
-    "repositories": { "type": "array", "items": { "$ref": "#/$defs/repository" } },
-    "projectRepoMapping": {
-      "type": "object",
-      "additionalProperties": { "type": "array", "items": { "type": "string" } }
-    },
-    "logging": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "levels": {
-          "type": "object",
-          "additionalProperties": { "enum": ["trace", "debug", "info", "warn", "error", "fatal"] }
-        },
-        "retentionDays": { "type": "integer", "minimum": 1, "default": 7 },
-        "maxDirMb": { "type": "integer", "minimum": 100, "default": 500 }
-      }
-    },
-    "routing": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "bareToolResolution": { "enum": ["priority", "strict"], "default": "priority" },
-        "capabilities": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "providers": {
-                "type": "array",
-                "items": { "type": "string", "pattern": "^(mcp|rest):[A-Za-z0-9._-]+$" }
-              }
-            },
-            "required": ["providers"]
-          }
-        }
-      }
-    },
-    "gate": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "approvalTtlSeconds": { "type": "integer", "minimum": 60, "default": 3600 }
-      }
-    },
-    "workspace": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "root": { "type": "string", "default": "~/.mx-jira-agent" },
-        "downloads": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "root": { "type": "string", "default": "~/Downloads" }
-          }
-        }
-      }
-    }
-  },
-  "required": ["version", "jira"],
-  "$defs": { "$ref": "#/$defs" }
-}
-```
+完整、可执行的 Schema 位于 `packages/core-config/schema/config.schema.json`。该文件内联定义
+`$defs.llm` 与 `$defs.repository`；本文不再复制一份容易漂移的 Schema，也不再使用无效的
+`$defs` 自引用写法。以下只列根级字段，字段细节以源码文件为准：
+
+| 根级字段 | v1 状态 |
+|---|---|
+| `version`、`jira` | 已实现；均为必需字段 |
+| `llm`、`repositories`、`projectRepoMapping` | 已实现 |
+| `logging`、`routing`、`gate`、`workspace` | 已实现 |
+| `budgets`、`dataLifecycle` | **planned / 未实现**；不得写入当前配置 |
+
+当前根对象设置 `additionalProperties: false`。因此向 `config.json` 写入 `budgets`、
+`dataLifecycle` 或其他未声明根字段会校验失败，而不是被忽略或自动生效。
 
 ---
 
-## 3. Schema 2：llm.providers（config.json 的 $defs.llm，独立 $id 可引用）
+## 3. Schema 2：llm.providers（config.json 的 `$defs.llm`）
+
+当前实现内嵌于 `config.schema.json`；下方独立 `$id` 形式用于阅读与未来外部复用，仓库目前没有单独的 `llm.schema.json` 文件。
 
 ```json
 {
@@ -165,7 +101,9 @@
 
 ---
 
-## 4. Schema 3：repositories（config.json 的 $defs.repository，独立 $id 可引用）
+## 4. Schema 3：repositories（config.json 的 `$defs.repository`）
+
+当前实现内嵌于 `config.schema.json`；下方独立 `$id` 形式用于阅读与未来外部复用，仓库目前没有单独的 `repository.schema.json` 文件。
 
 ```json
 {
@@ -314,6 +252,7 @@
 ```
 
 - 语义校验：servers[].id 唯一；http/sse 的 url 默认仅 https（http://localhost 例外需显式标记 allowInsecureHttp，v2 扩展）；status 默认 inspect（新服务器工具全禁用）。
+- 持久化文件始终使用上述规范化的 `version: 1` / `servers` 契约。MCP 管理页的 JSON 导入层可兼容常见 `{ "mcpServers": { ... } }`、服务器数组和单服务器对象，并在写入前转换到本 Schema；兼容输入不是新的持久化 Schema。
 
 ---
 
@@ -378,7 +317,7 @@
 ```
 
 - 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。
-- v1.1 补充：config.json 增加 budgets 段（软限/硬限两级，字段与默认值见 **docs/resource-budgets.md** §8），语义校验要求「软限 < 硬限」关系成立；workspace 段新增 downloads.root（日志下载根目录，默认 ~/Downloads，可在设置界面修改）。
+- `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root` 已属于当前 v1 Schema。
 
 ---
 
@@ -387,7 +326,7 @@
 | version | 变更 | 迁移动作 |
 |---|---|---|
 | 1 | 初始契约 | — |
-| 未来 | 新增字段（不破坏） | 无需迁移，热加载兼容 |
+| 未来 | 新增可选字段（不破坏） | 升级 Schema/类型；是否迁移取决于是否需要写入默认值 |
 | 未来 | 删除/改语义 | 提供 migrate 函数 + 用户确认 |
 
 - 迁移由各 loader 在读取时执行（主设计 fail-safe：迁移失败回退旧配置）。
@@ -396,13 +335,12 @@
 
 ## 8. 验收标准
 
-- [ ] 5 份 schema 可被 ajv 编译并通过基准样例与 10+ 反例（非法字段/缺必填/错误 kind 组合）
-- [ ] additionalProperties 严格拒绝：拼写错误字段报错并定位
+- [ ] 2 个 JSON Schema 文件与 1 个 Skill 内联校验器可编译，并通过基准样例与反例
+- [ ] 固定结构拒绝未知字段；显式 map 接受合法动态键并校验其值
 - [ ] 凭证明文值触发语义告警（vault 引用通过）
 - [ ] 语义校验清单（id 唯一/引用完整/条件必填）全部落地
 - [ ] 非法配置 fail-safe 回退旧配置
 
 ---
 
-*契约 v1。本文由 P0-3 任务产出（已确认：保持现状组织、additionalProperties 严格拒绝），结论回填 refinement-backlog。*
-
+*契约 v1。当前载体为 5 个逻辑面、2 个 JSON Schema 文件与 1 个 Skill 内联校验器；严格度规则见 §1。*

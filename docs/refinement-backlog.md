@@ -1,6 +1,8 @@
 # 待细化与补充清单（Refinement Backlog）
 
-> 对现有 6 份文档（主设计 / MCP / Agent / UI / 日志 / 开发计划）的缺口梳理。优先级：P0（开发前必须）→ P1（开发中）→ P2（M2 前）→ P3（发布前）；工程管理项贯穿始终。完成一项即在本文勾选并回填结论所在文档。
+> 对 docs/ 全部文档的设计与实现缺口进行跟踪。优先级沿用 P0~P3；工程管理项贯穿始终。
+>
+> **复选框语义**：本文件原有 `[x]` 仅表示“对应设计文档已产出”，不表示代码已经实现或验收通过。代码实现和验证状态以对应文档的“当前实现状态”以及自动化测试证据为准。
 
 ---
 
@@ -8,9 +10,9 @@
 
 - [x] 1. IPC 通道与消息协议规范：main↔renderer channel 清单、请求/响应/事件 envelope 格式 → 见 **docs/ipc-protocol-spec.md**
 - [x] 2. Toolbox 只读工具全集：jira/source/logs/git/memory 16 个工具的参数 Schema 与返回结构（Agent 提示词依赖）→ 见 **docs/toolbox-tools-spec.md**（已确认：纳入 memory.caseSearch、提供 jira.search）
-- [x] 3. 配置 JSON Schema 全集：config.json / mcp-servers.json / skillManifest / llm.providers / repositories 五份 → 见 **docs/config-schema-spec.md**（已确认：保持现状组织、additionalProperties 严格拒绝）
-- [x] 4. 外部 REST 端点清单：Jira / GitLab / GitHub / Gerrit 全部端点与字段映射 → 见 **docs/rest-api-endpoints.md**
-- [x] 5. Skill 变量目录全集：9 组 52 个变量（$ticket/$task/$analysis/$evidence/$plan/$commit/$verify/$transitions/$runtime）完整定义 → 见 **docs/skill-variable-catalog.md**（已确认：未知变量渲染为空+告警）
+- [x] 3. 配置 Schema 契约：5 个逻辑面，当前载体为 config.json / mcp-servers.json 两个 JSON Schema 文件与 Skill Manifest 内联校验器 → 见 **docs/config-schema-spec.md**（固定结构拒绝未知字段，显式 map 允许动态键）
+- [x] 4. 外部 REST 目标端点清单：区分当前 Jira 实现基线与 planned GitLab / GitHub / Gerrit 端点，并记录字段映射 → 见 **docs/rest-api-endpoints.md**
+- [x] 5. Skill 变量目录全集：9 组 60 个变量（$ticket/$task/$analysis/$evidence/$plan/$commit/$verify/$transitions/$runtime）完整定义 → 见 **docs/skill-variable-catalog.md**（已确认：未知变量渲染为空+告警）
 
 ---
 
@@ -62,8 +64,11 @@
 
 - [x] 19. 待评审项汇总 + ADR 决策日志：各文档末尾待评审项统一清单与决策记录 → 见 **docs/adr-decisions.md**
 - [x] 20. 编码规范：命名 / 目录 / 错误处理约定 → 见 **docs/coding-conventions.md**
+- [x] 21. 文档一致性校验：链接、标题层级、错误码、Skill 变量数量 → `pnpm docs:check`
+- [ ] 22. planned 能力落地：任务队列/仓库锁、Scheduler、案例治理、AI 评测 CLI
+- [ ] 23. 外部验证矩阵：三平台安装、Jira Cloud/Server/DC、MCP 协议版本与真实端点验证
+- [ ] 24. 升级能力闭环：迁移 dry-run、rollback、快照保留与失败恢复验证
 
 ---
 
-*优先级建议：P0（1-5）→ P1（6-9）→ P2（10-12）→ P3（13-18），19-20 贯穿始终。*
-
+*优先级建议：P0（1-5）→ P1（6-9）→ P2（10-12）→ P3（13-18）；19-24 为持续治理与实现缺口。*

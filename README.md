@@ -6,8 +6,8 @@
 
 | 形态             | 入口                                                     | 说明                                              |
 | ---------------- | -------------------------------------------------------- | ------------------------------------------------- |
-| 桌面（Electron） | `pnpm --filter @mx/app-main dev:electron`（构建见下）    | 完整 UI：列表/筛选/流程可视化/Skill 管理/报告导出 |
-| CLI              | `pnpm --filter @mx/app-main dev:cli` 或 `npx jira-agent` | 脚本化：logs tail / mcp / skill / report / diag   |
+| 桌面（Electron） | `pnpm --filter @mx/app-main dev:electron`（构建见下）    | UI 基线：列表/筛选/流程可视化/Skill 管理/报告导出 |
+| CLI              | `pnpm --filter @mx/app-main dev:cli` 或 `npx jira-agent` | 脚本化：logs tail / mcp / skill / report          |
 | Web dev          | `pnpm dev:web`                                           | 渲染层开发（需主进程桥）                          |
 
 ## 快速开始
@@ -21,6 +21,7 @@ npm install --cache "$PWD/.npm-cache" --logs-dir "$PWD/.npm-logs"
 ./node_modules/.bin/pnpm -r test      # 264 tests
 ./node_modules/.bin/pnpm -r lint
 ./node_modules/.bin/pnpm -r typecheck
+npm run docs:check                    # 文档链接/编号/契约枚举一致性
 
 # 2) 覆盖率（核心 8 包 ≥80%，S21 验收）
 ./node_modules/.bin/pnpm --filter @mx/task-core --filter @mx/core-storage --filter @mx/agent-runtime --filter @mx/shared-telemetry --filter @mx/skill-engine --filter @mx/duplicate-detector --filter @mx/report-engine --filter @mx/app-main test:coverage
@@ -45,7 +46,7 @@ jira-agent skill list | import <file> | export <id>
 jira-agent report export --format md|html --task <taskId> [--name <文件名>]
 ```
 
-兼容矩阵见 **docs/performance-compatibility.md**（macOS 13+/Win10/11/Linux；CLI Node ≥18；Electron 内置 Node ≥20；git ≥2.30）。
+目标兼容矩阵见 **docs/performance-compatibility.md**（macOS 13+/Win10/11/Linux；CLI Node ≥18；Electron 内置 Node ≥20；git ≥2.30）；完整平台与外部依赖矩阵尚未全部验证。
 
 ## 架构
 
@@ -70,13 +71,15 @@ packages/
 
 ## 里程碑
 
-| 里程碑      | 步骤        | 状态                                      |
-| ----------- | ----------- | ----------------------------------------- |
-| M1 地基     | S0~S6       | ✅ 查单/附件/MCP 管理/审计日志            |
-| M2 分析     | S7~S11      | ✅ 单号 → 报告 + 嫌疑点                   |
-| M3 修复闭环 | S12~S17     | ✅ 单号 → 人工确认 → 代码进远端           |
-| M4 走单闭环 | S14+S18+S21 | ✅ E2E 主路径自动化（e2e-main-path.test） |
-| M5 规模化   | S19~S22     | ✅ 报告/重复/质量门禁/分发                |
+> S0~S22 是开发计划步骤编号，不代表每一步的全部验收项均已完成。当前 `task-runner` 中路由、源码定位、方案生成、patch、commit 与 push 仍含 dev 占位逻辑；`e2e-main-path.test.ts` 是真实 handler 装配配合 mock IPC/Jira HTTP 的集成测试，不是 Electron UI、真实仓库、真实 LLM 或真实 Jira 的端到端验收。
+
+| 里程碑      | 步骤        | 当前状态 |
+| ----------- | ----------- | -------- |
+| M1 地基     | S0~S6       | 基础代码与仓库内测试已具备；外部 MCP/Jira 兼容仍需专项验证 |
+| M2 分析     | S7~S11      | 基础模块已具备；task-runner 的实际路由、定位与方案生成仍为 dev 占位 |
+| M3 修复闭环 | S12~S17     | FSM、审批和 handler 骨架已具备；patch/commit/push 真实执行尚未闭环 |
+| M4 走单闭环 | S14+S18+S21 | handler 级 mock 集成测试已覆盖走单主路径；不等同真实环境 E2E |
+| M5 规模化   | S19~S22     | 报告、重复检测与分发基线已具备；队列锁、生产门禁和规模化使用未验收 |
 
 ## 文档
 

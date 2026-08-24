@@ -59,7 +59,7 @@ class TypedError extends Error {
 
 ## 5. 契约同步约定
 
-- JSON Schema 与 TS 类型**同源生成**（schema 为唯一事实源，types 由脚本生成，禁止手写双份）。
+- 目标规范：JSON Schema 与 TS 类型应**同源生成**（schema 为唯一事实源，types 由脚本生成）。当前配置 Schema 与 `packages/core-config/src/types.ts` 仍为手工同步，生成脚本尚未落地；在迁移完成前，契约变更必须同时修改二者并补一致性测试，禁止假定自动生成已经生效。
 - 契约变更（IPC/Toolbox/配置 Schema/变量目录）必须先提 ADR 再改文档再改代码。
 - 交叉引用文档同步（README §3 清单）。
 
@@ -100,4 +100,3 @@ class TypedError extends Error {
 ---
 
 *v1。本文由持续-20 任务产出，结论回填 refinement-backlog。*
-

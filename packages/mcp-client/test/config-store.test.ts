@@ -53,6 +53,25 @@ describe("McpConfigStore（S4）", () => {
     expect(store.last?.servers.length).toBe(0);
   });
 
+  it("保存新增 defaults 时保留嵌套标量值", () => {
+    const userFile = path.join(root, "defaults.json");
+    const store = new McpConfigStore(userFile);
+    store.load();
+
+    const saved = store.save({
+      defaults: {
+        timeout: { connectMs: 1200, requestMs: 8000 },
+        retry: { max: 2, backoffMs: 300 },
+      },
+    });
+
+    expect(saved.config.defaults).toEqual({
+      timeout: { connectMs: 1200, requestMs: 8000 },
+      retry: { max: 2, backoffMs: 300 },
+    });
+    expect(JSON.parse(fs.readFileSync(userFile, "utf8"))).toMatchObject(saved.config);
+  });
+
   it("明文 http 非 localhost 触发语义告警", () => {
     const userFile = path.join(root, "warn.json");
     fs.writeFileSync(

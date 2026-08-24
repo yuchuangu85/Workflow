@@ -2,7 +2,9 @@
 
 > 定位：客户端自身（Electron 主进程 / 渲染进程、CLI、Agent 子系统、MCP 连接、git 操作）在**开发期与运行期的问题追踪能力**。与业务审计日志（主设计 §14.3）互补：审计回答「做了什么、谁做的」，本方案回答「**哪里出错、为什么慢、如何复现**」。两者共享 traceId，可互相跳转。
 >
-> 版本：v1.0（草案）　状态：待评审
+> 版本：v1.0（设计基线）　状态：部分实现
+>
+> 实现校准：`@mx/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供基础 `jira-agent logs tail [--lines N] [-f]`。主进程代码中存在生成诊断目录/`diag.json` 的 `createDiagHandlers` helper，但尚未注册到 IPC handler、UI 或 CLI；`diag.export` 目前仅有 channel 常量，不能视为可调用能力。日志高级过滤、日志查看器、`jira-agent diag export`、watchdog、Electron crashReporter、zip/密码诊断包、OTLP 与完整跨进程 trace 贯通仍为 planned。
 
 ---
 
@@ -155,7 +157,7 @@ flowchart TB
 
 ```mermaid
 flowchart TD
-    R["traceId = taskId<br/>根 span: N0 启动"] --> S1["span: N1~N18 各节点"]
+    R["traceId = 调用方提供的任务关联 ID<br/>根 span: N0 启动"] --> S1["span: N1~N18 各节点"]
     S1 --> S2["span: agent.crash.analyze"]
     S2 --> S3["span: llm.chat × n（含重试）"]
     S2 --> S4["span: tool.source.locate"]
@@ -165,7 +167,7 @@ flowchart TD
 
 | 概念 | 取值 | 生成时机 |
 |---|---|---|
-| traceId | task_<ticketKey>_<startTs> | 任务创建（createTask） |
+| traceId | 调用方提供的 opaque 关联 ID；建议格式 `task_<ticketKey>_<startTs>`，但当前库不强制也不自动生成 | 任务入口调用 `runWithTrace` 时传入 |
 | spanId | sp_<节点/调用>_<序号> | 节点开始、Agent 调用、工具调用、LLM 调用、MCP 调用、人工门禁 |
 | span 属性 | name / startTs / endTs / durationMs / status(ok|failed|timeout|waiting_human) / attributes | 结束时写入 |
 
@@ -213,7 +215,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | 路径 | ~/.mx-jira-agent/logs/ 下按模块分文件：main.log、agents.log、mcp.log、llm.log、renderer.log、ext/<serverId>.log |
 | 轮转 | 按日轮转 + 单文件 20MB 上限；保留 7 天；总目录上限 500MB（超限删最旧） |
 | 格式 | 每行一条 JSON（含 spans 行：type=span 记录） |
-| 查询 | CLI / 查看器用流式解析过滤（不做日志 DB，7 天量级可接受）；trace 级导出为 JSON 树 |
+| 查询 | 当前基础 CLI tail 读取文件尾部；查看器、多维过滤与 trace JSON 树导出 planned |
 | 清理 | 设置页可手动清理；诊断包导出前自动轮转 |
 
 ---
@@ -225,8 +227,8 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | 入口 | 说明 |
 |---|---|
 | 彩色控制台 | pnpm dev 时 pino-pretty：按级别着色、单行摘要、错误自动展开堆栈 |
-| CLI | jira-agent logs tail -f --module mcp --level debug --task MX-1234 --since 10m |
-| 日志查看器 | 设置 → 开发者工具 → 日志：实时流 + 模块/级别/任务/关键字过滤 + span 树视图 + 「跳转审计」按钮 |
+| CLI（基础版已实现） | 当前：`jira-agent logs tail [--lines N] [-f]`，读取日志目录内全部 `.log`；planned：`--module/--level/--task/--since` 高级过滤 |
+| 日志查看器（planned） | 目标：设置 → 开发者工具 → 日志，支持实时流、过滤、span 树与审计跳转；当前未实现 |
 | 环境变量 | MX_AGENT_LOG_LEVEL=debug 一键全模块降级 |
 
 ### 8.2 span 树视图
@@ -248,7 +250,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 
 ## 9. 崩溃捕获与诊断包
 
-### 9.1 崩溃与异常
+### 9.1 崩溃与异常（planned）
 
 | 事件 | 处理 |
 |---|---|
@@ -257,18 +259,18 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | 慢调用 watchdog | Agent/LLM/MCP 调用超时（如 3×预算）→ 打点当前异步堆栈（dumpAsyncStack）→ error 日志，便于定位死锁/挂起 |
 | 启动失败 | 启动期日志独立文件 bootstrap.log，首屏引导页可直接导出 |
 
-### 9.2 诊断包（support bundle）
+### 9.2 诊断包（helper 阶段；完整 support bundle planned）
 
 | 内容 | 说明 |
 |---|---|
-| 日志 | 近 24h 全模块（含轮转文件） |
-| spans | 最近 N 个任务的 trace JSON 树 |
-| 配置 | config / mcp-servers（**脱敏后**：vault 引用保留、明文值置空） |
-| 版本 | 客户端 / 各 MCP 服务器 / Node / Electron / 系统信息 |
-| 审计摘录 | 关联任务的审计事件 |
-| 生成方式 | 设置 → 导出诊断包（zip）；CLI：jira-agent diag export |
+| 日志 | helper 当前收集每个 `.log` 最多 200 行尾部；近 24h 全模块/轮转文件收集 planned |
+| spans | 最近 N 个任务的 trace JSON 树（planned） |
+| 配置 | helper 当前读取 `config.json` 并脱敏；合并 mcp-servers 的完整视图 planned |
+| 版本 | helper 当前记录客户端固定版本及 Node/系统信息；MCP Server/Electron 版本 planned |
+| 审计摘录 | helper 当前仅记录 DB 表计数；关联任务审计事件导出 planned |
+| 生成方式 | 当前仅有未注册的 `createDiagHandlers` helper，可生成目录及 `diag.json`；尚无 IPC/UI/CLI 调用入口。planned：注册 handler、设置页导出 zip 与 CLI `jira-agent diag export` |
 
-### 9.3 远程上报（opt-in）
+### 9.3 远程上报（opt-in，planned）
 
 - 仅在用户明确开启时，把**脱敏后的**诊断包上传到配置的内网端点（默认关闭）；上传记录入审计。
 
@@ -373,7 +375,7 @@ cli/
 | 输出 | span + 专项日志 |
 | 异常 | 超时 → watchdog 转储异步堆栈 |
 
-### N7 日志查看器
+### N7 日志查看器（planned）
 
 | 项 | 内容 |
 |---|---|
@@ -382,16 +384,16 @@ cli/
 | 输出 | 查看器界面 |
 | 异常 | 历史量大 → 流式解析分页 |
 
-### N8 CLI 日志命令
+### N8 CLI 日志命令（基础版已实现，高级过滤 planned）
 
 | 项 | 内容 |
 |---|---|
-| 输入 | jira-agent logs tail -f --module --level --task --since |
-| 处理 | 流式 tail 多文件合并，按参数过滤输出 |
+| 输入 | 当前：`jira-agent logs tail [--lines N] [-f]`；目标再支持 `--module/--level/--task/--since` |
+| 处理 | 当前读取目录内全部 `.log` 的末尾 N 行并可轮询 follow；多维过滤 planned |
 | 输出 | 终端日志流 |
-| 异常 | 无匹配文件 → 提示可用模块列表 |
+| 异常 | 当前无日志文件时提示目录；按模块提示可用列表随高级过滤一并 planned |
 
-### N9 崩溃捕获与 watchdog
+### N9 崩溃捕获与 watchdog（planned）
 
 | 项 | 内容 |
 |---|---|
@@ -400,14 +402,14 @@ cli/
 | 输出 | 崩溃日志 + minidump（opt-in） |
 | 异常 | 崩溃写日志本身失败 → 尽力写 bootstrap.log |
 
-### N10 诊断包导出
+### N10 诊断包导出（helper 已实现，对外接入/zip/CLI planned）
 
 | 项 | 内容 |
 |---|---|
-| 输入 | 导出指令（UI 或 CLI） |
-| 处理 | 收集日志（24h）/ spans / 配置（脱敏）/ 版本 / 审计摘录 → zip（可选密码） |
-| 输出 | 诊断包文件 |
-| 异常 | 组装失败 → 分项重试，缺项标注 |
+| 输入 | 当前仅可由代码直接调用 helper；IPC/UI/CLI 入口尚未注册 |
+| 处理 | 当前收集配置（脱敏）/ DB 表计数 / 每文件最多 200 行日志尾部 / 版本 → `diag.json`；目标再加入 24h 日志、spans、审计摘录与 zip（可选密码） |
+| 输出 | helper 可生成诊断目录，但当前不是用户可调用能力；目标为可从 IPC/UI/CLI 导出的诊断包文件 |
+| 异常 | 当前 helper 对配置/DB/日志缺失做局部容错；分项重试与缺项清单 planned |
 
 ---
 
@@ -417,10 +419,9 @@ cli/
 |---|---|---|
 | M1 | pino 接入 + 模块命名 + 文件/控制台出口 + 轮转 | 开发期彩色日志可用，级别可配 |
 | M2 | TraceContext/withSpan + LLM/MCP 专项 span + 渲染日志转发 | 一次任务可还原 span 树 |
-| M3 | 日志查看器（流+过滤+span 树）+ CLI tail + 跳转审计 | 定位一个真实 bug 全程靠查看器完成 |
-| M4 | 崩溃捕获 + watchdog + 诊断包 + OTLP 预留 | 用户侧问题一键回传可复现 |
+| M3（部分实现） | 已有基础 CLI tail；高级过滤、日志查看器（流+过滤+span 树）与跳转审计 planned | 定位一个真实 bug 全程靠查看器完成 |
+| M4（helper 阶段） | 已有诊断目录生成 helper，但尚未对外注册；崩溃捕获 + watchdog + zip 诊断包 + OTLP 仍 planned | 用户侧问题一键回传可复现 |
 
 ---
 
 *文档结束。待评审项：生产默认级别（renderer 是否升 info）、日志保留期与容量上限默认值、远程上报端点规范、LLM 摘要长度默认值。*
-

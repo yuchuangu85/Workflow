@@ -1,6 +1,8 @@
 # 客户端开发分步实施方案
 
-> 依据 5 册设计文档（主设计 / MCP / Agent / UI / 日志追踪）整理。共 **10 个阶段 22 步**，依赖关系见 §0；每步列出：目标 / 包含内容 / 依赖 / 验收标准 / 关联文档。与各文档里程碑（M1~M5/M8）的对齐见 §3。
+> 依据 5 册设计文档（主设计 / MCP / Agent / UI / 日志追踪）整理。共 **11 个阶段（阶段 0~10）、23 步（S0~S22）**，依赖关系见 §0；每步列出：目标 / 包含内容 / 依赖 / 验收标准 / 关联文档。与各文档里程碑（M1~M5/M8）的对齐见 §3。
+>
+> **当前实现状态（截至 2026-08-24）**：本计划是实施拆解与验收目标，不是完成清单。仓库已形成 15 个 workspace package，并按 S0~S22 建立首轮代码基线，但未逐项满足本文验收标准。`app-main/src/task-runner.ts` 的路由、源码定位、方案生成、patch、commit 与 push 仍含 dev 占位逻辑；`e2e-main-path.test.ts` 仅验证真实 handler 装配与 mock IPC/Jira HTTP 的集成路径，不是 Electron UI、真实仓库、真实 LLM 或真实 Jira E2E。完整队列/仓库锁、统一调度器、迁移 dry-run/rollback、完整 Streamable HTTP 会话等仍为 planned。
 
 ---
 
@@ -293,7 +295,7 @@ flowchart TD
 | 项 | 内容 |
 |---|---|
 | 目标 | 质量门禁 |
-| 包含内容 | 单元测试（FSM 全路径/路由与规则引擎/脱敏/筛选编译）；集成测试（MCP mock、流程 dry-run、Jira wiremock）；E2E（双域搜索→开始→审批→走单 主路径）；安全核对（主设计 §14 清单）；性能（日志量级/列表虚拟滚动） |
+| 包含内容 | 目标：单元测试（FSM 全路径/路由与规则引擎/脱敏/筛选编译）、集成测试（MCP mock、流程 dry-run、Jira mock）、Electron UI + 真实依赖 E2E、安全核对与性能验证。当前 `e2e-main-path.test.ts` 属于 handler 级 mock 集成测试，不作为真实 E2E 完成证据 |
 | 依赖 | S14、S17、S18 |
 | 验收 | 核心路径覆盖率 ≥ 80%；安全清单逐项通过 |
 | 关联文档 | 主设计 §14/§15、日志分册 §8 |
@@ -312,13 +314,13 @@ flowchart TD
 
 ## 12. 里程碑对齐
 
-| 里程碑 | 覆盖步骤 | 总验收 |
-|---|---|---|
-| M1 地基 | S0~S6 | 能查单、能下附件、MCP 可管理、全程审计与日志 |
-| M2 分析 | S7~S11 | 单号 → 报告 + 嫌疑点（路由准确） |
-| M3 修复闭环 | S12~S17 | 单号 → 人工确认 → 代码进远端 |
-| M4 走单闭环 | S14 走单 + S18 + S21 部分 | 全链路走通真实工单 |
-| M5 规模化 | S19~S22 | 团队日常使用（报告/重复/发布） |
+| 里程碑 | 覆盖步骤 | 目标总验收 | 当前状态 |
+|---|---|---|---|
+| M1 地基 | S0~S6 | 能查单、能下附件、MCP 可管理、全程审计与日志 | 基础实现；外部环境未全量验证 |
+| M2 分析 | S7~S11 | 单号 → 报告 + 嫌疑点（路由准确） | 模块基线已具备；运行器路由/定位/方案仍含 dev 占位 |
+| M3 修复闭环 | S12~S17 | 单号 → 人工确认 → 代码进远端 | FSM/审批骨架已具备；patch/commit/push 真实执行未闭环 |
+| M4 走单闭环 | S14 走单 + S18 + S21 部分 | 全链路走通真实工单 | handler 级 mock 集成路径通过；真实工单 E2E 未验收 |
+| M5 规模化 | S19~S22 | 团队日常使用（报告/重复/发布） | 部分实现；队列锁、生产门禁与团队规模化未验收 |
 
 ---
 
@@ -341,10 +343,11 @@ flowchart TD
 | source-index | domain | S7~S8 | core-config、shared-telemetry |
 | llm-client（多 Provider） | domain | S10 | core-config、shared-telemetry |
 | agent-runtime（SPI/registry/router/orchestrator） | domain | S9、S11、S12 | llm-client、source-index |
-| agent-builtins（内置 7 Agent） | domain | S11 | agent-runtime |
-| task-core（FSM/pipeline/gate/queue/scheduler） | domain | S12 | core-storage、agent-runtime、mcp-client、jira-client |
-| skills（渲染/校验） | domain | S18 | core-config、shared-telemetry |
-| report（md/html 导出） | domain | S19 | core-storage、shared-telemetry |
+| 内置 Agent（当前位于 agent-runtime，未拆独立 package） | domain | S11 | agent-runtime |
+| task-core（FSM/pipeline/gate；queue/scheduler 为 planned） | domain | S12 | core-storage、agent-runtime、mcp-client、jira-client |
+| skill-engine（渲染/校验） | domain | S18 | core-config、shared-telemetry |
+| report-engine（md/html 导出） | domain | S19 | core-storage、shared-telemetry |
+| duplicate-detector（重复问题召回/判定） | domain | S20 | shared-telemetry |
 | app-main（Electron 主进程/CLI 宿主） | app | S0、S22 | 全部 domain |
 | app-ui（renderer，React） | app | S15~S17 | app-main（经 IPC 契约） |
 
@@ -369,5 +372,4 @@ flowchart TD
 
 ---
 
-*文档结束。执行建议：先冻结 §9（Agent SPI）、§3.2（MCP 配置字段）、§5.1（日志字段）三份契约再并行开工 B/C 组。*
-
+*文档结束。历史执行顺序为先冻结 Agent SPI、MCP 配置字段与日志字段再并行开发；当前仅建立了覆盖 S0~S22 的首轮代码基线，后续需关闭 dev 占位、planned 能力与真实环境验收差距。*

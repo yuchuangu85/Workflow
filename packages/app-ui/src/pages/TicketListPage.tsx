@@ -109,8 +109,8 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
   const jql = compileJql(conditions, logic).jql;
 
   return (
-    <div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+    <section className="page">
+      <div className="page-toolbar">
         <h2 style={{ margin: 0 }}>工单列表</h2>
         <select
           value={group}
@@ -135,13 +135,18 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           批量导入
         </button>
         <button onClick={() => setShowDup(true)}>重复查找</button>
-        <button onClick={() => void startPull()} disabled={pulling} aria-label="增量拉取">
+        <button
+          className="primary"
+          onClick={() => void startPull()}
+          disabled={pulling}
+          aria-label="增量拉取"
+        >
           {pulling ? "拉取中…" : "增量拉取"}
         </button>
         <button onClick={() => void load()}>刷新</button>
       </div>
 
-      {error && <p style={{ color: "red" }}>{error}</p>}
+      {error && <p className="error-message">{error}</p>}
 
       {showFilter && (
         <FilterPanel
@@ -166,6 +171,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           {conditions.map((c) => (
             <span
               key={c.id}
+              className="chip"
               style={{
                 display: "inline-flex",
                 alignItems: "center",
@@ -189,7 +195,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
       )}
 
       {jql && (
-        <p style={{ color: "#888", fontSize: 12 }} aria-label="jql-preview">
+        <p className="caption" aria-label="jql-preview">
           JQL 预览: {jql}
         </p>
       )}
@@ -254,6 +260,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
               <td>
                 <button onClick={() => onOpen(r.key)}>查看</button>
                 <button
+                  className="primary"
                   onClick={() => {
                     void tasks.create(r.key).then(({ taskId }) => onStartTask(taskId));
                   }}
@@ -274,7 +281,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
       </table>
 
       {pullStats && (
-        <p style={{ color: "#666", fontSize: 12 }} aria-label="pull-progress">
+        <p className="caption" aria-label="pull-progress">
           拉取进度: 已拉 {pullStats.totalFetched} 条{" "}
           {pullStats.finished ? "（已完成）" : "（继续中）"}
         </p>
@@ -290,6 +297,6 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           onOpenTicket={onOpen}
         />
       )}
-    </div>
+    </section>
   );
 }

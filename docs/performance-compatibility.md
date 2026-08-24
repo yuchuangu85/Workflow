@@ -2,7 +2,9 @@
 
 > 定义客户端支持的环境矩阵（OS/运行时/git/Jira/MCP 协议/LLM）与可量化的性能预算，含测量方法与 CI 基准门禁。
 >
-> 状态：契约 v1　关联：development-plan S22、P1-9 资源预算、日志分册 §8.1 指标
+> 状态：目标矩阵 v1 / 未完成全矩阵验证　关联：development-plan S22、P1-9 资源预算、日志分册 §8.1 指标
+>
+> 验证边界：以下“支持范围”是发布目标，不是已认证声明。当前仓库未见三平台 Playwright 冒烟、完整 Jira Server/DC 适配、双 MCP 协议矩阵或五项性能基准 CI；在对应验收项通过前，应表述为 planned / 未验证。
 
 ---
 
@@ -10,12 +12,12 @@
 
 | 维度 | 支持范围 | 说明 |
 |---|---|---|
-| 操作系统 | macOS 13+（x64/arm64）、Windows 10/11、Linux（主流发行版） | CI 三平台矩阵测试 |
+| 操作系统 | 目标：macOS 13+（x64/arm64）、Windows 10/11、Linux（主流发行版） | 未完成 CI 三平台矩阵验证 |
 | 运行时 | Electron 内置 Node（≥20）；CLI 形态要求 Node ≥18 | 无需用户装 Node（Electron 形态） |
 | git | ≥2.30 | 浅克隆/部分克隆能力需要 |
-| Jira | Cloud（/rest/api/3 为主）；Server/DC 8.x/9.x（/rest/api/2 适配，v1.1 提供） | P0-4 端点清单为 Cloud 基线；Server 差异：端点前缀与部分字段名 |
-| MCP 协议 | 2024-11-05 与 2025-03-26 双版本协商；stdio / Streamable HTTP / SSE | 握手版本不符 → 提示升级服务器 |
-| LLM | OpenAI 兼容端点；Anthropic Messages API；本地 CLI（claude/codex/codebuddy 版本不做硬约束，检测 headless 参数可用性） | 不可用时降级链兜底 |
+| Jira | Cloud `/rest/api/3` 为当前实现基线；Server/DC 8.x/9.x `/rest/api/2` 适配 planned（v1.1） | Server/DC 尚未验证，不属于当前已认证范围 |
+| MCP 协议 | 目标：2024-11-05 与 2025-03-26 双版本协商；stdio / Streamable HTTP / SSE | 完整协议/transport 矩阵未验证 |
+| LLM | 目标：OpenAI 兼容端点、Anthropic Messages API、本地 CLI（claude/codex/codebuddy） | provider 降级存在设计，完整兼容矩阵未验证 |
 | 外部命令 | git、npx 必须；claude/codex/codebuddy 可选（缺失时对应 provider 置灰） | PATH 探测 + UI 明示 |
 
 ---
@@ -56,7 +58,7 @@
 |---|---|
 | 基准测试 | 启动/列表/筛选/索引/解析 5 项基准脚本进 CI，波动 >±20% 告警 |
 | 埋点 | 交互链路计时入开发日志（traceId 贯通），P95 由日志分册指标面板汇总 |
-| 兼容性测试 | CI 三平台跑冒烟 E2E（P3-13 冒烟 3 条）；发版前全量矩阵 |
+| 兼容性测试（planned） | CI 三平台跑冒烟 E2E（P3-13 冒烟 3 条）；发版前全量矩阵；当前尚未接入 |
 | 降级声明 | 超预算项必须降级并明示（如超大仓仅符号索引），不得静默变慢 |
 
 ---
@@ -71,4 +73,3 @@
 ---
 
 *契约 v1。本文由 P3-14 任务产出，结论回填 refinement-backlog。*
-

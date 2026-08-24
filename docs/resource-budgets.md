@@ -1,8 +1,11 @@
 # 大文件与资源预算（P1-9）
 
-> 量化全部资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级，全部参数纳入 config.json 的 budgets 段（config-schema v1.1 补充，见 §8）。
+> 量化目标资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级。`budgets` 配置段为后续版本设计，当前尚未纳入 config.json。
 >
-> 状态：契约 v1　关联：主设计 N3/N4/N5、toolbox 契约 §1 截断、Agent 分册 §7.1、P1-6 §5、日志分册 §7
+> 文档类型：目标设计（planned）
+> 实现状态：部分既有字段（如 `logging.retentionDays/maxDirMb`）已实现；统一 `budgets` 段及本文全部超限策略尚未实现。
+> 验证依据：`packages/core-config/schema/config.schema.json`（当前根级字段事实源）。
+> 关联：主设计 N3/N4/N5、toolbox 契约 §1 截断、Agent 分册 §7.1、P1-6 §5、日志分册 §7
 
 ---
 
@@ -89,10 +92,10 @@
 
 ## 8. 配置归属
 
-- 本文件全部阈值归入 config.json 的 **budgets 段**（软限/硬限两级字段），作为 config-schema v1.1 补充；v1 已有字段（logging.retentionDays/maxDirMb、workspace.root）保持不变。
-- config-schema-spec.md 语义校验补充：budgets.* 取值需满足「软限 < 硬限」关系。
+- **planned**：后续 Schema 版本可将本文阈值归入 config.json 的 `budgets` 段，并校验 `budgets.*` 的「软限 < 硬限」关系。
+- **当前事实**：v1 Schema 仅包含既有字段（如 `logging.retentionDays/maxDirMb`、`workspace.root`），没有 `budgets`。
+- 当前根对象设置 `additionalProperties: false`；写入 `budgets` 会被校验拒绝，不会被忽略或生效。必须先升级 Schema、类型、迁移与运行时读取逻辑，再开放该配置段。
 
 ---
 
 *契约 v1。本文由 P1-9 任务产出，结论回填 refinement-backlog。*
-

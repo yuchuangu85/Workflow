@@ -2,7 +2,9 @@
 
 > 客户端对外部系统全部 REST/git 调用的唯一清单：Jira（/rest/api/3）、GitLab（/api/v4）、GitHub（/repos）、Gerrit（git refs/for）。每条端点含：用途、认证、关键字段、调用节点/文档引用、错误处理。与主设计 §9.2 能力矩阵一一对应，MCP 通道之外的兜底实现以此为准。
 >
-> 状态：契约 v1　关联：主设计 §8/§9.2/§12.3/§13、UI 分册 §5.2/§5.3、IPC 契约 §5.3
+> 状态：实现基线 + planned 清单　关联：主设计 §8/§9.2/§12.3/§13、UI 分册 §5.2/§5.3、IPC 契约 §5.3
+>
+> 实现校准：`packages/jira-client/src/client.ts` 已覆盖工单详情/搜索分页/评论/附件/transition/创建/链接/createmeta；当前通用 request 仅实现 Bearer 认证、401/403→`E_AUTH`、404→`E_NOT_FOUND`、409→`E_CONFLICT`、其余非 2xx→`E_SERVER`，仅 transition 的 409 会重新拉取并重试一次。统一超时、全调用审计、流式附件与大小校验、429 Retry-After、通用重试/熔断、幂等去重均为 planned。`/project`、`/status`、`/user/search` 尚未实现；GitLab/GitHub/Gerrit 小节也是 planned 集成清单。
 
 ---
 
@@ -10,11 +12,11 @@
 
 | 约定 | 规则 |
 |---|---|
-| 认证 | PAT/token 只存 vault（vault:// 引用）；Jira 用 Authorization: Bearer；GitLab 用 PRIVATE-TOKEN；GitHub 用 Authorization: Bearer；Gerrit 用 SSH key 或 HTTP 密码 |
-| 分页 | Jira：startAt/maxResults（≤50）；GitLab/GitHub：page/per_page（≤100）；结果合并去重 |
-| 超时 | 默认 requestMs=60000；附件下载单独 180s |
-| 审计 | 全部调用记 tool.call/rest.call 审计（端点/入参脱敏/耗时/fallbackUsed） |
-| 错误 | 统一映射 IPC 错误码（§7） |
+| 认证 | 当前 Jira client 通过 `tokenProvider` 获取 token 并发送 Bearer；vault 存储约束由上层负责。GitLab/GitHub/Gerrit 认证均 planned |
+| 分页 | 当前 Jira 搜索支持 startAt/maxResults（搜索 maxResults 限制为 ≤50），评论支持 startAt/maxResults；GitLab/GitHub 分页与跨页合并去重 planned |
+| 超时（planned） | 目标：默认 requestMs=60000、附件下载 180s；当前 fetch 未设置 AbortSignal/超时 |
+| 审计（planned） | 目标：全部调用记录 tool.call/rest.call；当前 JiraRestClient 未统一记录每次 REST 调用审计 |
+| 错误 | 当前仅做基础 HTTP 状态映射，详见 §7；超时、429 和通用重试策略 planned |
 | 兜底关系 | 本清单为 MCP 通道的能力兜底（能力矩阵见主设计 §9.2），优先级由 routing.capabilities 决定 |
 
 ---
@@ -35,29 +37,29 @@
 | 端点 | 方法 | 关键参数/字段 | 用途 | 引用 |
 |---|---|---|---|---|
 | /issue/{key}?fields=attachment | GET | attachment[]（id,filename,size,mimeType,created） | 附件元数据 | 主设计 N2/N3 |
-| /attachment/content/{id} | GET | 二进制流（流式落盘，校验大小） | 日志下载（**必须 REST**，多数 MCP Server 未暴露） | 主设计 N4、MCP 分册 §9.2 |
+| /attachment/content/{id} | GET | 当前以 `arrayBuffer()` 整体读入内存；流式落盘与大小校验 **planned** | 日志下载（多数 MCP Server 未暴露） | 主设计 N4、MCP 分册 §9.2 |
 
 ### 2.3 写操作（全部走门禁）
 
 | 端点 | 方法 | 请求体 | 用途 | 门禁 |
 |---|---|---|---|---|
 | /issue/{key}/comment | POST | { body } | 评论回写（只增） | G2 可选 |
-| /issue/{key}/transitions | POST | { transition: { id }, fields: { resolution: { name }, comment: [{ add: { body } }], fixVersions: [{ add: [{ name }] }] } } | 走单 | **G4** + approvalId + idempotencyKey |
-| /issue | POST | { fields: { project: { key }, issuetype: { name }, summary, description, priority?, components?, versions?, environment? } } | 克隆创建新单 | G4 + approvalId |
-| /issueLink | POST | { type: { name: "Duplicate" }, inwardIssue: { key }, outwardIssue: { key } } | 重复问题链接 | G4 + approvalId |
+| /issue/{key}/transitions | POST | { transition: { id }, fields: { resolution: { name }, comment: [{ add: { body } }], fixVersions: [{ add: [{ name }] }] } } | 走单 | G4 由上层执行；`approvalId`/`idempotencyKey` 不由 JiraRestClient 校验，幂等去重 planned |
+| /issue | POST | { fields: { project: { key }, issuetype: { name }, summary, description, priority?, components?, versions?, environment? } } | 克隆创建新单 | G4 由上层执行；REST client 本身不校验 approvalId |
+| /issueLink | POST | { type: { name: "Duplicate" }, inwardIssue: { key }, outwardIssue: { key } } | 重复问题链接 | G4 由上层执行；REST client 本身不校验 approvalId |
 
 ### 2.4 元数据（筛选/表单动态枚举）
 
 | 端点 | 方法 | 用途 | 引用 |
 |---|---|---|---|
-| /project | GET | 项目枚举（多条件筛选） | UI §5.1 |
-| /status | GET | 状态枚举（多状态动态增加） | UI §5.1 |
-| /user/search?query= | GET | 人名/邮箱搜索回填 | UI §5.1 |
+| /project | GET | 项目枚举（多条件筛选）— **planned，当前未实现** | UI §5.1 |
+| /status | GET | 状态枚举（多状态动态增加）— **planned，当前未实现** | UI §5.1 |
+| /user/search?query= | GET | 人名/邮箱搜索回填 — **planned，当前未实现** | UI §5.1 |
 | /issue/createmeta?projectKeys=&issuetypeNames= | GET | 克隆表单动态字段（必填项/可选值） | UI §5.3 N20 |
 
 ---
 
-## 3. GitLab REST（基础路径 /api/v4）
+## 3. GitLab REST（planned，基础路径 /api/v4）
 
 | 端点 | 方法 | 关键字段 | 用途 | 引用 |
 |---|---|---|---|---|
@@ -69,7 +71,7 @@
 
 ---
 
-## 4. GitHub REST（基础路径 /repos/{owner}/{repo}）
+## 4. GitHub REST（planned，基础路径 /repos/{owner}/{repo}）
 
 | 端点 | 方法 | 关键字段 | 用途 | 引用 |
 |---|---|---|---|---|
@@ -80,7 +82,7 @@
 
 ---
 
-## 5. Gerrit（无标准 REST，走 git 协议）
+## 5. Gerrit（planned；无标准 REST，走 git 协议）
 
 | 操作 | 方式 | 说明 | 引用 |
 |---|---|---|---|
@@ -116,16 +118,18 @@
 |---|---|---|
 | 401 / 403 | E_AUTH | 提示 PAT 过期，引导重新授权 |
 | 404 | E_NOT_FOUND | 提示刷新（单已删除/无权） |
-| 409（transition 状态冲突） | E_CONFLICT | 重新拉取 transitions 后重试 |
-| 429 | 退避重试 | 尊重 Retry-After，指数退避 ≤3 次 |
-| 5xx / 超时 | E_SERVER / E_TIMEOUT | 熔断计数，降级链下一级（MCP 分册 §6.2） |
-| 幂等 | — | 写操作带 idempotencyKey，客户端去重表 |
+| 409（transition 状态冲突） | E_CONFLICT | 当前仅 transition：重新拉取 transitions，仍可达时重试一次；其他请求不重试 |
+| 429 | 当前映射 E_SERVER | Retry-After + 指数退避 ≤3 次为 planned |
+| 5xx | E_SERVER | 当前不做通用重试/熔断；降级链由更上层能力路由负责 |
+| 网络失败 / 超时 | 当前无统一映射 | AbortSignal 超时、E_TIMEOUT 与通用重试为 planned |
+| 幂等 | 当前未实现 | `idempotencyKey` 参数目前未用于请求或去重；客户端去重表为 planned |
 
 ---
 
 ## 8. 验收标准
 
-- [x] 端点清单覆盖主设计 §9.2 能力矩阵全部能力（查单/附件/评论/走单/克隆/链接/搜索，S14 补 createmeta/分页游标/issueLink）
+- [x] 文档清单覆盖主设计 §9.2 目标能力（不等同于全部端点已实现）
+- [ ] `/project`、`/status`、`/user/search` 与 GitLab/GitHub/Gerrit planned 集成落地并测试
 - [ ] 每条端点有认证方式、分页、错误处理说明
 - [ ] 写操作端点全部标注门禁与幂等键
 - [ ] 字段映射可执行（ADF→Markdown、createmeta 动态字段兜底）
@@ -134,4 +138,3 @@
 ---
 
 *契约 v1。本文由 P0-4 任务产出，结论回填 refinement-backlog。*
-

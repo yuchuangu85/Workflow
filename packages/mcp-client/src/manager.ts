@@ -40,13 +40,18 @@ export class McpManager extends EventEmitter {
 
   // 配置 diff 生效：新增建连接、修改重建、删除断开（MCP 分册 §3.5）。
   sync(): void {
+    const previous = new Map(this.config.map((server) => [server.id, JSON.stringify(server)]));
     const loaded = this.store.load();
-    this.config = loaded.config.servers.filter((s) => s.enabled);
+    this.config = loaded.config.servers;
     this.capabilities = (loaded.config as McpConfigWithRouting).routing?.capabilities ?? {};
+    this.priorities.clear();
     for (const s of loaded.config.servers) this.priorities.set(s.id, s.priority ?? 100);
-    const nextIds = new Set(this.config.map((s) => s.id));
+    const enabled = this.config.filter((server) => server.enabled);
+    const nextIds = new Set(enabled.map((server) => server.id));
     for (const id of [...this.connections.keys()]) {
-      if (!nextIds.has(id)) {
+      const next = enabled.find((server) => server.id === id);
+      const changed = next !== undefined && previous.get(id) !== JSON.stringify(next);
+      if (!nextIds.has(id) || changed) {
         const conn = this.connections.get(id)!;
         conn.disable();
         this.connections.delete(id);
@@ -54,7 +59,7 @@ export class McpManager extends EventEmitter {
         this.breakers.delete(id);
       }
     }
-    for (const s of this.config) {
+    for (const s of enabled) {
       const existing = this.connections.get(s.id);
       if (!existing) {
         const conn = new McpConnection(s);

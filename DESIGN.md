@@ -1,0 +1,97 @@
+# Design
+
+## Source of truth
+
+- Status: Active
+- Last refreshed: 2026-08-24
+- Primary product surfaces: Electron desktop application; shared React Web renderer
+- Evidence reviewed: `docs/ui-design.md`, `packages/app-ui/src/App.tsx`, all files under `packages/app-ui/src/components` and `packages/app-ui/src/pages`
+
+## Brand
+
+- Personality: calm, precise, native-feeling, trustworthy developer tooling
+- Trust signals: visible system status, restrained color, clear hierarchy, predictable confirmation dialogs
+- Avoid: web-dashboard gradients, oversized cards, neon colors, playful consumer styling, fake macOS traffic lights
+
+## Product goals
+
+- Goals: make the workflow feel like a focused macOS productivity application; keep dense Jira and diagnostic data readable
+- Non-goals: pixel-copy a specific Apple app; hide operational detail; redesign information architecture
+- Success signals: every current screen shares one visual system; primary actions are obvious; tables and long-form diagnostics remain efficient
+
+## Personas and jobs
+
+- Primary personas: developers, support engineers, technical leads
+- User jobs: find a Jira ticket, inspect evidence, supervise an automated repair, approve gated actions, review results
+- Key contexts of use: long desktop sessions, information-dense workflows, light and dark macOS appearances
+
+## Information architecture
+
+- Primary navigation: persistent translucent sidebar
+- Core routes/screens: ticket list, ticket detail, task flow, MCP management, Skill management, task/history/settings placeholders
+- Content hierarchy: window toolbar → sidebar section → page toolbar → grouped cards/tables → secondary metadata
+
+## Design principles
+
+- Native restraint: use macOS system fonts, materials, radii, shadows and control dimensions without decorative excess
+- Dense but breathable: preserve data density while using consistent 8px spacing and grouped surfaces
+- State before decoration: status, selection, focus and destructive intent must remain visually unambiguous
+- Tradeoffs: native familiarity and readability take priority over brand novelty
+
+## Visual language
+
+- Color: semantic system-blue accent, neutral translucent chrome, semantic red/orange/green statuses, automatic dark appearance
+- Typography: `-apple-system`, BlinkMacSystemFont and system fallbacks; 13px application body, compact metadata, strong page titles
+- Spacing/layout rhythm: 4/8/12/16/24px scale; 52px toolbar; 184px sidebar
+- Shape/radius/elevation: 6px controls, 10–14px grouped surfaces, subtle 1px borders and layered shadows
+- Motion: 120–180ms state transitions; disabled when reduced motion is requested
+- Imagery/iconography: restrained monochrome Unicode/SF-symbol-like navigation marks; no decorative raster imagery
+
+## Components
+
+- Existing components to reuse: AppLayout, GlobalSearch, StatusBadge, FilterPanel, DuplicatePanel
+- New/changed components: CSS token layer, macOS toolbar/sidebar, grouped tables, sheets/dialogs, empty states
+- Variants and states: default, hover, active, focus-visible, disabled, primary, destructive, success/warning/error
+- Token/component ownership: `packages/app-ui/src/styles.css`; structural hooks live with React components
+
+## Accessibility
+
+- Target standard: WCAG 2.1 AA for text and interactive controls
+- Keyboard/focus behavior: all controls retain native keyboard behavior and receive a visible system-blue focus ring
+- Contrast/readability: semantic colors are paired with tinted backgrounds and borders; dark mode has separate tokens
+- Screen-reader semantics: preserve native button/input/table elements; navigation items use buttons and active state
+- Reduced motion and sensory considerations: honor `prefers-reduced-motion`
+
+## Responsive behavior
+
+- Supported breakpoints/devices: desktop-first Electron; renderer remains usable down to 820px
+- Layout adaptations: sidebar narrows, page toolbars wrap, two-column detail/flow panels collapse to one column
+- Touch/hover differences: minimum 28px desktop controls; hover is supplementary, never the only state signal
+
+## Interaction states
+
+- Loading: compact inline progress copy in a muted status surface
+- Empty: centered grouped empty state with next action
+- Error: tinted red message surface, preserving actionable detail
+- Success: restrained green confirmation surface
+- Disabled: lower contrast without removing labels
+- Offline/slow network: show stale/error state rather than silently replacing data
+
+## Content voice
+
+- Tone: concise, technical, calm
+- Terminology: retain Jira, MCP, Agent, Skill and gate names from the domain documents
+- Microcopy rules: action labels start with verbs; destructive actions state their effect; avoid celebratory language
+
+## Implementation constraints
+
+- Framework/styling system: React 18 and plain CSS; no new dependency
+- Design-token constraints: all shared color, spacing, radius and elevation values come from CSS custom properties
+- Performance constraints: no large images; backdrop filters restricted to persistent chrome and modal overlays
+- Compatibility constraints: Electron `file://` production build and Vite Web development mode; light/dark appearance
+- Test/screenshot expectations: Vitest remains green; production build is launched in Electron and checked by screenshot/CDP
+
+## Open questions
+
+- [ ] Decide whether Windows/Linux should emulate the same visual system or receive platform-specific chrome later / product / low impact
+- [x] User-selectable system/light/dark appearance overrides `prefers-color-scheme` and is stored locally

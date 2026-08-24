@@ -2,7 +2,9 @@
 
 > 定义三大质量指标的量化评测：路由准确率、幻觉率（evidenceRefs 真实性）、仲裁一致性；以及评测集三层结构、执行流程、CI 门禁阈值与数据治理。评测离线可重复，与内置 Agent match 规则（P2-10）共用样本。
 >
-> 状态：契约 v1　关联：Agent 分册 §5/§6.3/§9、builtin-agents-prompts.md、development-plan S21
+> 状态：planned / 未实现　关联：Agent 分册 §5/§6.3/§9、builtin-agents-prompts.md、development-plan S21
+>
+> 当前仓库未包含 `evaluation/datasets/`、`jira-agent eval run` 实现、HTML/JSON 评测报告器或相应 CI 门禁。以下规模、命令和阈值均为目标设计；现有单元测试不能替代本评测体系。
 
 ---
 
@@ -48,7 +50,7 @@
 | e2e（L3） | 完整 analyze → locate → planDraft | 嫌疑点命中标注文件/行、根因假设与标注一致（相似度或人工抽检） |
 
 - 可重复性：评测配置固定 LLM provider（评测专用网关/本地模型）、temperature=0、记录模型版本与 git commit；随机种子固定。
-- CLI：jira-agent eval run --suite route|hallucination|arbitration|e2e --dataset l1|l2|l3；报告输出 JSON + HTML（混淆矩阵、失败样本清单）。
+- 目标 CLI（planned）：`jira-agent eval run --suite route|hallucination|arbitration|e2e --dataset l1|l2|l3`；目标报告输出 JSON + HTML（混淆矩阵、失败样本清单）。
 
 ---
 
@@ -62,7 +64,7 @@
 | SchemaCompliance | 100% | 100% |
 | ArbitrationAgreement | ≥85% | ≥80% |
 
-- 未达门禁 → 阻止合并（CI fail）+ 失败样本清单驱动修复（改 match 规则/改 prompt/加样本）。
+- 接入 CI 后，未达门禁 → 阻止合并（CI fail）+ 失败样本清单驱动修复（改 match 规则/改 prompt/加样本）。当前尚未启用该门禁。
 - 线上闭环：PlanAcceptance 与人工改派率每周回顾，改派高频样本回灌评测集。
 
 ---
@@ -90,4 +92,3 @@
 ---
 
 *契约 v1。本文由 P2-11 任务产出，结论回填 refinement-backlog。*
-

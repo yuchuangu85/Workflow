@@ -2,7 +2,9 @@
 
 > 一个通过 npm 分发、独立安装的本地客户端：从 Jira 工单出发，经 MCP 查询工单 → 下载日志 → 智能分析 → 按原因路由不同 Agent → 结合本地源码定位根因 → 给出修复方案 → 人工确认 → 修复提交推送 → 本地标记已解决 → 人工验证 → 一键走单同步 Jira 工作流。
 >
-> 版本：v1.0（草案）　作者：MX / Workflow　状态：待评审
+> 版本：v1.0　作者：MX / Workflow　状态：设计基线（部分实现）
+>
+> **当前实现状态（截至 2026-08-24）**：仓库已按 pnpm workspace 拆为 15 个 package，并实现配置/存储、stdio + 基础 HTTP/SSE MCP 适配、Jira REST、任务 FSM/Pipeline、IPC/UI、报告与重复检测等代码基线。`task-runner` 的路由、源码定位、方案生成、patch、commit 与 push 仍含 dev 占位；`e2e-main-path.test.ts` 是 handler 级 mock 集成测试，不是 Electron UI/真实 LLM/仓库/Jira E2E。完整 Streamable HTTP 会话、队列/仓库锁、统一 Scheduler、迁移 dry-run/rollback及部分安全与 AI 质量门禁尚未实现。发生冲突时，以源码、测试、ADR 和专题文档中的“当前实现状态”为准。
 
 ---
 
@@ -55,7 +57,7 @@
 |---|---|---|---|
 | D1 | 客户端形态 | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI + 本地 Web UI** 轻量形态 | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git） |
 | D2 | 分发方式 | npm 包 @mx/jira-agent-client，npm i -g 安装；Electron 壳用 electron-builder 打安装包 | npx @mx/jira-agent-client 即开即用 |
-| D3 | Jira 查询通道 | **MCP 客户端**（@modelcontextprotocol/sdk），stdio 拉起 jira-mcp-server，或连公司统一 MCP 网关（streamable HTTP） | 附件二进制下载多数 MCP Server 未暴露 → 用 **Jira REST + PAT** 兜底 |
+| D3 | Jira 查询通道 | **MCP 客户端**：stdio 拉起本地服务器；当前 HTTP 仅为 JSON-RPC POST（可解析 JSON/缓冲 SSE 响应）；基础 SSE 用于兼容旧网关 | 完整 Streamable HTTP 会话/增量流式/恢复及 legacy SSE 握手均 planned；附件下载用 **Jira REST + PAT** 兜底 |
 | D4 | LLM 接入 | 多形态 Provider 注册表（多种可选）：① **本地 CLI 调起**（claude / codex / codebuddy，headless json 输出）；② **打包 SDK + 配置 key**（@anthropic-ai/sdk、@openai/codex、openai SDK）；③ 内网网关 / 本地推理（OpenAI 兼容 / Anthropic）；支持默认 + 运行期切换 + 故障降级链 | 不允许把源码/日志发送到外部 SaaS；官方 API 直连默认关闭、需显式同意（见 §10.4） |
 | D5 | Agent 框架 | **自研轻量编排**：Router(分类器) + AgentRegistry + 专用 Agent，基于统一 AgentContext 与工具总线 | LangGraph 可替代编排层；MVP 阶段自研更可控 |
 | D6 | 源码定位 | 源码配置支持**本地目录 / 在线仓库双端**与**多仓库**（项目 ↔ 仓库多对多映射）；每仓库建立索引：**AST 符号索引 + 向量检索 + git blame** 三层，跨仓库联合检索 | ctags/LSIF 可作 AST 索引替代；在线仓库默认不 clone（按需只读拉取），可选浅克隆（§11.1） |
@@ -104,7 +106,7 @@ flowchart TB
     end
 
     subgraph CAP["能力层 · 工具总线 Toolbox"]
-        C1["MCP Client（stdio / HTTP）"]
+        C1["MCP Client（stdio / 基础 HTTP POST / 基础 SSE）"]
         C2["Jira REST Client（附件下载 / 走单）"]
         C3["Git Service（clone / branch / commit / push）"]
         C4["Source Index Service（AST + 向量 + blame）"]
@@ -160,7 +162,7 @@ flowchart TB
 | AgentRegistry | 智能层 | 注册/发现 Agent，管理 Agent 能力描述与适用条件 | resolve(category) |
 | 各专用 Agent | 智能层 | 针对特定故障域的分析/定位/方案生成 | analyze(ctx) → AnalysisReport |
 | LLM Client | 智能层 | 统一模型调用、重试、超时、用量统计；Provider 注册表（本地 CLI / 打包 SDK / 网关）适配、切换与降级 | chat(messages, opts) |
-| MCP Client | 能力层 | MCP 生命周期（initialize/list_tools/call_tool），stdio/HTTP 双 transport | callTool(name, args) |
+| MCP Client | 能力层 | MCP 生命周期（initialize/list_tools/call_tool）；stdio、基础 HTTP POST、基础兼容 SSE。完整 Streamable HTTP 会话/流式/恢复 planned | callTool(name, args) |
 | Jira REST Client | 能力层 | 附件下载、transition、comment、fields 更新 | downloadAttachment(id), transition(key, id) |
 | Git Service | 能力层 | 分支、diff、commit、push，全部可审计 | commit(msg), push(remote, branch) |
 | Source Index | 能力层 | 源码索引构建与语义/符号检索 | locate(symbols, stacktrace) |
@@ -284,6 +286,8 @@ stateDiagram-v2
 ```
 
 **门禁（Gate）标注**：REVIEWING→FIXING（G1 方案确认）、FIXED→COMMITTED（G2 提交确认）、COMMITTED→PUSHED（G3 推送确认）、VERIFIED→TRANSITIONING（G4 走单确认）。
+
+> 相位图描述的是 `TaskPhase`；人工控制另由 `TaskStatus = RUNNING | PAUSED | ABORTED` 表示。`ABORTED` 为终态且不可恢复，`resume` 仅适用于 `PAUSED`。`FAILED` 是可重试相位，不等同于 `ABORTED`。
 
 ---
 
@@ -523,9 +527,9 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    C["客户端 (Node 主进程)<br/>MCP Client @modelcontextprotocol/sdk"]
+    C["客户端 (Node 主进程)<br/>自研基础 MCP Client"]
     S1["jira-mcp-server<br/>(stdio 子进程)"]
-    S2["公司 MCP 网关<br/>(streamable HTTP)"]
+    S2["公司 MCP 网关<br/>(当前基础 HTTP；完整 Streamable planned)"]
     J["Jira 实例"]
     R["Jira REST API<br/>(PAT, 兜底)"]
     C -->|stdio| S1 --> J
@@ -859,12 +863,14 @@ sequenceDiagram
 | 预检失败 | Agent 迭代修复 ≤ N 轮；超限转人工 |
 | push 被拒 | 提示 rebase，冲突转人工；AI 不自动解决冲突 |
 | 走单失败 | 保持 VERIFIED 可重试；展示服务端原始错误 |
-| 用户任意时刻中止 | 工作副本保留，任务挂起（可恢复）；无半成品提交 |
-| 整体回滚 | 本地 git reset --hard baseSha（仅工作副本）+ 客户端任务回退状态；Jira 侧评论保留并追加「方案已撤回」说明（可选） |
+| 用户任意时刻中止（ADR-011/012 修订） | 工作副本保留，任务进入 **ABORTED 终态且不可恢复**；继续处理须创建新任务。原子写操作已发出时等待结果并记录，不做远端回滚 |
+| 整体回滚 | 对未中止任务可在显式确认后执行本地 git reset --hard baseSha（仅工作副本）并回退业务相位；Jira 侧评论保留并可追加「方案已撤回」说明。ABORTED 任务不因清理或 reset 恢复，继续须创建新任务 |
 
 ---
 
 ## 16. npm 包结构与安装形态
+
+> 下列单包目录树是早期逻辑视图。当前 as-built 结构为 `packages/*`，主要包包括 `app-main`、`app-ui`、`task-core`、`mcp-client`、`jira-client`、`agent-runtime`、`source-index`、`skill-engine`、`report-engine` 等；实际路径以 workspace 为准。
 
 ```text
 @mx/jira-agent-client/
@@ -908,13 +914,13 @@ sequenceDiagram
 
 ## 17. 实施里程碑
 
-| 阶段 | 范围 | 验收标准 |
-|---|---|---|
-| M1 地基 | npm 包骨架、配置/凭证/工作区、MCP Client、Jira REST Client、审计 | 能查单、能下附件、全程审计 |
-| M2 分析 | Log Analyzer、Router、GeneralAgent、源码 AST 索引 | 单号 → 报告 + 嫌疑点 |
-| M3 修复闭环 | 专用 Agent（Crash/ANR 先行）、方案/diff、G1、Sandbox 写、预检、commit/push（G2/G3） | 单号 → 人工确认 → 代码进远端 |
-| M4 走单闭环 | 验证清单、G4、transition、评论/字段回写、复盘页 | 全链路走通一个真实工单 |
-| M5 规模化 | 其余 Agent、向量检索、多 Agent 仲裁、PR 工作流、Gerrit 支持、批量队列 | 团队内 10+ 人日常使用 |
+| 阶段 | 范围 | 目标验收标准 | 当前状态 |
+|---|---|---|---|
+| M1 地基 | npm 包骨架、配置/凭证/工作区、MCP Client、Jira REST Client、审计 | 能查单、能下附件、全程审计 | 基础实现；外部系统未全量验证 |
+| M2 分析 | Log Analyzer、Router、GeneralAgent、源码 AST 索引 | 单号 → 报告 + 嫌疑点 | 模块基线已具备；task-runner 路由/定位/方案仍含 dev 占位 |
+| M3 修复闭环 | 专用 Agent（Crash/ANR 先行）、方案/diff、G1、Sandbox 写、预检、commit/push（G2/G3） | 单号 → 人工确认 → 代码进远端 | FSM/审批骨架已具备；patch/commit/push 真实执行未闭环 |
+| M4 走单闭环 | 验证清单、G4、transition、评论/字段回写、复盘页 | 全链路走通一个真实工单 | handler 级 mock 集成路径通过；真实工单 E2E 未验收 |
+| M5 规模化 | 其余 Agent、向量检索、多 Agent 仲裁、PR 工作流、Gerrit 支持、批量队列 | 团队内 10+ 人日常使用 | 部分实现；批量队列、PR/Gerrit 与团队规模化未验收 |
 
 ---
 
@@ -945,5 +951,4 @@ interface Agent {
 
 ---
 
-*文档结束。待评审项：D1 客户端形态（**已决策 ADR-010：Electron 首发 + 三形态同构**）、D4 LLM Provider 默认选择与官方 API 外发开关默认值、commit 模板规范、transition 目标状态与字段要求、报告导出命名规则（单号+时间戳 vs 仅单号）。*
-
+*文档结束。已决策：D1 客户端形态（ADR-010）、官方 API 外发默认关闭（ADR-008）、报告默认按 Jira key 命名且可修改（ADR-009）。待评审/补审计项：D4 默认 Provider、commit 模板细节、transition 目标状态与字段要求、同名报告重复导出策略。*

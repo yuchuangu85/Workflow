@@ -11,8 +11,9 @@
     "dev:cli": "pnpm --filter @mx/app-main dev:cli",
     "dev:electron": "pnpm --filter @mx/app-main dev:electron",
     "test": "pnpm -r test",
-    "lint": "pnpm -r lint",
+    "lint": "pnpm -r lint && eslint scripts/validate-docs.mjs",
     "typecheck": "pnpm -r typecheck",
+    "docs:check": "node scripts/validate-docs.mjs",
     "format": "prettier --write \"packages/**/*.{ts,tsx,json,md}\"",
     "bootstrap:pnpm": "node -e \"console.log(require(\"pnpm/package.json\").version)\""
   },

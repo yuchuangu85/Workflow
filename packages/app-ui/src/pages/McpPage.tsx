@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import { formatMcpJson, MCP_JSON_EXAMPLE, parseMcpJson } from "../mcp-json";
 
 interface ServerItem {
   id: string;
@@ -41,6 +42,9 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     url: "",
   });
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [addMode, setAddMode] = useState<"form" | "json">("form");
+  const [jsonText, setJsonText] = useState(MCP_JSON_EXAMPLE);
+  const [jsonResult, setJsonResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = async (): Promise<void> => {
@@ -80,6 +84,38 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     await refresh();
   };
 
+  const formatJson = (): void => {
+    try {
+      setJsonText(formatMcpJson(jsonText));
+      setError(null);
+    } catch (formatError) {
+      setError(
+        `JSON 语法错误: ${formatError instanceof Error ? formatError.message : String(formatError)}`,
+      );
+    }
+  };
+
+  const importJson = async (): Promise<void> => {
+    try {
+      const config = parseMcpJson(jsonText);
+      const r = await bridge.invoke("mcp.importConfig", config);
+      if (!r.ok) {
+        setJsonResult(null);
+        setError(r.error?.message ?? "导入失败");
+        return;
+      }
+      const result = r.data as { imported: number; updated: number; total: number };
+      setJsonResult(
+        `已导入 ${result.imported} 个服务器，更新 ${result.updated} 个，当前共 ${result.total} 个。`,
+      );
+      setError(null);
+      await refresh();
+    } catch (importError) {
+      setJsonResult(null);
+      setError(importError instanceof Error ? importError.message : String(importError));
+    }
+  };
+
   const test = async (): Promise<void> => {
     const payload = {
       id: draft.id || "test-draft",
@@ -109,9 +145,11 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
   };
 
   return (
-    <div>
-      <h2>MCP 管理</h2>
-      {error && <div style={{ color: "#c62828" }}>{error}</div>}
+    <section className="page">
+      <div className="page-toolbar">
+        <h2>MCP 管理</h2>
+      </div>
+      {error && <div className="error-message">{error}</div>}
       <table style={{ borderCollapse: "collapse", width: "100%" }}>
         <thead>
           <tr>
@@ -139,48 +177,100 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
         </tbody>
       </table>
 
-      <h3>添加服务器（新服务器 inspect：工具默认禁用）</h3>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <input
-          placeholder="id"
-          value={draft.id}
-          onChange={(e) => setDraft({ ...draft, id: e.target.value })}
-          aria-label="服务器 id"
-        />
-        <input
-          placeholder="名称"
-          value={draft.name}
-          onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-          aria-label="服务器名称"
-        />
-        <select
-          value={draft.transport}
-          onChange={(e) => setDraft({ ...draft, transport: e.target.value })}
-          aria-label="传输方式"
-        >
-          <option value="stdio">stdio</option>
-          <option value="http">http</option>
-          <option value="sse">sse</option>
-        </select>
-        {draft.transport === "stdio" ? (
-          <input
-            placeholder="command（如 npx）"
-            value={draft.command}
-            onChange={(e) => setDraft({ ...draft, command: e.target.value })}
-            aria-label="command"
-          />
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-heading-row">
+          <h3>添加服务器（新服务器 inspect：工具默认禁用）</h3>
+          <div className="segmented-control" aria-label="MCP 配置方式">
+            <button
+              type="button"
+              className={addMode === "form" ? "active" : undefined}
+              aria-pressed={addMode === "form"}
+              onClick={() => setAddMode("form")}
+            >
+              表单配置
+            </button>
+            <button
+              type="button"
+              className={addMode === "json" ? "active" : undefined}
+              aria-pressed={addMode === "json"}
+              onClick={() => setAddMode("json")}
+            >
+              JSON 配置
+            </button>
+          </div>
+        </div>
+        {addMode === "form" ? (
+          <div className="mcp-form-row">
+            <input
+              placeholder="id"
+              value={draft.id}
+              onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+              aria-label="服务器 id"
+            />
+            <input
+              placeholder="名称"
+              value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              aria-label="服务器名称"
+            />
+            <select
+              value={draft.transport}
+              onChange={(e) => setDraft({ ...draft, transport: e.target.value })}
+              aria-label="传输方式"
+            >
+              <option value="stdio">stdio</option>
+              <option value="http">http</option>
+              <option value="sse">sse</option>
+            </select>
+            {draft.transport === "stdio" ? (
+              <input
+                placeholder="command（如 npx）"
+                value={draft.command}
+                onChange={(e) => setDraft({ ...draft, command: e.target.value })}
+                aria-label="command"
+              />
+            ) : (
+              <input
+                placeholder="url（https://…）"
+                value={draft.url}
+                onChange={(e) => setDraft({ ...draft, url: e.target.value })}
+                aria-label="url"
+              />
+            )}
+            <button className="primary" onClick={() => void add()}>
+              添加
+            </button>
+            <button onClick={() => void test()}>测试连接</button>
+          </div>
         ) : (
-          <input
-            placeholder="url（https://…）"
-            value={draft.url}
-            onChange={(e) => setDraft({ ...draft, url: e.target.value })}
-            aria-label="url"
-          />
+          <div className="mcp-json-panel">
+            <p className="field-help">
+              支持常见的 <code>mcpServers</code> 格式、项目的 <code>version/servers</code>
+              格式、服务器数组或单服务器对象。同 id 会更新，其他现有配置保留。
+            </p>
+            <textarea
+              className="json-editor"
+              aria-label="MCP JSON 配置"
+              spellCheck={false}
+              value={jsonText}
+              onChange={(event) => setJsonText(event.target.value)}
+            />
+            <div className="json-actions">
+              <button type="button" onClick={() => setJsonText(MCP_JSON_EXAMPLE)}>
+                载入示例
+              </button>
+              <button type="button" onClick={formatJson}>
+                格式化 JSON
+              </button>
+              <button type="button" className="primary" onClick={() => void importJson()}>
+                导入配置
+              </button>
+            </div>
+          </div>
         )}
-        <button onClick={() => void add()}>添加</button>
-        <button onClick={() => void test()}>测试连接</button>
+        {testResult && addMode === "form" && <div className="success-message">{testResult}</div>}
+        {jsonResult && addMode === "json" && <div className="success-message">{jsonResult}</div>}
       </div>
-      {testResult && <div style={{ color: "#2e7d32" }}>{testResult}</div>}
 
       <h3>工具浏览（inspect 模式默认禁用，逐个启用）</h3>
       <ul>
@@ -197,6 +287,6 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
       <p style={{ color: "#666", fontSize: 12 }}>
         日志抽屉在 S17 流程页接入（记录流/审计抽屉同源）。
       </p>
-    </div>
+    </section>
   );
 }

@@ -16,13 +16,22 @@ export interface McpConfigLoadResult {
   source: "loaded" | "fallback";
 }
 
-function deepMerge<T extends object>(base: T, override: Partial<T>): T {
-  if (Array.isArray(base) || Array.isArray(override)) return override as T;
-  const out: Record<string, unknown> = { ...(base as unknown as Record<string, unknown>) };
-  for (const [k, v] of Object.entries(override as Record<string, unknown>)) {
-    out[k] = deepMerge(out[k] as object, v as object);
+function isMergeableObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mergeValues(base: unknown, override: unknown): unknown {
+  if (override === undefined) return base;
+  if (Array.isArray(override) || !isMergeableObject(override)) return override;
+  const out: Record<string, unknown> = isMergeableObject(base) ? { ...base } : {};
+  for (const [k, v] of Object.entries(override)) {
+    out[k] = mergeValues(out[k], v);
   }
-  return out as unknown as T;
+  return out;
+}
+
+function deepMerge<T>(base: T, override: Partial<T>): T {
+  return mergeValues(base, override) as T;
 }
 
 export class McpConfigStore extends EventEmitter {

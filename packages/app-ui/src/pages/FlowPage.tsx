@@ -120,10 +120,10 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
 
   if (!view) {
     return (
-      <div>
+      <section className="page">
         <button onClick={onBack}>← 回列表</button>
-        {error ? <p style={{ color: "red" }}>{error}</p> : <p>加载任务中…</p>}
-      </div>
+        {error ? <p className="error-message">{error}</p> : <p className="muted">加载任务中…</p>}
+      </section>
     );
   }
 
@@ -173,16 +173,16 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   };
 
   return (
-    <div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+    <section className="page">
+      <div className="page-toolbar">
         <button onClick={onBack}>← 回列表</button>
         <h2 style={{ margin: 0 }}>{view.ticketKey} 分析流程</h2>
         <StatusBadge
           text={view.phase}
           tone={view.phase === "FAILED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
         />
-        {view.lastError && <span style={{ color: "red" }}>{view.lastError}</span>}
-        <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+        {view.lastError && <span className="error-message">{view.lastError}</span>}
+        <span className="toolbar-spacer">
           {view.status === "RUNNING" && (
             <button onClick={() => void tasks.pause(taskId)}>⏸ 暂停</button>
           )}
@@ -206,13 +206,14 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
           </button>
         </span>
       </div>
-      {error && <p style={{ color: "red" }}>{error}</p>}
+      {error && <p className="error-message">{error}</p>}
 
       {/* 流程管道：4 阶段 16 节点 */}
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
         {STAGES.map((stage) => (
           <div
             key={stage.title}
+            className="card stage-card"
             style={{
               flex: 1,
               minWidth: 200,
@@ -228,6 +229,7 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
                 return (
                   <button
                     key={n}
+                    className={`flow-node${selected === n ? " selected" : ""}`}
                     onClick={() => setSelected(n)}
                     style={{
                       textAlign: "left",
@@ -235,7 +237,6 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
                       border: "1px solid #ddd",
                       borderRadius: 4,
                       padding: "4px 6px",
-                      background: selected === n ? "#e3f2fd" : "#fff",
                     }}
                   >
                     <StatusBadge
@@ -253,9 +254,9 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
         ))}
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 320px", gap: 12 }}>
+      <div className="split-grid">
         {/* 记录流（实时）+ 状态时间线 */}
-        <div style={{ border: "1px solid #e0e0e0", borderRadius: 6, padding: 8 }}>
+        <div className="card">
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
             <strong>记录流</strong>
             <select
@@ -269,7 +270,7 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
             </select>
           </div>
           <div style={{ maxHeight: 360, overflow: "auto", fontSize: 13 }}>
-            {filtered.length === 0 && <p style={{ color: "#888" }}>暂无记录（事件实时追加）</p>}
+            {filtered.length === 0 && <p className="muted">暂无记录（事件实时追加）</p>}
             {filtered.map((r) => (
               <div
                 key={r.id}
@@ -289,10 +290,10 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
         </div>
 
         {/* 节点详情 */}
-        <div style={{ border: "1px solid #e0e0e0", borderRadius: 6, padding: 8 }}>
+        <div className="card inspector-panel">
           <strong>节点详情</strong>
           {!selected ? (
-            <p style={{ color: "#888", fontSize: 13 }}>点击流程节点查看详情与证据</p>
+            <p className="muted">点击流程节点查看详情与证据</p>
           ) : (
             <div style={{ fontSize: 13 }}>
               <p>
@@ -309,6 +310,7 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
       {/* DONE 总结页（主设计 N18：时间线/Agent 消耗/commit/Jira 新状态） */}
       {view.phase === "DONE" && (
         <div
+          className="success-message"
           style={{
             border: "1px solid #2e7d32",
             borderRadius: 6,
@@ -342,6 +344,7 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
       {/* 导出对话框（UI §7.5：格式单选/文件名默认 <JIRA-KEY>/路径） */}
       {showExport && (
         <div
+          className="modal-backdrop"
           style={{
             position: "fixed",
             inset: 0,
@@ -351,7 +354,7 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
             justifyContent: "center",
           }}
         >
-          <div style={{ background: "#fff", borderRadius: 8, padding: 16, width: 420 }}>
+          <div className="modal-sheet" style={{ width: 420 }}>
             <h3>导出报告</h3>
             <p>
               格式:
@@ -392,17 +395,21 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
             <p style={{ color: "#888", fontSize: 12 }}>
               默认保存到 ~/.mx-jira-agent/reports/&lt;单号&gt;/（可另存为任意目录）
             </p>
-            {exportResult && <p style={{ color: "#2e7d32", fontSize: 12 }}>{exportResult}</p>}
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            {exportResult && <p className="success-message">{exportResult}</p>}
+            <div className="modal-actions">
               <button onClick={() => setShowExport(false)}>关闭</button>
-              <button disabled={!exportName.trim()} onClick={() => void doExport()}>
+              <button
+                className="primary"
+                disabled={!exportName.trim()}
+                onClick={() => void doExport()}
+              >
                 导出
               </button>
             </div>
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -448,6 +455,7 @@ function ApprovalDialog(props: {
 
   return (
     <div
+      className="modal-backdrop"
       style={{
         position: "fixed",
         inset: 0,
@@ -457,7 +465,7 @@ function ApprovalDialog(props: {
         justifyContent: "center",
       }}
     >
-      <div style={{ background: "#fff", borderRadius: 8, padding: 16, width: 420 }}>
+      <div className="modal-sheet" style={{ width: 420 }}>
         <h3>
           {p.title ?? props.pending.gate}（{props.pending.gate}）
         </h3>
@@ -499,11 +507,12 @@ function ApprovalDialog(props: {
             {JSON.stringify(p, null, 2)}
           </pre>
         )}
-        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
-          <button disabled={busy} onClick={() => void decide("reject")}>
+        <div className="modal-actions">
+          <button className="danger" disabled={busy} onClick={() => void decide("reject")}>
             驳回
           </button>
           <button
+            className="primary"
             disabled={busy || (props.pending.gate === "G4" && !transitionId)}
             onClick={() => void decide("approve")}
           >
