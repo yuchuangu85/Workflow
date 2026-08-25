@@ -1,6 +1,6 @@
 // McpManager = MCPBridge 面（MCP 分册 §9）：连接集合编排、注册表同步、路由入口、健康循环。
 import { EventEmitter } from "events";
-import { createLogger } from "@mx/shared-telemetry";
+import { createLogger, redactObject } from "@mx/shared-telemetry";
 import { McpConnection, testConnection } from "./connection";
 import type { McpServerConfig, McpToolInfo, TestConnectionResult } from "./types";
 import type { McpConfigStore } from "./config-store";
@@ -23,6 +23,18 @@ export interface ServerStatus {
   lastError?: string;
 }
 
+/** 工具试用消息流条目（请求/响应脱敏，UI 工具试用面板展示）。 */
+export interface McpMessageLogItem {
+  ts: string;
+  serverId: string;
+  tool: string;
+  request: unknown;
+  response: unknown;
+  latencyMs: number;
+}
+
+const MESSAGE_LOG_LIMIT = 50;
+
 export class McpManager extends EventEmitter {
   private readonly connections = new Map<string, McpConnection>();
   private readonly registry = new ToolRegistry();
@@ -33,6 +45,7 @@ export class McpManager extends EventEmitter {
   private capabilities: Record<string, { providers: string[] }> = {};
   private healthTimer: NodeJS.Timeout | null = null;
   private config: McpServerConfig[] = [];
+  private messageLog: McpMessageLogItem[] = [];
 
   constructor(private readonly store: McpConfigStore) {
     super();
@@ -74,9 +87,13 @@ export class McpManager extends EventEmitter {
     conn.on("stateChange", (_f: string, to: string) => {
       this.emit("serverStateChanged", { id: config.id, to });
       if (to === "READY") {
+        this.registry.unregisterServer(config.id);
         const result = this.registry.registerServer(config.id, config, conn.toolList);
         if (result.conflicts.length > 0)
           log.warn({ conflicts: result.conflicts }, "工具命名空间冲突");
+        this.emit("toolsUpdated", { id: config.id });
+      } else if (to === "FAILED") {
+        this.registry.unregisterServer(config.id);
         this.emit("toolsUpdated", { id: config.id });
       }
     });
@@ -91,7 +108,30 @@ export class McpManager extends EventEmitter {
       breakers: this.breakers,
       priorities: this.priorities,
     };
-    return this.router.call(ctx, req);
+    const result = await this.router.call(ctx, req);
+    // 消息流记录（先脱敏再留存，工具试用面板/审计同源）。
+    this.messageLog.push({
+      ts: new Date().toISOString(),
+      serverId: result.serverId ?? req.serverId ?? "",
+      tool: req.tool,
+      request: redactObject(req.args ?? {}),
+      response: redactObject({
+        ok: result.ok,
+        data: result.data,
+        error: result.error,
+        fallbackUsed: result.fallbackUsed,
+      }),
+      latencyMs: result.latencyMs,
+    });
+    if (this.messageLog.length > MESSAGE_LOG_LIMIT) {
+      this.messageLog = this.messageLog.slice(-MESSAGE_LOG_LIMIT);
+    }
+    return result;
+  }
+
+  /** 最近调用消息流（新→旧），工具试用面板展示。 */
+  messages(): McpMessageLogItem[] {
+    return [...this.messageLog].reverse();
   }
 
   listServers(): ServerStatus[] {
@@ -101,6 +141,7 @@ export class McpManager extends EventEmitter {
         id: s.id,
         state: conn?.currentState ?? "DISABLED",
         toolsCount: this.registry.list({ serverId: s.id }).length,
+        lastError: conn?.lastError,
       };
     });
   }
@@ -120,6 +161,16 @@ export class McpManager extends EventEmitter {
 
   async test(draft: McpServerConfig): Promise<TestConnectionResult> {
     return testConnection(draft);
+  }
+
+  async reconnect(serverId: string): Promise<ServerStatus> {
+    const conn = this.connections.get(serverId);
+    if (!conn) throw new Error(`MCP 服务器不存在或未启用: ${serverId}`);
+    if (conn.currentState !== "FAILED") {
+      throw new Error(`只有 FAILED 状态的 MCP 服务器可以重连，当前状态: ${conn.currentState}`);
+    }
+    await conn.retry();
+    return this.listServers().find((server) => server.id === serverId)!;
   }
 
   startHealth(intervalMs = 30000): void {

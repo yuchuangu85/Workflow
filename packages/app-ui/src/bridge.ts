@@ -77,13 +77,16 @@ export interface TicketApi {
     query?: string;
     filter?: { conditions?: FilterCondition[]; logic?: FilterLogic };
   }): Promise<SearchResult[]>;
+  searchNaturalLanguage(payload: { query: string; projectName?: string }): Promise<SearchResult[]>;
   searchJira(payload: {
     mode?: string;
+    projectName?: string;
     jql?: string;
     conditions?: { text?: string };
   }): Promise<SearchResult[]>;
   get(key: string): Promise<TicketDetail>;
   pull(payload: {
+    projectName: string;
     jql?: string;
     filterId?: string;
     conditions?: FilterCondition[];
@@ -307,6 +310,8 @@ export interface FilterApi {
 export function ticketApi(bridge: IpcBridge): TicketApi {
   return {
     searchLocal: (payload) => unwrap(bridge.invoke("ticket.searchLocal", payload)),
+    searchNaturalLanguage: (payload) =>
+      unwrap(bridge.invoke("ticket.searchNaturalLanguage", payload)),
     searchJira: (payload) => unwrap(bridge.invoke("ticket.searchJira", payload)),
     get: (key) => unwrap(bridge.invoke("ticket.get", { key })),
     pull: (payload) => unwrap(bridge.invoke("ticket.pull", payload)),

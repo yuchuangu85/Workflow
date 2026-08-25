@@ -20,7 +20,12 @@ import { JiraRestClient } from "@mx/jira-client";
 import { compileJql } from "@mx/jira-client";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
 import { McpConfigStore, McpManager } from "@mx/mcp-client";
-import type { McpConfig, McpServerConfig, TestConnectionResult } from "@mx/mcp-client";
+import type {
+  McpConfig,
+  McpMessageLogItem,
+  McpServerConfig,
+  TestConnectionResult,
+} from "@mx/mcp-client";
 import { filterFingerprint, TypedError } from "@mx/shared-ipc";
 import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import { GateManager, JiraWorkflowService } from "@mx/task-core";
@@ -45,6 +50,12 @@ import {
   validateManifest,
 } from "@mx/skill-engine";
 import type { RenderContext, SkillEntry, SkillLevel, SkillManifest } from "@mx/skill-engine";
+import {
+  JiraMcpConfigStore,
+  JiraMcpTicketSource,
+  type JiraMcpConfig,
+  type JiraTicketSource,
+} from "./jira-mcp-source";
 
 export interface SearchResult {
   key: string;
@@ -61,7 +72,54 @@ export interface SearchResult {
 export interface SearchHandlersDeps {
   search: TicketSearch;
   tickets: TicketDao;
-  jira?: JiraRestClient;
+  jiraMcp?: JiraTicketSource;
+}
+
+function quoteJqlValue(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function requiredProjectName(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new TypedError("E_VALIDATION", "拉取 Jira 工单必须输入模块名称");
+  }
+  return value.trim();
+}
+
+function optionalProjectName(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  return requiredProjectName(value);
+}
+
+function splitJqlOrder(jql: string): { core: string; order: string } {
+  const match = /\s+ORDER\s+BY\s+[\s\S]+$/i.exec(jql.trim());
+  if (!match || match.index === undefined) return { core: jql.trim(), order: "" };
+  return {
+    core: jql.trim().slice(0, match.index).trim(),
+    order: match[0].trim(),
+  };
+}
+
+function scopeJqlToProject(projectName: string | null, jql: string, defaultOrder: boolean): string {
+  const { core, order } = splitJqlOrder(jql);
+  if (!projectName) {
+    const finalOrder = order || (defaultOrder ? "ORDER BY updated DESC" : "");
+    return finalOrder ? `${core} ${finalOrder}`.trim() : core;
+  }
+  const projectClause = `project = ${quoteJqlValue(projectName)}`;
+  const scoped = core.includes(projectClause)
+    ? core
+    : core
+      ? `${projectClause} AND (${core})`
+      : projectClause;
+  const finalOrder = order || (defaultOrder ? "ORDER BY updated DESC" : "");
+  return finalOrder ? `${scoped} ${finalOrder}` : scoped;
+}
+
+function appendJqlClause(jql: string, clause: string): string {
+  const { core, order } = splitJqlOrder(jql);
+  const next = core ? `(${core}) AND ${clause}` : clause;
+  return order ? `${next} ${order}` : next;
 }
 
 export function createSearchHandlers(deps: SearchHandlersDeps) {
@@ -97,15 +155,40 @@ export function createSearchHandlers(deps: SearchHandlersDeps) {
           updatedAt: r.updated_at,
         }));
     },
+    async searchNaturalLanguage(payload: unknown): Promise<SearchResult[]> {
+      const p = (payload ?? {}) as { query?: string; projectName?: string };
+      if (!deps.jiraMcp) throw new TypedError("E_VALIDATION", "必须先在设置 > Jira MCP 完成配置");
+      const query = p.query?.trim();
+      if (!query) throw new TypedError("E_VALIDATION", "自然语言查询不能为空");
+      const tickets = await deps.jiraMcp.searchNaturalLanguage(query, {
+        projectKey: optionalProjectName(p.projectName) ?? undefined,
+      });
+      return tickets.map((t) => ({
+        key: t.key,
+        title: t.title,
+        status: t.status,
+        source: "jira" as const,
+        type: t.type,
+        priority: t.priority,
+        assignee: t.assignee,
+        updatedAt: t.updatedAt,
+      }));
+    },
     async searchJira(payload: unknown): Promise<SearchResult[]> {
-      const p = (payload ?? {}) as { mode?: string; jql?: string; conditions?: { text?: string } };
-      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      const p = (payload ?? {}) as {
+        mode?: string;
+        projectName?: string;
+        jql?: string;
+        conditions?: { text?: string };
+      };
+      if (!deps.jiraMcp) throw new TypedError("E_VALIDATION", "必须先在设置 > Jira MCP 完成配置");
       let tickets: JiraTicket[];
-      if (p.mode === "jql" && p.jql) {
-        tickets = await deps.jira.search(p.jql);
+      if (p.mode === "jql") {
+        const projectName = optionalProjectName(p.projectName);
+        tickets = await deps.jiraMcp.search(scopeJqlToProject(projectName, p.jql ?? "", true));
       } else {
         const text = p.conditions?.text ?? "";
-        tickets = await deps.jira.search('text ~ "' + text + '" ORDER BY updated DESC');
+        tickets = await deps.jiraMcp.search('text ~ "' + text + '" ORDER BY updated DESC');
       }
       return tickets.map((t) => ({
         key: t.key,
@@ -147,6 +230,7 @@ function ticketToRow(t: JiraTicket): TicketRow {
 
 export interface TicketHandlersDeps {
   tickets: TicketDao;
+  jiraMcp?: JiraTicketSource;
   jira?: JiraRestClient;
   workflow?: JiraWorkflowService;
   /** S16：增量拉取状态（条件指纹 → 游标/进度）。 */
@@ -205,21 +289,21 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
           createdAt: local.created_at,
           updatedAt: local.updated_at,
         };
-        if (!deps.jira) return { ...base, attachments: [], comments: [] };
+        if (!deps.jiraMcp && !deps.jira) return { ...base, attachments: [], comments: [] };
         // 远程 enrich（附件元数据/评论；单条失败不阻断详情）。
         const [remote, attachments, comments] = await Promise.all([
-          deps.jira.getIssue(p.key).catch(() => null),
-          deps.jira.listAttachments(p.key).catch(() => []),
-          deps.jira.listComments(p.key).catch(() => []),
+          deps.jiraMcp?.getIssue(p.key).catch(() => null) ?? Promise.resolve(null),
+          deps.jira?.listAttachments(p.key).catch(() => []) ?? Promise.resolve([]),
+          deps.jira?.listComments(p.key).catch(() => []) ?? Promise.resolve([]),
         ]);
         if (remote) deps.tickets.upsert(ticketToRow(remote));
         return { ...(remote ?? base), attachments, comments };
       }
-      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      if (!deps.jiraMcp) throw new TypedError("E_VALIDATION", "必须先在设置 > Jira MCP 完成配置");
       const [remote, attachments, comments] = await Promise.all([
-        deps.jira.getIssue(p.key),
-        deps.jira.listAttachments(p.key).catch(() => []),
-        deps.jira.listComments(p.key).catch(() => []),
+        deps.jiraMcp.getIssue(p.key),
+        deps.jira?.listAttachments(p.key).catch(() => []) ?? Promise.resolve([]),
+        deps.jira?.listComments(p.key).catch(() => []) ?? Promise.resolve([]),
       ]);
       deps.tickets.upsert(ticketToRow(remote));
       return { ...remote, attachments, comments };
@@ -227,6 +311,7 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
     /** 增量拉取（UI §5.2）：条件/筛选器 → JQL → 单页游标 → 本地库 + 游标状态持久化。 */
     async pull(payload: unknown): Promise<PullResult> {
       const p = (payload ?? {}) as {
+        projectName?: string;
         jql?: string;
         filterId?: string;
         conditions?: FilterCondition[];
@@ -235,7 +320,8 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
         pageSize?: number;
         reset?: boolean;
       };
-      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      if (!deps.jiraMcp) throw new TypedError("E_VALIDATION", "必须先在设置 > Jira MCP 完成配置");
+      const projectName = requiredProjectName(p.projectName);
       let conditions = Array.isArray(p.conditions) ? p.conditions : [];
       const logic: FilterLogic = p.logic === "OR" ? "OR" : "AND";
       if (p.filterId) {
@@ -244,12 +330,13 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
         if (!preset) throw new TypedError("E_NOT_FOUND", "筛选器不存在: " + p.filterId);
         conditions = decodeJson<FilterCondition[]>(preset.conditions);
       }
-      const fingerprint = p.filterId ?? filterFingerprint(conditions, logic);
+      const fingerprint = `${projectName}:${p.filterId ?? filterFingerprint(conditions, logic)}`;
       let jql = p.jql;
       if (!jql) {
         const compiled = compileJql(conditions, logic);
         jql = compiled.jql ?? ""; // 全条件本地专属时全量拉取
       }
+      jql = scopeJqlToProject(projectName, jql, false);
       let state = deps.pullState?.get(fingerprint);
       if (p.reset) {
         deps.pullState?.delete(fingerprint);
@@ -263,12 +350,12 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
           cursor = 0;
           // 已完成的历史条件集：增量拉取变更单（updated >= 上次完成时间）。
           if (state?.last_updated_at) {
-            jql += (jql ? " AND " : "") + 'updated >= "' + state.last_updated_at + '"';
+            jql = appendJqlClause(jql, `updated >= "${state.last_updated_at}"`);
           }
         }
       }
       const pageSize = Math.min(p.pageSize ?? 50, 50);
-      const page = await deps.jira.searchPage(jql, { startAt: cursor, maxResults: pageSize });
+      const page = await deps.jiraMcp.searchPage(jql, { startAt: cursor, maxResults: pageSize });
       for (const t of page.issues) deps.tickets.upsert(ticketToRow(t));
       const finished = page.isLast;
       const nextCursor = finished ? null : page.startAt + page.issues.length;
@@ -291,7 +378,7 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
     /** 导入指定单号到本地库（ticket.import）。 */
     async import(payload: unknown): Promise<{ imported: string[]; failed: string[] }> {
       const p = (payload ?? {}) as { keys?: string[] };
-      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
+      if (!deps.jiraMcp) throw new TypedError("E_VALIDATION", "必须先在设置 > Jira MCP 完成配置");
       const keys = Array.isArray(p.keys)
         ? p.keys.filter((k): k is string => typeof k === "string")
         : [];
@@ -299,7 +386,7 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       const failed: string[] = [];
       for (const key of keys) {
         try {
-          const t = await deps.jira.getIssue(key);
+          const t = await deps.jiraMcp.getIssue(key);
           deps.tickets.upsert(ticketToRow(t));
           imported.push(key);
         } catch {
@@ -359,8 +446,8 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
     async refreshStatus(payload: unknown): Promise<JiraTicket> {
       const p = (payload ?? {}) as { key?: string };
       if (!p.key) throw new TypedError("E_VALIDATION", "缺少工单 key");
-      if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
-      const remote = await deps.jira.getIssue(p.key);
+      if (!deps.jiraMcp) throw new TypedError("E_VALIDATION", "必须先在设置 > Jira MCP 完成配置");
+      const remote = await deps.jiraMcp.getIssue(p.key);
       deps.tickets.upsert(ticketToRow(remote));
       return remote;
     },
@@ -1071,6 +1158,8 @@ export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
 export interface McpHandlersDeps {
   store: McpConfigStore;
   manager: McpManager;
+  exportRoot: string;
+  selectExportPath?: (suggestedFileName: string) => Promise<string | null>;
 }
 
 export interface McpListItem {
@@ -1078,6 +1167,7 @@ export interface McpListItem {
   name?: string;
   state: string;
   toolsCount: number;
+  lastError?: string;
 }
 
 export function createMcpHandlers(deps: McpHandlersDeps) {
@@ -1087,10 +1177,17 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       const cfg = deps.store.load().config;
       return status.map((s) => {
         const server = cfg.servers.find((x) => x.id === s.id);
-        return { id: s.id, name: server?.name, state: s.state, toolsCount: s.toolsCount };
+        return {
+          id: s.id,
+          name: server?.name,
+          state: s.state,
+          toolsCount: s.toolsCount,
+          lastError: s.lastError,
+        };
       });
     },
     tools(): Array<{
+      tool: string;
       qualifiedName: string;
       serverId: string;
       description?: string;
@@ -1098,6 +1195,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       source: string;
     }> {
       return deps.manager.listTools().map((t) => ({
+        tool: t.tool,
         qualifiedName: t.qualifiedName,
         serverId: t.serverId,
         description: t.description,
@@ -1162,6 +1260,42 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
         ids: p.servers.map((server) => server.id),
       };
     },
+    async exportConfig(): Promise<{
+      content: string;
+      path: string;
+      fileName: string;
+      count: number;
+      canceled: boolean;
+    }> {
+      const loaded = deps.store.load();
+      if (loaded.source === "fallback") {
+        throw new TypedError("E_VALIDATION", "当前 MCP 配置无效，不能导出回退配置");
+      }
+      const content = JSON.stringify(loaded.config, null, 2);
+      const stamp = new Date()
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}Z$/, "Z");
+      const fileName = `mcp-servers-${stamp}.json`;
+      const selectedPath = deps.selectExportPath
+        ? await deps.selectExportPath(fileName)
+        : path.join(deps.exportRoot, fileName);
+      if (!selectedPath) {
+        return { content, path: "", fileName, count: loaded.config.servers.length, canceled: true };
+      }
+      const fullPath = selectedPath.toLowerCase().endsWith(".json")
+        ? selectedPath
+        : selectedPath + ".json";
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, content + "\n", "utf8");
+      return {
+        content,
+        path: fullPath,
+        fileName: path.basename(fullPath),
+        count: loaded.config.servers.length,
+        canceled: false,
+      };
+    },
     remove(payload: unknown): { id: string } {
       const p = payload as { id: string };
       deps.store.removeServer(p.id);
@@ -1170,6 +1304,20 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
     },
     async test(payload: unknown): Promise<TestConnectionResult> {
       return deps.manager.test(payload as McpServerConfig);
+    },
+    async reconnect(payload: unknown): Promise<McpListItem> {
+      const p = (payload ?? {}) as { id?: string };
+      const id = p.id?.trim();
+      if (!id) throw new TypedError("E_VALIDATION", "缺少 MCP 服务器 id");
+      const status = deps.manager.listServers().find((server) => server.id === id);
+      if (!status) throw new TypedError("E_NOT_FOUND", `MCP 服务器不存在或未启用: ${id}`);
+      if (status.state !== "FAILED") {
+        throw new TypedError(
+          "E_VALIDATION",
+          `只有 FAILED 状态的 MCP 服务器可以重连，当前状态: ${status.state}`,
+        );
+      }
+      return deps.manager.reconnect(id);
     },
     enableTool(payload: unknown): { ok: true } {
       const p = payload as { tool: string };
@@ -1181,22 +1329,93 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       deps.manager.setToolEnabled(p.tool, false);
       return { ok: true };
     },
+    /** 工具试用（工具试用面板）：指定服务器直连调用，不走业务路由。 */
+    async callTool(
+      payload: unknown,
+    ): Promise<{ ok: boolean; data?: unknown; latencyMs: number; error?: string }> {
+      const p = (payload ?? {}) as { serverId?: string; tool?: string; args?: unknown };
+      if (!p.serverId || !p.tool) throw new TypedError("E_VALIDATION", "缺少服务器 id 或工具名");
+      let args: unknown = {};
+      if (p.args !== undefined) {
+        try {
+          args = typeof p.args === "string" ? (JSON.parse(p.args) as unknown) : p.args;
+        } catch {
+          throw new TypedError("E_VALIDATION", "工具参数不是合法 JSON");
+        }
+      }
+      const result = await deps.manager.call({ serverId: p.serverId, tool: p.tool, args });
+      return {
+        ok: result.ok,
+        data: result.data,
+        latencyMs: result.latencyMs,
+        error: result.error?.message,
+      };
+    },
+    /** 最近调用消息流（工具试用面板，脱敏）。 */
+    messages(): McpMessageLogItem[] {
+      return deps.manager.messages();
+    },
+  };
+}
+
+export function createJiraMcpHandlers(deps: {
+  store: JiraMcpConfigStore;
+  source: JiraTicketSource;
+  mcpStore: McpConfigStore;
+}) {
+  return {
+    getConfig(): { configured: boolean; config: JiraMcpConfig | null } {
+      const config = deps.store.load();
+      const configured =
+        config !== null &&
+        deps.mcpStore.load().config.servers.some((server) => server.id === config.serverId);
+      return { configured, config };
+    },
+    saveConfig(payload: unknown): { ok: true; config: JiraMcpConfig } {
+      const draft = payload as Partial<JiraMcpConfig>;
+      const exists = deps.mcpStore
+        .load()
+        .config.servers.some((server) => server.id === draft.serverId);
+      if (!exists) throw new TypedError("E_VALIDATION", "所选 Jira MCP 服务器不存在");
+      return { ok: true, config: deps.store.save(payload) };
+    },
+    async test(): Promise<{ ok: true; count: number; total: number }> {
+      const page = await deps.source.searchPage("ORDER BY updated DESC", {
+        startAt: 0,
+        maxResults: 1,
+      });
+      return { ok: true, count: page.issues.length, total: page.total };
+    },
   };
 }
 
 // Electron 组装：工作区 DB + 配置里的 Jira 实例（凭证经 vault 解析，S15 无凭证时返回 E_AUTH 提示）。
+export interface IpcRegistrationOptions {
+  selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
+  jiraMcpSource?: JiraTicketSource;
+}
+
 export function registerIpcHandlers(
   ipcMain: Electron.IpcMain,
   broadcast: (topic: string, payload: unknown) => void,
+  options: IpcRegistrationOptions = {},
 ): void {
   const home = agentHome();
   const paths = workspacePaths(home);
   ensureWorkspace(paths);
   const db = openDatabase(path.join(paths.root, "storage.db"));
+  // MCP 先于工单域初始化：工单数据读取必须通过独立 Jira MCP 配置。
+  const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
+  const mcpManager = new McpManager(mcpStore);
+  mcpManager.sync();
+  const jiraMcpStore = new JiraMcpConfigStore(path.join(paths.root, "jira-mcp.json"));
+  const jiraMcpSource = options.jiraMcpSource ?? new JiraMcpTicketSource(jiraMcpStore, mcpManager);
   const deps: SearchHandlersDeps = {
     search: new TicketSearch(db),
     tickets: new TicketDao(db),
+    jiraMcp: jiraMcpSource,
   };
+  let jira: JiraRestClient | undefined;
   // Jira 客户端：读配置 jira.instanceUrl；PAT 从 vault 条目 jira-pat 解析（凭证不入配置）。
   const configFile = paths.userConfigFile;
   if (fs.existsSync(configFile)) {
@@ -1205,7 +1424,7 @@ export function registerIpcHandlers(
     };
     if (cfg.jira?.instanceUrl) {
       const vault = new FileVault(paths.vaultDir);
-      deps.jira = new JiraRestClient({
+      jira = new JiraRestClient({
         baseUrl: cfg.jira.instanceUrl.replace(/\/$/, ""),
         tokenProvider: async () => {
           try {
@@ -1222,16 +1441,17 @@ export function registerIpcHandlers(
   // S14 业务闭环：GateManager（G4）+ 审计写入（先脱敏）+ workflow 装配。
   const gate = new GateManager();
   const audit = new AuditWriter(db);
-  const workflow = deps.jira
+  const workflow = jira
     ? new JiraWorkflowService({
-        jira: deps.jira,
+        jira,
         gate,
         audit: (event, payload) => audit.append({ actor: "ui", action: event, payload }),
       })
     : undefined;
   const ticket = createTicketHandlers({
     tickets: deps.tickets,
-    jira: deps.jira,
+    jiraMcp: jiraMcpSource,
+    jira,
     workflow,
     pullState: new PullStateDao(db),
     filters: new FilterDao(db),
@@ -1254,7 +1474,7 @@ export function registerIpcHandlers(
     tasks: taskDao,
     audit,
     gate,
-    jira: deps.jira,
+    jira,
     workflow,
     downloadRoot: path.join(os.homedir(), "Downloads"),
     onEvent: broadcast,
@@ -1279,16 +1499,26 @@ export function registerIpcHandlers(
   });
 
   // MCP 管理面（S6）：McpManager + 配置 store 装配。
-  const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
-  const mcpManager = new McpManager(mcpStore);
-  mcpManager.sync();
-  const mcp = createMcpHandlers({ store: mcpStore, manager: mcpManager });
+  const mcp = createMcpHandlers({
+    store: mcpStore,
+    manager: mcpManager,
+    exportRoot: paths.backups,
+    selectExportPath: options.selectMcpExportPath,
+  });
   mcpManager.on("serverStateChanged", (e: { id: string; to: string }) => {
     broadcast("mcp.status_changed", { serverId: e.id, state: e.to });
+  });
+  const jiraMcp = createJiraMcpHandlers({
+    store: jiraMcpStore,
+    source: jiraMcpSource,
+    mcpStore,
   });
 
   ipcMain.handle("ticket.searchLocal", (_e, payload: unknown) => handlers.searchLocal(payload));
   ipcMain.handle("ticket.searchJira", (_e, payload: unknown) => handlers.searchJira(payload));
+  ipcMain.handle("ticket.searchNaturalLanguage", (_e, payload: unknown) =>
+    handlers.searchNaturalLanguage(payload),
+  );
   ipcMain.handle("ticket.get", (_e, payload: unknown) => ticket.get(payload));
   ipcMain.handle("ticket.pull", (_e, payload: unknown) => ticket.pull(payload));
   ipcMain.handle("ticket.import", (_e, payload: unknown) => ticket.import(payload));
@@ -1337,8 +1567,13 @@ export function registerIpcHandlers(
   ipcMain.handle("mcp.add", (_e, payload: unknown) => mcp.add(payload));
   ipcMain.handle("mcp.update", (_e, payload: unknown) => mcp.update(payload));
   ipcMain.handle("mcp.importConfig", (_e, payload: unknown) => mcp.importConfig(payload));
+  ipcMain.handle("mcp.exportConfig", () => mcp.exportConfig());
   ipcMain.handle("mcp.remove", (_e, payload: unknown) => mcp.remove(payload));
   ipcMain.handle("mcp.test", (_e, payload: unknown) => mcp.test(payload));
+  ipcMain.handle("mcp.reconnect", (_e, payload: unknown) => mcp.reconnect(payload));
   ipcMain.handle("mcp.enableTool", (_e, payload: unknown) => mcp.enableTool(payload));
   ipcMain.handle("mcp.disableTool", (_e, payload: unknown) => mcp.disableTool(payload));
+  ipcMain.handle("jiraMcp.getConfig", () => jiraMcp.getConfig());
+  ipcMain.handle("jiraMcp.saveConfig", (_e, payload: unknown) => jiraMcp.saveConfig(payload));
+  ipcMain.handle("jiraMcp.test", () => jiraMcp.test());
 }

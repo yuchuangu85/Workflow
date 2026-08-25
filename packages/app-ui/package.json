@@ -11,8 +11,10 @@
   },
   "dependencies": {
     "@mx/shared-ipc": "workspace:*",
+    "i18next": "^26.4.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "react-i18next": "^17.0.12"
   },
   "devDependencies": {
     "@testing-library/react": "^16.0.0",

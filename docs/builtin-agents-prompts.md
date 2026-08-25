@@ -14,16 +14,32 @@
 {
   "agentId": "crash",
   "hypotheses": [
-    { "id": "H1", "statement": "根因假设描述", "confidence": 0.9,
-      "evidenceRefs": ["log#42"], "excluded": false }
+    {
+      "id": "H1",
+      "statement": "根因假设描述",
+      "confidence": 0.9,
+      "evidenceRefs": ["log#42"],
+      "excluded": false
+    }
   ],
   "suspects": [
-    { "repoId": "main-app", "file": "LaunchTask.kt", "line": 87, "symbol": "run",
-      "hitBy": "symbol", "score": 0.9, "evidence": "堆栈帧与符号命中" }
+    {
+      "repoId": "main-app",
+      "file": "LaunchTask.kt",
+      "line": 87,
+      "symbol": "run",
+      "hitBy": "symbol",
+      "score": 0.9,
+      "evidence": "堆栈帧与符号命中"
+    }
   ],
   "planDraft": {
-    "strategy": "A", "summary": "方案摘要", "rootCause": "根因结论",
-    "files": ["LaunchTask.kt"], "risk": "影响面评估", "testPlan": "测试建议"
+    "strategy": "A",
+    "summary": "方案摘要",
+    "rootCause": "根因结论",
+    "files": ["LaunchTask.kt"],
+    "risk": "影响面评估",
+    "testPlan": "测试建议"
   },
   "handoffRequest": null,
   "confidence": 0.9,
@@ -31,13 +47,13 @@
 }
 ```
 
-| 约束 | 规则 |
-|---|---|
+| 约束     | 规则                                                                                                                                                                 |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 证据溯源 | 每条 hypothesis 必须带 evidenceRefs，报告顶层汇总全部 evidenceRefs；suspect 当前填写 `evidence` 摘要。引用真实性回查是目标门禁，尚未实现逐 suspect 的 `evidenceRefs` |
-| Schema | 只输出上述结构（JSON），不得增加顶层字段 |
-| 只读 | 工具全部只读；不得请求任何写操作 |
-| 不确定 | 降低 confidence 并说明，不得编造 |
-| 语言 | 输出中文；代码标识符保持原文 |
+| Schema   | 只输出上述结构（JSON），不得增加顶层字段                                                                                                                             |
+| 只读     | 工具全部只读；不得请求任何写操作                                                                                                                                     |
+| 不确定   | 降低 confidence 并说明，不得编造                                                                                                                                     |
+| 语言     | 输出中文；代码标识符保持原文                                                                                                                                         |
 
 ---
 
@@ -64,13 +80,13 @@
 
 ## 3. CrashAgent（崩溃/闪退）
 
-| 项 | 声明 |
-|---|---|
-| id / category | crash / ["crash"] |
-| match（L1） | exceptionType in [NullPointerException, IndexOutOfBoundsException, ClassCastException, IllegalStateException, SIGSEGV, SIGABRT, "Fatal signal"]；keyword in [FATAL, crash, tombstone, backtrace, "Process ... died"]；stackPattern ["*.kt:*", "*.java:*", "lib*.so*"]；source in [logcat, tombstone, crashlytics] |
-| tools.allow | jira.getIssue, jira.listComments, jira.listAttachments, source.locate, source.readFile, source.symbols, logs.query, logs.raw, logs.timeline, git.blame, git.log, git.show, memory.caseSearch |
-| handoff | accepts: []；emits: [network, memory, business]（发现根因在别域时移交） |
-| model | temperature 0.1 |
+| 项            | 声明                                                                                                                                                                                                                                                                                                              |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id / category | crash / ["crash"]                                                                                                                                                                                                                                                                                                 |
+| match（L1）   | exceptionType in [NullPointerException, IndexOutOfBoundsException, ClassCastException, IllegalStateException, SIGSEGV, SIGABRT, "Fatal signal"]；keyword in [FATAL, crash, tombstone, backtrace, "Process ... died"]；stackPattern ["_.kt:_", "_.java:_", "lib*.so*"]；source in [logcat, tombstone, crashlytics] |
+| tools.allow   | jira.getIssue, jira.listComments, jira.listAttachments, source.locate, source.readFile, source.symbols, logs.query, logs.raw, logs.timeline, git.blame, git.log, git.show, memory.caseSearch                                                                                                                      |
+| handoff       | accepts: []；emits: [network, memory, business]（发现根因在别域时移交）                                                                                                                                                                                                                                           |
+| model         | temperature 0.1                                                                                                                                                                                                                                                                                                   |
 
 System Prompt 追加段：
 
@@ -86,13 +102,13 @@ System Prompt 追加段：
 
 ## 4. ANRAgent（卡顿/主线程阻塞）
 
-| 项 | 声明 |
-|---|---|
-| id / category | anr / ["anr"] |
-| match（L1） | keyword in [ANR, "Input dispatching timed out", "main thread", "Blocked", jank, 卡顿]；source in [logcat, trace, systrace] |
-| tools.allow | jira.getIssue, jira.listComments, jira.listAttachments, source.locate, source.readFile, source.symbols, logs.query, logs.raw, logs.timeline, git.blame, git.log, git.show, memory.caseSearch |
-| handoff | accepts: [perf]；emits: [crash, network] |
-| model | temperature 0.1 |
+| 项            | 声明                                                                                                                                                                                         |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id / category | anr / ["anr"]                                                                                                                                                                                |
+| match（L1）   | keyword in [ANR, "Input dispatching timed out", "main thread", "Blocked", jank, 卡顿]；source in [logcat, trace, systrace]                                                                   |
+| tools.allow   | jira.getIssue, jira.listComments, jira.listAttachments, source.locate, source.readFile, source.symbols, logs.query, logs.raw, logs.timeline, git.blame, git.log, git.show, memory.caseSearch |
+| handoff       | accepts: [perf]；emits: [crash, network]                                                                                                                                                     |
+| model         | temperature 0.1                                                                                                                                                                              |
 
 System Prompt 追加段：
 
@@ -107,13 +123,13 @@ System Prompt 追加段：
 
 ## 5. MemoryAgent（OOM/内存泄漏）
 
-| 项 | 声明 |
-|---|---|
-| id / category | memory / ["oom", "memory"] |
-| match（L1） | exceptionType in [OutOfMemoryError]；keyword in [OOM, GC_FOR_ALLOC, "low memory", "memory leak", 内存泄漏, 内存溢出] |
-| tools.allow | 同 crash |
-| handoff | accepts: [crash]（崩溃现场伴随 OOM 时接续）；emits: [] |
-| model | temperature 0.1 |
+| 项            | 声明                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------- |
+| id / category | memory / ["oom", "memory"]                                                                                           |
+| match（L1）   | exceptionType in [OutOfMemoryError]；keyword in [OOM, GC_FOR_ALLOC, "low memory", "memory leak", 内存泄漏, 内存溢出] |
+| tools.allow   | 同 crash                                                                                                             |
+| handoff       | accepts: [crash]（崩溃现场伴随 OOM 时接续）；emits: []                                                               |
+| model         | temperature 0.1                                                                                                      |
 
 System Prompt 追加段：
 
@@ -128,13 +144,13 @@ System Prompt 追加段：
 
 ## 6. NetworkAgent（请求失败/超时/弱网）
 
-| 项 | 声明 |
-|---|---|
-| id / category | network / ["network"] |
-| match（L1） | keyword in [timeout, SocketTimeout, ConnectException, UnknownHostException, 502, 503, 504, DNS, retry, 超时, 弱网]；errorCode in [ETIMEDOUT, ECONNREFUSED, ECONNRESET, ENOTFOUND] |
-| tools.allow | 同 crash + jira.search |
-| handoff | accepts: [crash, anr]；emits: [business]（接口语义问题移交业务域） |
-| model | temperature 0.1 |
+| 项            | 声明                                                                                                                                                                              |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id / category | network / ["network"]                                                                                                                                                             |
+| match（L1）   | keyword in [timeout, SocketTimeout, ConnectException, UnknownHostException, 502, 503, 504, DNS, retry, 超时, 弱网]；errorCode in [ETIMEDOUT, ECONNREFUSED, ECONNRESET, ENOTFOUND] |
+| tools.allow   | 同 crash + jira.search                                                                                                                                                            |
+| handoff       | accepts: [crash, anr]；emits: [business]（接口语义问题移交业务域）                                                                                                                |
+| model         | temperature 0.1                                                                                                                                                                   |
 
 System Prompt 追加段：
 
@@ -150,13 +166,13 @@ System Prompt 追加段：
 
 ## 7. PerfAgent（启动慢/掉帧/耗电）
 
-| 项 | 声明 |
-|---|---|
-| id / category | perf / ["perf"] |
-| match（L1） | keyword in [启动耗时, 冷启动, 热启动, 掉帧, jank, frame, 耗电, wakelock, wake_lock, BatteryStats, batterystats, 性能回归] |
-| tools.allow | 同 crash |
-| handoff | accepts: [anr]；emits: [memory, network] |
-| model | temperature 0.1 |
+| 项            | 声明                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| id / category | perf / ["perf"]                                                                                                           |
+| match（L1）   | keyword in [启动耗时, 冷启动, 热启动, 掉帧, jank, frame, 耗电, wakelock, wake_lock, BatteryStats, batterystats, 性能回归] |
+| tools.allow   | 同 crash                                                                                                                  |
+| handoff       | accepts: [anr]；emits: [memory, network]                                                                                  |
+| model         | temperature 0.1                                                                                                           |
 
 System Prompt 追加段：
 
@@ -171,13 +187,13 @@ System Prompt 追加段：
 
 ## 8. BusinessAgent（逻辑错误/状态错误）
 
-| 项 | 声明 |
-|---|---|
-| id / category | business / ["business"] |
-| match（L1） | 无强规则（主要靠 L2 语义分类）；弱规则 keyword in [逻辑错误, 状态错误, 数据不一致, 流程, 显示异常] |
-| tools.allow | 同 crash + jira.search + jira.getTransitions |
-| handoff | accepts: [network, crash]；emits: [] |
-| model | temperature 0.1 |
+| 项            | 声明                                                                                               |
+| ------------- | -------------------------------------------------------------------------------------------------- |
+| id / category | business / ["business"]                                                                            |
+| match（L1）   | 无强规则（主要靠 L2 语义分类）；弱规则 keyword in [逻辑错误, 状态错误, 数据不一致, 流程, 显示异常] |
+| tools.allow   | 同 crash + jira.search + jira.getTransitions                                                       |
+| handoff       | accepts: [network, crash]；emits: []                                                               |
+| model         | temperature 0.1                                                                                    |
 
 System Prompt 追加段：
 
@@ -192,13 +208,13 @@ System Prompt 追加段：
 
 ## 9. GeneralAgent（兜底）
 
-| 项 | 声明 |
-|---|---|
-| id / category | general / ["general"] |
-| match（L1） | 无（兜底，Router L2 unknown 或全部低置信时启用） |
-| tools.allow | 全部 16 个只读工具 |
-| handoff | accepts: 全部；emits: 全部 |
-| model | temperature 0.2 |
+| 项            | 声明                                             |
+| ------------- | ------------------------------------------------ |
+| id / category | general / ["general"]                            |
+| match（L1）   | 无（兜底，Router L2 unknown 或全部低置信时启用） |
+| tools.allow   | 全部 16 个只读工具                               |
+| handoff       | accepts: 全部；emits: 全部                       |
+| model         | temperature 0.2                                  |
 
 System Prompt 追加段：
 
@@ -221,4 +237,4 @@ System Prompt 追加段：
 
 ---
 
-*契约 v1。本文由 P2-10 任务产出，结论回填 refinement-backlog。*
+_契约 v1。本文由 P2-10 任务产出，结论回填 refinement-backlog。_

@@ -3,6 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { McpConnection, testConnection } from "../src/connection";
+import type { Transport } from "../src/transport/transport";
 import type { McpServerConfig } from "../src/types";
 import { STDIO_MOCK_SCRIPT } from "./fixtures";
 
@@ -61,5 +62,34 @@ describe("MCPConnection（S4）", () => {
   it("disabled 配置停留在 DISABLED", () => {
     const conn = new McpConnection({ ...stdioConfig, enabled: false });
     expect(conn.currentState).toBe("DISABLED");
+  });
+
+  it("异步发送失败立即终止请求并保留可展示的错误原因", async () => {
+    const transport: Transport = {
+      start: async () => undefined,
+      send: async () => {
+        throw new Error("TLS 连接被远端重置");
+      },
+      onMessage: () => undefined,
+      onClose: () => undefined,
+      close: async () => undefined,
+    };
+    const conn = new McpConnection(
+      {
+        id: "broken-http",
+        enabled: true,
+        transport: "http",
+        url: "https://mcp.invalid",
+        timeout: { requestMs: 5_000 },
+      },
+      () => transport,
+    );
+    const startedAt = Date.now();
+
+    await expect(conn.connect()).rejects.toThrow("TLS 连接被远端重置");
+
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(conn.currentState).toBe("FAILED");
+    expect(conn.lastError).toBe("TLS 连接被远端重置");
   });
 });

@@ -3,7 +3,8 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { openDatabase, TicketDao, TicketSearch } from "@mx/core-storage";
-import { JiraRestClient } from "@mx/jira-client";
+import type { JiraRestClient } from "@mx/jira-client";
+import type { JiraTicketSource } from "../src/jira-mcp-source";
 import { createSearchHandlers } from "../src/handlers";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-hdl-"));
@@ -37,19 +38,54 @@ describe("IPC search handlers（S15）", () => {
     expect(out.some((r) => r.key === "MX-100" && r.source === "local")).toBe(true);
   });
 
-  it("searchJira 未配置凭证返回 E_AUTH", async () => {
+  it("searchJira 未配置 Jira MCP 时拒绝查询", async () => {
     const h = createSearchHandlers({ search: new TicketSearch(db), tickets });
     await expect(h.searchJira({ mode: "simple", conditions: { text: "x" } })).rejects.toThrow();
   });
 
-  it("searchJira 走 REST 返回服务器结果", async () => {
-    const jira = new JiraRestClient({
-      baseUrl: "http://127.0.0.1:1",
-      tokenProvider: async () => "tok",
-    });
-    const h = createSearchHandlers({ search: new TicketSearch(db), tickets, jira });
-    await expect(h.searchJira({ mode: "simple", conditions: { text: "x" } })).rejects.toThrow();
-    // 网络不可达时错误透传；正常路径由 jira-client 单测覆盖（P0-4 端点）。
+  it("searchJira 只走 Jira MCP 数据源", async () => {
+    const jiraMcp = {
+      search: async () => [fakeTicket("MX-101")],
+    } as unknown as JiraTicketSource;
+    const h = createSearchHandlers({ search: new TicketSearch(db), tickets, jiraMcp });
+    await expect(h.searchJira({ mode: "simple", conditions: { text: "x" } })).resolves.toEqual([
+      expect.objectContaining({ key: "MX-101", source: "jira" }),
+    ]);
+  });
+
+  it("自然语言查询将原文委托给 Jira MCP 数据源", async () => {
+    const searchNaturalLanguage = async (
+      query: string,
+      options?: { projectKey?: string; maxResults?: number },
+    ) => {
+      expect(query).toBe("查询本周登录失败的问题");
+      expect(options?.projectKey).toBe("MX");
+      return [fakeTicket("MX-103")];
+    };
+    const jiraMcp = { searchNaturalLanguage } as unknown as JiraTicketSource;
+    const h = createSearchHandlers({ search: new TicketSearch(db), tickets, jiraMcp });
+
+    await expect(
+      h.searchNaturalLanguage({ query: "查询本周登录失败的问题", projectName: "MX" }),
+    ).resolves.toEqual([expect.objectContaining({ key: "MX-103", source: "jira" })]);
+  });
+
+  it("JQL 工单查询可不指定模块，也会在指定时固定项目范围", async () => {
+    const seen: string[] = [];
+    const jiraMcp = {
+      search: async (jql: string) => {
+        seen.push(jql);
+        return [fakeTicket("MX-102")];
+      },
+    } as unknown as JiraTicketSource;
+    const h = createSearchHandlers({ search: new TicketSearch(db), tickets, jiraMcp });
+
+    await h.searchJira({ mode: "jql", jql: 'status = "Open"' });
+    await h.searchJira({ mode: "jql", projectName: "MX", jql: 'status = "Open"' });
+    expect(seen).toEqual([
+      'status = "Open" ORDER BY updated DESC',
+      'project = "MX" AND (status = "Open") ORDER BY updated DESC',
+    ]);
   });
 });
 // —— S14 ticket 业务闭环 handlers ——
@@ -105,7 +141,7 @@ describe("IPC ticket handlers（S14）", () => {
       updated_at: now,
     } satisfies TicketRow);
     let remoteCalled = false;
-    const jira = {
+    const remote = {
       getIssue: async (key: string) => {
         remoteCalled = true;
         return fakeTicket(key);
@@ -115,8 +151,9 @@ describe("IPC ticket handlers（S14）", () => {
     } as unknown as JiraRestClient;
     const h = createTicketHandlers({
       tickets: dao,
-      jira,
-      workflow: new JiraWorkflowService({ jira }),
+      jiraMcp: remote as unknown as JiraTicketSource,
+      jira: remote,
+      workflow: new JiraWorkflowService({ jira: remote }),
     });
     const out = await h.get({ key: "MX-200" });
     expect(out.key).toBe("MX-200");
@@ -128,15 +165,16 @@ describe("IPC ticket handlers（S14）", () => {
   });
 
   it("get 本地缺失时远程兜底并 upsert", async () => {
-    const jira = {
+    const remote = {
       getIssue: async (key: string) => fakeTicket(key),
       listAttachments: async () => [],
       listComments: async () => [],
     } as unknown as JiraRestClient;
     const h = createTicketHandlers({
       tickets: dao,
-      jira,
-      workflow: new JiraWorkflowService({ jira }),
+      jiraMcp: remote as unknown as JiraTicketSource,
+      jira: remote,
+      workflow: new JiraWorkflowService({ jira: remote }),
     });
     const out = await h.get({ key: "MX-300" });
     expect(out.key).toBe("MX-300");
@@ -144,7 +182,7 @@ describe("IPC ticket handlers（S14）", () => {
   });
 
   it("pull 游标拉取并入库", async () => {
-    const jira = {
+    const jiraMcp = {
       async searchPage(jql: string, o: { startAt?: number }) {
         const startAt = o.startAt ?? 0;
         return {
@@ -155,17 +193,17 @@ describe("IPC ticket handlers（S14）", () => {
           isLast: startAt !== 0,
         };
       },
-    } as unknown as JiraRestClient;
+    } as unknown as JiraTicketSource;
     const h = createTicketHandlers({
       tickets: dao,
-      jira,
-      workflow: new JiraWorkflowService({ jira }),
+      jiraMcp,
     });
-    const p1 = await h.pull({ jql: "project=MX", cursor: 0, pageSize: 2 });
+    await expect(h.pull({ cursor: 0, pageSize: 2 })).rejects.toThrow(/模块名称/);
+    const p1 = await h.pull({ projectName: "MX", cursor: 0, pageSize: 2 });
     expect(p1.issues).toHaveLength(2);
     expect(p1.nextCursor).toBe(2);
     expect(dao.get("MX-400")).toBeDefined();
-    const p2 = await h.pull({ jql: "project=MX", cursor: 2, pageSize: 2 });
+    const p2 = await h.pull({ projectName: "MX", cursor: 2, pageSize: 2 });
     expect(p2.nextCursor).toBeNull();
     expect(dao.get("MX-402")).toBeDefined();
   });
@@ -235,7 +273,7 @@ describe("IPC ticket handlers（S16 增量拉取/筛选器）", () => {
 
   it("二次拉取接上次游标（验收）", async () => {
     const seen: number[] = [];
-    const jira = {
+    const jiraMcp = {
       async searchPage(jql: string, o: { startAt?: number }) {
         const startAt = o.startAt ?? 0;
         seen.push(startAt);
@@ -247,10 +285,11 @@ describe("IPC ticket handlers（S16 增量拉取/筛选器）", () => {
           isLast: startAt !== 0,
         };
       },
-    } as unknown as JiraRestClient;
-    const h = createTicketHandlers({ tickets: dao3, jira, pullState });
+    } as unknown as JiraTicketSource;
+    const h = createTicketHandlers({ tickets: dao3, jiraMcp, pullState });
     const conds = [{ id: "c1", field: "project", op: "eq", value: ["MX"] }] as const;
     const p1 = await h.pull({
+      projectName: "MX",
       conditions: conds as unknown as Parameters<typeof h.pull>[0] extends never
         ? never
         : { id: string; field: "project"; op: "eq"; value: string[] }[],
@@ -258,8 +297,14 @@ describe("IPC ticket handlers（S16 增量拉取/筛选器）", () => {
     });
     expect(p1.stats.finished).toBe(false);
     expect(seen).toEqual([0]);
+    expect(pullState.get(p1.stats.fingerprint)).toEqual(
+      expect.objectContaining({ cursor: 2, total_fetched: 2, finished: 0 }),
+    );
+    expect(dao3.get("MX-500")).toBeDefined();
+    expect(dao3.get("MX-501")).toBeDefined();
     // 不带 cursor 的二次拉取：从持久化游标继续（2）。
     const p2 = await h.pull({
+      projectName: "MX",
       conditions: conds as unknown as { id: string; field: "project"; op: "eq"; value: string[] }[],
       logic: "AND",
     });
@@ -270,35 +315,35 @@ describe("IPC ticket handlers（S16 增量拉取/筛选器）", () => {
 
   it("reset 清除游标从头拉取", async () => {
     const seen: number[] = [];
-    const jira = {
+    const jiraMcp = {
       async searchPage(_jql: string, o: { startAt?: number }) {
         seen.push(o.startAt ?? 0);
         return { issues: [], total: 0, startAt: o.startAt ?? 0, isLast: true };
       },
-    } as unknown as JiraRestClient;
-    const h = createTicketHandlers({ tickets: dao3, jira, pullState });
+    } as unknown as JiraTicketSource;
+    const h = createTicketHandlers({ tickets: dao3, jiraMcp, pullState });
     const conds = [{ id: "c2", field: "status", op: "eq", value: ["Open"] }] as unknown as {
       id: string;
       field: "status";
       op: "eq";
       value: string[];
     }[];
-    await h.pull({ conditions: conds, logic: "AND" });
-    await h.pull({ conditions: conds, logic: "AND" });
+    await h.pull({ projectName: "MX", conditions: conds, logic: "AND" });
+    await h.pull({ projectName: "MX", conditions: conds, logic: "AND" });
     // 已 finished 的历史条件集走增量（updated 条件），游标归零。
     expect(seen).toEqual([0, 0]);
-    await h.pull({ conditions: conds, logic: "AND", reset: true });
+    await h.pull({ projectName: "MX", conditions: conds, logic: "AND", reset: true });
     expect(seen).toEqual([0, 0, 0]);
   });
 
   it("pull 条件编译为 JQL 透传（filterId 解析）", async () => {
     const jqls: string[] = [];
-    const jira = {
+    const jiraMcp = {
       async searchPage(jql: string, o: { startAt?: number }) {
         jqls.push(jql);
         return { issues: [], total: 0, startAt: o.startAt ?? 0, isLast: true };
       },
-    } as unknown as JiraRestClient;
+    } as unknown as JiraTicketSource;
     filters.upsert({
       id: "flt_9",
       name: "崩溃单",
@@ -306,8 +351,8 @@ describe("IPC ticket handlers（S16 增量拉取/筛选器）", () => {
       conditions: JSON.stringify([{ id: "c1", field: "project", op: "eq", value: ["MX"] }]),
       updated_at: new Date().toISOString(),
     });
-    const h = createTicketHandlers({ tickets: dao3, jira, pullState, filters });
-    await h.pull({ filterId: "flt_9" });
+    const h = createTicketHandlers({ tickets: dao3, jiraMcp, pullState, filters });
+    await h.pull({ projectName: "MX", filterId: "flt_9" });
     expect(jqls[0]).toContain('project in ("MX")');
   });
 });

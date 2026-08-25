@@ -2,13 +2,15 @@
 import { useEffect, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatMcpJson, MCP_JSON_EXAMPLE, parseMcpJson } from "../mcp-json";
+import { formatMcpJson, parseMcpJson } from "../mcp-json";
+import { useTranslation } from "react-i18next";
 
 interface ServerItem {
   id: string;
   name?: string;
   state: string;
   toolsCount: number;
+  lastError?: string;
 }
 
 interface ToolItem {
@@ -31,28 +33,89 @@ const STATE_TONE: Record<string, "green" | "yellow" | "red" | "gray"> = {
   IDLE: "gray",
 };
 
+const EMPTY_DRAFT = {
+  id: "",
+  name: "",
+  transport: "stdio",
+  command: "",
+  url: "",
+};
+
+function readLocalFile(file: File): Promise<string> {
+  if (typeof file.text === "function") return file.text();
+
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(reader.error ?? new Error("读取本地文件失败"));
+    reader.readAsText(file);
+  });
+}
+
 export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
+  const { t } = useTranslation();
   const [servers, setServers] = useState<ServerItem[]>([]);
   const [tools, setTools] = useState<ToolItem[]>([]);
-  const [draft, setDraft] = useState({
-    id: "",
-    name: "",
-    transport: "stdio",
-    command: "",
-    url: "",
-  });
+  const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [formResult, setFormResult] = useState<string | null>(null);
   const [addMode, setAddMode] = useState<"form" | "json">("form");
-  const [jsonText, setJsonText] = useState(MCP_JSON_EXAMPLE);
+  const [jsonText, setJsonText] = useState("");
+  const [jsonFileName, setJsonFileName] = useState("");
   const [jsonResult, setJsonResult] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  const [serverActionResult, setServerActionResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 工具试用面板（评估结论：自研 + 参考 Cline/5ire 交互，见 ADR-015）。
+  const [trialServerId, setTrialServerId] = useState<string>("");
+  const [trialTool, setTrialTool] = useState<string>("");
+  const [trialArgs, setTrialArgs] = useState<string>("{}");
+  const [trialResult, setTrialResult] = useState<string | null>(null);
+  const [trialBusy, setTrialBusy] = useState(false);
+  const [messages, setMessages] = useState<unknown[]>([]);
 
   const refresh = async (): Promise<void> => {
     const r = await bridge.invoke("mcp.list", {});
     if (r.ok) setServers(r.data as ServerItem[]);
     const t = await bridge.invoke("mcp.tools", {});
     if (t.ok) setTools(t.data as ToolItem[]);
+    const m = await bridge.invoke("mcp.messages", {});
+    if (m.ok) setMessages(m.data as unknown[]);
   };
+
+  const runTrial = async (): Promise<void> => {
+    if (trialBusy) return;
+    setTrialBusy(true);
+    setTrialResult(null);
+    try {
+      const r = await bridge.invoke("mcp.callTool", {
+        serverId: trialServerId,
+        tool: trialTool,
+        args: trialArgs,
+      });
+      if (!r.ok) {
+        setTrialResult("调用失败: " + (r.error?.message ?? "未知错误"));
+        return;
+      }
+      const d = r.data as { ok: boolean; data?: unknown; latencyMs: number; error?: string };
+      setTrialResult(
+        (d.ok ? "✓ 成功" : "✗ 返回错误") +
+          (d.latencyMs !== undefined ? " · " + d.latencyMs + "ms" : "") +
+          (d.error ? " · " + d.error : "") +
+          "\n" +
+          JSON.stringify(d.data, null, 2),
+      );
+    } catch (trialError) {
+      setTrialResult(trialError instanceof Error ? trialError.message : String(trialError));
+    } finally {
+      setTrialBusy(false);
+      await refresh();
+    }
+  };
+
+  const trialTools = tools.filter((t) => t.serverId === trialServerId);
 
   useEffect(() => {
     void refresh();
@@ -61,8 +124,10 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
   }, []);
 
   const add = async (): Promise<void> => {
+    const serverId = draft.id.trim();
+    setFormResult(null);
     const payload = {
-      id: draft.id,
+      id: serverId,
       name: draft.name || undefined,
       enabled: true,
       transport: draft.transport,
@@ -72,6 +137,9 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     };
     const r = await bridge.invoke("mcp.add", payload);
     if (r.ok) {
+      setDraft(EMPTY_DRAFT);
+      setTestResult(null);
+      setFormResult(`服务器 ${serverId} 已保存并添加`);
       setError(null);
       await refresh();
     } else {
@@ -84,18 +152,60 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     await refresh();
   };
 
-  const formatJson = (): void => {
+  const reconnect = async (id: string): Promise<void> => {
+    if (reconnectingId) return;
+    setReconnectingId(id);
+    setServerActionResult(null);
+    setError(null);
     try {
-      setJsonText(formatMcpJson(jsonText));
+      const result = await bridge.invoke("mcp.reconnect", { id });
+      if (!result.ok) {
+        setError(result.error?.message ?? `服务器 ${id} 重连失败`);
+        return;
+      }
+      setServerActionResult(`服务器 ${id} 重连成功`);
+    } catch (reconnectError) {
+      setError(reconnectError instanceof Error ? reconnectError.message : String(reconnectError));
+    } finally {
+      await refresh();
+      setReconnectingId(null);
+    }
+  };
+
+  const selectJsonFile = async (file?: File): Promise<void> => {
+    setJsonResult(null);
+    if (!file) {
+      setJsonFileName("");
+      setJsonText("");
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith(".json")) {
+      setJsonFileName("");
+      setJsonText("");
+      setError("请选择 .json 格式的 MCP 配置文件");
+      return;
+    }
+
+    try {
+      const content = await readLocalFile(file);
+      parseMcpJson(content);
+      setJsonText(formatMcpJson(content));
+      setJsonFileName(file.name);
       setError(null);
-    } catch (formatError) {
+    } catch (readError) {
+      setJsonFileName("");
+      setJsonText("");
       setError(
-        `JSON 语法错误: ${formatError instanceof Error ? formatError.message : String(formatError)}`,
+        `无法读取 MCP JSON 配置: ${readError instanceof Error ? readError.message : String(readError)}`,
       );
     }
   };
 
   const importJson = async (): Promise<void> => {
+    if (!jsonFileName || !jsonText) {
+      setError("请先选择本地 MCP JSON 文件");
+      return;
+    }
     try {
       const config = parseMcpJson(jsonText);
       const r = await bridge.invoke("mcp.importConfig", config);
@@ -113,6 +223,45 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     } catch (importError) {
       setJsonResult(null);
       setError(importError instanceof Error ? importError.message : String(importError));
+    }
+  };
+
+  const exportJson = async (): Promise<void> => {
+    if (exporting) return;
+    setExporting(true);
+    setExportStatus("正在准备 MCP 配置…");
+    try {
+      const r = await bridge.invoke("mcp.exportConfig", {});
+      if (!r.ok) {
+        setJsonResult(null);
+        setExportStatus(null);
+        setError(r.error?.message ?? "导出失败");
+        return;
+      }
+      const result = r.data as {
+        content: string;
+        path: string;
+        count: number;
+        canceled?: boolean;
+      };
+      if (result.canceled) {
+        setExportStatus("已取消导出");
+        setError(null);
+        return;
+      }
+      const message = `已导出 ${result.count} 个服务器到 ${result.path}，JSON 已载入预览。`;
+      setJsonText(result.content);
+      setJsonFileName("");
+      setAddMode("json");
+      setJsonResult(message);
+      setExportStatus(message);
+      setError(null);
+    } catch (exportError) {
+      setJsonResult(null);
+      setExportStatus(null);
+      setError(exportError instanceof Error ? exportError.message : String(exportError));
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -144,20 +293,35 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     await refresh();
   };
 
+  const formReady =
+    draft.id.trim().length > 0 &&
+    (draft.transport === "stdio" ? draft.command.trim().length > 0 : draft.url.trim().length > 0);
+
   return (
     <section className="page">
       <div className="page-toolbar">
-        <h2>MCP 管理</h2>
+        <h2>{t("MCP 管理")}</h2>
+        <div className="toolbar-spacer">
+          {exportStatus && (
+            <span className="mcp-export-status" role="status">
+              {exportStatus}
+            </span>
+          )}
+          <button type="button" disabled={exporting} onClick={() => void exportJson()}>
+            {exporting ? t("正在导出…") : t("导出配置")}
+          </button>
+        </div>
       </div>
       {error && <div className="error-message">{error}</div>}
+      {serverActionResult && <div className="success-message">{serverActionResult}</div>}
       <table style={{ borderCollapse: "collapse", width: "100%" }}>
         <thead>
           <tr>
             <th style={{ textAlign: "left" }}>id</th>
-            <th style={{ textAlign: "left" }}>名称</th>
-            <th style={{ textAlign: "left" }}>状态</th>
-            <th style={{ textAlign: "left" }}>工具数</th>
-            <th style={{ textAlign: "left" }}>操作</th>
+            <th style={{ textAlign: "left" }}>{t("名称")}</th>
+            <th style={{ textAlign: "left" }}>{t("状态")}</th>
+            <th style={{ textAlign: "left" }}>{t("工具数")}</th>
+            <th style={{ textAlign: "left" }}>{t("操作")}</th>
           </tr>
         </thead>
         <tbody>
@@ -167,10 +331,26 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
               <td>{s.name ?? "-"}</td>
               <td>
                 <StatusBadge text={s.state} tone={STATE_TONE[s.state] ?? "gray"} />
+                {s.lastError && (s.state === "FAILED" || s.state === "RECONNECTING") && (
+                  <div className="mcp-status-error" title={s.lastError}>
+                    {s.lastError}
+                  </div>
+                )}
               </td>
               <td>{s.toolsCount}</td>
               <td>
-                <button onClick={() => void remove(s.id)}>删除</button>
+                {s.state === "FAILED" && (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={reconnectingId !== null}
+                    aria-label={reconnectingId === s.id ? `正在重连 ${s.id}` : `重连 ${s.id}`}
+                    onClick={() => void reconnect(s.id)}
+                  >
+                    {reconnectingId === s.id ? t("重连中…") : t("重连")}
+                  </button>
+                )}
+                <button onClick={() => void remove(s.id)}>{t("删除")}</button>
               </td>
             </tr>
           ))}
@@ -179,7 +359,7 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card-heading-row">
-          <h3>添加服务器（新服务器 inspect：工具默认禁用）</h3>
+          <h3>{t("添加服务器（新服务器 inspect：工具默认禁用）")}</h3>
           <div className="segmented-control" aria-label="MCP 配置方式">
             <button
               type="button"
@@ -187,7 +367,7 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
               aria-pressed={addMode === "form"}
               onClick={() => setAddMode("form")}
             >
-              表单配置
+              {t("表单配置")}
             </button>
             <button
               type="button"
@@ -195,7 +375,7 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
               aria-pressed={addMode === "json"}
               onClick={() => setAddMode("json")}
             >
-              JSON 配置
+              {t("JSON 配置")}
             </button>
           </div>
         </div>
@@ -208,7 +388,7 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
               aria-label="服务器 id"
             />
             <input
-              placeholder="名称"
+              placeholder={t("名称")}
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
               aria-label="服务器名称"
@@ -237,42 +417,136 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
                 aria-label="url"
               />
             )}
-            <button className="primary" onClick={() => void add()}>
-              添加
+            <button className="primary" disabled={!formReady} onClick={() => void add()}>
+              {t("保存并添加")}
             </button>
-            <button onClick={() => void test()}>测试连接</button>
+            <button onClick={() => void test()}>{t("测试连接")}</button>
           </div>
         ) : (
           <div className="mcp-json-panel">
             <p className="field-help">
-              支持常见的 <code>mcpServers</code> 格式、项目的 <code>version/servers</code>
-              格式、服务器数组或单服务器对象。同 id 会更新，其他现有配置保留。
+              从本机选择一个 JSON 文件，确认预览后导入并添加。支持常见的 <code>mcpServers</code>
+              格式、项目的 <code>version/servers</code> 格式、以服务器名称为顶层 key
+              的配置、服务器数组或单服务器对象。同 id 会更新，其他现有配置保留。
             </p>
+            <div className="mcp-local-file-row">
+              <input
+                type="file"
+                accept=".json,application/json"
+                aria-label="选择本地 MCP JSON 文件"
+                onChange={(event) => void selectJsonFile(event.target.files?.[0])}
+              />
+              {jsonFileName && <span>已选择本地文件：{jsonFileName}</span>}
+            </div>
             <textarea
               className="json-editor"
-              aria-label="MCP JSON 配置"
+              aria-label="MCP JSON 配置预览"
               spellCheck={false}
+              readOnly
+              placeholder="选择本地 JSON 文件后在此预览"
               value={jsonText}
-              onChange={(event) => setJsonText(event.target.value)}
             />
             <div className="json-actions">
-              <button type="button" onClick={() => setJsonText(MCP_JSON_EXAMPLE)}>
-                载入示例
-              </button>
-              <button type="button" onClick={formatJson}>
-                格式化 JSON
-              </button>
-              <button type="button" className="primary" onClick={() => void importJson()}>
-                导入配置
+              <button
+                type="button"
+                className="primary"
+                disabled={!jsonFileName || !jsonText}
+                onClick={() => void importJson()}
+              >
+                {t("导入并添加")}
               </button>
             </div>
           </div>
         )}
         {testResult && addMode === "form" && <div className="success-message">{testResult}</div>}
+        {formResult && addMode === "form" && <div className="success-message">{formResult}</div>}
         {jsonResult && addMode === "json" && <div className="success-message">{jsonResult}</div>}
       </div>
 
-      <h3>工具浏览（inspect 模式默认禁用，逐个启用）</h3>
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-heading-row">
+          <h3>{t("工具试用（调试）")}</h3>
+        </div>
+        <p className="field-help">
+          指定服务器直连调用并查看原始消息流（请求/响应已脱敏）。走该服务器，不经业务路由/权限开关——仅用于调试服务器功能。
+        </p>
+        <div className="mcp-form-row">
+          <select
+            value={trialServerId}
+            onChange={(e) => {
+              setTrialServerId(e.target.value);
+              setTrialTool("");
+            }}
+            aria-label="试用服务器"
+          >
+            <option value="">选择服务器…</option>
+            {servers.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name ?? s.id}（{s.state}）
+              </option>
+            ))}
+          </select>
+          <select
+            value={trialTool}
+            onChange={(e) => setTrialTool(e.target.value)}
+            aria-label="试用工具"
+          >
+            <option value="">选择工具…</option>
+            {trialTools.map((t) => (
+              <option key={t.qualifiedName} value={t.qualifiedName}>
+                {t.qualifiedName}
+              </option>
+            ))}
+          </select>
+          <textarea
+            value={trialArgs}
+            onChange={(e) => setTrialArgs(e.target.value)}
+            aria-label="工具参数(JSON)"
+            style={{ flex: 1, minHeight: 36, fontFamily: "monospace", fontSize: 12 }}
+          />
+          <button
+            className="primary"
+            disabled={!trialServerId || !trialTool || trialBusy}
+            onClick={() => void runTrial()}
+          >
+            {trialBusy ? t("调用中…") : t("调用工具")}
+          </button>
+        </div>
+        {trialResult && (
+          <pre
+            className="mcp-trial-result"
+            aria-label="调用结果"
+            style={{ background: "#f5f5f5", padding: 8, fontSize: 12, whiteSpace: "pre-wrap" }}
+          >
+            {trialResult}
+          </pre>
+        )}
+        {messages.length > 0 && (
+          <div className="mcp-trial-messages">
+            <p className="field-help">最近调用（新→旧）：</p>
+            {messages.slice(0, 8).map((m, i) => (
+              <pre
+                key={i}
+                style={{
+                  background: "#fafafa",
+                  padding: 6,
+                  fontSize: 11,
+                  whiteSpace: "pre-wrap",
+                  borderBottom: "1px solid #eee",
+                }}
+              >
+                {JSON.stringify(m, null, 2)}
+              </pre>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <h3>{t("工具浏览（高级权限控制）")}</h3>
+      <p className="field-help">
+        Jira MCP 无需在此手动选择。应用会从“设置 &gt; Jira
+        MCP”选中的服务器自动识别并启用所需的只读查询工具；其他 MCP 工具仍可在这里逐个启用或禁用。
+      </p>
       <ul>
         {tools.map((t) => (
           <li key={t.qualifiedName}>

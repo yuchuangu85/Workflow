@@ -31,15 +31,15 @@
 
 ### 1.1 目标
 
-| 编号 | 目标 | 说明 |
-|---|---|---|
-| G1 | 覆盖内置 7 Agent | Crash / ANR / Memory / Network / Perf / Business / General 全部接入统一运行时 |
-| G2 | 无限扩展 | 稳定 SPI（服务提供接口）+ 注册表 + 三种扩展方式（内置 / 插件 / 声明式），新增 Agent 不改内核 |
-| G3 | 路由准确可解释 | 两级路由（规则 + LLM），决策带证据与理由，可人工改派 |
-| G4 | 多模式协作 | Pipeline / 并行仲裁 / Handoff 移交 / 迭代回环 四种编排模式 |
-| G5 | 人在环上 | 方案门禁 G1 沿用；路由改派、仲裁结果均人工可见可干预 |
-| G6 | 可审计可溯源 | 每个结论带 agentId + 证据引用；全事件入审计 |
-| G7 | 记忆进化 | 案例库 RAG + 路由偏好记忆，越用越准 |
+| 编号 | 目标             | 说明                                                                                         |
+| ---- | ---------------- | -------------------------------------------------------------------------------------------- |
+| G1   | 覆盖内置 7 Agent | Crash / ANR / Memory / Network / Perf / Business / General 全部接入统一运行时                |
+| G2   | 无限扩展         | 稳定 SPI（服务提供接口）+ 注册表 + 三种扩展方式（内置 / 插件 / 声明式），新增 Agent 不改内核 |
+| G3   | 路由准确可解释   | 两级路由（规则 + LLM），决策带证据与理由，可人工改派                                         |
+| G4   | 多模式协作       | Pipeline / 并行仲裁 / Handoff 移交 / 迭代回环 四种编排模式                                   |
+| G5   | 人在环上         | 方案门禁 G1 沿用；路由改派、仲裁结果均人工可见可干预                                         |
+| G6   | 可审计可溯源     | 每个结论带 agentId + 证据引用；全事件入审计                                                  |
+| G7   | 记忆进化         | 案例库 RAG + 路由偏好记忆，越用越准                                                          |
 
 ### 1.2 非目标
 
@@ -53,28 +53,28 @@
 
 ### 2.1 主流编排模式
 
-| 模式 | 描述 | 代表框架 / 出处 | 本设计采用 |
-|---|---|---|---|
-| Supervisor（监督者） | 中心监督者分发任务给专家 Agent 并汇总结果 | Microsoft 多智能体模式、LangGraph supervisor | **采用（主编排模式）** |
-| Orchestrator-Worker | 编排器拆解任务、Worker 执行、结果聚合 | Microsoft 模式、CrewAI sequential | **采用（Pipeline 节点）** |
-| Handoff（交接） | Agent 之间转移控制权与上下文（routines） | OpenAI Swarm | **采用（跨域根因移交）** |
-| Group Chat / 辩论 | 多 Agent 自由对话或辩论收敛共识 | AutoGen、LangGraph | 仅仲裁环节有限使用 |
-| Hierarchical（层级） | 规划者 → 执行者分层 | CrewAI hierarchical、AWS Bedrock | 不采用（诊断流程固定，无需规划层） |
-| Parallel + Voting | 并行多专家 + 投票/仲裁 | LangGraph、AWS Bedrock collaboration | **采用（低置信分类时）** |
-| A2A / MCP 互操作 | 跨系统 Agent 协议互通 | Google A2A、MCP Agent Registry | 预留接口（插件可声明外部委托） |
+| 模式                 | 描述                                      | 代表框架 / 出处                              | 本设计采用                         |
+| -------------------- | ----------------------------------------- | -------------------------------------------- | ---------------------------------- |
+| Supervisor（监督者） | 中心监督者分发任务给专家 Agent 并汇总结果 | Microsoft 多智能体模式、LangGraph supervisor | **采用（主编排模式）**             |
+| Orchestrator-Worker  | 编排器拆解任务、Worker 执行、结果聚合     | Microsoft 模式、CrewAI sequential            | **采用（Pipeline 节点）**          |
+| Handoff（交接）      | Agent 之间转移控制权与上下文（routines）  | OpenAI Swarm                                 | **采用（跨域根因移交）**           |
+| Group Chat / 辩论    | 多 Agent 自由对话或辩论收敛共识           | AutoGen、LangGraph                           | 仅仲裁环节有限使用                 |
+| Hierarchical（层级） | 规划者 → 执行者分层                       | CrewAI hierarchical、AWS Bedrock             | 不采用（诊断流程固定，无需规划层） |
+| Parallel + Voting    | 并行多专家 + 投票/仲裁                    | LangGraph、AWS Bedrock collaboration         | **采用（低置信分类时）**           |
+| A2A / MCP 互操作     | 跨系统 Agent 协议互通                     | Google A2A、MCP Agent Registry               | 预留接口（插件可声明外部委托）     |
 
 参考：[Microsoft Learn 多智能体架构模式](https://learn.microsoft.com/zh-cn/agents/architecture/multi-agent-patterns)、[LangGraph Multi-Agent Patterns](https://github.com/SpillwaveSolutions/mastering-langgraph-agent-skill/blob/main/references/multi-agent-patterns.md)、[Multi-Agent Orchestration 设计指南](https://github.com/ombharatiya/ai-system-design-guide/blob/main/07-agentic-systems/04-multi-agent-orchestration.md)、[Orchestration Patterns Quick Reference](https://github.com/prefrontal-systems/cortexgraph/blob/ac1e1d1e2a05547c05ff87a5f6656c0a4f777973/orchestration-patterns-quick-reference.md#1)。
 
 ### 2.2 框架对照与借鉴点
 
-| 框架 | 核心抽象 | 借鉴 | 未整体采用的原因 |
-|---|---|---|---|
-| LangGraph | StateGraph 节点/边 + checkpointer | **状态持久化、断点恢复、HITL interrupt** | 通用图框架过重；本场景 DAG 固定，只需轻量状态机 |
-| OpenAI Swarm | Agent + handoff + routines，无状态 | **handoff 语义：轻量交接、上下文随行** | 完全无状态不满足审计与断点续跑 |
-| CrewAI | Crew + role + process | **角色化 Agent 清单（manifest 化）** | 对话式工作流，工程可控性与确定性弱 |
-| AutoGen | ConversableAgent + GroupChat | 群聊辩论（仲裁环节借鉴） | 自由对话难以审计、成本高 |
-| AWS Bedrock | supervisor + specialist collaboration | 专家分工与协作信号 | 云平台绑定，不适合本地客户端 |
-| MCP + A2A | Agent 即服务、工具即协议 | Agent 插件可声明对外委托（预留） | 生态早期，先留 SPI 不实现 |
+| 框架         | 核心抽象                              | 借鉴                                     | 未整体采用的原因                                |
+| ------------ | ------------------------------------- | ---------------------------------------- | ----------------------------------------------- |
+| LangGraph    | StateGraph 节点/边 + checkpointer     | **状态持久化、断点恢复、HITL interrupt** | 通用图框架过重；本场景 DAG 固定，只需轻量状态机 |
+| OpenAI Swarm | Agent + handoff + routines，无状态    | **handoff 语义：轻量交接、上下文随行**   | 完全无状态不满足审计与断点续跑                  |
+| CrewAI       | Crew + role + process                 | **角色化 Agent 清单（manifest 化）**     | 对话式工作流，工程可控性与确定性弱              |
+| AutoGen      | ConversableAgent + GroupChat          | 群聊辩论（仲裁环节借鉴）                 | 自由对话难以审计、成本高                        |
+| AWS Bedrock  | supervisor + specialist collaboration | 专家分工与协作信号                       | 云平台绑定，不适合本地客户端                    |
+| MCP + A2A    | Agent 即服务、工具即协议              | Agent 插件可声明对外委托（预留）         | 生态早期，先留 SPI 不实现                       |
 
 ### 2.3 选型结论
 
@@ -131,17 +131,17 @@ flowchart TB
     R9 -. 全事件 .-> X2
 ```
 
-| 模块 | 职责 | 关键约束 |
-|---|---|---|
-| AgentRegistry | Agent 注册/发现/生命周期钩子；三种扩展方式的统一入口 | 内核只依赖 SPI，不认识任何具体 Agent |
-| Router | L1 规则打分 + L2 LLM 分类融合，产出 RouteDecision | 输出必须可解释、可改派 |
-| Orchestrator | 监督者：按 RouteDecision 组织 DAG（顺序/并行/移交/回环） | 不执行诊断逻辑，只编排 |
-| HandoffController | 校验交接合法性（accepts/emits 声明）、传递黑板引用 | 交接不改任务状态，只换执行者 |
-| Arbitrator | 并行结果仲裁：择优/融合，落选存档 | 仲裁标准显式化（§6.3） |
-| Blackboard | 共享工作内存：evidence/suspects/hypotheses/plan/decision 五分区 | 每分区只有一个写入者（§7.2） |
-| ContextManager | 证据裁剪、上下文装配、token 预算分配 | 证据快照不可变 |
-| Memory | 案例库向量检索 + 路由偏好记忆 | 只增不改，可清理 |
-| AgentBus | 事件流：route/agent/handoff/arbitration 全事件 | 单向发布，订阅方审计与 UI |
+| 模块              | 职责                                                            | 关键约束                             |
+| ----------------- | --------------------------------------------------------------- | ------------------------------------ |
+| AgentRegistry     | Agent 注册/发现/生命周期钩子；三种扩展方式的统一入口            | 内核只依赖 SPI，不认识任何具体 Agent |
+| Router            | L1 规则打分 + L2 LLM 分类融合，产出 RouteDecision               | 输出必须可解释、可改派               |
+| Orchestrator      | 监督者：按 RouteDecision 组织 DAG（顺序/并行/移交/回环）        | 不执行诊断逻辑，只编排               |
+| HandoffController | 校验交接合法性（accepts/emits 声明）、传递黑板引用              | 交接不改任务状态，只换执行者         |
+| Arbitrator        | 并行结果仲裁：择优/融合，落选存档                               | 仲裁标准显式化（§6.3）               |
+| Blackboard        | 共享工作内存：evidence/suspects/hypotheses/plan/decision 五分区 | 每分区只有一个写入者（§7.2）         |
+| ContextManager    | 证据裁剪、上下文装配、token 预算分配                            | 证据快照不可变                       |
+| Memory            | 案例库向量检索 + 路由偏好记忆                                   | 只增不改，可清理                     |
+| AgentBus          | 事件流：route/agent/handoff/arbitration 全事件                  | 单向发布，订阅方审计与 UI            |
 
 ---
 
@@ -153,92 +153,92 @@ flowchart TB
 // ---------- 上下文（不可变快照 + 黑板引用） ----------
 interface AgentContext {
   taskId: string;
-  ticket: Ticket;                    // 工单（§5 数据模型）
-  evidence: EvidenceBundle;          // LogAnalyzer 结构化结论（不可变）
-  blackboard: BlackboardRef;         // 黑板：只写自己的分区
-  sourceIndex: SourceIndexHandle;    // 源码索引只读句柄
-  project: ProjectConfig;            // 项目配置（commit 模板等）
-  history: ReviewNote[];             // 人工驳回意见等历史
-  budget: TokenBudget;               // 剩余 token 预算
-  tools: ToolboxRead;                // 只读工具面（MCP/源码/日志）
+  ticket: Ticket; // 工单（§5 数据模型）
+  evidence: EvidenceBundle; // LogAnalyzer 结构化结论（不可变）
+  blackboard: BlackboardRef; // 黑板：只写自己的分区
+  sourceIndex: SourceIndexHandle; // 源码索引只读句柄
+  project: ProjectConfig; // 项目配置（commit 模板等）
+  history: ReviewNote[]; // 人工驳回意见等历史
+  budget: TokenBudget; // 剩余 token 预算
+  tools: ToolboxRead; // 只读工具面（MCP/源码/日志）
 }
 
 // ---------- 产出（统一返回结构，强制证据溯源） ----------
 interface AgentResult {
   agentId: string;
-  hypotheses: Hypothesis[];          // 根因假设（证据链 + 置信度）
-  suspects: Suspect[];               // 源码嫌疑点（§11 定位）
-  planDraft?: FixPlanDraft;          // 修复方案草稿（可选）
-  handoffRequest?: HandoffRequest;   // 请求移交控制权（可选）
-  confidence: number;                // 0~1
-  evidenceRefs: EvidenceRef[];       // 报告级证据引用聚合（必填）
+  hypotheses: Hypothesis[]; // 根因假设（证据链 + 置信度）
+  suspects: Suspect[]; // 源码嫌疑点（§11 定位）
+  planDraft?: FixPlanDraft; // 修复方案草稿（可选）
+  handoffRequest?: HandoffRequest; // 请求移交控制权（可选）
+  confidence: number; // 0~1
+  evidenceRefs: EvidenceRef[]; // 报告级证据引用聚合（必填）
 }
 
 interface HandoffRequest {
   toAgentId: string;
   reason: string;
-  payload: JsonValue;                // 交接载荷：已发现证据的摘要
+  payload: JsonValue; // 交接载荷：已发现证据的摘要
 }
 
 // ---------- Agent 元数据（注册清单 Manifest） ----------
 interface AgentDescriptor {
-  id: string;                        // 全局唯一：crash / anr / memory / network / perf / business / general / 自定义
+  id: string; // 全局唯一：crash / anr / memory / network / perf / business / general / 自定义
   name: string;
-  version: string;                   // 语义化版本
-  category: string[];                // 故障域分类（多值）
-  description: string;               // 供 Router L2 与 UI 展示
-  match: MatchRule;                  // L1 规则路由条件
-  tools: ToolPolicy;                 // allow / deny / requiresApproval
+  version: string; // 语义化版本
+  category: string[]; // 故障域分类（多值）
+  description: string; // 供 Router L2 与 UI 展示
+  match: MatchRule; // L1 规则路由条件
+  tools: ToolPolicy; // allow / deny / requiresApproval
   model: { temperature?: number; maxTokens?: number; provider?: string };
-  parallelizable: boolean;           // 是否允许并行执行
-  handoff: { accepts: string[]; emits: string[] };  // 交接能力声明
-  manifestVersion: number;           // 清单 schema 版本（当前 1）
+  parallelizable: boolean; // 是否允许并行执行
+  handoff: { accepts: string[]; emits: string[] }; // 交接能力声明
+  manifestVersion: number; // 清单 schema 版本（当前 1）
 }
 
 // ---------- Agent 实现接口 ----------
 interface Agent {
   readonly descriptor: AgentDescriptor;
-  activate?(runtime: AgentRuntimeContext): Promise<void>;   // 注册后加载资源
-  analyze(ctx: AgentContext): Promise<AgentResult>;         // 核心：一次分析任务
-  deactivate?(): Promise<void>;                             // 卸载/停用清理
+  activate?(runtime: AgentRuntimeContext): Promise<void>; // 注册后加载资源
+  analyze(ctx: AgentContext): Promise<AgentResult>; // 核心：一次分析任务
+  deactivate?(): Promise<void>; // 卸载/停用清理
 }
 
 // ---------- L1 规则 DSL（声明式，无代码） ----------
 type MatchRule = { allOf?: RuleClause[]; anyOf?: RuleClause[] };
 type RuleClause =
   | { field: "exceptionType"; in: string[] }
-  | { field: "keyword"; in: string[] }        // 日志关键字
-  | { field: "errorCode"; in: string[] }      // 错误码
-  | { field: "stackPattern"; in: string[] }   // 堆栈模式，支持 * 通配
-  | { field: "source"; in: string[] };        // logcat / tombstone / xlog / crashlytics
+  | { field: "keyword"; in: string[] } // 日志关键字
+  | { field: "errorCode"; in: string[] } // 错误码
+  | { field: "stackPattern"; in: string[] } // 堆栈模式，支持 * 通配
+  | { field: "source"; in: string[] }; // logcat / tombstone / xlog / crashlytics
 ```
 
 ```ts
 // ---------- 注册表 API（内核唯一入口） ----------
 interface AgentRegistry {
-  register(agent: Agent): void;                      // 内置 / 插件注册
+  register(agent: Agent): void; // 内置 / 插件注册
   unregister(agentId: string): void;
   get(agentId: string): Agent | undefined;
-  list(filter?: { category?, enabled? }): AgentDescriptor[];
-  resolve(ids: string[]): Agent[];                   // id 数组解析（缺省抛错）
-  match(evidence: EvidenceBundle): MatchScore[];     // L1 打分：descriptor.match 评估
-  onRegister(cb: (d: AgentDescriptor) => void): Unsubscribe;  // 热加载通知
+  list(filter?: { category?; enabled? }): AgentDescriptor[];
+  resolve(ids: string[]): Agent[]; // id 数组解析（缺省抛错）
+  match(evidence: EvidenceBundle): MatchScore[]; // L1 打分：descriptor.match 评估
+  onRegister(cb: (d: AgentDescriptor) => void): Unsubscribe; // 热加载通知
 }
 
 interface MatchScore {
   agentId: string;
-  score: number;             // 命中子句加权得分
-  hits: string[];            // 命中的具体子句（可解释）
+  score: number; // 命中子句加权得分
+  hits: string[]; // 命中的具体子句（可解释）
 }
 ```
 
 ### 4.2 三种扩展方式（新增 Agent 不改内核）
 
-| 方式 | 载体 | 适用场景 | 能力边界 |
-|---|---|---|---|
-| A 内置实现 | src/agents/builtin/ 下 TS 类，编译期注册 | 官方 7 个 Agent 及后续官方 Agent | 完整：任意代码 + 全量只读工具 |
-| B 代码插件 | ~/.mx-jira-agent/agents/<id>/（manifest.json + index.js）运行时 ESM 加载 | 团队定制、领域专家贡献 | 完整：任意代码，但需权限声明 + 默认禁用 |
-| C 声明式 | 纯 JSON manifest + prompt 文件，无代码 | 快速新增「某个错误域的提示词型 Agent」 | 受限：仅 prompt + 规则 + 工具集组合，无自定义逻辑 |
+| 方式       | 载体                                                                     | 适用场景                               | 能力边界                                          |
+| ---------- | ------------------------------------------------------------------------ | -------------------------------------- | ------------------------------------------------- |
+| A 内置实现 | src/agents/builtin/ 下 TS 类，编译期注册                                 | 官方 7 个 Agent 及后续官方 Agent       | 完整：任意代码 + 全量只读工具                     |
+| B 代码插件 | ~/.mx-jira-agent/agents/<id>/（manifest.json + index.js）运行时 ESM 加载 | 团队定制、领域专家贡献                 | 完整：任意代码，但需权限声明 + 默认禁用           |
+| C 声明式   | 纯 JSON manifest + prompt 文件，无代码                                   | 快速新增「某个错误域的提示词型 Agent」 | 受限：仅 prompt + 规则 + 工具集组合，无自定义逻辑 |
 
 三者共用同一 SPI：加载器把 B/C 统一适配为 Agent 接口后注册，**内核无法区分来源**。
 
@@ -285,10 +285,10 @@ flowchart TD
 
 ### 5.1 两级路由
 
-| 级 | 引擎 | 输入 | 特点 |
-|---|---|---|---|
-| L1 | 确定性规则引擎 | EvidenceBundle（结构化字段）+ 全部 descriptor.match | 毫秒级、可解释、零成本；命中即给出理由 |
-| L2 | LLM 分类器 | Agent 目录（id+name+description+category）+ 证据摘要 | 语义兜底；严格 JSON Schema 输出；支持低置信并行 |
+| 级  | 引擎           | 输入                                                 | 特点                                            |
+| --- | -------------- | ---------------------------------------------------- | ----------------------------------------------- |
+| L1  | 确定性规则引擎 | EvidenceBundle（结构化字段）+ 全部 descriptor.match  | 毫秒级、可解释、零成本；命中即给出理由          |
+| L2  | LLM 分类器     | Agent 目录（id+name+description+category）+ 证据摘要 | 语义兜底；严格 JSON Schema 输出；支持低置信并行 |
 
 ### 5.2 路由决策流程
 
@@ -307,10 +307,10 @@ flowchart TD
 
 ```ts
 interface RouteDecision {
-  primary: string[];         // 顺序执行的主 Agent
-  parallel?: string[];       // 与主 Agent 并行的候选（低置信时）
+  primary: string[]; // 顺序执行的主 Agent
+  parallel?: string[]; // 与主 Agent 并行的候选（低置信时）
   confidence: number;
-  reason: string;            // 引用命中规则或分类理由
+  reason: string; // 引用命中规则或分类理由
   source: "l1" | "l2" | "override";
   evidenceRefs: EvidenceRef[];
 }
@@ -328,12 +328,12 @@ interface RouteDecision {
 
 ### 6.1 四种编排模式
 
-| 模式 | 触发条件 | 流程 | 收敛方式 |
-|---|---|---|---|
-| P1 Pipeline 顺序 | 单 Agent 高置信路由 | analyze → 定位 → 方案 → G1 门禁 | 单报告直通 |
-| P2 Parallel + Arbitrate | 低置信 / 多类别并存 | 2~3 个 Agent 并行 → Arbitrator 仲裁 | 择优或融合成一份主报告 |
-| P3 Handoff 移交 | Agent 声明 handoffRequest（如 CrashAgent 发现根因在网络层） | 控制权移交，黑板保留 | 新 Agent 从当前证据继续 |
-| P4 Iteration 迭代回环 | 方案被驳回 / 预检失败 | 意见注入 → 重新 analyze（≤ N 轮） | 轮次上限后转人工 |
+| 模式                    | 触发条件                                                    | 流程                                | 收敛方式                |
+| ----------------------- | ----------------------------------------------------------- | ----------------------------------- | ----------------------- |
+| P1 Pipeline 顺序        | 单 Agent 高置信路由                                         | analyze → 定位 → 方案 → G1 门禁     | 单报告直通              |
+| P2 Parallel + Arbitrate | 低置信 / 多类别并存                                         | 2~3 个 Agent 并行 → Arbitrator 仲裁 | 择优或融合成一份主报告  |
+| P3 Handoff 移交         | Agent 声明 handoffRequest（如 CrashAgent 发现根因在网络层） | 控制权移交，黑板保留                | 新 Agent 从当前证据继续 |
+| P4 Iteration 迭代回环   | 方案被驳回 / 预检失败                                       | 意见注入 → 重新 analyze（≤ N 轮）   | 轮次上限后转人工        |
 
 ### 6.2 并行分析与仲裁时序
 
@@ -360,13 +360,13 @@ sequenceDiagram
 
 ### 6.3 仲裁标准（显式化）
 
-| 维度 | 权重 | 说明 |
-|---|---|---|
-| 证据强度 | 40% | evidenceRefs 数量与覆盖率，引用是否真实（回查验证） |
-| 方案自洽性 | 25% | 根因 → 嫌疑点 → 方案 链条是否完整无跳跃 |
-| 影响面最小 | 15% | 改动文件数、风险等级 |
-| 可测试性 | 10% | 是否附带可执行的验证方式 |
-| 案例相似度 | 10% | 与历史已解决案例的匹配度（Memory RAG） |
+| 维度       | 权重 | 说明                                                |
+| ---------- | ---- | --------------------------------------------------- |
+| 证据强度   | 40%  | evidenceRefs 数量与覆盖率，引用是否真实（回查验证） |
+| 方案自洽性 | 25%  | 根因 → 嫌疑点 → 方案 链条是否完整无跳跃             |
+| 影响面最小 | 15%  | 改动文件数、风险等级                                |
+| 可测试性   | 10%  | 是否附带可执行的验证方式                            |
+| 案例相似度 | 10%  | 与历史已解决案例的匹配度（Memory RAG）              |
 
 - 仲裁器可「择优」或「融合」（取 A 的根因 + B 的方案），输出必须附仲裁理由；落选报告存档供人工查看。
 
@@ -402,23 +402,23 @@ sequenceDiagram
 
 ### 7.2 共享黑板（Blackboard 模式）
 
-| 分区 | 写入者（唯一） | 内容 | 读取者 |
-|---|---|---|---|
-| evidence | LogAnalyzer（只增） | 结构化证据 | 全部 |
-| suspects | 当前分析 Agent（各自子区） | 源码嫌疑点 | 全部 |
-| hypotheses | 当前分析 Agent（各自子区） | 根因假设 | 全部 |
-| plan | 方案 Agent / Arbitrator | 修复方案草稿 | 编排层 + 人工 |
-| decision | 编排层 + 人工 | 门禁结果、改派、handoff 链 | 全部（只读） |
+| 分区       | 写入者（唯一）             | 内容                       | 读取者        |
+| ---------- | -------------------------- | -------------------------- | ------------- |
+| evidence   | LogAnalyzer（只增）        | 结构化证据                 | 全部          |
+| suspects   | 当前分析 Agent（各自子区） | 源码嫌疑点                 | 全部          |
+| hypotheses | 当前分析 Agent（各自子区） | 根因假设                   | 全部          |
+| plan       | 方案 Agent / Arbitrator    | 修复方案草稿               | 编排层 + 人工 |
+| decision   | 编排层 + 人工              | 门禁结果、改派、handoff 链 | 全部（只读）  |
 
 - 每个 Agent 只能写自己的子区（写权限由 HandoffController/Orchestrator 在分区锁中授予），避免互相覆盖；全部写入事件化落审计（可回放「这个结论是谁、基于什么写的」）。
 
 ### 7.3 长期记忆
 
-| 记忆 | 内容 | 写入时机 | 使用 |
-|---|---|---|---|
+| 记忆              | 内容                                                           | 写入时机                                 | 使用                                                             |
+| ----------------- | -------------------------------------------------------------- | ---------------------------------------- | ---------------------------------------------------------------- |
 | 案例库（planned） | 已解决任务蒸馏：{证据签名, 路由决策, 最终根因, 方案摘要, 结果} | 目标：任务 DONE 时自动蒸馏入库（向量化） | 目标：路由时召回 Top-K 相似案例注入 few-shot；仲裁时做相似度维度 |
-| 路由偏好 | 人工改派记录 {证据模式 → 目标 Agent} | 每次改派 | L1 引擎优先应用 |
-| 项目知识 | 项目配置注入的业务规则/规范 | 配置导入 | BusinessAgent 等领域知识 |
+| 路由偏好          | 人工改派记录 {证据模式 → 目标 Agent}                           | 每次改派                                 | L1 引擎优先应用                                                  |
+| 项目知识          | 项目配置注入的业务规则/规范                                    | 配置导入                                 | BusinessAgent 等领域知识                                         |
 
 - 存储：SQLite（结构化）+ 本地向量索引（复用 Source Index 的 embedding 设施），全部本地、可导出、可清理。
 
@@ -449,15 +449,15 @@ stateDiagram-v2
 
 ## 9. 安全与约束
 
-| 层面 | 措施 |
-|---|---|
-| 工具权限 | Agent 只读（ToolboxRead）；descriptor.tools.allow 再收窄；requiresApproval 工具走 Gate |
-| 输出校验 | 当前运行时校验结构与基本字段；目标门禁为：hypothesis/报告级 evidenceRefs 为空或引用不存在时判报告无效。逐 suspect 引用需先扩展类型 |
-| 幻觉防护（planned） | 证据引用回查：Arbitrator/编排层抽查 evidenceRefs 指向的证据是否真实存在于日志摘录 |
-| 插件安全 | 代码插件默认禁用 + 权限声明（读哪些工具）+ 可选签名校验；加载用受限运行环境（无网络、无 fs 写） |
-| 提示注入 | 工单描述中的「用户指令」用分隔标记包裹并系统提示隔离，禁止其覆盖任务指令 |
-| 预算与超时 | 每 Agent token 预算 + 单次 analyze 超时（默认 180s）+ 重试 1 次（退避） |
-| 轮次上限 | 迭代回环 ≤ N 轮、handoff 链 ≤ 3 跳，超限转人工 |
+| 层面                | 措施                                                                                                                               |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 工具权限            | Agent 只读（ToolboxRead）；descriptor.tools.allow 再收窄；requiresApproval 工具走 Gate                                             |
+| 输出校验            | 当前运行时校验结构与基本字段；目标门禁为：hypothesis/报告级 evidenceRefs 为空或引用不存在时判报告无效。逐 suspect 引用需先扩展类型 |
+| 幻觉防护（planned） | 证据引用回查：Arbitrator/编排层抽查 evidenceRefs 指向的证据是否真实存在于日志摘录                                                  |
+| 插件安全            | 代码插件默认禁用 + 权限声明（读哪些工具）+ 可选签名校验；加载用受限运行环境（无网络、无 fs 写）                                    |
+| 提示注入            | 工单描述中的「用户指令」用分隔标记包裹并系统提示隔离，禁止其覆盖任务指令                                                           |
+| 预算与超时          | 每 Agent token 预算 + 单次 analyze 超时（默认 180s）+ 重试 1 次（退避）                                                            |
+| 轮次上限            | 迭代回环 ≤ N 轮、handoff 链 ≤ 3 跳，超限转人工                                                                                     |
 
 ---
 
@@ -465,24 +465,24 @@ stateDiagram-v2
 
 ### 10.1 指标
 
-| 指标 | 维度 | 用途 |
-|---|---|---|
-| 成功率 / 耗时 P50/P95 / token | 每 Agent | 性能与成本 |
-| 改派率 | 每 Agent / 每证据模式 | 路由准确度 |
-| 仲裁选择分布 | 每类冲突 | 仲裁器效果 |
-| handoff 次数与链长 | 每任务 | 跨域根因占比 |
-| 无效报告率（evidenceRefs 缺失） | 每 Agent | 输出质量 |
+| 指标                            | 维度                  | 用途         |
+| ------------------------------- | --------------------- | ------------ |
+| 成功率 / 耗时 P50/P95 / token   | 每 Agent              | 性能与成本   |
+| 改派率                          | 每 Agent / 每证据模式 | 路由准确度   |
+| 仲裁选择分布                    | 每类冲突              | 仲裁器效果   |
+| handoff 次数与链长              | 每任务                | 跨域根因占比 |
+| 无效报告率（evidenceRefs 缺失） | 每 Agent              | 输出质量     |
 
 ### 10.2 审计事件
 
-| 事件 | 载荷 |
-|---|---|
-| route.decision | RouteDecision 全文 + 来源（l1/l2/override） |
-| route.override | 人工改派记录 |
-| agent.start / finish / error | agentId、阶段、耗时、token、产出摘要 |
-| handoff.requested / accepted / rejected | 移交链与理由 |
-| arbitration.result | 主报告选择 + 仲裁理由 + 落选存档 |
-| memory.case_saved / preference_updated | 记忆变更 |
+| 事件                                    | 载荷                                        |
+| --------------------------------------- | ------------------------------------------- |
+| route.decision                          | RouteDecision 全文 + 来源（l1/l2/override） |
+| route.override                          | 人工改派记录                                |
+| agent.start / finish / error            | agentId、阶段、耗时、token、产出摘要        |
+| handoff.requested / accepted / rejected | 移交链与理由                                |
+| arbitration.result                      | 主报告选择 + 仲裁理由 + 落选存档            |
+| memory.case_saved / preference_updated  | 记忆变更                                    |
 
 ### 10.3 结论溯源
 
@@ -533,139 +533,139 @@ src/agents/
 
 ### N1 注册表加载与发现
 
-| 项 | 内容 |
-|---|---|
-| 输入 | builtin 目录（编译期）+ 用户级/项目级插件目录（运行时） |
+| 项   | 内容                                                                                                 |
+| ---- | ---------------------------------------------------------------------------------------------------- |
+| 输入 | builtin 目录（编译期）+ 用户级/项目级插件目录（运行时）                                              |
 | 处理 | 三加载器扫描 → manifest schema 校验（manifestVersion 匹配）→ 适配为 Agent 接口 → register → 激活钩子 |
-| 输出 | Agent 目录（descriptor 列表），广播给 Router / UI / 提示词生成器 |
-| 异常 | 单插件失败 → 该 Agent 单独 FAILED 并标注，其余正常；id 冲突 → 拒绝后者并提示 |
+| 输出 | Agent 目录（descriptor 列表），广播给 Router / UI / 提示词生成器                                     |
+| 异常 | 单插件失败 → 该 Agent 单独 FAILED 并标注，其余正常；id 冲突 → 拒绝后者并提示                         |
 
 ### N2 上下文装配
 
-| 项 | 内容 |
-|---|---|
-| 输入 | EvidenceBundle + Ticket + 案例库召回结果 + 项目配置 |
+| 项   | 内容                                                                                                                          |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------- |
+| 输入 | EvidenceBundle + Ticket + 案例库召回结果 + 项目配置                                                                           |
 | 处理 | 证据快照冻结 → token 预算分配（并行时均分）→ 超预算裁剪（优先级：堆栈 > 错误码 > 时间线摘要 > 原始行）→ 注入相似案例 few-shot |
-| 输出 | AgentContext（不可变） |
-| 异常 | 裁剪动作入审计；证据为空 → 降级「仅凭描述」模式并标注 |
+| 输出 | AgentContext（不可变）                                                                                                        |
+| 异常 | 裁剪动作入审计；证据为空 → 降级「仅凭描述」模式并标注                                                                         |
 
 ### N3 L1 规则路由
 
-| 项 | 内容 |
-|---|---|
-| 输入 | EvidenceBundle + 全部 descriptor.match + 路由偏好记忆 |
+| 项   | 内容                                                                                   |
+| ---- | -------------------------------------------------------------------------------------- |
+| 输入 | EvidenceBundle + 全部 descriptor.match + 路由偏好记忆                                  |
 | 处理 | 逐 Agent 评估 MatchRule（allOf/anyOf 子句打分，命中记录具体子句）→ 偏好记忆加权 → 排序 |
-| 输出 | MatchScore[] |
-| 异常 | 规则语法错误（插件引入）→ 该 Agent 规则忽略并告警 |
+| 输出 | MatchScore[]                                                                           |
+| 异常 | 规则语法错误（插件引入）→ 该 Agent 规则忽略并告警                                      |
 
 ### N4 L2 LLM 分类与融合
 
-| 项 | 内容 |
-|---|---|
-| 输入 | Agent 目录（id/name/description/category）+ 证据摘要 + L1 结果 |
+| 项   | 内容                                                                                                                                                        |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 输入 | Agent 目录（id/name/description/category）+ 证据摘要 + L1 结果                                                                                              |
 | 处理 | LLM 输出严格 JSON {primary, parallel, confidence, reason} → Schema 校验（id 必须在目录内）→ 与 L1 融合：L1 唯一强命中则 L1 优先，否则以 L2 为准并附两者理由 |
-| 输出 | RouteDecision |
-| 异常 | LLM 输出非法 → 重试 1 次；仍失败 → 回退 L1 最高分或 GeneralAgent |
+| 输出 | RouteDecision                                                                                                                                               |
+| 异常 | LLM 输出非法 → 重试 1 次；仍失败 → 回退 L1 最高分或 GeneralAgent                                                                                            |
 
 ### N5 人工改派与偏好记忆
 
-| 项 | 内容 |
-|---|---|
-| 输入 | RouteDecision 展示 + 用户选择 |
+| 项   | 内容                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------ |
+| 输入 | RouteDecision 展示 + 用户选择                                                                          |
 | 处理 | 改派 → route.override 审计 → 中止当前 Agent → HandoffController 移交新 Agent（黑板保留）→ 写入偏好记忆 |
-| 输出 | 新 RouteDecision（source=override） |
-| 异常 | 改派目标不存在 → 提示并阻止 |
+| 输出 | 新 RouteDecision（source=override）                                                                    |
+| 异常 | 改派目标不存在 → 提示并阻止                                                                            |
 
 ### N6 单 Agent 执行
 
-| 项 | 内容 |
-|---|---|
-| 输入 | AgentContext + 黑板分区写权限 |
+| 项   | 内容                                                                                                            |
+| ---- | --------------------------------------------------------------------------------------------------------------- |
+| 输入 | AgentContext + 黑板分区写权限                                                                                   |
 | 处理 | activate 已就绪 → analyze（LLM 多轮 + 只读工具调用）→ AgentResult Schema 校验 → 黑板写 suspects/hypotheses 子区 |
-| 输出 | AgentResult + 黑板增量 |
-| 异常 | 超时/重试 1 次仍失败 → 该 Agent 失败，触发 P2 补位或转人工；evidenceRefs 无效 → 报告打回 |
+| 输出 | AgentResult + 黑板增量                                                                                          |
+| 异常 | 超时/重试 1 次仍失败 → 该 Agent 失败，触发 P2 补位或转人工；evidenceRefs 无效 → 报告打回                        |
 
 ### N7 并行分析与仲裁
 
-| 项 | 内容 |
-|---|---|
-| 输入 | 2~3 个 AgentResult + 黑板 + 案例库 |
+| 项   | 内容                                                            |
+| ---- | --------------------------------------------------------------- |
+| 输入 | 2~3 个 AgentResult + 黑板 + 案例库                              |
 | 处理 | 按 §6.3 五维加权打分 → 择优/融合 → 主报告 + 仲裁理由 → 落选存档 |
-| 输出 | 主报告进入定位/方案阶段 |
-| 异常 | 仲裁结果置信度仍低 → 全部报告交人工选择 |
+| 输出 | 主报告进入定位/方案阶段                                         |
+| 异常 | 仲裁结果置信度仍低 → 全部报告交人工选择                         |
 
 ### N8 Handoff 移交
 
-| 项 | 内容 |
-|---|---|
-| 输入 | AgentResult.handoffRequest |
+| 项   | 内容                                                                                                    |
+| ---- | ------------------------------------------------------------------------------------------------------- |
+| 输入 | AgentResult.handoffRequest                                                                              |
 | 处理 | 合法性校验（目标存在 / accepts 声明 / 链长 ≤ 3）→ 黑板保留并标记来源 → 新 Agent 以 handoff payload 接续 |
-| 输出 | handoff 链记录 + 新 Agent 产出 |
-| 异常 | 非法移交 → 拒绝并回主 Agent 重试；链超限 → 转人工 |
+| 输出 | handoff 链记录 + 新 Agent 产出                                                                          |
+| 异常 | 非法移交 → 拒绝并回主 Agent 重试；链超限 → 转人工                                                       |
 
 ### N9 迭代回环（驳回 / 预检失败）
 
-| 项 | 内容 |
-|---|---|
-| 输入 | 人工驳回意见 / 预检失败输出 |
+| 项   | 内容                                                                  |
+| ---- | --------------------------------------------------------------------- |
+| 输入 | 人工驳回意见 / 预检失败输出                                           |
 | 处理 | 意见注入 history → 重新 analyze（已发现证据保留，仅增量补充）→ ≤ N 轮 |
-| 输出 | 新一轮 AgentResult |
-| 异常 | 超 N 轮 → 转人工分析，任务挂起 |
+| 输出 | 新一轮 AgentResult                                                    |
+| 异常 | 超 N 轮 → 转人工分析，任务挂起                                        |
 
 ### N10 结论溯源校验
 
-| 项 | 内容 |
-|---|---|
-| 输入 | AgentResult（进入方案阶段前） |
+| 项   | 内容                                                                        |
+| ---- | --------------------------------------------------------------------------- |
+| 输入 | AgentResult（进入方案阶段前）                                               |
 | 处理 | 抽查 evidenceRefs：引用必须存在于日志摘录/源码行；缺失或虚构 → 整份报告无效 |
-| 输出 | 通过 / 打回 |
-| 异常 | 打回附带原因，Agent 修正 1 次；再失败转人工 |
+| 输出 | 通过 / 打回                                                                 |
+| 异常 | 打回附带原因，Agent 修正 1 次；再失败转人工                                 |
 
 ### N11 案例库沉淀（planned）
 
-| 项 | 内容 |
-|---|---|
-| 输入 | 任务 DONE 的完整记录 |
+| 项   | 内容                                                                    |
+| ---- | ----------------------------------------------------------------------- |
+| 输入 | 任务 DONE 的完整记录                                                    |
 | 处理 | 蒸馏案例 {证据签名, 路由决策, 最终根因, 方案摘要, 结果} → 向量化 → 入库 |
-| 输出 | 可召回案例 |
-| 异常 | 蒸馏失败不阻塞任务完成 |
+| 输出 | 可召回案例                                                              |
+| 异常 | 蒸馏失败不阻塞任务完成                                                  |
 
 ### N12 插件加载与隔离
 
-| 项 | 内容 |
-|---|---|
-| 输入 | 插件目录 manifest + 代码 |
+| 项   | 内容                                                                                                                             |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 输入 | 插件目录 manifest + 代码                                                                                                         |
 | 处理 | schema 校验 → 权限声明核对（tools.allow 必须 ⊆ 插件声明）→ 受限环境 ESM 加载（无网络、无 fs 写）→ 冒烟自检（样例证据跑 analyze） |
-| 输出 | 注册 + 默认禁用（inspect） |
-| 异常 | 冒烟失败 → 不注册并给出日志 |
+| 输出 | 注册 + 默认禁用（inspect）                                                                                                       |
+| 异常 | 冒烟失败 → 不注册并给出日志                                                                                                      |
 
 ---
 
 ## 13. 与主流框架映射对照
 
-| 本设计概念 | LangGraph | OpenAI Swarm | CrewAI | 说明 |
-|---|---|---|---|---|
-| Orchestrator | graph nodes/edges | — | Crew.process | 我们的 DAG 固定，不需通用图 |
-| AgentDescriptor | — | Agent(instructions+functions) | Agent(role/goal) | 我们的 manifest 更结构化、可校验 |
-| Router L1/L2 | — | — | — | Swarm 靠 LLM 自由路由；我们两级保证确定性与解释性 |
-| HandoffController | — | handoff() | — | 直接借鉴 Swarm，加合法性校验与循环检测 |
-| Arbitrator | multi-agent supervisor | — | hierarchical manager | 我们显式化仲裁标准 |
-| Blackboard | shared state | context_variables | — | 借鉴 Swarm 上下文随行 + 分区写权限 |
-| 状态持久化 | checkpointer | 无（无状态） | 无 | 借鉴 LangGraph，支撑断点续跑与审计 |
-| 案例库 RAG | long-term memory | — | memory | 本地向量化，服务路由与仲裁 |
+| 本设计概念        | LangGraph              | OpenAI Swarm                  | CrewAI               | 说明                                              |
+| ----------------- | ---------------------- | ----------------------------- | -------------------- | ------------------------------------------------- |
+| Orchestrator      | graph nodes/edges      | —                             | Crew.process         | 我们的 DAG 固定，不需通用图                       |
+| AgentDescriptor   | —                      | Agent(instructions+functions) | Agent(role/goal)     | 我们的 manifest 更结构化、可校验                  |
+| Router L1/L2      | —                      | —                             | —                    | Swarm 靠 LLM 自由路由；我们两级保证确定性与解释性 |
+| HandoffController | —                      | handoff()                     | —                    | 直接借鉴 Swarm，加合法性校验与循环检测            |
+| Arbitrator        | multi-agent supervisor | —                             | hierarchical manager | 我们显式化仲裁标准                                |
+| Blackboard        | shared state           | context_variables             | —                    | 借鉴 Swarm 上下文随行 + 分区写权限                |
+| 状态持久化        | checkpointer           | 无（无状态）                  | 无                   | 借鉴 LangGraph，支撑断点续跑与审计                |
+| 案例库 RAG        | long-term memory       | —                             | memory               | 本地向量化，服务路由与仲裁                        |
 
 ---
 
 ## 14. 实施里程碑
 
-| 阶段 | 范围 | 验收标准 |
-|---|---|---|
-| M1 | SPI + Registry + 内置 7 Agent 接入 + L1 规则路由 | 按日志类型正确命中 7 类 Agent |
-| M2 | L2 LLM 分类 + 改派与偏好记忆 + 状态持久化断点续跑 | 冷门日志也能路由；重启后续跑 |
-| M3 | P2 并行仲裁 + P3 Handoff + 循环检测 | 跨域根因（崩溃→网络）自动移交成功 |
-| M4 | 案例库 RAG + 声明式 Agent（方式 C）+ 冒烟自检 | 用 manifest 新增 1 个耗电 Agent，不改内核 |
-| M5 | 代码插件（方式 B）+ 审计看板 + 记忆治理 | 团队贡献插件接入；全部指标可视化 |
+| 阶段 | 范围                                              | 验收标准                                  |
+| ---- | ------------------------------------------------- | ----------------------------------------- |
+| M1   | SPI + Registry + 内置 7 Agent 接入 + L1 规则路由  | 按日志类型正确命中 7 类 Agent             |
+| M2   | L2 LLM 分类 + 改派与偏好记忆 + 状态持久化断点续跑 | 冷门日志也能路由；重启后续跑              |
+| M3   | P2 并行仲裁 + P3 Handoff + 循环检测               | 跨域根因（崩溃→网络）自动移交成功         |
+| M4   | 案例库 RAG + 声明式 Agent（方式 C）+ 冒烟自检     | 用 manifest 新增 1 个耗电 Agent，不改内核 |
+| M5   | 代码插件（方式 B）+ 审计看板 + 记忆治理           | 团队贡献插件接入；全部指标可视化          |
 
 ---
 
-*文档结束。待评审项：L1 阈值与 L2 置信度阈值默认值、并行 Agent 数量上限（默认 3）、handoff 链长上限（默认 3）、仲裁五维权重是否按项目可配置。*
+_文档结束。待评审项：L1 阈值与 L2 置信度阈值默认值、并行 Agent 数量上限（默认 3）、handoff 链长上限（默认 3）、仲裁五维权重是否按项目可配置。_

@@ -98,4 +98,11 @@ describe("core-storage（S2）", () => {
     const results = search.search("启动崩溃");
     expect(results.some((r) => r.key === "MX-1234")).toBe(true);
   });
+
+  it("本地搜索：带连字符的工单号按字面量匹配，不触发 FTS5 列语法", () => {
+    const dao = new TicketDao(db);
+    dao.upsert({ ...dao.get("MX-1234")!, key: "MX-18622", title: "工单 18622 登录失败" });
+    const search = new TicketSearch(db);
+    expect(search.search("MX-18622").some((r) => r.key === "MX-18622")).toBe(true);
+  });
 });

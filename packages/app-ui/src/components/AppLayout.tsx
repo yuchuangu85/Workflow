@@ -2,6 +2,7 @@
 import type { IpcBridge } from "../bridge";
 import { GlobalSearch } from "./GlobalSearch";
 import { StatusBadge } from "./StatusBadge";
+import { useTranslation } from "react-i18next";
 
 interface Props {
   bridge: IpcBridge;
@@ -12,12 +13,12 @@ interface Props {
 }
 
 const NAV = [
-  { label: "工单中心", icon: "▤" },
-  { label: "任务中心", icon: "◷" },
-  { label: "历史归档", icon: "▣" },
-  { label: "MCP 管理", icon: "⌘" },
-  { label: "Skill 管理", icon: "◇" },
-  { label: "设置", icon: "⚙" },
+  { id: "tickets", label: "工单中心", icon: "▤" },
+  { id: "tasks", label: "任务中心", icon: "◷" },
+  { id: "history", label: "历史归档", icon: "▣" },
+  { id: "mcp", label: "MCP 管理", icon: "⌘" },
+  { id: "skills", label: "Skill 管理", icon: "◇" },
+  { id: "settings", label: "设置", icon: "⚙" },
 ] as const;
 
 export function AppLayout({
@@ -27,6 +28,7 @@ export function AppLayout({
   onSearchSelect,
   children,
 }: Props): JSX.Element {
+  const { t } = useTranslation();
   return (
     <div className="app-shell">
       <header className="app-toolbar">
@@ -34,7 +36,7 @@ export function AppLayout({
           <span className="app-brand-mark" aria-hidden="true">
             MX
           </span>
-          <span>Jira 故障自愈 Agent 客户端</span>
+          <span>{t("Jira 故障自愈 Agent 客户端")}</span>
         </div>
         <GlobalSearch bridge={bridge} onSelect={(key) => onSearchSelect?.(key)} />
         <span className="toolbar-status">
@@ -42,8 +44,8 @@ export function AppLayout({
         </span>
       </header>
       <div className="app-body">
-        <nav className="app-sidebar" aria-label="主导航">
-          <div className="sidebar-label">工作区</div>
+        <nav className="app-sidebar" aria-label={t("主导航")}>
+          <div className="sidebar-label">{t("工作区")}</div>
           {NAV.map((item) => (
             <button
               type="button"
@@ -55,7 +57,7 @@ export function AppLayout({
               <span className="sidebar-icon" aria-hidden="true">
                 {item.icon}
               </span>
-              <span className="sidebar-item-label">{item.label}</span>
+              <span className="sidebar-item-label">{t(`nav.${item.id}`)}</span>
             </button>
           ))}
         </nav>

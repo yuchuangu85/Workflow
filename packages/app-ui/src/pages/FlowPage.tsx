@@ -1,6 +1,7 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { IpcBridge } from "../bridge";
+import { useTranslation } from "react-i18next";
 import { reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
@@ -50,6 +51,7 @@ const NODE_TONES: Record<NodeState, string> = {
 };
 
 export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
+  const { t } = useTranslation();
   const tasks = taskApi(bridge);
   const reports = reportApi(bridge);
   const [view, setView] = useState<TaskView | null>(null);
@@ -121,8 +123,12 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   if (!view) {
     return (
       <section className="page">
-        <button onClick={onBack}>← 回列表</button>
-        {error ? <p className="error-message">{error}</p> : <p className="muted">加载任务中…</p>}
+        <button onClick={onBack}>← {t("回列表")}</button>
+        {error ? (
+          <p className="error-message">{error}</p>
+        ) : (
+          <p className="muted">{t("加载任务中…")}</p>
+        )}
       </section>
     );
   }
@@ -175,8 +181,10 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   return (
     <section className="page">
       <div className="page-toolbar">
-        <button onClick={onBack}>← 回列表</button>
-        <h2 style={{ margin: 0 }}>{view.ticketKey} 分析流程</h2>
+        <button onClick={onBack}>← {t("回列表")}</button>
+        <h2 style={{ margin: 0 }}>
+          {view.ticketKey} {t("分析流程")}
+        </h2>
         <StatusBadge
           text={view.phase}
           tone={view.phase === "FAILED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
@@ -184,16 +192,16 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
         {view.lastError && <span className="error-message">{view.lastError}</span>}
         <span className="toolbar-spacer">
           {view.status === "RUNNING" && (
-            <button onClick={() => void tasks.pause(taskId)}>⏸ 暂停</button>
+            <button onClick={() => void tasks.pause(taskId)}>⏸ {t("暂停")}</button>
           )}
           {view.status === "PAUSED" && (
-            <button onClick={() => void tasks.resume(taskId)}>▶ 恢复</button>
+            <button onClick={() => void tasks.resume(taskId)}>▶ {t("恢复")}</button>
           )}
           {view.status !== "ABORTED" && (
-            <button onClick={() => void tasks.abort(taskId)}>⏹ 中止</button>
+            <button onClick={() => void tasks.abort(taskId)}>⏹ {t("中止")}</button>
           )}
           {view.phase === "FAILED" && (
-            <button onClick={() => void tasks.retry(taskId)}>重试</button>
+            <button onClick={() => void tasks.retry(taskId)}>{t("重试")}</button>
           )}
           <button
             onClick={() => {

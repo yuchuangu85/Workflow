@@ -8,6 +8,8 @@ import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FileVault } from "@mx/core-config";
 import { registerIpcHandlers } from "../src/handlers";
+import type { JiraTicketSource } from "../src/jira-mcp-source";
+import type { JiraTicket } from "@mx/jira-client";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "mx-e2e-home-"));
 const origHome = process.env.MX_AGENT_HOME;
@@ -38,6 +40,28 @@ function jiraTicket(key: string): Record<string, unknown> {
       created: "2026-02-03T00:00:00.000Z",
       updated: "2026-02-04T00:00:00.000Z",
     },
+  };
+}
+
+function mcpTicket(key: string): JiraTicket {
+  return {
+    key,
+    title: "启动时偶发崩溃",
+    type: "Bug",
+    status: jiraState.status,
+    priority: "P1",
+    assignee: "zhangsan",
+    reporter: "lisi",
+    project: "MX",
+    components: ["启动"],
+    labels: ["crash"],
+    fixVersions: [],
+    affectsVersions: [],
+    descriptionMd: "复现步骤",
+    environment: "Android 14",
+    url: `${baseUrl}/browse/${key}`,
+    createdAt: "2026-02-03T00:00:00.000Z",
+    updatedAt: "2026-02-04T00:00:00.000Z",
   };
 }
 
@@ -114,7 +138,13 @@ describe("E2E 主路径（S21）", () => {
       },
     } as unknown as Electron.IpcMain;
     const events: Array<{ topic: string }> = [];
-    registerIpcHandlers(ipcMain, (topic) => events.push({ topic }));
+    const jiraMcpSource = {
+      search: async () => [mcpTicket("MX-1")],
+      searchPage: async () => ({ issues: [mcpTicket("MX-1")], total: 1, startAt: 0, isLast: true }),
+      searchNaturalLanguage: async () => [mcpTicket("MX-1")],
+      getIssue: async (key: string) => mcpTicket(key),
+    } satisfies JiraTicketSource;
+    registerIpcHandlers(ipcMain, (topic) => events.push({ topic }), { jiraMcpSource });
     const invoke = async <T>(channel: string, payload: unknown): Promise<T> => {
       const fn = handlers.get(channel);
       if (!fn) throw new Error("channel 未注册: " + channel);
@@ -124,6 +154,7 @@ describe("E2E 主路径（S21）", () => {
     // 1) 双域搜索：Jira 搜索出结果
     const search = await invoke<Array<{ key: string; source: string }>>("ticket.searchJira", {
       mode: "jql",
+      projectName: "MX",
       jql: "project=MX ORDER BY updated DESC",
     });
     expect(search.some((r) => r.key === "MX-1" && r.source === "jira")).toBe(true);

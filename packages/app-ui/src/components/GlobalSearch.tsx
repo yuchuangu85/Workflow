@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import type { SearchResult } from "../types";
+import { useTranslation } from "react-i18next";
 
 interface Props {
   bridge: IpcBridge;
@@ -9,6 +10,7 @@ interface Props {
 }
 
 export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
+  const { t } = useTranslation();
   const [domain, setDomain] = useState<"local" | "jira">("local");
   const [q, setQ] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
@@ -35,7 +37,7 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
     const r = await bridge.invoke("ticket.searchLocal", { query: q });
     setBusy(false);
     if (r.ok) setResults(r.data as SearchResult[]);
-    else setError(r.error?.message ?? "搜索失败");
+    else setError(r.error?.message ?? t("搜索失败"));
   };
 
   const runJira = async (): Promise<void> => {
@@ -47,7 +49,7 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
       const merged = merge(jira, results);
       setResults(merged);
     } else {
-      setError(r.error?.message ?? "Jira 搜索失败，可切换本地");
+      setError(r.error?.message ?? t("Jira 搜索失败，可切换本地"));
     }
   };
 
@@ -67,22 +69,24 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
         <select
           value={domain}
           onChange={(e) => setDomain(e.target.value as "local" | "jira")}
-          aria-label="搜索域"
+          aria-label={t("搜索域")}
         >
-          <option value="local">本地</option>
+          <option value="local">{t("本地")}</option>
           <option value="jira">Jira</option>
         </select>
         <input
           value={q}
-          placeholder={domain === "local" ? "输入关键词即时搜索…" : "输入关键词 / JQL，回车搜索"}
+          placeholder={
+            domain === "local" ? t("输入关键词即时搜索…") : t("输入关键词 / JQL，回车搜索")
+          }
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && domain === "jira") void runJira();
           }}
-          aria-label="搜索框"
+          aria-label={t("搜索框")}
         />
       </div>
-      {busy && <div className="caption">搜索中…</div>}
+      {busy && <div className="caption">{t("搜索中…")}</div>}
       {error && <div className="error-message caption">{error}</div>}
       {results.length > 0 && (
         <ul className="search-results" role="listbox">
@@ -96,7 +100,7 @@ export function GlobalSearch({ bridge, onSelect }: Props): JSX.Element {
                   color: r.source === "local" ? "#2e7d32" : "#1565c0",
                 }}
               >
-                {r.source === "local" ? "本地" : "服务器"}
+                {r.source === "local" ? t("本地") : t("服务器")}
               </span>
               {r.status && <span style={{ fontSize: 11, color: "#666" }}> · {r.status}</span>}
             </li>

@@ -11,15 +11,15 @@
 
 ## 1. 总则
 
-| 约定 | 规则 |
-|---|---|
-| 方言 | JSON Schema draft 2020-12（ajv 实现） |
-| 严格度 | 固定字段对象使用 `additionalProperties: false`；显式 map（如 `projectRepoMapping`、`logging.levels`）使用 `additionalProperties: <value schema>` 允许动态键 |
-| vault 引用 | 凭证类字段 pattern: ^vault://[A-Za-z0-9][A-Za-z0-9._-]*$ |
-| 敏感键告警 | env/headers/auth/apiKey 出现**明文**值（非 vault:// 前缀）→ Schema 校验后语义告警，UI 红标 |
-| 版本 | 每文件 version: const 1；变更走 §7 迁移表 |
-| fail-safe | 任一文件校验失败 → 拒绝生效并保留上次可用配置（主设计约定） |
-| 合并 | 用户级 ~/.mx-jira-agent/ + 项目级 <workspace>/.mx-jira-agent/，project > user 深度合并 |
+| 约定       | 规则                                                                                                                                                        |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 方言       | JSON Schema draft 2020-12（ajv 实现）                                                                                                                       |
+| 严格度     | 固定字段对象使用 `additionalProperties: false`；显式 map（如 `projectRepoMapping`、`logging.levels`）使用 `additionalProperties: <value schema>` 允许动态键 |
+| vault 引用 | 凭证类字段 pattern: ^vault://[A-Za-z0-9][A-Za-z0-9._-]*$                                                                                                    |
+| 敏感键告警 | env/headers/auth/apiKey 出现**明文**值（非 vault:// 前缀）→ Schema 校验后语义告警，UI 红标                                                                  |
+| 版本       | 每文件 version: const 1；变更走 §7 迁移表                                                                                                                   |
+| fail-safe  | 任一文件校验失败 → 拒绝生效并保留上次可用配置（主设计约定）                                                                                                 |
+| 合并       | 用户级 ~/.mx-jira-agent/ + 项目级 <workspace>/.mx-jira-agent/，project > user 深度合并                                                                      |
 
 ---
 
@@ -29,12 +29,12 @@
 `$defs.llm` 与 `$defs.repository`；本文不再复制一份容易漂移的 Schema，也不再使用无效的
 `$defs` 自引用写法。以下只列根级字段，字段细节以源码文件为准：
 
-| 根级字段 | v1 状态 |
-|---|---|
-| `version`、`jira` | 已实现；均为必需字段 |
-| `llm`、`repositories`、`projectRepoMapping` | 已实现 |
-| `logging`、`routing`、`gate`、`workspace` | 已实现 |
-| `budgets`、`dataLifecycle` | **planned / 未实现**；不得写入当前配置 |
+| 根级字段                                    | v1 状态                                |
+| ------------------------------------------- | -------------------------------------- |
+| `version`、`jira`                           | 已实现；均为必需字段                   |
+| `llm`、`repositories`、`projectRepoMapping` | 已实现                                 |
+| `logging`、`routing`、`gate`、`workspace`   | 已实现                                 |
+| `budgets`、`dataLifecycle`                  | **planned / 未实现**；不得写入当前配置 |
 
 当前根对象设置 `additionalProperties: false`。因此向 `config.json` 写入 `budgets`、
 `dataLifecycle` 或其他未声明根字段会校验失败，而不是被忽略或自动生效。
@@ -80,15 +80,24 @@
         },
         "required": ["id", "kind"],
         "allOf": [
-          { "if": { "properties": { "kind": { "const": "api" } }, "required": ["kind"] },
-            "then": { "required": ["apiKey"], "anyOf": [
-              { "required": ["baseUrl"] },
-              { "properties": { "protocol": { "const": "anthropic" } }, "required": ["protocol"] }
-            ] } },
-          { "if": { "properties": { "kind": { "const": "sdk" } }, "required": ["kind"] },
-            "then": { "required": ["sdk", "apiKey"] } },
-          { "if": { "properties": { "kind": { "const": "cli" } }, "required": ["kind"] },
-            "then": { "required": ["command"] } }
+          {
+            "if": { "properties": { "kind": { "const": "api" } }, "required": ["kind"] },
+            "then": {
+              "required": ["apiKey"],
+              "anyOf": [
+                { "required": ["baseUrl"] },
+                { "properties": { "protocol": { "const": "anthropic" } }, "required": ["protocol"] }
+              ]
+            }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "sdk" } }, "required": ["kind"] },
+            "then": { "required": ["sdk", "apiKey"] }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "cli" } }, "required": ["kind"] },
+            "then": { "required": ["command"] }
+          }
         ]
       }
     }
@@ -127,10 +136,14 @@
   },
   "required": ["id", "kind"],
   "allOf": [
-    { "if": { "properties": { "kind": { "const": "local" } }, "required": ["kind"] },
-      "then": { "required": ["path"] } },
-    { "if": { "properties": { "kind": { "const": "remote" } }, "required": ["kind"] },
-      "then": { "required": ["url"] } }
+    {
+      "if": { "properties": { "kind": { "const": "local" } }, "required": ["kind"] },
+      "then": { "required": ["path"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "remote" } }, "required": ["kind"] },
+      "then": { "required": ["url"] }
+    }
   ]
 }
 ```
@@ -237,12 +250,21 @@
         },
         "required": ["id", "enabled", "transport"],
         "allOf": [
-          { "if": { "properties": { "transport": { "const": "stdio" } }, "required": ["transport"] },
-            "then": { "required": ["command"] } },
-          { "if": { "properties": { "transport": { "const": "http" } }, "required": ["transport"] },
-            "then": { "required": ["url"] } },
-          { "if": { "properties": { "transport": { "const": "sse" } }, "required": ["transport"] },
-            "then": { "required": ["url"] } }
+          {
+            "if": {
+              "properties": { "transport": { "const": "stdio" } },
+              "required": ["transport"]
+            },
+            "then": { "required": ["command"] }
+          },
+          {
+            "if": { "properties": { "transport": { "const": "http" } }, "required": ["transport"] },
+            "then": { "required": ["url"] }
+          },
+          {
+            "if": { "properties": { "transport": { "const": "sse" } }, "required": ["transport"] },
+            "then": { "required": ["url"] }
+          }
         ]
       }
     }
@@ -252,7 +274,7 @@
 ```
 
 - 语义校验：servers[].id 唯一；http/sse 的 url 默认仅 https（http://localhost 例外需显式标记 allowInsecureHttp，v2 扩展）；status 默认 inspect（新服务器工具全禁用）。
-- 持久化文件始终使用上述规范化的 `version: 1` / `servers` 契约。MCP 管理页的 JSON 导入层可兼容常见 `{ "mcpServers": { ... } }`、服务器数组和单服务器对象，并在写入前转换到本 Schema；兼容输入不是新的持久化 Schema。
+- 持久化文件始终使用上述规范化的 `version: 1` / `servers` 契约。MCP 管理页从本地选择 JSON 文件并只读预览；导入层可兼容常见 `{ "mcpServers": { ... } }`、服务器数组和单服务器对象，并在写入前转换到本 Schema；兼容输入不是新的持久化 Schema。
 
 ---
 
@@ -323,11 +345,11 @@
 
 ## 7. 版本与迁移
 
-| version | 变更 | 迁移动作 |
-|---|---|---|
-| 1 | 初始契约 | — |
-| 未来 | 新增可选字段（不破坏） | 升级 Schema/类型；是否迁移取决于是否需要写入默认值 |
-| 未来 | 删除/改语义 | 提供 migrate 函数 + 用户确认 |
+| version | 变更                   | 迁移动作                                           |
+| ------- | ---------------------- | -------------------------------------------------- |
+| 1       | 初始契约               | —                                                  |
+| 未来    | 新增可选字段（不破坏） | 升级 Schema/类型；是否迁移取决于是否需要写入默认值 |
+| 未来    | 删除/改语义            | 提供 migrate 函数 + 用户确认                       |
 
 - 迁移由各 loader 在读取时执行（主设计 fail-safe：迁移失败回退旧配置）。
 
@@ -343,4 +365,4 @@
 
 ---
 
-*契约 v1。当前载体为 5 个逻辑面、2 个 JSON Schema 文件与 1 个 Skill 内联校验器；严格度规则见 §1。*
+_契约 v1。当前载体为 5 个逻辑面、2 个 JSON Schema 文件与 1 个 Skill 内联校验器；严格度规则见 §1。_

@@ -19,10 +19,10 @@
 
 ## 2. 双形态传输
 
-| 形态 | 传输 | 说明 |
-|---|---|---|
-| Electron | contextBridge（preload 白名单暴露） | ipcRenderer.invoke / ipcMain.handle + webContents.send |
-| CLI + Web UI | 本地 WebSocket（ws://127.0.0.1:port，随机端口 + token 鉴权）+ HTTP POST 兜底 | 同一 envelope，桥接层实现同一 IpcBridge 接口 |
+| 形态         | 传输                                                                         | 说明                                                   |
+| ------------ | ---------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Electron     | contextBridge（preload 白名单暴露）                                          | ipcRenderer.invoke / ipcMain.handle + webContents.send |
+| CLI + Web UI | 本地 WebSocket（ws://127.0.0.1:port，随机端口 + token 鉴权）+ HTTP POST 兜底 | 同一 envelope，桥接层实现同一 IpcBridge 接口           |
 
 ```ts
 // 双形态统一桥接接口（renderer 侧只依赖它）
@@ -41,21 +41,21 @@ interface IpcBridge {
 ```ts
 type IpcEnvelope =
   | { kind: "req"; requestId: string; channel: string; payload: unknown; meta: IpcMeta }
-  | { kind: "res"; requestId: string; ok: true;  data: unknown; meta: IpcMeta }
+  | { kind: "res"; requestId: string; ok: true; data: unknown; meta: IpcMeta }
   | { kind: "err"; requestId: string; ok: false; error: IpcError; meta: IpcMeta }
   | { kind: "evt"; eventId: string; topic: string; payload: unknown; meta: IpcMeta };
 
 interface IpcMeta {
-  taskId?: string;        // 关联任务；与审计/日志 traceId 同源
-  traceId?: string;       // 日志分册 traceId（缺省由主进程按 taskId 推导）
+  taskId?: string; // 关联任务；与审计/日志 traceId 同源
+  traceId?: string; // 日志分册 traceId（缺省由主进程按 taskId 推导）
   correlationId?: string; // 一次用户操作串联的多次调用
   ts: number;
 }
 
 interface IpcError {
-  code: IpcErrorCode;     // §7 错误码
-  message: string;        // 用户可读
-  detail?: string;        // 技术细节（脱敏后）
+  code: IpcErrorCode; // §7 错误码
+  message: string; // 用户可读
+  detail?: string; // 技术细节（脱敏后）
 }
 ```
 
@@ -76,134 +76,140 @@ interface IpcError {
 
 ### 5.1 应用与协议
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| protocol.version | {} | { transport, version } | 握手 |
-| app.getState | {} | { mcpAggStatus, queueCount, version } | 全局状态 |
-| app.openPath | { path } | { ok } | 打开本地目录/文件 |
-| app.notify | { level, message } | { ok } | 系统通知 |
+| channel          | 请求               | 响应                                  | 说明              |
+| ---------------- | ------------------ | ------------------------------------- | ----------------- |
+| protocol.version | {}                 | { transport, version }                | 握手              |
+| app.getState     | {}                 | { mcpAggStatus, queueCount, version } | 全局状态          |
+| app.openPath     | { path }           | { ok }                                | 打开本地目录/文件 |
+| app.notify       | { level, message } | { ok }                                | 系统通知          |
 
 ### 5.2 配置与凭证
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| config.get | { scope: "user" \| "project" } | ConfigView（脱敏） | 只读视图 |
-| config.set | { scope, patch } | { applied } | 校验后写入 + 热加载 |
-| config.test | { section } | { ok, issues[] } | 校验/拨测 |
-| vault.set | { entry, value } | { ok } | value 只进钥匙串 |
-| vault.delete | { entry } | { ok } | — |
-| vault.list | {} | string[] | 仅条目名 |
+| channel      | 请求                           | 响应               | 说明                |
+| ------------ | ------------------------------ | ------------------ | ------------------- |
+| config.get   | { scope: "user" \| "project" } | ConfigView（脱敏） | 只读视图            |
+| config.set   | { scope, patch }               | { applied }        | 校验后写入 + 热加载 |
+| config.test  | { section }                    | { ok, issues[] }   | 校验/拨测           |
+| vault.set    | { entry, value }               | { ok }             | value 只进钥匙串    |
+| vault.delete | { entry }                      | { ok }             | —                   |
+| vault.list   | {}                             | string[]           | 仅条目名            |
 
 ### 5.3 工单（ticket）
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| ticket.pull | { filterId?, conditions?, cursor? } | { items, nextCursor, finished, stats } | 增量拉取（UI §5.2） |
-| ticket.searchLocal | { query, filter? } | items | 本地 FTS |
-| ticket.searchJira | { mode: "simple" \| "jql", conditions? \| jql? } | items | 服务器搜索 |
-| ticket.import | { keys[] } | { imported, failed[] } | 导入本地 |
-| ticket.get | { key } | TicketDetail | 详情（含附件元数据/评论） |
-| ticket.refreshStatus | { key } | { jiraStatus } | 刷新 Jira 状态 |
-| ticket.attachment.download | { key, attachmentId } | { jobId } | 长任务（进度事件） |
-| ticket.transition | { key, transitionId, fields, approvalId, idempotencyKey } | { newStatus } | **G4 门禁** |
-| ticket.comment | { key, body, approvalId? } | { commentId } | 评论回写 |
-| ticket.duplicate.find | { mode: "byKey" \| "batch", key?, conditions? } | { jobId } | 重复查找（AI 判定异步） |
-| ticket.duplicate.result | { jobId } | FindResult（组/判定/候选） | 异步结果查询（S20 增补） |
-| ticket.duplicate.confirm | { groupId, action: "link" \| "unrelated" \| "clone", params? } | result | 人工确认 |
-| ticket.clone | { key, overrides } | { newKey } | Jira 克隆 |
+| channel                    | 请求                                                           | 响应                                   | 说明                                                                                                                                                       |
+| -------------------------- | -------------------------------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ticket.pull                | { projectName, filterId?, conditions?, cursor? }               | { items, nextCursor, finished, stats } | 模块名称必填（`projectName` 为兼容字段名，内部作为 Jira 项目标识）；每页写入工单和游标后返回。UI 可停止后续分页，再次调用时从持久化游标增量续拉（UI §5.2） |
+| ticket.searchLocal         | { query, filter? }                                             | items                                  | 本地 FTS                                                                                                                                                   |
+| ticket.searchJira          | { mode: "simple" \| "jql", projectName?, conditions? \| jql? } | items                                  | 工单列表的 jql 模式要求 projectName；顶部 simple 搜索保持全局搜索                                                                                          |
+| ticket.import              | { keys[] }                                                     | { imported, failed[] }                 | 通过 Jira MCP 读取并导入本地                                                                                                                               |
+| ticket.get                 | { key }                                                        | TicketDetail                           | 详情（含附件元数据/评论）                                                                                                                                  |
+| ticket.refreshStatus       | { key }                                                        | { jiraStatus }                         | 通过 Jira MCP 刷新 Jira 状态                                                                                                                               |
+| ticket.attachment.download | { key, attachmentId }                                          | { jobId }                              | 长任务（进度事件）                                                                                                                                         |
+| ticket.transition          | { key, transitionId, fields, approvalId, idempotencyKey }      | { newStatus }                          | **G4 门禁**                                                                                                                                                |
+| ticket.comment             | { key, body, approvalId? }                                     | { commentId }                          | 评论回写                                                                                                                                                   |
+| ticket.duplicate.find      | { mode: "byKey" \| "batch", key?, conditions? }                | { jobId }                              | 重复查找（AI 判定异步）                                                                                                                                    |
+| ticket.duplicate.result    | { jobId }                                                      | FindResult（组/判定/候选）             | 异步结果查询（S20 增补）                                                                                                                                   |
+| ticket.duplicate.confirm   | { groupId, action: "link" \| "unrelated" \| "clone", params? } | result                                 | 人工确认                                                                                                                                                   |
+| ticket.clone               | { key, overrides }                                             | { newKey }                             | Jira 克隆                                                                                                                                                  |
 
 ### 5.4 任务（task）与门禁
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| task.create | { key } | { taskId } | 开始分析 |
-| task.queue | { keys[] } | { queued[] } | 批量入队 |
-| task.list | { filter? } | tasks | 任务中心 |
-| task.get | { taskId } | TaskView | 含当前节点/记录流游标 |
-| task.pause | { taskId } | { ok } | 暂停（可暂停节点） |
-| task.abort | { taskId, reason? } | { ok } | 中止并清理 |
-| task.resume | { taskId } | { ok } | 恢复 |
-| task.retry | { taskId, nodeId? } | { ok } | 失败重试/指定节点 |
-| task.approve | { taskId, approvalId, decision: "approve" \| "reject", payload?, note? } | { ok } | **G1~G4 统一审批** |
-| task.overrideRoute | { taskId, agentIds[] } | { ok } | 人工改派 |
+| channel            | 请求                                                                     | 响应         | 说明                  |
+| ------------------ | ------------------------------------------------------------------------ | ------------ | --------------------- |
+| task.create        | { key }                                                                  | { taskId }   | 开始分析              |
+| task.queue         | { keys[] }                                                               | { queued[] } | 批量入队              |
+| task.list          | { filter? }                                                              | tasks        | 任务中心              |
+| task.get           | { taskId }                                                               | TaskView     | 含当前节点/记录流游标 |
+| task.pause         | { taskId }                                                               | { ok }       | 暂停（可暂停节点）    |
+| task.abort         | { taskId, reason? }                                                      | { ok }       | 中止并清理            |
+| task.resume        | { taskId }                                                               | { ok }       | 恢复                  |
+| task.retry         | { taskId, nodeId? }                                                      | { ok }       | 失败重试/指定节点     |
+| task.approve       | { taskId, approvalId, decision: "approve" \| "reject", payload?, note? } | { ok }       | **G1~G4 统一审批**    |
+| task.overrideRoute | { taskId, agentIds[] }                                                   | { ok }       | 人工改派              |
 
 ### 5.5 筛选（filter）
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| filter.save | { name, conditions, logic } | { filterId } | 收藏筛选器 |
-| filter.list | {} | filters | — |
-| filter.delete | { filterId } | { ok } | — |
-| filter.export | { filterIds? } | json | 导出备份 |
-| filter.import | { content } | { imported, conflicts[] } | 导入（冲突清单） |
+| channel       | 请求                        | 响应                      | 说明             |
+| ------------- | --------------------------- | ------------------------- | ---------------- |
+| filter.save   | { name, conditions, logic } | { filterId }              | 收藏筛选器       |
+| filter.list   | {}                          | filters                   | —                |
+| filter.delete | { filterId }                | { ok }                    | —                |
+| filter.export | { filterIds? }              | json                      | 导出备份         |
+| filter.import | { content }                 | { imported, conflicts[] } | 导入（冲突清单） |
 
 ### 5.6 MCP / Skill / 报告 / 源码
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| mcp.list / add / update / remove | { config? } | servers / { ok } | MCP 管理（MCP 分册 §10） |
-| mcp.importConfig | `{ version: 1, defaults?, servers: McpServerConfig[] }` | `{ imported, updated, total, ids }` | 校验后合并 JSON 配置；同 id 更新，其余保留 |
-| mcp.test | { draftConfig } | { protocolVersion, tools, latencyMs } | 测试连接 |
-| mcp.enableTool / disableTool | { serverId, tool } | { ok } | 工具级开关 |
-| skill.list / save / delete / restore | { manifest? } | skills / { ok } | Skill 管理（UI §10） |
-| skill.purge | { id } | { ok } | 回收站永久删除（仅自定义 skill） |
-| skill.setEnabled | { id, enabled } | { ok } | 启用/禁用（新创建默认禁用，人工启用生效） |
-| skill.import / export | { content? / ids? } | 结果 / json | 导入导出 |
-| skill.setDefault | { node, id } | { ok } | 每节点默认 skill |
-| skill.testRender | { id, sampleContext? } | { output, ruleResults[] } | 测试渲染 |
-| report.export | { taskId, format: "md" \| "html", fileName?, dir? } | { path, jobId? } | 报告导出 |
-| repo.list / add / remove | { config? } | repos / { ok } | 源码仓库配置 |
-| repo.sync | { id, mode? } | { jobId? } | 手动同步 |
-| index.build / index.status | { repoId? } | { jobId } / { repoId: {...} } | 索引构建 |
+| channel                              | 请求                                                    | 响应                                                                 | 说明                                                               |
+| ------------------------------------ | ------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| mcp.list / add / update / remove     | { config? }                                             | servers / { ok }                                                     | MCP 管理（MCP 分册 §10）                                           |
+| mcp.tools                            | `{}`                                                    | `{ tool, qualifiedName, serverId, description?, enabled, source }[]` | 当前已发现工具，供管理页浏览和运行时自动能力识别                   |
+| mcp.importConfig                     | `{ version: 1, defaults?, servers: McpServerConfig[] }` | `{ imported, updated, total, ids }`                                  | 校验后合并 JSON 配置；同 id 更新，其余保留                         |
+| mcp.reconnect                        | `{ id }`                                                | `McpListItem`                                                        | 仅允许对 `FAILED` 且已启用的服务器执行手动重连                     |
+| mcp.exportConfig                     | `{}`                                                    | `{ content, path, fileName, count, canceled }`                       | 通过主进程原生保存对话框导出当前规范 v1 JSON，并返回内容供 UI 展示 |
+| mcp.test                             | { draftConfig }                                         | { protocolVersion, tools, latencyMs }                                | 测试连接                                                           |
+| mcp.enableTool / disableTool         | { serverId, tool }                                      | { ok }                                                               | 工具级开关                                                         |
+| jiraMcp.getConfig                    | `{}`                                                    | `{ configured, config }`                                             | 读取独立必填配置 `jira-mcp.json`                                   |
+| jiraMcp.saveConfig                   | `{ version: 1, serverId }`                              | `{ ok, config }`                                                     | 校验 MCP 服务器存在后原子保存；不保存具体工具名                    |
+| jiraMcp.test                         | `{}`                                                    | `{ ok, count, total }`                                               | 自动发现查询工具并读取一条工单验证配置                             |
+| skill.list / save / delete / restore | { manifest? }                                           | skills / { ok }                                                      | Skill 管理（UI §10）                                               |
+| skill.purge                          | { id }                                                  | { ok }                                                               | 回收站永久删除（仅自定义 skill）                                   |
+| skill.setEnabled                     | { id, enabled }                                         | { ok }                                                               | 启用/禁用（新创建默认禁用，人工启用生效）                          |
+| skill.import / export                | { content? / ids? }                                     | 结果 / json                                                          | 导入导出                                                           |
+| skill.setDefault                     | { node, id }                                            | { ok }                                                               | 每节点默认 skill                                                   |
+| skill.testRender                     | { id, sampleContext? }                                  | { output, ruleResults[] }                                            | 测试渲染                                                           |
+| report.export                        | { taskId, format: "md" \| "html", fileName?, dir? }     | { path, jobId? }                                                     | 报告导出                                                           |
+| repo.list / add / remove             | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                       |
+| repo.sync                            | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                           |
+| index.build / index.status           | { repoId? }                                             | { jobId } / { repoId: {...} }                                        | 索引构建                                                           |
 
 ### 5.7 日志与诊断
 
-| channel | 请求 | 响应 | 说明 |
-|---|---|---|---|
-| logs.stream.subscribe | { filters?, afterEventId? } | { streamId } | 订阅实时日志流 |
-| logs.stream.unsubscribe | { streamId } | { ok } | — |
-| logs.query | { filters, range } | entries | 历史日志 |
-| diag.export | {} | { path } | 诊断包 |
+| channel                 | 请求                        | 响应         | 说明           |
+| ----------------------- | --------------------------- | ------------ | -------------- |
+| logs.stream.subscribe   | { filters?, afterEventId? } | { streamId } | 订阅实时日志流 |
+| logs.stream.unsubscribe | { streamId }                | { ok }       | —              |
+| logs.query              | { filters, range }          | entries      | 历史日志       |
+| diag.export             | {}                          | { path }     | 诊断包         |
 
 ---
 
 ## 6. 事件主题清单（主进程 → 渲染进程推送）
 
-| topic | payload | 消费方 |
-|---|---|---|
-| task.state_changed | { taskId, from, to, by: "human"\|"ai"\|"system" } | 列表徽标/详情/流程页 |
-| task.node | { taskId, nodeId, state: "started"\|"finished"\|"failed"\|"skipped", durationMs?, error? } | 流程管道 |
-| task.waiting_human | { taskId, gate: "G1"\|"G2"\|"G3"\|"G4", approvalId, payload } | 审批卡弹出 |
-| task.progress | { taskId?, jobId, phase, percent, message } | 进度条 |
-| task.done | { taskId, summary } | 总结页 |
-| queue.changed | { queued, running } | 队列角标 |
-| ticket.pulled | { cursor, count } | 列表底部进度 |
-| mcp.status_changed | { serverId, state } | MCP 状态灯/管理页 |
-| logs.entry | { entry } | 日志查看器实时流 |
-| filter.applied | { conditions } | 列表刷新 |
+| topic              | payload                                                                                    | 消费方               |
+| ------------------ | ------------------------------------------------------------------------------------------ | -------------------- |
+| task.state_changed | { taskId, from, to, by: "human"\|"ai"\|"system" }                                          | 列表徽标/详情/流程页 |
+| task.node          | { taskId, nodeId, state: "started"\|"finished"\|"failed"\|"skipped", durationMs?, error? } | 流程管道             |
+| task.waiting_human | { taskId, gate: "G1"\|"G2"\|"G3"\|"G4", approvalId, payload }                              | 审批卡弹出           |
+| task.progress      | { taskId?, jobId, phase, percent, message }                                                | 进度条               |
+| task.done          | { taskId, summary }                                                                        | 总结页               |
+| queue.changed      | { queued, running }                                                                        | 队列角标             |
+| ticket.pulled      | { cursor, count }                                                                          | 列表底部进度         |
+| mcp.status_changed | { serverId, state }                                                                        | MCP 状态灯/管理页    |
+| logs.entry         | { entry }                                                                                  | 日志查看器实时流     |
+| filter.applied     | { conditions }                                                                             | 列表刷新             |
 
 ---
 
 ## 7. 错误码
 
-| code | 含义 | 典型处理 |
-|---|---|---|
-| E_CHANNEL_UNKNOWN | channel 不存在/未在白名单 | 前端隐藏入口 + 上报 |
-| E_TIMEOUT | 超时（默认 30s） | 提示重试；长任务应走 jobId |
-| E_VALIDATION | payload 校验失败 | 逐字段定位 |
-| E_AUTH | 凭证失效（PAT/token） | 引导重新授权 |
-| E_PERMISSION | 无权限（Jira/git 远端） | 展示服务端错误 |
-| E_NOT_FOUND | 对象不存在 | 刷新列表 |
-| E_CONFLICT | 乐观锁/状态冲突 | 重新拉取后重试 |
-| E_TASK_STATE | 任务状态不允许该操作 | 按钮禁用依据 |
-| E_GATE_REQUIRED | 缺少/过期 approvalId | 重新走审批卡 |
-| E_SERVER | Jira/git 远端错误 | 透传脱敏详情 |
-| E_CIRCUIT_OPEN | MCP 熔断中 | 提示降级路径 |
-| E_PAYLOAD_TOO_LARGE | 单消息超 1MB | 转流式/分页 |
-| E_ABORTED | 任务被中止 | 展示中止原因 |
-| E_INTERNAL | 未预期错误 | 写日志 + 生成诊断包入口 |
-| E_SANDBOX_DENIED | 写入被沙箱策略拒绝 | 检查目标路径与授权范围 |
-| E_DISK_FULL | 磁盘空间不足 | 清理工作区或降低资源占用 |
+| code                | 含义                      | 典型处理                   |
+| ------------------- | ------------------------- | -------------------------- |
+| E_CHANNEL_UNKNOWN   | channel 不存在/未在白名单 | 前端隐藏入口 + 上报        |
+| E_TIMEOUT           | 超时（默认 30s）          | 提示重试；长任务应走 jobId |
+| E_VALIDATION        | payload 校验失败          | 逐字段定位                 |
+| E_AUTH              | 凭证失效（PAT/token）     | 引导重新授权               |
+| E_PERMISSION        | 无权限（Jira/git 远端）   | 展示服务端错误             |
+| E_NOT_FOUND         | 对象不存在                | 刷新列表                   |
+| E_CONFLICT          | 乐观锁/状态冲突           | 重新拉取后重试             |
+| E_TASK_STATE        | 任务状态不允许该操作      | 按钮禁用依据               |
+| E_GATE_REQUIRED     | 缺少/过期 approvalId      | 重新走审批卡               |
+| E_SERVER            | Jira/git 远端错误         | 透传脱敏详情               |
+| E_CIRCUIT_OPEN      | MCP 熔断中                | 提示降级路径               |
+| E_PAYLOAD_TOO_LARGE | 单消息超 1MB              | 转流式/分页                |
+| E_ABORTED           | 任务被中止                | 展示中止原因               |
+| E_INTERNAL          | 未预期错误                | 写日志 + 生成诊断包入口    |
+| E_SANDBOX_DENIED    | 写入被沙箱策略拒绝        | 检查目标路径与授权范围     |
+| E_DISK_FULL         | 磁盘空间不足              | 清理工作区或降低资源占用   |
 
 ---
 
@@ -259,17 +265,17 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
 - 常量中未注册 handler：app.notify, app.openPath, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.add, repo.list, repo.remove, repo.sync, vault.delete, vault.list, vault.set
-- 已注册但未进入 CHANNELS：mcp.tools, ticket.duplicateConfirm
+- 已注册但未进入 CHANNELS：ticket.duplicateConfirm
 - TOPICS 中尚无生产发送点：filter.applied, logs.entry, queue.changed, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
-按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp` 的常量项及 `report.export` 已注册；
+按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp` 的常量项及 `report.export` 已注册；
 `app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`
 尚未注册。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
 `task.waiting_human`、`ticket.pulled`、`mcp.status_changed`。
 
-已注册但未进入 `CHANNELS` 的两项是当前实现漂移：`mcp.tools` 为 UI 使用中的附加 handler；
-`ticket.duplicateConfirm` 是旧命名，另有规范内的 `ticket.duplicate.confirm` handler。后续应通过代码变更消除，而不是把它们默认为稳定协议。
+已注册但未进入 `CHANNELS` 的 `ticket.duplicateConfirm` 是旧命名，另有规范内的
+`ticket.duplicate.confirm` handler。后续应通过代码变更消除，而不是把它默认为稳定协议。
 
 ### 11.2 preload 白名单状态
 
@@ -290,4 +296,4 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 
 ---
 
-*契约 v1。变更走 §4 版本规则；本文由 P0-1 任务产出，结论回填 refinement-backlog。*
+_契约 v1。变更走 §4 版本规则；本文由 P0-1 任务产出，结论回填 refinement-backlog。_

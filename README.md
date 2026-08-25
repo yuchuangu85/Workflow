@@ -18,7 +18,7 @@ npm install --cache "$PWD/.npm-cache" --logs-dir "$PWD/.npm-logs"
 ./node_modules/.bin/pnpm install --store-dir "$PWD/.pnpm-store"
 
 # 1) 测试 / lint / typecheck
-./node_modules/.bin/pnpm -r test      # 264 tests
+./node_modules/.bin/pnpm -r test      # 当前仓库全量测试
 ./node_modules/.bin/pnpm -r lint
 ./node_modules/.bin/pnpm -r typecheck
 npm run docs:check                    # 文档链接/编号/契约枚举一致性
@@ -29,13 +29,15 @@ npm run docs:check                    # 文档链接/编号/契约枚举一致�
 # 3) CLI 分发验证（pack + 临时安装 + 冒烟）
 bash scripts/pack-cli.sh
 
-# 4) Electron 安装包（用户机完整安装 electron 后）
+# 4) Electron 安装包（自动构建全部 workspace 包和 UI）
 ./node_modules/.bin/pnpm --filter @mx/app-main dist:mac     # dmg
 ./node_modules/.bin/pnpm --filter @mx/app-main dist:win     # nsis exe
 ./node_modules/.bin/pnpm --filter @mx/app-main dist:linux   # AppImage
 ```
 
-> 注意：开发机以 `ELECTRON_SKIP_BINARY_DOWNLOAD=1` 跳过 electron 二进制；打包需在完整安装环境执行（electron-builder 经 npx 自动拉取）。
+安装包输出到 `packages/app-main/release/`。`electron-builder` 已作为项目开发依赖固定版本；首次安装依赖或打包时仍可能下载对应平台的 Electron 与打包工具资源。
+
+应用设置的“通用”模块支持简体中文与 English 即时切换，语言偏好保存在本地并在下次启动时恢复。渲染层使用 `i18next` + `react-i18next`，语言资源位于 `packages/app-ui/src/i18n/locales/`；新增文案时必须同时补齐 `zh-CN.json` 与 `en.json`。
 
 ## CLI 用法
 
@@ -69,17 +71,29 @@ packages/
   app-ui            # React 渲染层（列表/流程/Skill/报告）
 ```
 
+## Jira MCP（工单中心必填）
+
+工单中心的服务器搜索、增量拉取、批量导入和状态刷新只通过 Jira MCP 读取，不使用 Jira REST 自动兜底。首次使用请先：
+
+1. 在“MCP 管理”添加并启用 Jira MCP 服务器；
+2. 打开“设置 > Jira MCP”；
+3. 选择 Jira MCP 服务器；应用会从该服务器的 `list_tools` 自动识别工单查询工具，并按 `inputSchema` 适配参数；
+4. 保存后点击“测试读取”。
+
+独立绑定保存在 `~/.mx-jira-agent/jira-mcp.json`；未配置时工单中心可以查看本地缓存，但远程查询、拉取和导入按钮不可用。
+工单中心将查询分为两个区域：**MCP 查询**只显示一个自然语言输入框，原文交由 Jira MCP 的自然语言工具解释（模块/项目范围一律可选，即使 MCP 工具 Schema 把项目字段标为必填，客户端也不再本地拦截，缺省时直接省略该参数由 MCP 决定检索范围）；**Jira 条件查询**集中承载模块名称、关键字和结构化筛选条件，并生成 JQL。筛选、重复查找和增量拉取都依赖结构化条件，只在 Jira 条件查询区显示。增量拉取必须输入模块名称（内部作为 Jira 项目标识固定加入 JQL）；关键字和其他筛选条件均为可选。拉取过程中可安全停止：当前请求页会先保存到本地并持久化游标，后续点击增量拉取会从已保存进度继续。
+
 ## 里程碑
 
 > S0~S22 是开发计划步骤编号，不代表每一步的全部验收项均已完成。当前 `task-runner` 中路由、源码定位、方案生成、patch、commit 与 push 仍含 dev 占位逻辑；`e2e-main-path.test.ts` 是真实 handler 装配配合 mock IPC/Jira HTTP 的集成测试，不是 Electron UI、真实仓库、真实 LLM 或真实 Jira 的端到端验收。
 
-| 里程碑      | 步骤        | 当前状态 |
-| ----------- | ----------- | -------- |
-| M1 地基     | S0~S6       | 基础代码与仓库内测试已具备；外部 MCP/Jira 兼容仍需专项验证 |
+| 里程碑      | 步骤        | 当前状态                                                            |
+| ----------- | ----------- | ------------------------------------------------------------------- |
+| M1 地基     | S0~S6       | 基础代码与仓库内测试已具备；外部 MCP/Jira 兼容仍需专项验证          |
 | M2 分析     | S7~S11      | 基础模块已具备；task-runner 的实际路由、定位与方案生成仍为 dev 占位 |
-| M3 修复闭环 | S12~S17     | FSM、审批和 handler 骨架已具备；patch/commit/push 真实执行尚未闭环 |
-| M4 走单闭环 | S14+S18+S21 | handler 级 mock 集成测试已覆盖走单主路径；不等同真实环境 E2E |
-| M5 规模化   | S19~S22     | 报告、重复检测与分发基线已具备；队列锁、生产门禁和规模化使用未验收 |
+| M3 修复闭环 | S12~S17     | FSM、审批和 handler 骨架已具备；patch/commit/push 真实执行尚未闭环  |
+| M4 走单闭环 | S14+S18+S21 | handler 级 mock 集成测试已覆盖走单主路径；不等同真实环境 E2E        |
+| M5 规模化   | S19~S22     | 报告、重复检测与分发基线已具备；队列锁、生产门禁和规模化使用未验收  |
 
 ## 文档
 

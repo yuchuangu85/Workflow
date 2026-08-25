@@ -63,6 +63,7 @@ export class McpConnection extends EventEmitter {
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private closedByUser = false;
+  private lastErrorMessage: string | undefined;
 
   constructor(
     private readonly config: McpServerConfig,
@@ -78,6 +79,10 @@ export class McpConnection extends EventEmitter {
 
   get toolList(): McpToolInfo[] {
     return this.tools;
+  }
+
+  get lastError(): string | undefined {
+    return this.lastErrorMessage;
   }
 
   // tools/call 调用（结果取 text 内容拼接，无 content 时返回原始 result）。
@@ -114,6 +119,10 @@ export class McpConnection extends EventEmitter {
   private setState(next: ConnState, reason?: string): void {
     const from = this.state;
     this.state = next;
+    if (next === "READY") this.lastErrorMessage = undefined;
+    else if ((next === "FAILED" || next === "RECONNECTING") && reason) {
+      this.lastErrorMessage = reason;
+    }
     log.debug({ from, to: next, reason, server: this.config.id }, "mcp.state");
     this.emit("stateChange", from, next, reason);
   }
@@ -145,12 +154,29 @@ export class McpConnection extends EventEmitter {
         reject(new Error("请求超时: " + method));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.transport!.send(req);
+      const rejectSend = (error: unknown): void => {
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        this.pending.delete(id);
+        clearTimeout(pending.timer);
+        pending.reject(error instanceof Error ? error : new Error(String(error)));
+      };
+      try {
+        const sent = this.transport!.send(req);
+        if (sent instanceof Promise) void sent.catch(rejectSend);
+      } catch (error) {
+        rejectSend(error);
+      }
     });
   }
 
   private notify(method: string, params?: unknown): void {
-    this.transport?.send({ jsonrpc: "2.0", method, params });
+    try {
+      const sent = this.transport?.send({ jsonrpc: "2.0", method, params });
+      if (sent instanceof Promise) void sent.catch(() => undefined);
+    } catch {
+      // 同步发送错误会通过 transport close/state 事件反映；通知本身不阻断主请求。
+    }
   }
 
   private async handshake(): Promise<{ init: InitResult; tools: McpToolInfo[] }> {
@@ -190,17 +216,24 @@ export class McpConnection extends EventEmitter {
 
   private onTransportClosed(err?: Error): void {
     if (this.closedByUser || this.state === "DISABLED") return;
+    this.transport = null;
+    const closeError = err ?? new Error("传输连接已关闭");
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(closeError);
+    }
+    this.pending.clear();
     const retryMax = this.config.retry?.max ?? 3;
     if (this.reconnectAttempts >= retryMax) {
-      this.setState("FAILED", "重连超限: " + (err?.message ?? ""));
-      this.emit("failed", err ?? new Error("重连超限"));
+      this.setState("FAILED", "重连超限: " + closeError.message);
+      this.emit("failed", closeError);
       return;
     }
     this.reconnectAttempts += 1;
     const backoff = (this.config.retry?.backoffMs ?? 500) * Math.pow(2, this.reconnectAttempts - 1);
     this.setState(
       "RECONNECTING",
-      "第 " + this.reconnectAttempts + " 次重连（" + backoff + "ms 后）",
+      "第 " + this.reconnectAttempts + " 次重连（" + backoff + "ms 后）: " + closeError.message,
     );
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -208,10 +241,29 @@ export class McpConnection extends EventEmitter {
     }, backoff);
   }
 
-  retry(): Promise<void> {
+  async retry(): Promise<void> {
+    this.closedByUser = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    const previousTransport = this.transport;
+    this.transport = null;
+    try {
+      await previousTransport?.close();
+    } catch {
+      // 旧连接已经失败，关闭失败不应阻断用户发起的新连接。
+    }
+    const retryError = new Error("连接正在手动重连");
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(retryError);
+    }
+    this.pending.clear();
+    this.initResult = null;
+    this.tools = [];
     this.reconnectAttempts = 0;
     if (this.state === "FAILED") this.setState("IDLE");
-    return this.connect();
+    this.closedByUser = false;
+    await this.connect();
   }
 
   disable(): void {

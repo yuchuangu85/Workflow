@@ -7,6 +7,9 @@ files:
   - dist/**/*
   - package.json
   - "!dist/**/*.map"
+extraResources:
+  - from: ../app-ui/dist
+    to: app-ui/dist
 asar: true
 mac:
   target: dmg

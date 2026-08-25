@@ -8,25 +8,25 @@
 
 ## 1. 语言与工具
 
-| 项 | 约定 |
-|---|---|
-| 语言 | TypeScript strict（noImplicitAny/strictNullChecks 全开） |
+| 项   | 约定                                                                              |
+| ---- | --------------------------------------------------------------------------------- |
+| 语言 | TypeScript strict（noImplicitAny/strictNullChecks 全开）                          |
 | 格式 | ESLint + Prettier 统一配置，提交前 lint --fix；禁止跳过规则（确需除外用注释说明） |
-| 测试 | vitest；测试文件与被测同目录 *.test.ts |
-| 禁止 | 禁止 any（确需用 unknown + 类型收窄）；禁止 console.log 直出（一律 logger） |
+| 测试 | vitest；测试文件与被测同目录 *.test.ts                                            |
+| 禁止 | 禁止 any（确需用 unknown + 类型收窄）；禁止 console.log 直出（一律 logger）       |
 
 ---
 
 ## 2. 命名规范
 
-| 对象 | 规则 | 示例 |
-|---|---|---|
-| 文件/目录 | kebab-case；组件文件 PascalCase.tsx | task-queue.ts / ApprovalModal.tsx |
-| 变量/函数 | camelCase | nextCursor / getIssue() |
-| 类/接口/类型 | PascalCase；接口不加 I 前缀 | TaskSession / AgentDescriptor |
-| 常量/枚举值 | UPPER_SNAKE_CASE | E_GATE_REQUIRED / "INSPECT" |
-| 契约标识 | 沿用契约：channel <域>.<动作>；工具 <域>.<动作>；变量 $域.字段 | ticket.pull / source.locate / $ticket.key |
-| 测试 | 与被测同名 + .test.ts | task-fsm.test.ts |
+| 对象         | 规则                                                           | 示例                                      |
+| ------------ | -------------------------------------------------------------- | ----------------------------------------- |
+| 文件/目录    | kebab-case；组件文件 PascalCase.tsx                            | task-queue.ts / ApprovalModal.tsx         |
+| 变量/函数    | camelCase                                                      | nextCursor / getIssue()                   |
+| 类/接口/类型 | PascalCase；接口不加 I 前缀                                    | TaskSession / AgentDescriptor             |
+| 常量/枚举值  | UPPER_SNAKE_CASE                                               | E_GATE_REQUIRED / "INSPECT"               |
+| 契约标识     | 沿用契约：channel <域>.<动作>；工具 <域>.<动作>；变量 $域.字段 | ticket.pull / source.locate / $ticket.key |
+| 测试         | 与被测同名 + .test.ts                                          | task-fsm.test.ts                          |
 
 ---
 
@@ -35,17 +35,23 @@
 ```ts
 // 分层：能力层抛带码错误 → 编排层转 UserError（errId）→ UI 只消费 UserError
 class TypedError extends Error {
-  constructor(public code: ErrorCode, message: string, public detail?: string) { super(message); }
+  constructor(
+    public code: ErrorCode,
+    message: string,
+    public detail?: string,
+  ) {
+    super(message);
+  }
 }
 // 禁止裸 throw；禁止 throw new Error("xxx") 无码
 ```
 
-| 约定 | 规则 |
-|---|---|
-| 错误码 | 一律使用 error-code-spec 的 17 码；新增码走 ADR |
-| 兜底 | 未预期异常 → E_INTERNAL + errId（P3-15 机制） |
-| 日志 | error 级日志必须带 errId/traceId/taskId；detail 先脱敏 |
-| 用户文案 | 只经 UserError 三层结构输出，不在 UI 层拼字符串 |
+| 约定     | 规则                                                   |
+| -------- | ------------------------------------------------------ |
+| 错误码   | 一律使用 error-code-spec 的 17 码；新增码走 ADR        |
+| 兜底     | 未预期异常 → E_INTERNAL + errId（P3-15 机制）          |
+| 日志     | error 级日志必须带 errId/traceId/taskId；detail 先脱敏 |
+| 用户文案 | 只经 UserError 三层结构输出，不在 UI 层拼字符串        |
 
 ---
 
@@ -99,4 +105,4 @@ class TypedError extends Error {
 
 ---
 
-*v1。本文由持续-20 任务产出，结论回填 refinement-backlog。*
+_v1。本文由持续-20 任务产出，结论回填 refinement-backlog。_

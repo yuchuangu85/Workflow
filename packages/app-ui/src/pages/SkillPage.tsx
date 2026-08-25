@@ -1,6 +1,7 @@
 // Skill 管理页（UI 分册 §10）：列表/编辑（含测试渲染）/导入导出/删除二次确认/回收站恢复/设默认。
 import { useCallback, useEffect, useState } from "react";
 import type { IpcBridge } from "../bridge";
+import { useTranslation } from "react-i18next";
 import { skillApi } from "../bridge";
 import type { SkillEntryView, TestRenderResult } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
@@ -28,6 +29,7 @@ const EMPTY_MANIFEST = {
 };
 
 export function SkillPage({ bridge }: Props): JSX.Element {
+  const { t } = useTranslation();
   const skills = skillApi(bridge);
   const [entries, setEntries] = useState<SkillEntryView[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
@@ -97,7 +99,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
   return (
     <section className="page">
       <div className="page-toolbar">
-        <h2 style={{ margin: 0 }}>Skill 管理</h2>
+        <h2 style={{ margin: 0 }}>{t("Skill 管理")}</h2>
         <button
           className="primary"
           onClick={() => {
@@ -106,9 +108,9 @@ export function SkillPage({ bridge }: Props): JSX.Element {
             setTestResult(null);
           }}
         >
-          ＋ 新建 Skill
+          {t("＋ 新建 Skill")}
         </button>
-        <button onClick={() => void load()}>刷新</button>
+        <button onClick={() => void load()}>{t("刷新")}</button>
       </div>
       {error && <p className="error-message">{error}</p>}
 
@@ -118,11 +120,11 @@ export function SkillPage({ bridge }: Props): JSX.Element {
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr>
-                <th>名称 / id</th>
-                <th>来源</th>
-                <th>状态</th>
-                <th>默认</th>
-                <th>操作</th>
+                <th>{t("名称 / id")}</th>
+                <th>{t("来源")}</th>
+                <th>{t("状态")}</th>
+                <th>{t("默认")}</th>
+                <th>{t("操作")}</th>
               </tr>
             </thead>
             <tbody>
@@ -167,7 +169,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                         setTestResult(null);
                       }}
                     >
-                      编辑
+                      {t("编辑")}
                     </button>
                     <button
                       onClick={() =>
@@ -185,7 +187,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                     >
                       导出
                     </button>
-                    <button onClick={() => setConfirmDelete(e)}>删除</button>
+                    <button onClick={() => setConfirmDelete(e)}>{t("删除")}</button>
                   </td>
                 </tr>
               ))}
@@ -201,7 +203,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
         </div>
       ))}
 
-      <h3>回收站</h3>
+      <h3>{t("回收站")}</h3>
       {trashed.length === 0 && <p style={{ color: "#888" }}>回收站为空</p>}
       {trashed.map((e) => (
         <div key={e.id} style={{ display: "flex", gap: 8, marginBottom: 4 }}>
@@ -215,7 +217,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
         </div>
       ))}
 
-      <h3>导入</h3>
+      <h3>{t("导入")}</h3>
       <textarea
         value={importText}
         onChange={(e) => setImportText(e.target.value)}

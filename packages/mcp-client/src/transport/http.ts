@@ -1,5 +1,5 @@
 // Streamable HTTP 传输（MCP 分册 §4.2）：POST JSON-RPC，兼容 SSE 响应流解析。
-import { createLogger } from "@mx/shared-telemetry";
+import { createLogger, redactText } from "@mx/shared-telemetry";
 import type { JsonRpcMessage } from "../types";
 import type { Transport } from "./transport";
 
@@ -27,10 +27,19 @@ function parseSse(text: string): JsonRpcMessage[] {
   return out;
 }
 
+function readableError(error: unknown): Error {
+  if (!(error instanceof Error)) return new Error(String(error));
+  const cause = (error as Error & { cause?: unknown }).cause;
+  const causeMessage = cause instanceof Error ? cause.message : "";
+  return new Error(redactText(causeMessage ? `${error.message}: ${causeMessage}` : error.message));
+}
+
 export class HttpTransport implements Transport {
   private readonly messageCbs = new Set<(msg: JsonRpcMessage) => void>();
   private readonly closeCbs = new Set<(err?: Error) => void>();
   private closed = false;
+  private sessionId: string | undefined;
+  private protocolVersion: string | undefined;
 
   constructor(private readonly options: HttpOptions) {}
 
@@ -49,22 +58,42 @@ export class HttpTransport implements Transport {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
           ...this.options.headers,
+          ...(this.sessionId ? { "mcp-session-id": this.sessionId } : {}),
+          ...(this.protocolVersion ? { "mcp-protocol-version": this.protocolVersion } : {}),
         },
         body: JSON.stringify(msg),
         signal: controller.signal,
       });
       if (!resp.ok) {
-        throw new Error("HTTP " + resp.status + " " + resp.statusText);
+        const detail = redactText((await resp.text()).trim()).slice(0, 300);
+        throw new Error(
+          "HTTP " + resp.status + " " + resp.statusText + (detail ? ": " + detail : ""),
+        );
+      }
+      if ("method" in msg && msg.method === "initialize") {
+        this.sessionId = resp.headers.get("mcp-session-id") ?? undefined;
       }
       const text = await resp.text();
+      if (!text.trim()) return;
       const contentType = resp.headers.get("content-type") ?? "";
       const msgs: JsonRpcMessage[] = contentType.includes("text/event-stream")
         ? parseSse(text)
         : [JSON.parse(text) as JsonRpcMessage];
+      if ("method" in msg && msg.method === "initialize") {
+        for (const response of msgs) {
+          if (!("result" in response) || !response.result) continue;
+          const result = response.result as { protocolVersion?: unknown };
+          if (typeof result.protocolVersion === "string") {
+            this.protocolVersion = result.protocolVersion;
+            break;
+          }
+        }
+      }
       for (const m of msgs) for (const cb of this.messageCbs) cb(m);
-    } catch (err) {
+    } catch (error) {
+      const err = readableError(error);
       log.warn({ err }, "http 请求失败");
-      for (const cb of this.closeCbs) cb(err instanceof Error ? err : new Error(String(err)));
+      for (const cb of this.closeCbs) cb(err);
       throw err;
     } finally {
       clearTimeout(timer);
@@ -81,5 +110,7 @@ export class HttpTransport implements Transport {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.sessionId = undefined;
+    this.protocolVersion = undefined;
   }
 }

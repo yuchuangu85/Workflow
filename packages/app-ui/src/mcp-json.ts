@@ -35,10 +35,12 @@ export const MCP_JSON_EXAMPLE = JSON.stringify(
   {
     mcpServers: {
       filesystem: {
+        disabled: true,
         command: "npx",
-        args: ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"],
+        args: ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/project"],
       },
       companyGateway: {
+        disabled: true,
         url: "https://mcp.example.com/rpc",
         headers: { Authorization: "vault://company-mcp-token" },
       },
@@ -52,6 +54,27 @@ type UnknownRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function namedServerEntries(value: UnknownRecord): Array<[string, UnknownRecord]> | null {
+  const entries = Object.entries(value);
+  if (
+    entries.length === 0 ||
+    entries.some(
+      ([id, server]) =>
+        !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) ||
+        !isRecord(server) ||
+        !(
+          typeof server.command === "string" ||
+          typeof server.url === "string" ||
+          typeof server.transport === "string" ||
+          typeof server.type === "string"
+        ),
+    )
+  ) {
+    return null;
+  }
+  return entries as Array<[string, UnknownRecord]>;
 }
 
 function optionalString(record: UnknownRecord, key: string): string | undefined {
@@ -180,7 +203,10 @@ export function parseMcpJson(text: string): JsonMcpConfig {
   } else if (Array.isArray(raw)) {
     servers = raw.map((server, index) => normalizeServer(server, undefined, `[${index}]`));
   } else if (isRecord(raw)) {
-    servers = [normalizeServer(raw, undefined, "server")];
+    const named = namedServerEntries(raw);
+    servers = named
+      ? named.map(([id, server]) => normalizeServer(server, id, id))
+      : [normalizeServer(raw, undefined, "server")];
   } else {
     throw new Error("JSON 顶层必须是 MCP 配置对象、mcpServers 对象、服务器对象或数组");
   }

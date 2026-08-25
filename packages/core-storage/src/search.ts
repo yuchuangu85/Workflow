@@ -8,6 +8,11 @@ export interface SearchResult {
   snippet: string;
 }
 
+/** 将用户输入作为 FTS5 字面量短语，避免工单号中的 `-`、`:`、引号被解析为查询语法。 */
+function ftsLiteral(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
 export class TicketSearch {
   private readonly ftsEnabled: boolean;
 
@@ -56,7 +61,7 @@ export class TicketSearch {
             "FROM ticket_fts JOIN ticket t ON t.rowid = ticket_fts.rowid " +
             "WHERE ticket_fts MATCH ? ORDER BY rank LIMIT ?",
         )
-        .all(q, limit) as unknown as SearchResult[];
+        .all(ftsLiteral(q), limit) as unknown as SearchResult[];
     }
     const like = "%" + q + "%";
     return this.db
