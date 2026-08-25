@@ -1,10 +1,13 @@
 // 流程可视化页组件测试（S17：管道渲染/审批弹窗/approve 调用）。
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { IpcBridge, TaskView } from "../src/bridge";
+import type { BridgeInvokeResult, IpcBridge, TaskView } from "../src/bridge";
 import { FlowPage } from "../src/pages/FlowPage";
 
-function makeBridge(view: TaskView): {
+function makeBridge(
+  view: TaskView,
+  extra?: (channel: string, payload: unknown) => BridgeInvokeResult | undefined,
+): {
   bridge: IpcBridge;
   calls: Array<{ channel: string; payload: unknown }>;
 } {
@@ -12,6 +15,8 @@ function makeBridge(view: TaskView): {
   const bridge: IpcBridge = {
     invoke: async (channel, payload) => {
       calls.push({ channel, payload });
+      const custom = extra?.(channel, payload);
+      if (custom !== undefined) return custom;
       if (channel === "task.get") return { ok: true, data: view };
       return { ok: true, data: {} };
     },
@@ -88,6 +93,42 @@ describe("FlowPage（S17）", () => {
     await vi.waitFor(() => {
       expect(calls.some((c) => c.channel === "task.approve")).toBe(true);
     });
+  });
+
+  it("失败的运行中任务重试后立即刷新任务视图", async () => {
+    const view: TaskView = { ...baseView, pending: null, phase: "FAILED", status: "RUNNING" };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    await screen.findByRole("button", { name: "重试" });
+    const initialGetCount = calls.filter((call) => call.channel === "task.get").length;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({ channel: "task.retry", payload: { taskId: "t1" } });
+      expect(calls.filter((call) => call.channel === "task.get").length).toBeGreaterThan(initialGetCount);
+    });
+  });
+
+  it("重试失败时显示错误而不是静默", async () => {
+    const view: TaskView = { ...baseView, pending: null, phase: "FAILED", status: "RUNNING" };
+    const { bridge } = makeBridge(view, (channel) =>
+      channel === "task.retry"
+        ? { ok: false, error: { code: "E_TASK_STATE", message: "仅失败任务可重试" } }
+        : undefined,
+    );
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "重试" }));
+    expect((await screen.findByText("仅失败任务可重试")).className).toBe("error-message");
+  });
+
+  it("归档失败任务不显示无法执行的重试按钮", async () => {
+    const view: TaskView = { ...baseView, pending: null, phase: "FAILED", live: false };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    await screen.findByText("MX-1 分析流程");
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
   });
 
   it("暂停/中止按钮按状态显示", async () => {

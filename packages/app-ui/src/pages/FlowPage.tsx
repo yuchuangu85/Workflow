@@ -1,5 +1,5 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import { useTranslation } from "react-i18next";
 import { reportApi, taskApi } from "../bridge";
@@ -52,7 +52,7 @@ const NODE_TONES: Record<NodeState, string> = {
 
 export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   const { t } = useTranslation();
-  const tasks = taskApi(bridge);
+  const tasks = useMemo(() => taskApi(bridge), [bridge]);
   const reports = reportApi(bridge);
   const [view, setView] = useState<TaskView | null>(null);
   const [records, setRecords] = useState<RecordItem[]>([]);
@@ -85,6 +85,21 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 控制类操作既走事件推送，也在成功后主动刷新，避免事件延迟让点击看似无效。
+  // IPC 失败必须落到页面错误区，不能把 rejected Promise 丢给浏览器。
+  const runTaskAction = useCallback(
+    async (action: () => Promise<unknown>): Promise<void> => {
+      setError("");
+      try {
+        await action();
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [load],
+  );
 
   // 事件订阅：状态/节点/审批，实时刷新（IPC 推送优先，UI §8.2）。
   useEffect(() => {
@@ -191,17 +206,25 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
         />
         {view.lastError && <span className="error-message">{view.lastError}</span>}
         <span className="toolbar-spacer">
-          {view.status === "RUNNING" && (
-            <button onClick={() => void tasks.pause(taskId)}>⏸ {t("暂停")}</button>
+          {view.live && view.status === "RUNNING" && (
+            <button onClick={() => void runTaskAction(() => tasks.pause(taskId))}>
+              ⏸ {t("暂停")}
+            </button>
           )}
-          {view.status === "PAUSED" && (
-            <button onClick={() => void tasks.resume(taskId)}>▶ {t("恢复")}</button>
+          {view.live && view.status === "PAUSED" && (
+            <button onClick={() => void runTaskAction(() => tasks.resume(taskId))}>
+              ▶ {t("恢复")}
+            </button>
           )}
-          {view.status !== "ABORTED" && (
-            <button onClick={() => void tasks.abort(taskId)}>⏹ {t("中止")}</button>
+          {view.live && view.status !== "ABORTED" && (
+            <button onClick={() => void runTaskAction(() => tasks.abort(taskId))}>
+              ⏹ {t("中止")}
+            </button>
           )}
-          {view.phase === "FAILED" && (
-            <button onClick={() => void tasks.retry(taskId)}>{t("重试")}</button>
+          {view.live && view.phase === "FAILED" && (
+            <button onClick={() => void runTaskAction(() => tasks.retry(taskId))}>
+              {t("重试")}
+            </button>
           )}
           <button
             onClick={() => {

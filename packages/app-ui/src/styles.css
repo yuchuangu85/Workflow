@@ -1966,8 +1966,9 @@ button.archive-item.selected {
 }
 
 /*
- * 任务表在窄窗口时允许横向滚动，不能让 table 的 overflow:hidden 把操作按钮裁掉。
- * 最小宽度按六列的可读宽度预留，操作列始终完整显示。
+ * 任务表优先在常见桌面窗口中完整展示六列；窄窗口仍允许横向滚动，
+ * 不能让 table 的 overflow:hidden 把操作按钮裁掉。标题列有限宽并截断，
+ * 为工单、状态、更新时间和操作等关键列保留可读宽度。
  */
 .task-table-scroll {
   width: 100%;
@@ -1977,7 +1978,7 @@ button.archive-item.selected {
 }
 
 .task-table {
-  min-width: 980px;
+  min-width: 900px;
   table-layout: fixed;
 }
 
@@ -1986,10 +1987,10 @@ button.archive-item.selected {
   width: 105px;
 }
 
-/* 标题列吃掉剩余宽度，其余列按内容定宽，避免长标题把操作列挤出可视区。 */
+/* 标题比其他列更适合截断：限制其宽度，避免长标题挤掉完整工单列表。 */
 .task-table th:nth-child(2),
 .task-table td:nth-child(2) {
-  width: auto;
+  width: 120px;
 }
 
 .task-table th:nth-child(3),
