@@ -7,6 +7,7 @@ import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SkillPage } from "./pages/SkillPage";
+import { TaskCenterPage } from "./pages/TaskCenterPage";
 import { TicketDetailPage } from "./pages/TicketDetailPage";
 import { TicketListPage } from "./pages/TicketListPage";
 import { useTranslation } from "react-i18next";
@@ -22,14 +23,18 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
   const [page, setPage] = useState("工单中心");
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [flowTaskId, setFlowTaskId] = useState<string | null>(null);
+  // 流程页/详情页的来源页：从任务中心进去再返回，要回任务中心而不是工单中心。
+  const [origin, setOrigin] = useState("工单中心");
 
-  const openTicket = (key: string): void => {
+  const openTicket = (key: string, from = page): void => {
     setOpenKey(key);
+    setOrigin(from === "工单详情" || from === "分析流程" ? origin : from);
     setPage("工单详情");
   };
 
-  const openFlow = (taskId: string): void => {
+  const openFlow = (taskId: string, from = page): void => {
     setFlowTaskId(taskId);
+    setOrigin(from === "工单详情" || from === "分析流程" ? origin : from);
     setPage("分析流程");
   };
 
@@ -40,9 +45,16 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
       onNavigate={(item) => {
         setOpenKey(null);
         setFlowTaskId(null);
+        setOrigin(item);
         setPage(item);
       }}
-      onSearchSelect={openTicket}
+      onSearchSelect={(key) => openTicket(key)}
+      onQueueBadgeClick={() => {
+        setOpenKey(null);
+        setFlowTaskId(null);
+        setOrigin("任务中心");
+        setPage("任务中心");
+      }}
     >
       {/*
        * 工单列表常驻挂载，切换导航只隐藏不卸载：查询结果、查询条件、勾选和拉取进度
@@ -57,10 +69,16 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
             bridge={bridge}
             key={openKey}
             ticketKey={openKey}
-            onBack={() => setPage("工单中心")}
-            onOpenFlow={openFlow}
+            onBack={() => setPage(origin)}
+            onOpenFlow={(taskId) => openFlow(taskId)}
           />
         )
+      ) : page === "任务中心" ? (
+        <TaskCenterPage
+          bridge={bridge}
+          onOpenFlow={(taskId) => openFlow(taskId, "任务中心")}
+          onOpenTicket={(key) => openTicket(key, "任务中心")}
+        />
       ) : page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (
@@ -68,7 +86,7 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
       ) : page === "设置" ? (
         <SettingsPage bridge={bridge} onNavigate={setPage} />
       ) : page === "分析流程" && flowTaskId ? (
-        <FlowPage bridge={bridge} taskId={flowTaskId} onBack={() => setPage("工单中心")} />
+        <FlowPage bridge={bridge} taskId={flowTaskId} onBack={() => setPage(origin)} />
       ) : (
         <section className="page">
           <div className="page-toolbar">

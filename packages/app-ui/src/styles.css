@@ -1833,6 +1833,133 @@ li {
   overflow-wrap: anywhere;
 }
 
+/* —— 任务中心（UI §2 任务中心 / §8.1 双徽标） —— */
+
+/* 分组标签上的计数角标。 */
+.tab-count {
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--mac-fill-strong);
+  color: var(--mac-text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.segmented-control button.active .tab-count {
+  background: var(--mac-surface);
+  color: var(--mac-text);
+}
+
+/*
+ * 任务表在窄窗口时允许横向滚动，不能让 table 的 overflow:hidden 把操作按钮裁掉。
+ * 最小宽度按六列的可读宽度预留，操作列始终完整显示。
+ */
+.task-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-radius: 10px;
+}
+
+.task-table {
+  min-width: 980px;
+  table-layout: fixed;
+}
+
+.task-table th:nth-child(1),
+.task-table td:nth-child(1) {
+  width: 105px;
+}
+
+/* 标题列吃掉剩余宽度，其余列按内容定宽，避免长标题把操作列挤出可视区。 */
+.task-table th:nth-child(2),
+.task-table td:nth-child(2) {
+  width: auto;
+}
+
+.task-table th:nth-child(3),
+.task-table td:nth-child(3) {
+  width: 105px;
+}
+
+.task-table th:nth-child(4),
+.task-table td:nth-child(4) {
+  width: 155px;
+}
+
+.task-table th:nth-child(5),
+.task-table td:nth-child(5) {
+  width: 170px;
+}
+
+.task-table th:nth-child(6),
+.task-table td:nth-child(6) {
+  width: 245px;
+}
+
+.cell-ellipsis {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell-nowrap {
+  white-space: nowrap;
+  color: var(--mac-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-actions {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.task-actions button {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+/* 门禁号紧跟在「待审批」徽标后面。 */
+.gate-hint {
+  margin-left: 5px;
+  color: var(--mac-text-secondary);
+  font-size: 11px;
+}
+
+/* 行内失败原因：单行截断，全文靠 title 悬停，不把表格撑高。 */
+.task-row-error {
+  max-width: 260px;
+  margin: 3px 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+/* 顶栏队列角标（UI §14 N1：等待人工的任务数）。 */
+.queue-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--mac-separator-soft);
+  border-radius: 10px;
+  background: var(--mac-fill);
+  color: var(--mac-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 有任务等人工时提高对比度，让角标从常驻栏里跳出来。 */
+.queue-badge.waiting {
+  border-color: transparent;
+  background: var(--mac-orange);
+  color: #fff;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

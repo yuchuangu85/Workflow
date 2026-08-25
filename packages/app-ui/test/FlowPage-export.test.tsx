@@ -38,6 +38,8 @@ const baseView: TaskView = {
     route: { agent: "crash-agent" },
   },
   pending: null,
+  group: "done",
+  live: true,
 };
 
 describe("FlowPage 导出（S19）", () => {

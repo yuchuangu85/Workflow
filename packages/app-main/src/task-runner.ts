@@ -546,10 +546,51 @@ export class TaskRunner {
   }
 }
 
+/**
+ * 队列计数（IPC 契约 §6 queue.changed，UI §14 N1 队列角标）。
+ *
+ * `queued` 目前恒为 0：TaskRegistry.create 直接启动任务，没有调度器，
+ * 也就没有任何任务停在 QUEUED（队列模型见 task-queue-concurrency.md §2，标注 planned）。
+ * 等 P1-6 的并发槽落地后由调度器填这个字段，届时不需要改事件契约。
+ */
+export interface QueueCounts {
+  queued: number;
+  running: number;
+  /** 停在门禁等人工决定的任务数——顶栏角标显示的就是这个（UI §14 N1）。 */
+  waitingHuman: number;
+  paused: number;
+}
+
 export class TaskRegistry {
   private readonly runners = new Map<string, TaskRunner>();
+  /** runner 用的 deps：事件先原样转发，再补一条 queue.changed。 */
+  private readonly runnerDeps: TaskRuntimeDeps;
 
-  constructor(private readonly deps: TaskRuntimeDeps) {}
+  constructor(private readonly deps: TaskRuntimeDeps) {
+    this.runnerDeps = {
+      ...deps,
+      onEvent: (topic, payload) => {
+        deps.onEvent(topic, payload);
+        // 任务状态/门禁一变，角标计数就可能变；只在这几个主题后补发，避免刷屏。
+        if (topic === "task.state_changed" || topic === "task.waiting_human") {
+          deps.onEvent("queue.changed", this.queueCounts());
+        }
+      },
+    };
+  }
+
+  /** 当前队列计数快照（顶栏角标与任务中心汇总都用它）。 */
+  queueCounts(): QueueCounts {
+    let running = 0;
+    let waitingHuman = 0;
+    let paused = 0;
+    for (const r of this.runners.values()) {
+      if (r.state.status === "PAUSED") paused += 1;
+      else if (r.pending) waitingHuman += 1;
+      else if (r.state.status === "RUNNING") running += 1;
+    }
+    return { queued: 0, running, waitingHuman, paused };
+  }
 
   // 创建任务前确保本地库已有该单（task_session 外键约束；缺失时远程兜底拉取）。
   async create(ticketKey: string): Promise<TaskRunner> {
@@ -573,7 +614,7 @@ export class TaskRegistry {
       this.runners.delete(existing.state.id);
     }
     const state = createTask(ticketKey);
-    const runner = new TaskRunner(this.deps, state);
+    const runner = new TaskRunner(this.runnerDeps, state);
     this.runners.set(state.id, runner);
     runner.persist();
     void runner.start().catch((err) => {

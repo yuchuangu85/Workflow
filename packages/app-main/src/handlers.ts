@@ -9,13 +9,14 @@ import {
   decodeJson,
   encodeJson,
   FilterDao,
+  localStatusPhases,
   openDatabase,
   PullStateDao,
   TaskDao,
   TicketDao,
   TicketSearch,
 } from "@mx/core-storage";
-import type { FilterPresetRow, TicketRow } from "@mx/core-storage";
+import type { FilterPresetRow, TaskSessionRow, TicketRow } from "@mx/core-storage";
 import { JiraRestClient } from "@mx/jira-client";
 import { compileJql } from "@mx/jira-client";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
@@ -43,8 +44,8 @@ import { filterFingerprint, TypedError } from "@mx/shared-ipc";
 import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import { GateManager, JiraWorkflowService } from "@mx/task-core";
 import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
-import { TaskRegistry } from "./task-runner";
-import type { TaskRunner } from "./task-runner";
+import { phaseIndexOf, TaskRegistry } from "./task-runner";
+import type { QueueCounts, TaskRunner } from "./task-runner";
 import { renderHtml, renderMarkdown } from "@mx/report-engine";
 import { defaultReportFileName } from "@mx/report-engine";
 import type { ReportData } from "@mx/report-engine";
@@ -614,6 +615,8 @@ export interface TaskHandlersDeps {
   registry: TaskRegistry;
   tasks: TaskDao;
   audit: AuditWriter;
+  /** 任务中心列表要显示工单标题与 Jira 状态（UI §8.1 双徽标）。 */
+  tickets?: TicketDao;
 }
 
 export interface TaskView {
@@ -626,9 +629,36 @@ export interface TaskView {
   lastError?: string;
   output: Record<string, unknown>;
   pending: { approvalId: string; gate: string; payload: unknown } | null;
+  /** 任务中心分组（UI §5 分组 / §8.1 徽标）：active/human/done/failed。 */
+  group: TaskGroup;
+  /**
+   * 是否仍在内存 registry 中。false 表示只剩 task_session 归档行：
+   * 可以看，但暂停/恢复/中止/审批这些要 runner 的操作都无法执行。
+   */
+  live: boolean;
+  /** 工单标题与 Jira 状态（有 TicketDao 时补齐，缺失不影响列表渲染）。 */
+  ticketTitle?: string;
+  jiraStatus?: string;
 }
 
-function toView(r: TaskRunner): TaskView {
+/** 任务中心分组标签，与 core-storage 的 localStatusPhases 同源。 */
+export type TaskGroup = "active" | "human" | "done" | "failed";
+
+/**
+ * 相位 → 分组。localStatusPhases 是列表页本地状态筛选的既有映射，
+ * 这里复用它，避免任务中心和工单列表对同一个相位给出不同分组。
+ */
+export function taskGroupOf(phase: string, status?: string): TaskGroup {
+  // 中止是终态（task-pause-abort-resume §4：ABORTED 不可恢复），按已结束归档。
+  if (status === "ABORTED") return "done";
+  for (const group of ["active", "human", "done", "failed"] as const) {
+    if ((localStatusPhases(group) ?? []).includes(phase)) return group;
+  }
+  return "active";
+}
+
+function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
+  const ticket = tickets?.get(r.state.ticketKey);
   return {
     taskId: r.state.id,
     ticketKey: r.state.ticketKey,
@@ -641,6 +671,29 @@ function toView(r: TaskRunner): TaskView {
     pending: r.pending
       ? { approvalId: r.pending.approvalId, gate: r.pending.gate, payload: r.pending.payload }
       : null,
+    group: taskGroupOf(r.state.phase, r.state.status),
+    live: true,
+    ticketTitle: ticket?.title ?? undefined,
+    jiraStatus: ticket?.status ?? undefined,
+  };
+}
+
+/** 归档行（进程重启后 registry 已空）→ TaskView：只读视图，live=false。 */
+function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
+  const ticket = tickets?.get(row.ticket_key);
+  return {
+    taskId: row.id,
+    ticketKey: row.ticket_key,
+    phase: row.phase,
+    status: row.queue_state,
+    nodeIndex: phaseIndexOf(row.phase),
+    updatedAt: row.updated_at,
+    output: {},
+    pending: null,
+    group: taskGroupOf(row.phase, row.queue_state),
+    live: false,
+    ticketTitle: ticket?.title ?? undefined,
+    jiraStatus: ticket?.status ?? undefined,
   };
 }
 
@@ -680,13 +733,40 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       }
       return { queued };
     },
-    list(): TaskView[] {
-      return deps.registry.list().map(toView);
+    /**
+     * 任务中心列表（IPC 契约 §5.4 task.list { filter? }）。
+     * 内存 runner 与 task_session 归档行按 taskId 合并：runner 优先（带 output/pending），
+     * 重启后 registry 为空也仍能看到历史任务，只是 live=false 不能操作。
+     */
+    list(payload?: unknown): TaskView[] {
+      const p = (payload ?? {}) as { filter?: { group?: string; ticketKey?: string } };
+      const views = new Map<string, TaskView>();
+      for (const row of deps.tasks.list(200)) {
+        views.set(row.id, rowToView(row, deps.tickets));
+      }
+      for (const runner of deps.registry.list()) {
+        views.set(runner.state.id, toView(runner, deps.tickets));
+      }
+      const group = p.filter?.group;
+      const ticketKey = p.filter?.ticketKey;
+      return [...views.values()]
+        .filter((v) => (group && group !== "all" ? v.group === group : true))
+        .filter((v) => (ticketKey ? v.ticketKey === ticketKey : true))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     },
+    /**
+     * 单个任务详情。与 list 一致：registry 优先，退到 task_session 归档行。
+     * 只查 registry 会让重启后（或任务跑完出队后）任务中心里点「查看」直接报
+     * 「任务不存在」——列表看得见、详情打不开。归档行 live=false，只能看。
+     */
     get(payload: unknown): TaskView {
       const p = (payload ?? {}) as { taskId?: string };
       if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
-      return toView(requireRunner(p.taskId));
+      const runner = deps.registry.get(p.taskId);
+      if (runner) return toView(runner, deps.tickets);
+      const row = deps.tasks.get(p.taskId);
+      if (!row) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
+      return rowToView(row, deps.tickets);
     },
     pause(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { taskId?: string };
@@ -727,6 +807,10 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
       requireRunner(p.taskId).retry();
       return { ok: true };
+    },
+    /** 队列计数快照（顶栏角标首次渲染用；后续走 queue.changed 事件）。 */
+    queueCounts(): QueueCounts {
+      return deps.registry.queueCounts();
     },
     /** 人工改派路由（dev：记录审计，M4 接入真实改派）。 */
     overrideRoute(payload: unknown): { ok: true } {
@@ -1748,7 +1832,12 @@ export function registerIpcHandlers(
     upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
     skillStore,
   });
-  const task = createTaskHandlers({ registry, tasks: taskDao, audit });
+  const task = createTaskHandlers({
+    registry,
+    tasks: taskDao,
+    audit,
+    tickets: deps.tickets,
+  });
 
   // S19 报告导出（默认目录 reports/<key>/，UI §7.5）。
   const report = createReportHandlers({
@@ -1807,7 +1896,7 @@ export function registerIpcHandlers(
   ipcMain.handle("filter.import", (_e, payload: unknown) => filter.import(payload));
   ipcMain.handle("task.create", (_e, payload: unknown) => task.create(payload));
   ipcMain.handle("task.queue", (_e, payload: unknown) => task.queue(payload));
-  ipcMain.handle("task.list", () => task.list());
+  ipcMain.handle("task.list", (_e, payload: unknown) => task.list(payload));
   ipcMain.handle("task.get", (_e, payload: unknown) => task.get(payload));
   ipcMain.handle("task.pause", (_e, payload: unknown) => task.pause(payload));
   ipcMain.handle("task.abort", (_e, payload: unknown) => task.abort(payload));
@@ -1815,6 +1904,7 @@ export function registerIpcHandlers(
   ipcMain.handle("task.approve", (_e, payload: unknown) => task.approve(payload));
   ipcMain.handle("task.retry", (_e, payload: unknown) => task.retry(payload));
   ipcMain.handle("task.overrideRoute", (_e, payload: unknown) => task.overrideRoute(payload));
+  ipcMain.handle("task.queueCounts", () => task.queueCounts());
   ipcMain.handle("skill.list", () => skill.list());
   ipcMain.handle("skill.save", (_e, payload: unknown) => skill.save(payload));
   ipcMain.handle("skill.delete", (_e, payload: unknown) => skill.delete(payload));

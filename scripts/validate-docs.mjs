@@ -160,8 +160,9 @@ const appMainSource = fs
   .filter((file) => file.endsWith(".ts"))
   .map((file) => read(`packages/app-main/src/${file}`))
   .join("\n");
+// onEvent 有可选（onEvent?.(...)）和必填（deps.onEvent(...)）两种调用形态，都算生产发送点。
 const emittedCandidates = new Set(
-  [...appMainSource.matchAll(/(?:broadcast|onEvent\?\.|this\.emit)\("([^"]+)"/g)].map(
+  [...appMainSource.matchAll(/(?:broadcast|onEvent\??\.?|this\.emit)\("([^"]+)"/g)].map(
     (match) => match[1],
   ),
 );

@@ -108,6 +108,9 @@ export interface TicketApi {
   }): Promise<unknown>;
 }
 
+/** 任务中心分组（UI §2 进行中/待验证/已完成/失败）。 */
+export type TaskGroup = "active" | "human" | "done" | "failed";
+
 export interface TaskView {
   taskId: string;
   ticketKey: string;
@@ -118,12 +121,26 @@ export interface TaskView {
   lastError?: string;
   output: Record<string, unknown>;
   pending: { approvalId: string; gate: string; payload: unknown } | null;
+  group: TaskGroup;
+  /** false = 只剩归档行（主进程重启后），仅可查看，不能暂停/恢复/中止/审批。 */
+  live: boolean;
+  ticketTitle?: string;
+  jiraStatus?: string;
+}
+
+/** queue.changed 事件与 task.queueCounts 的载荷（IPC 契约 §6）。 */
+export interface QueueCounts {
+  queued: number;
+  running: number;
+  waitingHuman: number;
+  paused: number;
 }
 
 export interface TaskApi {
   create(key: string): Promise<{ taskId: string }>;
   queue(keys: string[]): Promise<{ queued: string[] }>;
-  list(): Promise<TaskView[]>;
+  list(filter?: { group?: string; ticketKey?: string }): Promise<TaskView[]>;
+  queueCounts(): Promise<QueueCounts>;
   get(taskId: string): Promise<TaskView>;
   pause(taskId: string): Promise<{ ok: true }>;
   abort(taskId: string, reason?: string): Promise<{ ok: true }>;
@@ -143,7 +160,8 @@ export function taskApi(bridge: IpcBridge): TaskApi {
   return {
     create: (key) => unwrap(bridge.invoke("task.create", { key })),
     queue: (keys) => unwrap(bridge.invoke("task.queue", { keys })),
-    list: () => unwrap(bridge.invoke("task.list", {})),
+    list: (filter) => unwrap(bridge.invoke("task.list", filter ? { filter } : {})),
+    queueCounts: () => unwrap(bridge.invoke("task.queueCounts", {})),
     get: (taskId) => unwrap(bridge.invoke("task.get", { taskId })),
     pause: (taskId) => unwrap(bridge.invoke("task.pause", { taskId })),
     abort: (taskId, reason) => unwrap(bridge.invoke("task.abort", { taskId, reason })),

@@ -44,6 +44,8 @@ export const CHANNELS = {
     retry: "task.retry",
     approve: "task.approve",
     overrideRoute: "task.overrideRoute",
+    /** 队列计数快照：顶栏角标挂载时先取一次，之后靠 queue.changed 增量更新。 */
+    queueCounts: "task.queueCounts",
   },
   filter: {
     save: "filter.save",

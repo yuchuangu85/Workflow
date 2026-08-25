@@ -118,7 +118,7 @@ interface IpcError {
 | ------------------ | ------------------------------------------------------------------------ | ------------ | --------------------- |
 | task.create        | { key }                                                                  | { taskId }   | 开始分析              |
 | task.queue         | { keys[] }                                                               | { queued[] } | 批量入队              |
-| task.list          | { filter? }                                                              | tasks        | 任务中心              |
+| task.list          | { filter?: { group?, ticketKey? } }                                      | TaskView[]   | 任务中心              |
 | task.get           | { taskId }                                                               | TaskView     | 含当前节点/记录流游标 |
 | task.pause         | { taskId }                                                               | { ok }       | 暂停（可暂停节点）    |
 | task.abort         | { taskId, reason? }                                                      | { ok }       | 中止并清理            |
@@ -126,6 +126,17 @@ interface IpcError {
 | task.retry         | { taskId, nodeId? }                                                      | { ok }       | 失败重试/指定节点     |
 | task.approve       | { taskId, approvalId, decision: "approve" \| "reject", payload?, note? } | { ok }       | **G1~G4 统一审批**    |
 | task.overrideRoute | { taskId, agentIds[] }                                                   | { ok }       | 人工改派              |
+| task.queueCounts   | {}                                                                       | QueueCounts  | 顶栏角标首帧快照      |
+
+`task.list` 把内存 runner 与 `task_session` 归档行按 taskId 合并，runner 优先：主进程重启后
+registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲染层据此禁用暂停/恢复/中止/审批。
+`task.get` 用同一套回退（runner 优先，退到归档行），否则列表里点得开的归档任务会报
+`E_NOT_FOUND`；两边都没有该 taskId 时才抛 `E_NOT_FOUND`。控制类通道
+（`task.pause`/`resume`/`abort`/`retry`/`approve`）不回退，仍要求内存 runner 存在。
+`filter.group` 取 `active | human | done | failed`（映射见 `ui-design.md` §8.1，与本地状态筛选
+共用 `core-storage` 的 `localStatusPhases`），`all` 或缺省返回全部。
+
+`task.queueCounts` 只是 `queue.changed` 的同步快照，供顶栏角标首次渲染，之后走事件增量更新。
 
 ### 5.5 筛选（filter）
 
@@ -266,13 +277,18 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 
 - 常量中未注册 handler：app.notify, app.openPath, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.add, repo.list, repo.remove, repo.sync, vault.delete, vault.list, vault.set
 - 已注册但未进入 CHANNELS：ticket.duplicateConfirm
-- TOPICS 中尚无生产发送点：filter.applied, logs.entry, queue.changed, task.done
+- TOPICS 中尚无生产发送点：filter.applied, logs.entry, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
 按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp` 的常量项及 `report.export` 已注册；
 `app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`
 尚未注册。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
-`task.waiting_human`、`ticket.pulled`、`mcp.status_changed`。
+`task.waiting_human`、`queue.changed`、`ticket.pulled`、`mcp.status_changed`。
+
+`queue.changed` 由 `TaskRegistry` 在 `task.state_changed` / `task.waiting_human` 之后补发，
+载荷为 `{ queued, running, waitingHuman, paused }`（比契约表多两个计数字段，顶栏角标直接用）。
+其中 `queued` 恒为 0：`TaskRegistry.create` 直接启动任务，没有调度器，也就没有任务停在
+QUEUED（队列模型见 `task-queue-concurrency.md` §2，标注 planned）。
 
 已注册但未进入 `CHANNELS` 的 `ticket.duplicateConfirm` 是旧命名，另有规范内的
 `ticket.duplicate.confirm` handler。后续应通过代码变更消除，而不是把它默认为稳定协议。

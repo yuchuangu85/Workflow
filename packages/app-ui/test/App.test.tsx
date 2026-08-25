@@ -158,4 +158,95 @@ describe("App 壳（S15/S16）", () => {
     expect(screen.getByRole("heading", { name: "设置" })).toBeTruthy();
     expect(localStorage.getItem("mx.language")).toBe("zh-CN");
   });
+
+  it("侧边栏进入任务中心，点工单跳详情后返回任务中心", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "task.list") {
+        return {
+          ok: true,
+          data: [
+            {
+              taskId: "t1",
+              ticketKey: "MX-7",
+              phase: "ANALYZING",
+              status: "RUNNING",
+              nodeIndex: 3,
+              updatedAt: "2026-08-25T02:00:00.000Z",
+              output: {},
+              pending: null,
+              group: "active",
+              live: true,
+              ticketTitle: "崩溃",
+              jiraStatus: "Open",
+            },
+          ],
+        };
+      }
+      if (channel === "ticket.get") {
+        return {
+          ok: true,
+          data: {
+            key: "MX-7",
+            title: "崩溃",
+            type: "Bug",
+            status: "Open",
+            priority: "High",
+            assignee: "alice",
+            reporter: "bob",
+            project: "MX",
+            components: [],
+            labels: [],
+            fixVersions: [],
+            affectsVersions: [],
+            descriptionMd: "复现步骤",
+            environment: null,
+            url: "https://jira/MX-7",
+            createdAt: "2026-08-24T00:00:00.000Z",
+            updatedAt: "2026-08-24T00:00:00.000Z",
+            attachments: [],
+            comments: [],
+          },
+        };
+      }
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<App bridge={bridge} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /任务中心/ }));
+    expect(screen.getByRole("heading", { name: "任务中心" })).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("button", { name: "MX-7" }));
+    expect(await screen.findByRole("heading", { name: "MX-7 崩溃" })).toBeTruthy();
+
+    // 从任务中心进详情，返回必须回任务中心而不是工单中心。
+    fireEvent.click(screen.getByRole("button", { name: "← 返回" }));
+    expect(screen.getByRole("heading", { name: "任务中心" })).toBeTruthy();
+    // 返回后任务中心重新挂载又发一次 task.list，等它落地再退出测试。
+    await act(async () => {});
+  });
+
+  it("顶栏队列角标显示待人工任务数并可跳任务中心", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "task.queueCounts") {
+        return { ok: true, data: { queued: 0, running: 1, waitingHuman: 2, paused: 0 } };
+      }
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<App bridge={bridge} />);
+
+    const badge = await screen.findByRole("button", {
+      name: "任务队列：2 个待人工，1 个进行中",
+    });
+    expect(badge.textContent).toContain("2");
+    expect(badge.className).toContain("waiting");
+
+    fireEvent.click(badge);
+    expect(screen.getByRole("heading", { name: "任务中心" })).toBeTruthy();
+    // 任务中心挂载后还有一次 task.list 落地，等它结束再收尾。
+    await act(async () => {});
+  });
 });

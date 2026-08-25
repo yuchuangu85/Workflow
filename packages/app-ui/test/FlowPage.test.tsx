@@ -29,6 +29,8 @@ const baseView: TaskView = {
   updatedAt: "2026-02-04T00:00:00.000Z",
   output: { ticket: { key: "MX-1" } },
   pending: { approvalId: "ap1", gate: "G1", payload: { title: "修复方案审批", plan: "dev 占位" } },
+  group: "human",
+  live: true,
 };
 
 describe("FlowPage（S17）", () => {
