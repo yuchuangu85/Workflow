@@ -128,6 +128,18 @@ interface IpcError {
 | task.overrideRoute | { taskId, agentIds[] }                                                   | { ok }       | 人工改派              |
 | task.queueCounts   | {}                                                                       | QueueCounts  | 顶栏角标首帧快照      |
 
+### 5.4.1 历史归档（archive）
+
+| channel      | 请求                                                     | 响应          | 说明                                      |
+| ------------ | -------------------------------------------------------- | ------------- | ----------------------------------------- |
+| archive.list | { query?, kind?: "all" \| "task" \| "report" }     | ArchiveItem[] | 从持久化任务与已导出报告读取只读历史条目 |
+| archive.get  | { id }                                                   | ArchiveDetail | 任务返回审计时间线，报告返回原始文件内容  |
+
+`ArchiveItem.kind` 区分 `task` 与 `report`；全部归档条目均为 `live=false`，不提供任务控制动作。
+任务条目仅包含 `DONE`、`FAILED` 或 `ABORTED` 的 `task_session`，报告条目来自
+`reports/<ticketKey>/` 下的 Markdown 或 HTML 文件。
+`archive.get` 仅接受由 `archive.list` 返回的条目 id，报告读取会限制在 reports 根目录内，防止路径穿越。
+
 `task.list` 把内存 runner 与 `task_session` 归档行按 taskId 合并，runner 优先：主进程重启后
 registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲染层据此禁用暂停/恢复/中止/审批。
 `task.get` 用同一套回退（runner 优先，退到归档行），否则列表里点得开的归档任务会报
@@ -138,7 +150,7 @@ registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲�
 
 `task.queueCounts` 只是 `queue.changed` 的同步快照，供顶栏角标首次渲染，之后走事件增量更新。
 
-### 5.5 筛选（filter）
+### 5.6 筛选（filter）
 
 | channel       | 请求                        | 响应                      | 说明             |
 | ------------- | --------------------------- | ------------------------- | ---------------- |
@@ -148,7 +160,7 @@ registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲�
 | filter.export | { filterIds? }              | json                      | 导出备份         |
 | filter.import | { content }                 | { imported, conflicts[] } | 导入（冲突清单） |
 
-### 5.6 MCP / Skill / 报告 / 源码
+### 5.7 MCP / Skill / 报告 / 源码
 
 | channel                              | 请求                                                    | 响应                                                                 | 说明                                                               |
 | ------------------------------------ | ------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -173,7 +185,7 @@ registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲�
 | repo.sync                            | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                           |
 | index.build / index.status           | { repoId? }                                             | { jobId } / { repoId: {...} }                                        | 索引构建                                                           |
 
-### 5.7 日志与诊断
+### 5.8 日志与诊断
 
 | channel                 | 请求                        | 响应         | 说明           |
 | ----------------------- | --------------------------- | ------------ | -------------- |
@@ -280,7 +292,7 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 - TOPICS 中尚无生产发送点：filter.applied, logs.entry, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
-按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp` 的常量项及 `report.export` 已注册；
+按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.export` 已注册；
 `app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`
 尚未注册。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
 `task.waiting_human`、`queue.changed`、`ticket.pulled`、`mcp.status_changed`。

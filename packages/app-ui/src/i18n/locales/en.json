@@ -354,5 +354,18 @@
   "待走单": "Ready to transition",
   "已推送": "Pushed",
   "已中止": "Aborted",
-  "已暂停": "Paused"
+  "已暂停": "Paused",
+  "归档类型": "Archive type",
+  "归档任务": "Archived tasks",
+  "复盘报告": "Postmortem reports",
+  "搜索归档": "Search archive",
+  "按工单号、标题或状态搜索": "Search by ticket key, title, or status",
+  "案例库 / 复盘报告": "Case library / postmortem reports",
+  "加载归档中…": "Loading archive…",
+  "暂无历史归档": "No archived history",
+  "完成或导出任务后，归档记录会显示在这里": "Completed tasks and exported reports will appear here",
+  "未命名归档": "Untitled archive",
+  "选择一条归档记录查看复盘内容": "Select an archive entry to view its postmortem",
+  "查看工单": "View ticket",
+  "该归档暂无可展示的复盘内容": "This archive has no postmortem content to show"
 }

@@ -1851,6 +1851,120 @@ li {
   color: var(--mac-text);
 }
 
+/* —— 历史归档（UI §2 案例库 / 复盘报告） —— */
+.archive-layout {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.85fr) minmax(420px, 1.5fr);
+  gap: 16px;
+  min-height: 520px;
+}
+
+.archive-list-panel,
+.archive-detail-panel {
+  min-width: 0;
+}
+
+.archive-search-label input {
+  width: min(280px, 30vw);
+}
+
+.archive-items {
+  display: grid;
+  gap: 6px;
+}
+
+button.archive-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+}
+
+button.archive-item:hover,
+button.archive-item.selected {
+  border-color: var(--mac-separator);
+  background: var(--mac-fill);
+}
+
+.archive-item-main,
+.archive-item-meta {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+
+.archive-item-main {
+  flex: 1;
+}
+
+.archive-item-main span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-item-meta {
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  color: var(--mac-text-tertiary);
+  font-size: 11px;
+}
+
+.archive-detail-placeholder {
+  display: grid;
+  place-items: center;
+}
+
+.archive-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.archive-report-content {
+  max-height: 620px;
+  padding: 14px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.archive-timeline {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0 0 0 20px;
+}
+
+.archive-timeline li {
+  display: grid;
+  gap: 2px;
+}
+
+.archive-timeline time {
+  color: var(--mac-text-tertiary);
+  font-size: 11px;
+}
+
+@media (max-width: 900px) {
+  .archive-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .archive-search-label input {
+    width: min(260px, 50vw);
+  }
+}
+
 /*
  * 任务表在窄窗口时允许横向滚动，不能让 table 的 overflow:hidden 把操作按钮裁掉。
  * 最小宽度按六列的可读宽度预留，操作列始终完整显示。

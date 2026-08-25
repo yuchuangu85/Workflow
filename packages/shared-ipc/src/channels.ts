@@ -88,6 +88,10 @@ export const CHANNELS = {
     testRender: "skill.testRender",
   },
   report: { export: "report.export" },
+  archive: {
+    list: "archive.list",
+    get: "archive.get",
+  },
   repo: {
     list: "repo.list",
     add: "repo.add",

@@ -313,6 +313,37 @@ export function reportApi(bridge: IpcBridge): ReportApi {
   };
 }
 
+export interface ArchiveItem {
+  id: string;
+  kind: "task" | "report";
+  taskId?: string;
+  ticketKey: string;
+  title?: string;
+  status: string;
+  phase?: string;
+  updatedAt: string;
+  live: false;
+  reportFormat?: "md" | "html";
+  reportPath?: string;
+}
+
+export interface ArchiveDetail extends ArchiveItem {
+  timeline: Array<{ ts: string; action: string; text: string }>;
+  reportContent?: string;
+}
+
+export interface ArchiveApi {
+  list(payload?: { query?: string; kind?: "all" | "task" | "report" }): Promise<ArchiveItem[]>;
+  get(id: string): Promise<ArchiveDetail>;
+}
+
+export function archiveApi(bridge: IpcBridge): ArchiveApi {
+  return {
+    list: (payload) => unwrap(bridge.invoke("archive.list", payload ?? {})),
+    get: (id) => unwrap(bridge.invoke("archive.get", { id })),
+  };
+}
+
 export interface FilterApi {
   save(payload: {
     name: string;

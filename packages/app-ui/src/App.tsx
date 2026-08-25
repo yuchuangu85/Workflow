@@ -3,6 +3,7 @@ import { useState } from "react";
 import { createBridge } from "./bridge";
 import type { IpcBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
+import { ArchivePage } from "./pages/ArchivePage";
 import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -79,6 +80,8 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
           onOpenFlow={(taskId) => openFlow(taskId, "任务中心")}
           onOpenTicket={(key) => openTicket(key, "任务中心")}
         />
+      ) : page === "历史归档" ? (
+        <ArchivePage bridge={bridge} onOpenTicket={(key) => openTicket(key, "历史归档")} />
       ) : page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (

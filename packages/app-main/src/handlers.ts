@@ -1123,6 +1123,147 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
   };
 }
 
+// —— S23 历史归档 handlers（UI §2：归档任务 / 复盘报告）——
+export type ArchiveItemKind = "task" | "report";
+
+export interface ArchiveItem {
+  id: string;
+  kind: ArchiveItemKind;
+  taskId?: string;
+  ticketKey: string;
+  title?: string;
+  status: string;
+  phase?: string;
+  updatedAt: string;
+  live: false;
+  reportFormat?: "md" | "html";
+  reportPath?: string;
+}
+
+export interface ArchiveDetail extends ArchiveItem {
+  timeline: Array<{ ts: string; action: string; text: string }>;
+  reportContent?: string;
+}
+
+export interface ArchiveHandlersDeps {
+  tasks: TaskDao;
+  tickets: TicketDao;
+  audit: AuditWriter;
+  reportsRoot: string;
+}
+
+function reportFormatOf(fileName: string): "md" | "html" | null {
+  if (fileName.toLowerCase().endsWith(".md")) return "md";
+  if (fileName.toLowerCase().endsWith(".html")) return "html";
+  return null;
+}
+
+function isArchivedTask(row: TaskSessionRow): boolean {
+  return row.phase === "DONE" || row.phase === "FAILED" || row.queue_state === "ABORTED";
+}
+
+function archiveReportPath(root: string, ticketKey: string, fileName: string): string {
+  const rootPath = path.resolve(root);
+  const candidate = path.resolve(rootPath, ticketKey, fileName);
+  if (candidate !== rootPath && !candidate.startsWith(rootPath + path.sep)) {
+    throw new TypedError("E_VALIDATION", "报告路径无效");
+  }
+  return candidate;
+}
+
+export function createArchiveHandlers(deps: ArchiveHandlersDeps) {
+  const reportItems = (): ArchiveItem[] => {
+    const root = path.resolve(deps.reportsRoot);
+    if (!fs.existsSync(root)) return [];
+    const items: ArchiveItem[] = [];
+    for (const ticketEntry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ticketEntry.isDirectory()) continue;
+      const ticketKey = ticketEntry.name;
+      for (const fileEntry of fs.readdirSync(path.join(root, ticketKey), { withFileTypes: true })) {
+        if (!fileEntry.isFile()) continue;
+        const format = reportFormatOf(fileEntry.name);
+        if (!format) continue;
+        const fullPath = archiveReportPath(root, ticketKey, fileEntry.name);
+        const stat = fs.statSync(fullPath);
+        const ticket = deps.tickets.get(ticketKey);
+        items.push({
+          id: `report:${ticketKey}:${fileEntry.name}`,
+          kind: "report",
+          ticketKey,
+          title: ticket?.title,
+          status: ticket?.status ?? "ARCHIVED",
+          updatedAt: stat.mtime.toISOString(),
+          live: false,
+          reportFormat: format,
+          reportPath: path.relative(root, fullPath),
+        });
+      }
+    }
+    return items;
+  };
+
+  const taskItems = (): ArchiveItem[] =>
+    deps.tasks
+      .list(1000)
+      .filter(isArchivedTask)
+      .map((row) => ({
+        id: `task:${row.id}`,
+        kind: "task" as const,
+        taskId: row.id,
+        ticketKey: row.ticket_key,
+        title: deps.tickets.get(row.ticket_key)?.title,
+        status: row.queue_state,
+        phase: row.phase,
+        updatedAt: row.updated_at,
+        live: false as const,
+      }));
+
+  const allItems = (): ArchiveItem[] =>
+    [...taskItems(), ...reportItems()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  return {
+    list(payload?: unknown): ArchiveItem[] {
+      const p = (payload ?? {}) as { query?: string; kind?: string };
+      const query = p.query?.trim().toLocaleLowerCase();
+      return allItems().filter((item) => {
+        if (p.kind && p.kind !== "all" && item.kind !== p.kind) return false;
+        if (!query) return true;
+        return [item.ticketKey, item.title, item.status, item.phase, item.reportFormat]
+          .filter(Boolean)
+          .some((value) => String(value).toLocaleLowerCase().includes(query));
+      });
+    },
+    get(payload: unknown): ArchiveDetail {
+      const p = (payload ?? {}) as { id?: string };
+      if (!p.id) throw new TypedError("E_VALIDATION", "缺少归档条目 id");
+      const item = allItems().find((candidate) => candidate.id === p.id);
+      if (!item) throw new TypedError("E_NOT_FOUND", "归档条目不存在: " + p.id);
+      if (item.kind === "report") {
+        const parts = p.id.slice("report:".length).split(":");
+        const fileName = parts.pop() ?? "";
+        const ticketKey = parts.join(":");
+        const reportPath = archiveReportPath(deps.reportsRoot, ticketKey, fileName);
+        return { ...item, reportContent: fs.readFileSync(reportPath, "utf8"), timeline: [] };
+      }
+      const taskId = item.taskId ?? "";
+      const rows = deps.audit.query({ taskId, limit: 500 });
+      return {
+        ...item,
+        timeline: rows.map((row) => {
+          let text = row.action;
+          try {
+            const payload = JSON.parse(row.payload) as { node?: string; reason?: string };
+            text = payload.node ?? payload.reason ?? row.action;
+          } catch {
+            // 审计 payload 损坏时仍返回可读的动作名。
+          }
+          return { ts: row.ts, action: row.action, text };
+        }),
+      };
+    },
+  };
+}
+
 // —— S20 重复问题 handlers（IPC 契约 §5.3 duplicate.*，UI §5.3）——
 export interface DuplicateHandlersDeps {
   tickets: TicketDao;
@@ -1846,6 +1987,14 @@ export function registerIpcHandlers(
     reportsRoot: paths.reports,
   });
 
+  // S23 历史归档：从 task_session 与 reports/ 读取只读历史，不依赖内存 registry。
+  const archive = createArchiveHandlers({
+    tasks: taskDao,
+    tickets: deps.tickets,
+    audit,
+    reportsRoot: paths.reports,
+  });
+
   // S20 重复问题查找与克隆（UI §5.3）。
   const duplicate = createDuplicateHandlers({
     tickets: deps.tickets,
@@ -1916,6 +2065,8 @@ export function registerIpcHandlers(
   ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
   ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
   ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));
+  ipcMain.handle("archive.list", (_e, payload: unknown) => archive.list(payload));
+  ipcMain.handle("archive.get", (_e, payload: unknown) => archive.get(payload));
   ipcMain.handle("ticket.duplicate.find", (_e, payload: unknown) => duplicate.find(payload));
   ipcMain.handle("ticket.duplicate.result", (_e, payload: unknown) => duplicate.result(payload));
   ipcMain.handle("ticket.duplicate.confirm", (_e, payload: unknown) => duplicate.confirm(payload));
