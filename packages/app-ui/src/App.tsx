@@ -44,21 +44,23 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
       }}
       onSearchSelect={openTicket}
     >
-      {page === "工单中心" || page === "工单详情" ? (
-        <>
-          <div hidden={page !== "工单中心"}>
-            <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
-          </div>
-          {page === "工单详情" && openKey && (
-            <TicketDetailPage
-              bridge={bridge}
-              key={openKey}
-              ticketKey={openKey}
-              onBack={() => setPage("工单中心")}
-              onOpenFlow={openFlow}
-            />
-          )}
-        </>
+      {/*
+       * 工单列表常驻挂载，切换导航只隐藏不卸载：查询结果、查询条件、勾选和拉取进度
+       * 都是组件内部状态，一旦卸载就会被销毁，切回工单中心会变成空列表。
+       */}
+      <div hidden={page !== "工单中心"}>
+        <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
+      </div>
+      {page === "工单中心" ? null : page === "工单详情" ? (
+        openKey && (
+          <TicketDetailPage
+            bridge={bridge}
+            key={openKey}
+            ticketKey={openKey}
+            onBack={() => setPage("工单中心")}
+            onOpenFlow={openFlow}
+          />
+        )
       ) : page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (

@@ -19,8 +19,21 @@ import type { FilterPresetRow, TicketRow } from "@mx/core-storage";
 import { JiraRestClient } from "@mx/jira-client";
 import { compileJql } from "@mx/jira-client";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
-import { McpConfigStore, McpManager } from "@mx/mcp-client";
+import {
+  BUILTIN_SERVER_PRESETS,
+  builtinPreset,
+  endpointKey,
+  isBuiltinServerId,
+  McpConfigStore,
+  McpManager,
+  migrateHeaderSecrets,
+  missingEndpoints,
+  parseVaultRef,
+  vaultEntriesOf,
+} from "@mx/mcp-client";
 import type {
+  BuiltinEndpointField,
+  BuiltinSecretField,
   McpConfig,
   McpMessageLogItem,
   McpServerConfig,
@@ -1160,6 +1173,37 @@ export interface McpHandlersDeps {
   manager: McpManager;
   exportRoot: string;
   selectExportPath?: (suggestedFileName: string) => Promise<string | null>;
+  /** 凭证保管：headers 的 vault:// 引用只在此读写，配置文件与 IPC 响应都不带明文。 */
+  vault?: {
+    set(entry: string, value: string): Promise<void>;
+    get(entry: string): Promise<string>;
+    delete(entry: string): Promise<void>;
+    list(): Promise<string[]>;
+  };
+}
+
+/** 可视化编辑用的服务器详情（含 headers；vault 引用保持引用形态，不解析明文）。 */
+export interface McpServerDetail {
+  server: McpServerConfig;
+  builtin: boolean;
+  /**
+   * 内置服务器需要填写的凭证位；configured 标注是否已填过 Token，
+   * preview 是尾部掩码（如 ****ab12），只为让用户辨认，不回传完整明文。
+   */
+  secrets: Array<BuiltinSecretField & { configured: boolean; preview?: string }>;
+  /**
+   * 内置模板要用户手填的地址位（应用不内置任何服务地址）。
+   * value 是当前已填的值，空串表示还没填；UI 按此渲染必填地址输入框。
+   */
+  endpoints: Array<BuiltinEndpointField & { key: string; value: string }>;
+  description?: string;
+}
+
+/** 凭证掩码：只保留末 4 位，短值全遮。绝不返回完整明文（主设计 §2 D8）。 */
+export function maskSecret(value: string): string {
+  if (value.length === 0) return "";
+  if (value.length <= 4) return "*".repeat(value.length);
+  return `****${value.slice(-4)}`;
 }
 
 export interface McpListItem {
@@ -1168,6 +1212,113 @@ export interface McpListItem {
   state: string;
   toolsCount: number;
   lastError?: string;
+}
+
+async function listVaultEntries(vault: McpHandlersDeps["vault"]): Promise<string[]> {
+  if (!vault) return [];
+  try {
+    return await vault.list();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 启动时迁移内置服务器 headers 里的遗留明文 Token：搬进 vault，配置换成 vault:// 引用。
+ * 旧版本与手工编辑会把 Token 直接写在 headers 里，此时编辑弹窗只看 vault 会误显示「未配置」。
+ * 失败不抛：迁移只是修数据，不该挡住应用启动。返回被迁移的条目名（无值），供日志使用。
+ */
+export async function migrateBuiltinHeaderSecrets(
+  store: McpConfigStore,
+  vault: McpHandlersDeps["vault"],
+): Promise<string[]> {
+  if (!vault) return [];
+  const entries = await listVaultEntries(vault);
+  const done: string[] = [];
+  for (const server of store.load().config.servers) {
+    const preset = builtinPreset(server.id);
+    if (!preset) continue;
+    try {
+      const { config, migrated } = await migrateHeaderSecrets(
+        server,
+        preset.secrets,
+        (entry, value) => vault.set(entry, value),
+        entries,
+      );
+      if (migrated.length === 0) continue;
+      store.upsertServer(config);
+      for (const item of migrated) {
+        entries.push(item.entry);
+        done.push(`${item.serverId}:${item.header}→vault://${item.entry}`);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return done;
+}
+
+async function buildServerDetail(
+  server: McpServerConfig,
+  vault: McpHandlersDeps["vault"],
+): Promise<McpServerDetail> {
+  const preset = builtinPreset(server.id);
+  const entries = await listVaultEntries(vault);
+  // 内置服务器按预设声明凭证位；自定义服务器按 headers 里实际出现的 vault:// 引用推断。
+  const fields: BuiltinSecretField[] =
+    preset?.secrets ??
+    vaultEntriesOf(server).map((entry) => ({
+      header:
+        Object.entries(server.headers ?? {}).find(([, v]) => v === `vault://${entry}`)?.[0] ??
+        entry,
+      entry,
+      label: entry,
+    }));
+  const headers = server.headers ?? {};
+  // 回给渲染层的 headers 一律用引用形态：遗留明文还没迁移完时也不能把值送出主进程。
+  const safeHeaders: Record<string, string> = { ...headers };
+  const secrets: McpServerDetail["secrets"] = [];
+  for (const field of fields) {
+    const raw = headers[field.header];
+    // 已配置 = vault 里有条目，或 headers 里还留着未迁移的明文值（两者都算「填过 Token」）。
+    const inlineValue = typeof raw === "string" && raw.length > 0 && parseVaultRef(raw) === null;
+    const configured = entries.includes(field.entry) || inlineValue;
+    let preview: string | undefined;
+    if (configured) {
+      // 只回尾部掩码，供用户辨认存的是哪个 Token；完整明文不出 main 进程。
+      const value = inlineValue
+        ? (raw as string)
+        : ((await vault?.get(field.entry).catch(() => "")) ?? "");
+      preview = maskSecret(value);
+    }
+    if (inlineValue) safeHeaders[field.header] = `vault://${field.entry}`;
+    secrets.push({ ...field, configured, preview });
+  }
+  // 地址位当前值：url 取 server.url，请求头取对应头值；空串代表用户还没填。
+  const endpoints = (preset?.endpoints ?? []).map((field) => {
+    const key = endpointKey(field);
+    return { ...field, key, value: (field.kind === "url" ? server.url : headers[key]) ?? "" };
+  });
+  return {
+    server: { ...server, ...(server.headers ? { headers: safeHeaders } : {}) },
+    builtin: preset !== undefined,
+    description: preset?.description,
+    secrets,
+    endpoints,
+  };
+}
+
+/** Token 变更后重连引用该条目且已连接的服务器（失败不抛：UI 会展示服务器状态）。 */
+async function reconnectServersUsingEntry(deps: McpHandlersDeps, entry: string): Promise<void> {
+  const affected = deps.store
+    .load()
+    .config.servers.filter((server) => server.enabled && vaultEntriesOf(server).includes(entry));
+  const states = new Map(deps.manager.listServers().map((s) => [s.id, s.state]));
+  for (const server of affected) {
+    const state = states.get(server.id);
+    if (state === undefined || state === "DISABLED") continue;
+    await deps.manager.restart(server.id).catch(() => undefined);
+  }
 }
 
 export function createMcpHandlers(deps: McpHandlersDeps) {
@@ -1205,15 +1356,116 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
     },
     add(payload: unknown): { id: string } {
       const p = payload as McpServerConfig;
+      // 内置模板不带地址，用户没填就直接拦下，报出缺哪几项而不是抛 schema 报错。
+      const preset = builtinPreset(p.id);
+      if (preset) {
+        const values: Record<string, string | undefined> = {
+          url: p.url,
+          ...(p.headers ?? {}),
+        };
+        const missing = missingEndpoints(preset, values);
+        if (missing.length > 0) {
+          throw new TypedError("E_VALIDATION", `请先填写：${missing.join("、")}`);
+        }
+      }
       deps.store.upsertServer(p);
+      // 用户手动加回内置 id：解除删除记录，后续播种恢复正常。
+      if (isBuiltinServerId(p.id)) deps.store.clearBuiltinRemoved(p.id);
       deps.manager.sync();
       return { id: p.id };
     },
-    update(payload: unknown): { id: string } {
-      const p = payload as McpServerConfig;
-      deps.store.upsertServer(p);
+    /** 单个服务器详情（可视化编辑弹窗数据源；headers 只回引用不回明文）。 */
+    async get(payload: unknown): Promise<McpServerDetail> {
+      const p = (payload ?? {}) as { id?: string };
+      const id = p.id?.trim();
+      if (!id) throw new TypedError("E_VALIDATION", "缺少 MCP 服务器 id");
+      const server = deps.store.load().config.servers.find((s) => s.id === id);
+      if (!server) throw new TypedError("E_NOT_FOUND", `MCP 服务器不存在: ${id}`);
+      return buildServerDetail(server, deps.vault);
+    },
+    /**
+     * 内置模板清单（未添加的也返回，供 UI 提供“按模板添加”入口）。
+     * 模板不带地址：endpoints 里的 value 恒为空串，由用户在 UI 填写后回传给 mcp.add。
+     */
+    async builtins(): Promise<Array<McpServerDetail & { present: boolean }>> {
+      const present = new Set(deps.store.load().config.servers.map((s) => s.id));
+      const entries = await listVaultEntries(deps.vault);
+      return BUILTIN_SERVER_PRESETS.map((preset) => ({
+        server: { ...preset.server, headers: { ...preset.server.headers } },
+        builtin: true,
+        description: preset.description,
+        secrets: preset.secrets.map((field) => ({
+          ...field,
+          configured: entries.includes(field.entry),
+        })) as McpServerDetail["secrets"],
+        endpoints: preset.endpoints.map((field) => ({
+          ...field,
+          key: endpointKey(field),
+          value: "",
+        })),
+        present: present.has(preset.server.id),
+      }));
+    },
+    async update(payload: unknown): Promise<{ id: string }> {
+      const p = (payload ?? {}) as Partial<McpServerConfig> & { id?: string };
+      const id = p.id?.trim();
+      if (!id) throw new TypedError("E_VALIDATION", "缺少 MCP 服务器 id");
+      const current = deps.store.load().config.servers.find((s) => s.id === id);
+      if (!current) throw new TypedError("E_NOT_FOUND", `MCP 服务器不存在: ${id}`);
+      // 内置服务器的 headers 允许改地址类字段，但 vault:// 引用位不能被明文覆盖。
+      const next = { ...current, ...p, id } as McpServerConfig;
+      const preset = builtinPreset(id);
+      if (preset) {
+        const headers = { ...(next.headers ?? {}) };
+        const entries = await listVaultEntries(deps.vault);
+        for (const field of preset.secrets) {
+          // 遗留明文尚未迁移且 vault 里也没有条目时先搬进 vault，别把用户已填的 Token 抹掉。
+          const raw = headers[field.header];
+          if (
+            deps.vault &&
+            typeof raw === "string" &&
+            raw.length > 0 &&
+            parseVaultRef(raw) === null &&
+            !entries.includes(field.entry)
+          ) {
+            await deps.vault.set(field.entry, raw).catch(() => undefined);
+          }
+          headers[field.header] = `vault://${field.entry}`;
+        }
+        next.headers = headers;
+        // 地址位是内置模板的必填项：编辑时清空要明确报错，别让服务器留着连不上的空地址。
+        const missing = missingEndpoints(preset, { url: next.url, ...headers });
+        if (missing.length > 0) {
+          throw new TypedError("E_VALIDATION", `请先填写：${missing.join("、")}`);
+        }
+      }
+      try {
+        deps.store.upsertServer(next);
+      } catch (error) {
+        throw new TypedError(
+          "E_VALIDATION",
+          error instanceof Error ? error.message : "MCP 服务器配置校验失败",
+        );
+      }
       deps.manager.sync();
-      return { id: p.id };
+      return { id };
+    },
+    /** 写入服务器凭证到 vault（值只进 vault，不进配置文件，也不回显）。 */
+    async setSecret(payload: unknown): Promise<{ entry: string; configured: boolean }> {
+      const p = (payload ?? {}) as { entry?: string; value?: string };
+      const entry = p.entry?.trim();
+      if (!entry) throw new TypedError("E_VALIDATION", "缺少 vault 条目名");
+      if (!deps.vault) throw new TypedError("E_VALIDATION", "当前没有可用的凭证保管后端");
+      const value = typeof p.value === "string" ? p.value.trim() : "";
+      if (!value) {
+        await deps.vault.delete(entry).catch(() => undefined);
+        deps.manager.sync();
+        return { entry, configured: false };
+      }
+      await deps.vault.set(entry, value);
+      // 改完 Token 立即重连受影响服务器，用户不必重启应用。
+      await reconnectServersUsingEntry(deps, entry);
+      return { entry, configured: true };
     },
     importConfig(payload: unknown): {
       imported: number;
@@ -1299,6 +1551,8 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
     remove(payload: unknown): { id: string } {
       const p = payload as { id: string };
       deps.store.removeServer(p.id);
+      // 内置服务器被删掉后记账，避免下次启动播种又塞回来。
+      if (isBuiltinServerId(p.id)) deps.store.markBuiltinRemoved(p.id);
       deps.manager.sync();
       return { id: p.id };
     },
@@ -1406,7 +1660,18 @@ export function registerIpcHandlers(
   const db = openDatabase(path.join(paths.root, "storage.db"));
   // MCP 先于工单域初始化：工单数据读取必须通过独立 Jira MCP 配置。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
-  const mcpManager = new McpManager(mcpStore);
+  // 内置模板不带服务地址，因此不能在启动时播种（http 缺 url 过不了 schema）。
+  // 用户在「MCP 管理 > 内置模板」填好地址后由 mcp.add 落盘。
+  const mcpVault = new FileVault(paths.vaultDir);
+  const mcpManager = new McpManager(mcpStore, {
+    resolveSecret: (entry) => mcpVault.get(entry),
+  });
+  // 遗留明文 Token 迁移进 vault（异步不阻塞装配；迁移写盘后 sync 会按 diff 重建受影响连接）。
+  void migrateBuiltinHeaderSecrets(mcpStore, mcpVault)
+    .then((done) => {
+      if (done.length > 0) mcpManager.sync();
+    })
+    .catch(() => undefined);
   mcpManager.sync();
   const jiraMcpStore = new JiraMcpConfigStore(path.join(paths.root, "jira-mcp.json"));
   const jiraMcpSource = options.jiraMcpSource ?? new JiraMcpTicketSource(jiraMcpStore, mcpManager);
@@ -1475,6 +1740,8 @@ export function registerIpcHandlers(
     audit,
     gate,
     jira,
+    // 未配置 REST 实例时用 Jira MCP 取单兜底（工单中心的列表也来自这个源）。
+    ticketSource: jiraMcpSource,
     workflow,
     downloadRoot: path.join(os.homedir(), "Downloads"),
     onEvent: broadcast,
@@ -1504,6 +1771,7 @@ export function registerIpcHandlers(
     manager: mcpManager,
     exportRoot: paths.backups,
     selectExportPath: options.selectMcpExportPath,
+    vault: mcpVault,
   });
   mcpManager.on("serverStateChanged", (e: { id: string; to: string }) => {
     broadcast("mcp.status_changed", { serverId: e.id, state: e.to });
@@ -1565,7 +1833,10 @@ export function registerIpcHandlers(
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
   ipcMain.handle("mcp.add", (_e, payload: unknown) => mcp.add(payload));
+  ipcMain.handle("mcp.get", (_e, payload: unknown) => mcp.get(payload));
+  ipcMain.handle("mcp.builtins", () => mcp.builtins());
   ipcMain.handle("mcp.update", (_e, payload: unknown) => mcp.update(payload));
+  ipcMain.handle("mcp.setSecret", (_e, payload: unknown) => mcp.setSecret(payload));
   ipcMain.handle("mcp.importConfig", (_e, payload: unknown) => mcp.importConfig(payload));
   ipcMain.handle("mcp.exportConfig", () => mcp.exportConfig());
   ipcMain.handle("mcp.remove", (_e, payload: unknown) => mcp.remove(payload));

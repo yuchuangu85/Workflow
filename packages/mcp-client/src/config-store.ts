@@ -34,6 +34,12 @@ function deepMerge<T>(base: T, override: Partial<T>): T {
   return mergeValues(base, override) as T;
 }
 
+function readRemovedBuiltins(config: McpConfig): string[] {
+  const list = (config as { removedBuiltins?: unknown }).removedBuiltins;
+  if (!Array.isArray(list)) return [];
+  return list.filter((x): x is string => typeof x === "string");
+}
+
 export class McpConfigStore extends EventEmitter {
   private lastGood: McpConfig | null = null;
 
@@ -106,6 +112,41 @@ export class McpConfigStore extends EventEmitter {
   removeServer(id: string): { config: McpConfig; diff: string[] } {
     const prev = this.lastGood ?? this.load().config;
     return this.save({ servers: prev.servers.filter((s) => s.id !== id) });
+  }
+
+  /**
+   * 内置服务器播种：只补齐缺失的 id，已存在的一律保留用户当前配置。
+   * 用户删掉内置服务器后不应被下次启动重新塞回，因此删除记录在 removedBuiltins 里。
+   */
+  seedBuiltins(presets: readonly McpServerConfig[]): { config: McpConfig; added: string[] } {
+    const loaded = this.load();
+    const current = loaded.config;
+    const existing = new Set(current.servers.map((s) => s.id));
+    const removed = new Set(readRemovedBuiltins(current));
+    const missing = presets.filter((p) => !existing.has(p.id) && !removed.has(p.id));
+    if (missing.length === 0) return { config: current, added: [] };
+    const servers = [
+      ...current.servers,
+      ...missing.map((p) => ({ ...p, headers: { ...p.headers } })),
+    ];
+    const { config } = this.save({ servers });
+    return { config, added: missing.map((p) => p.id) };
+  }
+
+  /** 记录被用户删除的内置服务器 id，避免播种反复复活。 */
+  markBuiltinRemoved(id: string): void {
+    const current = this.lastGood ?? this.load().config;
+    const removed = readRemovedBuiltins(current);
+    if (removed.includes(id)) return;
+    this.save({ removedBuiltins: [...removed, id] } as Partial<McpConfig>);
+  }
+
+  /** 重新允许播种某个内置服务器（用户手动恢复内置配置时调用）。 */
+  clearBuiltinRemoved(id: string): void {
+    const current = this.lastGood ?? this.load().config;
+    const removed = readRemovedBuiltins(current);
+    if (!removed.includes(id)) return;
+    this.save({ removedBuiltins: removed.filter((x) => x !== id) } as Partial<McpConfig>);
   }
 
   startWatch(): FSWatcher {

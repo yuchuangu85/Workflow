@@ -407,7 +407,8 @@ button.sidebar-item.active {
   flex: 1;
   min-width: 0;
   overflow: auto;
-  padding: 24px 26px 40px;
+  /* 顶部留白取侧边留白的一半，让页面标题更贴近顶栏。 */
+  padding: 12px 26px 40px;
   scrollbar-gutter: stable;
 }
 
@@ -518,6 +519,88 @@ button.sidebar-item.active {
 .mcp-json-panel {
   display: grid;
   gap: 10px;
+}
+
+.mcp-builtin-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mcp-builtin-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 8px;
+  background: var(--mac-surface);
+  font-size: 12px;
+}
+
+/* 模板条目要竖排地址输入框，覆盖上面的横向 flex 行。 */
+.mcp-builtin-list li.mcp-builtin-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.mcp-editor-sheet {
+  display: grid;
+  gap: 14px;
+  width: min(720px, 100%);
+}
+
+.mcp-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.mcp-editor-grid label,
+.mcp-secret-row {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--mac-text-secondary);
+}
+
+.mcp-editor-section {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--mac-separator);
+}
+
+.mcp-editor-section h4 {
+  margin: 0;
+}
+
+.mcp-header-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.mcp-header-table input {
+  width: 100%;
+}
+
+.mcp-header-table td {
+  padding: 3px 4px 3px 0;
+  vertical-align: middle;
+}
+
+.mcp-vault-ref {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--mac-blue, #0a84ff), transparent 88%);
+  color: var(--mac-text-secondary) !important;
+  font-family: monospace;
+  font-size: 11px;
 }
 
 .mcp-local-file-row {
@@ -851,6 +934,69 @@ tbody tr + tr td {
 td button + button,
 .page-toolbar button + button {
   margin-left: 4px;
+}
+
+/* 分段控件内部靠自身 padding 贴合，不吃标题栏按钮之间的额外间距。 */
+.page-toolbar .segmented-control button + button {
+  margin-left: 0;
+}
+
+/* 查询提示图标：与输入框同高的圆形按钮，不抢主按钮的视觉重量。 */
+.hint-icon-button {
+  flex: 0 0 auto;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.prompt-hint-sheet .muted {
+  margin: 0 0 6px;
+}
+
+.prompt-hint-group {
+  margin-top: 14px;
+}
+
+.prompt-hint-group h4 {
+  margin: 0 0 6px;
+  color: var(--mac-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.prompt-hint-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 整行可点，左对齐，弱化为文本样式以便一屏容纳更多模板。 */
+.prompt-hint-item {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+}
+
+.prompt-hint-item:hover {
+  border-color: var(--mac-separator-soft);
+  background: var(--mac-fill);
+}
+
+.prompt-hint-sheet .caption {
+  display: block;
+  margin-top: 16px;
 }
 
 .chip {
@@ -1543,6 +1689,148 @@ li {
   .theme-picker {
     grid-template-columns: 1fr;
   }
+}
+
+/* Jira 富文本描述：净化时剥掉了内联 style，这里按主题变量重建排版。 */
+.rich-text-block {
+  margin: 6px 0 12px;
+}
+
+.rich-text-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.link-button {
+  padding: 0 !important;
+  border: none !important;
+  background: none !important;
+  box-shadow: none !important;
+  color: var(--mac-accent) !important;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.link-button:hover {
+  text-decoration: underline;
+}
+
+.rich-text {
+  color: var(--mac-text);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.rich-text > *:first-child {
+  margin-top: 0;
+}
+
+.rich-text > *:last-child {
+  margin-bottom: 0;
+}
+
+.rich-text p {
+  margin: 0 0 10px;
+}
+
+/* Jira 用空段落充当间距，折叠掉避免大段留白。 */
+.rich-text p:empty {
+  display: none;
+}
+
+.rich-text h1,
+.rich-text h2,
+.rich-text h3,
+.rich-text h4,
+.rich-text h5,
+.rich-text h6 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rich-text ul,
+.rich-text ol {
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+
+.rich-text li {
+  margin: 2px 0;
+}
+
+.rich-text blockquote {
+  margin: 0 0 10px;
+  padding: 6px 12px;
+  border-left: 3px solid var(--mac-separator);
+  background: var(--mac-fill);
+  color: var(--mac-text-secondary);
+}
+
+.rich-text pre {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  font-size: 12px;
+}
+
+.rich-text code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--mac-fill);
+  font-size: 12px;
+}
+
+.rich-text pre code {
+  padding: 0;
+  background: none;
+}
+
+.rich-text a {
+  color: var(--mac-accent);
+}
+
+/* 内嵌图片被净化成外链（Jira 图片需登录态），按可点标签排版。 */
+.rich-text a[target="_blank"] {
+  overflow-wrap: anywhere;
+}
+
+.rich-text table {
+  margin: 0 0 10px;
+  border-collapse: collapse;
+  width: auto;
+  max-width: 100%;
+}
+
+.rich-text th,
+.rich-text td {
+  padding: 5px 8px;
+  border: 1px solid var(--mac-separator-soft);
+  text-align: left;
+  vertical-align: top;
+}
+
+.rich-text th {
+  background: var(--mac-fill);
+  font-weight: 600;
+}
+
+.rich-text hr {
+  margin: 12px 0;
+  border: none;
+  border-top: 1px solid var(--mac-separator-soft);
+}
+
+.rich-text-source {
+  max-height: 420px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 @media (prefers-reduced-motion: reduce) {

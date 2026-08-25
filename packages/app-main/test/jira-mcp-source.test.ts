@@ -291,7 +291,7 @@ describe("Jira MCP 独立必填配置", () => {
 
     await source.searchNaturalLanguage("我报的本周高优先级缺陷");
     expect(jqlOf(1)).toBe(
-      "reporter = currentUser() AND priority in (Highest, High) AND issuetype = Bug AND updated >= startOfWeek() ORDER BY updated DESC",
+      "reporter = currentUser() AND priority in (Highest, High) AND issuetype in (Bug, Defect) AND updated >= startOfWeek() ORDER BY updated DESC",
     );
 
     await source.searchNaturalLanguage("最近7天我名下的登录失败问题");
@@ -302,6 +302,86 @@ describe("Jira MCP 独立必填配置", () => {
     // 规则未覆盖的表达仍退化为全文匹配，不会构造出空条件。
     await source.searchNaturalLanguage("蓝牙配对闪退");
     expect(jqlOf(3)).toBe('text ~ "蓝牙配对闪退" ORDER BY updated DESC');
+
+    // 英文填充词按单词边界剔除：不能把 performance 里的 "for" 之类切掉。
+    await source.searchNaturalLanguage("performance defects assigned to me");
+    expect(jqlOf(4)).toBe(
+      'assignee = currentUser() AND issuetype in (Bug, Defect) AND text ~ "performance" ORDER BY updated DESC',
+    );
+  });
+
+  it("提示词模板逐条生成预期 JQL", async () => {
+    const { store } = setup();
+    store.save({ version: 1, serverId: "jira-prod" });
+    const call = vi.fn(async () => ({
+      ok: true,
+      data: { issues: [] },
+      latencyMs: 1,
+      fallbackUsed: [],
+    }));
+    const source = new JiraMcpTicketSource(store, {
+      call,
+      listTools: () => [
+        {
+          serverId: "jira-prod",
+          tool: "jira_search",
+          qualifiedName: "jira.jira_search",
+          description: "Search Jira issues using JQL",
+          enabled: true,
+          source: "mcp" as const,
+          inputSchema: {
+            type: "object",
+            required: ["jql"],
+            properties: { jql: { type: "string" }, limit: { type: "number" } },
+          },
+        },
+      ],
+    });
+
+    // 面板里的每条模板都必须落到真实 JQL 子句，否则点了只会做整句全文匹配。
+    const cases: Array<[string, string]> = [
+      ["查询我当前负责的所有 Jira 任务", "assignee = currentUser()"],
+      ["查看我还没有完成的 Jira", "assignee = currentUser() AND statusCategory != Done"],
+      ["有哪些任务等待我处理", "assignee = currentUser() AND statusCategory != Done"],
+      ["列出分配给我的所有任务", "assignee = currentUser()"],
+      ["查询我名下未解决的 Jira", "assignee = currentUser() AND resolution = Unresolved"],
+      [
+        "查询我名下高优先级未完成的任务",
+        "assignee = currentUser() AND statusCategory != Done AND priority in (Highest, High)",
+      ],
+      ["查询我名下最高优先级的问题", "assignee = currentUser() AND priority = Highest"],
+      ["查询我的 Bug", "assignee = currentUser() AND issuetype in (Bug, Defect)"],
+      [
+        "查询我名下未完成的缺陷",
+        "assignee = currentUser() AND statusCategory != Done AND issuetype in (Bug, Defect)",
+      ],
+      ["查找和 Launcher 崩溃相关的问题", 'text ~ "Launcher 崩溃相关"'],
+      ["查询 ANR 相关 Jira", 'text ~ "ANR 相关"'],
+      ["查找性能优化相关 Bug", 'issuetype in (Bug, Defect) AND text ~ "性能优化相关"'],
+      ["查看最近一周有变化的 Jira", "updated >= -7d"],
+      ["最近两周我负责的 Jira", "assignee = currentUser() AND updated >= -14d"],
+      ["今天有哪些 Jira 更新", "updated >= startOfDay()"],
+      ["最近 30 天我名下的问题", "assignee = currentUser() AND updated >= -30d"],
+      ["查看当前 Sprint 的任务", "sprint in openSprints()"],
+      ["当前迭代我负责的任务", "assignee = currentUser() AND sprint in openSprints()"],
+      [
+        "当前 Sprint 我还没有完成的任务",
+        "assignee = currentUser() AND statusCategory != Done AND sprint in openSprints()",
+      ],
+      ["查找和 Launcher 相关的问题", 'text ~ "Launcher 相关"'],
+      ["查询 Launcher 崩溃相关的缺陷", 'issuetype in (Bug, Defect) AND text ~ "Launcher 崩溃相关"'],
+      ["最近一周 Launcher 相关的更新", 'updated >= -7d AND text ~ "Launcher 相关"'],
+      [
+        "查询最近两周我负责的 Launcher 性能相关 Jira",
+        'assignee = currentUser() AND updated >= -14d AND text ~ "Launcher 性能相关"',
+      ],
+    ];
+
+    for (const [index, [prompt, expected]] of cases.entries()) {
+      await source.searchNaturalLanguage(prompt);
+      const args = call.mock.calls[index][0] as { args: { jql: string } };
+      expect(args.args.jql, prompt).toBe(`${expected} ORDER BY updated DESC`);
+    }
   });
 
   it("不把要求 project_key 的结构化工具误判为自然语言工具", async () => {

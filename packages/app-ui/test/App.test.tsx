@@ -1,12 +1,13 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { IpcBridge } from "../src/bridge";
 
 describe("App 壳（S15/S16）", () => {
   beforeEach(() => localStorage.clear());
-  it("渲染标题、导航与工单列表主区域", () => {
+  it("渲染标题、导航与工单列表主区域", async () => {
     render(<App />);
+    await act(async () => {});
     expect(screen.getByText("Jira 故障自愈 Agent 客户端")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "工单列表" })).toBeTruthy();
     expect(screen.getByText("MCP 管理")).toBeTruthy();
@@ -14,8 +15,9 @@ describe("App 壳（S15/S16）", () => {
     expect(screen.queryByRole("button", { name: "增量拉取" })).toBeNull();
   });
 
-  it("从侧边栏进入设置并打开外观子模块", () => {
+  it("从侧边栏进入设置并打开外观子模块", async () => {
     render(<App />);
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: /设置/ }));
     expect(screen.getByRole("heading", { name: "设置" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
@@ -87,8 +89,49 @@ describe("App 壳（S15/S16）", () => {
     expect(screen.getByLabelText<HTMLInputElement>("模块名称").value).toBe("MX");
   });
 
-  it("在设置中切换中英文并持久化", () => {
+  it("切换到其他导航再回到工单中心时保留列表与查询条件", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "ticket.searchJira") {
+        return {
+          ok: true,
+          data: [{ key: "MX-9", title: "登录失败", status: "Open", source: "jira" }],
+        };
+      }
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<App bridge={bridge} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Jira 条件查询" }));
+    fireEvent.change(screen.getByLabelText("模块名称"), { target: { value: "MX" } });
+    await waitFor(() =>
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name: "查询 Jira 条件" }).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "查询 Jira 条件" }));
+    expect(await screen.findByText("MX-9")).toBeTruthy();
+
+    // 离开工单中心：列表只隐藏不卸载，rows/模块名称等内部状态必须存活。
+    fireEvent.click(screen.getByRole("button", { name: /Skill 管理/ }));
+    expect(screen.getByRole("heading", { name: "Skill 管理" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /MCP 管理/ }));
+    expect(screen.getByRole("heading", { name: "MCP 管理" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /工单中心/ }));
+    expect(screen.getByText("MX-9")).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement>("模块名称").value).toBe("MX");
+    // 查询未被重新触发，说明数据来自保留的状态而非重新拉取。
+    expect(invoke.mock.calls.filter(([channel]) => channel === "ticket.searchJira")).toHaveLength(
+      1,
+    );
+  });
+
+  it("在设置中切换中英文并持久化", async () => {
     render(<App />);
+    // 工单列表常驻挂载，先等它的 jiraMcp.getConfig 落地，避免后续断言期间发生游离的状态更新。
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: /设置/ }));
     fireEvent.change(screen.getByLabelText("应用语言"), { target: { value: "en" } });
 

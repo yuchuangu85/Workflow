@@ -358,40 +358,72 @@ function buildNaturalLanguageSearchArgs(
  * 命中的片段会从原文里移除，剩余文本才走 text ~ 全文匹配——否则
  * "我名下未解决的单" 会被整句当关键词，检索到的不是当前用户的工单。
  */
-const NL_INTENT_RULES: Array<{ pattern: RegExp; clause: string }> = [
-  // 负责人 / 报告人
+const NL_INTENT_RULES: Array<{ pattern: RegExp; clauses: string[] }> = [
+  // 负责人 / 报告人。复合说法（既指人又指状态）排在前面，先吃掉整段再落到通用词。
+  {
+    pattern: /等待我处理|我要处理|我的待办|我的待处理|我还没有完成|我还没完成|我未完成/gi,
+    clauses: ["assignee = currentUser()", "statusCategory != Done"],
+  },
   {
     pattern:
-      /我名下|我负责|分配给我|指派给我|归我|我的单|我的工单|assigned to me|my (issues|tickets)/gi,
-    clause: "assignee = currentUser()",
+      /我名下|我(?:当前|目前|现在)?负责|分配给我|指派给我|归我|我的单|我的工单|assigned to me|my (issues|tickets)/gi,
+    clauses: ["assignee = currentUser()"],
+  },
+  // 前瞻只吃掉"我的"，把后面的对象词留给类型规则；否则"我的 Bug"被整段吞掉，类型子句就丢了。
+  {
+    pattern: /我的(?=\s*(?:bug|缺陷|任务|工作|jira|问题|单|工单|story|需求))/gi,
+    clauses: ["assignee = currentUser()"],
   },
   {
     pattern: /我报的|我提的|我创建的|我提交的|reported by me/gi,
-    clause: "reporter = currentUser()",
+    clauses: ["reporter = currentUser()"],
   },
   // 解决状态
   {
     pattern: /未解决|没解决|未修复|待解决|未关闭|没关闭|unresolved|not resolved/gi,
-    clause: "resolution = Unresolved",
+    clauses: ["resolution = Unresolved"],
   },
-  { pattern: /已解决|已修复|已关闭|resolved|closed/gi, clause: "resolution != Unresolved" },
+  { pattern: /已解决|已修复|已关闭|resolved|closed/gi, clauses: ["resolution != Unresolved"] },
+  // 工作流状态：不硬编码具体状态名（各项目命名不同），统一用状态分类表达"未完成"。
+  {
+    pattern: /未完成|没完成|待办|进行中|未开始|not done|in progress|todo/gi,
+    clauses: ["statusCategory != Done"],
+  },
+  // 迭代
+  {
+    pattern: /当前\s*sprint|本次迭代|这个迭代|当前迭代|本迭代|current sprint|this sprint/gi,
+    clauses: ["sprint in openSprints()"],
+  },
   // 优先级
-  { pattern: /最高优先级|highest priority/gi, clause: "priority = Highest" },
-  { pattern: /高优先级|高优|high priority/gi, clause: "priority in (Highest, High)" },
-  { pattern: /低优先级|低优|low priority/gi, clause: "priority in (Low, Lowest)" },
-  // 类型
-  { pattern: /缺陷|bug单|bug/gi, clause: "issuetype = Bug" },
-  { pattern: /需求单|story单|需求|story/gi, clause: "issuetype = Story" },
-  // 时间窗（按更新时间）
-  { pattern: /今天|today/gi, clause: "updated >= startOfDay()" },
-  { pattern: /本周|这周|this week/gi, clause: "updated >= startOfWeek()" },
-  { pattern: /本月|这个月|this month/gi, clause: "updated >= startOfMonth()" },
-  { pattern: /最近(\d+)\s*天|过去(\d+)\s*天|last (\d+) days/gi, clause: "updated >= -{{n}}d" },
+  { pattern: /最高优先级|highest priority/gi, clauses: ["priority = Highest"] },
+  { pattern: /高优先级|高优|high priority/gi, clauses: ["priority in (Highest, High)"] },
+  { pattern: /低优先级|低优|low priority/gi, clauses: ["priority in (Low, Lowest)"] },
+  // 类型：缺陷在不同 Jira 站点可能叫 Bug 或 Defect，用集合覆盖两种命名。
+  { pattern: /缺陷|bug单|bugs?|defects?/gi, clauses: ["issuetype in (Bug, Defect)"] },
+  { pattern: /需求单|story单|需求|stories|story/gi, clauses: ["issuetype = Story"] },
+  // 时间窗（按更新时间）。具名周期排在 "最近 N 天" 之前，避免被通用规则截胡。
+  { pattern: /最近一周|近一周|过去一周|last week|past week/gi, clauses: ["updated >= -7d"] },
+  { pattern: /最近两周|近两周|过去两周|last two weeks/gi, clauses: ["updated >= -14d"] },
+  { pattern: /最近一个月|近一个月|过去一个月|last month/gi, clauses: ["updated >= -30d"] },
+  { pattern: /今天|today/gi, clauses: ["updated >= startOfDay()"] },
+  { pattern: /本周|这周|this week/gi, clauses: ["updated >= startOfWeek()"] },
+  { pattern: /本月|这个月|this month/gi, clauses: ["updated >= startOfMonth()"] },
+  {
+    pattern: /最近\s*(\d+)\s*天|过去\s*(\d+)\s*天|last\s+(\d+)\s+days/gi,
+    clauses: ["updated >= -{{n}}d"],
+  },
 ];
 
 /** 去掉意图片段后剩下的都是这类无检索价值的填充词，不应进入 text ~ 匹配。 */
-const NL_FILLER =
-  /查询|查找|搜索|帮我|请|所有|全部|一下|的|地|得|以及|和|与|及|还有|jira|单子|单据|工单|问题|列表|show|find|search|list|me|all|the|my|issues?|tickets?/gi;
+const NL_FILLER_CJK =
+  /查询|查找|搜索|查看|列出|帮我|告诉我|看看|请|所有|全部|一下|哪些|有没有|任务|变化|更新|情况|进展|的|地|得|以及|和|与|及|还有|单子|单据|工单|问题|列表/g;
+
+/**
+ * 英文填充词必须带单词边界：不加 \b 会切进正常单词——"performance" 含 "for"、
+ * "member" 含 "me"、"stability" 含 "list"，检索关键词会被悄悄截断。
+ */
+const NL_FILLER_ASCII =
+  /\b(?:jira|show|find|search|list|give|please|me|all|any|some|the|my|of|to|from|for|in|on|and|that|are|is|which|everything|anything|updated|changed|related|assigned|issues?|tickets?)\b/gi;
 
 function extractNaturalLanguageIntent(query: string): { clauses: string[]; text: string } {
   let rest = query;
@@ -401,16 +433,20 @@ function extractNaturalLanguageIntent(query: string): { clauses: string[]; text:
     const matches = [...rest.matchAll(rule.pattern)];
     if (matches.length === 0) continue;
     const days = matches[0].slice(1).find((group) => typeof group === "string" && group);
-    const clause = rule.clause.includes("{{n}}")
-      ? days
-        ? rule.clause.replace("{{n}}", days)
-        : null
-      : rule.clause;
-    if (clause && !clauses.includes(clause)) clauses.push(clause);
+    for (const template of rule.clauses) {
+      // {{n}} 只有拿到捕获到的天数才能成句，否则跳过该子句。
+      const clause = template.includes("{{n}}")
+        ? days
+          ? template.replace("{{n}}", days)
+          : null
+        : template;
+      if (clause && !clauses.includes(clause)) clauses.push(clause);
+    }
     rest = rest.replace(rule.pattern, " ");
   }
   const text = rest
-    .replace(NL_FILLER, " ")
+    .replace(NL_FILLER_CJK, " ")
+    .replace(NL_FILLER_ASCII, " ")
     .replace(/["\\~()]/g, " ")
     .replace(/[,，。;；:：!！?？、]/g, " ")
     .replace(/\s+/g, " ")

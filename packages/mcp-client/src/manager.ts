@@ -1,7 +1,8 @@
 // McpManager = MCPBridge 面（MCP 分册 §9）：连接集合编排、注册表同步、路由入口、健康循环。
 import { EventEmitter } from "events";
 import { createLogger, redactObject } from "@mx/shared-telemetry";
-import { McpConnection, testConnection } from "./connection";
+import { createTransport, McpConnection, testConnection } from "./connection";
+import { resolveServerSecrets, type SecretResolver } from "./secrets";
 import type { McpServerConfig, McpToolInfo, TestConnectionResult } from "./types";
 import type { McpConfigStore } from "./config-store";
 import { ToolRegistry } from "./registry";
@@ -35,6 +36,11 @@ export interface McpMessageLogItem {
 
 const MESSAGE_LOG_LIMIT = 50;
 
+export interface McpManagerOptions {
+  /** vault 条目读取（headers 里的 vault:// 引用在建连前解析；缺省时带引用的服务器直接失败）。 */
+  resolveSecret?: SecretResolver;
+}
+
 export class McpManager extends EventEmitter {
   private readonly connections = new Map<string, McpConnection>();
   private readonly registry = new ToolRegistry();
@@ -47,8 +53,16 @@ export class McpManager extends EventEmitter {
   private config: McpServerConfig[] = [];
   private messageLog: McpMessageLogItem[] = [];
 
-  constructor(private readonly store: McpConfigStore) {
+  constructor(
+    private readonly store: McpConfigStore,
+    private readonly options: McpManagerOptions = {},
+  ) {
     super();
+  }
+
+  /** 建连用配置：headers 的 vault:// 引用解析成真实值，解析失败按 FAILED 呈现。 */
+  private async connectConfig(server: McpServerConfig): Promise<McpServerConfig> {
+    return resolveServerSecrets(server, this.options.resolveSecret);
   }
 
   // 配置 diff 生效：新增建连接、修改重建、删除断开（MCP 分册 §3.5）。
@@ -75,7 +89,7 @@ export class McpManager extends EventEmitter {
     for (const s of enabled) {
       const existing = this.connections.get(s.id);
       if (!existing) {
-        const conn = new McpConnection(s);
+        const conn = new McpConnection(s, createTransport, (c) => this.connectConfig(c));
         this.attach(conn, s);
         this.connections.set(s.id, conn);
         void conn.connect().catch((err) => this.emit("serverFailed", { id: s.id, err }));
@@ -160,7 +174,18 @@ export class McpManager extends EventEmitter {
   }
 
   async test(draft: McpServerConfig): Promise<TestConnectionResult> {
-    return testConnection(draft);
+    return testConnection(draft, createTransport, (c) => this.connectConfig(c));
+  }
+
+  /**
+   * 无条件重建连接（凭证变更后生效用）：不限当前状态，失败按 FAILED 呈现在状态列。
+   * 与 reconnect 的区别：reconnect 是用户对 FAILED 服务器的手动重试，会校验状态。
+   */
+  async restart(serverId: string): Promise<ServerStatus> {
+    const conn = this.connections.get(serverId);
+    if (!conn) throw new Error(`MCP 服务器不存在或未启用: ${serverId}`);
+    await conn.retry();
+    return this.listServers().find((server) => server.id === serverId)!;
   }
 
   async reconnect(serverId: string): Promise<ServerStatus> {

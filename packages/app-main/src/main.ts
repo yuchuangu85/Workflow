@@ -1,6 +1,6 @@
 // Electron 主进程骨架（S0 空壳）。
 // 白名单 IPC handler 与编排层在 S1~S12 逐步接入。
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import * as path from "path";
 import { registerIpcHandlers } from "./handlers";
 
@@ -13,6 +13,19 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  // 工单描述里的 Jira 链接走系统浏览器，不在应用里开新 Electron 窗口。
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url) || /^mailto:/i.test(url)) void shell.openExternal(url);
+    return { action: "deny" };
+  });
+  // 应用内导航只允许留在本地页面/开发服务器，外链一律外跳。
+  win.webContents.on("will-navigate", (event, url) => {
+    const devUrl = process.env.MX_WEB_URL;
+    if (url.startsWith("file://") || (devUrl && url.startsWith(devUrl))) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
   });
 
   const devUrl = process.env.MX_WEB_URL;

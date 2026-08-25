@@ -18,6 +18,7 @@ import type {
 } from "@mx/task-core";
 import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
 import type { RenderContext, SkillStore } from "@mx/skill-engine";
+import type { JiraTicketSource } from "./jira-mcp-source";
 
 const log = createLogger("app.task");
 
@@ -29,6 +30,11 @@ export interface TaskRuntimeDeps {
   audit: AuditWriter;
   gate: GateManager;
   jira?: JiraRestClient;
+  /**
+   * 工单读取兜底源（Jira MCP）：未配置 REST 实例时用它把工单补进本地库，
+   * 这样"开始分析"至少能建出任务卡，而不是在第一步就拒绝。
+   */
+  ticketSource?: Pick<JiraTicketSource, "getIssue">;
   workflow?: JiraWorkflowService;
   downloadRoot: string;
   onEvent: TaskEventSink;
@@ -192,11 +198,13 @@ export class TaskRunner {
     };
     const key = this.state.ticketKey;
     const nodes: PipelineNode[] = [
-      // N1 拉取工单（QUERYING → FETCHED）
+      // N1 拉取工单（QUERYING → FETCHED）：REST 优先，未配置时退到 Jira MCP。
       {
         name: "N1 拉取工单",
         run: async () => {
-          const t = await jira().getIssue(key);
+          const source = this.deps.jira ?? this.deps.ticketSource;
+          if (!source) throw new TypedError("E_AUTH", "未配置 Jira 实例或 Jira MCP");
+          const t = await source.getIssue(key);
           this.deps.upsertTicket(t);
           this.output.ticket = t;
           return { nextPhase: "FETCHED" };
@@ -206,6 +214,13 @@ export class TaskRunner {
       {
         name: "N2 下载日志",
         run: async () => {
+          // 附件下载只有 REST 能做（MCP 无附件接口）。未配置 REST 时跳过而不是整条失败：
+          // 后续 N3 会按"无日志附件"输出空证据，任务仍能线性推进到人工门禁。
+          if (!this.deps.jira) {
+            this.output.logFiles = [];
+            this.output.logSkipReason = "未配置 Jira 实例，跳过附件下载（仅按工单描述分析）";
+            return { nextPhase: "LOGS_DOWNLOADED" };
+          }
           const atts = await jira().listAttachments(key);
           const logIds = atts.filter((a) => /\.(log|txt|gz)$/i.test(a.filename)).map((a) => a.id);
           const files =
@@ -225,7 +240,9 @@ export class TaskRunner {
         run: async () => {
           const files = (this.output.logFiles as string[]) ?? [];
           if (files.length === 0) {
-            this.output.evidence = { summary: "无日志附件（跳过分析）" };
+            // 区分"没有日志附件"和"没配 REST 所以没下载"，便于流程页看清原因。
+            const skip = this.output.logSkipReason as string | undefined;
+            this.output.evidence = { summary: skip ?? "无日志附件（跳过分析）" };
           } else {
             this.output.evidence = analyzeLogs(path.join(this.deps.downloadRoot, key)).evidence;
           }
@@ -537,10 +554,15 @@ export class TaskRegistry {
   // 创建任务前确保本地库已有该单（task_session 外键约束；缺失时远程兜底拉取）。
   async create(ticketKey: string): Promise<TaskRunner> {
     if (!this.deps.tickets.get(ticketKey)) {
-      if (!this.deps.jira) {
-        throw new TypedError("E_NOT_FOUND", "本地无该工单且未配置 Jira");
+      // REST 实例优先；没配时退到 Jira MCP 取单，避免"只配了 MCP 就无法开始分析"。
+      const source = this.deps.jira ?? this.deps.ticketSource;
+      if (!source) {
+        throw new TypedError(
+          "E_NOT_FOUND",
+          `本地无工单 ${ticketKey}，且未配置 Jira 实例或 Jira MCP：请先在“工单中心”导入该单，或到“设置”配置 Jira`,
+        );
       }
-      const t = await this.deps.jira.getIssue(ticketKey);
+      const t = await source.getIssue(ticketKey);
       this.deps.upsertTicket(t);
     }
     const existing = this.byTicket(ticketKey);

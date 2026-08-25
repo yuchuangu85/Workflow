@@ -32,6 +32,8 @@ export interface McpConfig {
     healthCheck?: { enabled?: boolean; intervalMs?: number };
   };
   servers: McpServerConfig[];
+  /** 被用户删除的内置服务器 id：阻止启动播种反复复活（见 config-store.seedBuiltins）。 */
+  removedBuiltins?: string[];
 }
 
 export interface JsonRpcRequest {

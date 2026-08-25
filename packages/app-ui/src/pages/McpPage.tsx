@@ -1,6 +1,7 @@
 // MCP 管理页（MCP 分册 §10）：服务器列表 / 添加表单 / 测试连接 / 工具开关。
 import { useEffect, useState } from "react";
 import type { IpcBridge } from "../bridge";
+import { McpServerEditor } from "../components/McpServerEditor";
 import { StatusBadge } from "../components/StatusBadge";
 import { formatMcpJson, parseMcpJson } from "../mcp-json";
 import { useTranslation } from "react-i18next";
@@ -11,6 +12,31 @@ interface ServerItem {
   state: string;
   toolsCount: number;
   lastError?: string;
+}
+
+/** 内置模板地址位：应用不内置服务地址，添加时由用户手填。 */
+interface BuiltinEndpoint {
+  kind: "url" | "header";
+  header?: string;
+  label: string;
+  hint?: string;
+  key: string;
+  value: string;
+}
+
+interface BuiltinItem {
+  server: {
+    id: string;
+    name?: string;
+    enabled?: boolean;
+    transport?: string;
+    url?: string;
+    headers?: Record<string, string>;
+    status?: string;
+  };
+  description?: string;
+  endpoints?: BuiltinEndpoint[];
+  present: boolean;
 }
 
 interface ToolItem {
@@ -55,6 +81,10 @@ function readLocalFile(file: File): Promise<string> {
 export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
   const { t } = useTranslation();
   const [servers, setServers] = useState<ServerItem[]>([]);
+  const [builtins, setBuiltins] = useState<BuiltinItem[]>([]);
+  /** 内置模板地址输入：serverId → { endpointKey: 值 }。 */
+  const [builtinInputs, setBuiltinInputs] = useState<Record<string, Record<string, string>>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [tools, setTools] = useState<ToolItem[]>([]);
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [testResult, setTestResult] = useState<string | null>(null);
@@ -83,6 +113,39 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     if (t.ok) setTools(t.data as ToolItem[]);
     const m = await bridge.invoke("mcp.messages", {});
     if (m.ok) setMessages(m.data as unknown[]);
+    const b = await bridge.invoke("mcp.builtins", {});
+    if (b.ok) setBuiltins(b.data as BuiltinItem[]);
+  };
+
+  /**
+   * 按内置模板添加服务器：模板只提供结构，地址由用户手填后拼进配置。
+   * Token 仍在「编辑」弹窗里填（只进 vault，不进配置文件）。
+   */
+  const addBuiltin = async (item: BuiltinItem): Promise<void> => {
+    setServerActionResult(null);
+    setError(null);
+    const endpoints = item.endpoints ?? [];
+    const values = builtinInputs[item.server.id] ?? {};
+    const missing = endpoints.filter((f) => (values[f.key] ?? "").trim().length === 0);
+    if (missing.length > 0) {
+      setError(t("请先填写：{{fields}}", { fields: missing.map((f) => t(f.label)).join("、") }));
+      return;
+    }
+    const headers = { ...(item.server.headers ?? {}) };
+    let url = item.server.url;
+    for (const field of endpoints) {
+      const value = (values[field.key] ?? "").trim();
+      if (field.kind === "url") url = value;
+      else if (field.header) headers[field.header] = value;
+    }
+    const result = await bridge.invoke("mcp.add", { ...item.server, url, headers });
+    if (!result.ok) {
+      setError(result.error?.message ?? t("按模板添加服务器失败"));
+      return;
+    }
+    setBuiltinInputs({ ...builtinInputs, [item.server.id]: {} });
+    setServerActionResult(t("已按模板添加 {{id}}，请在“编辑”里填写 Token", { id: item.server.id }));
+    await refresh();
   };
 
   const runTrial = async (): Promise<void> => {
@@ -350,12 +413,76 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
                     {reconnectingId === s.id ? t("重连中…") : t("重连")}
                   </button>
                 )}
+                <button
+                  type="button"
+                  aria-label={t("编辑 {{id}}", { id: s.id })}
+                  onClick={() => setEditingId(s.id)}
+                >
+                  {t("编辑")}
+                </button>
                 <button onClick={() => void remove(s.id)}>{t("删除")}</button>
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+
+      {builtins.some((item) => !item.present) && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-heading-row">
+            <h3>{t("内置模板")}</h3>
+          </div>
+          <p className="field-help">
+            {t(
+              "模板只提供请求头与凭证结构，不含任何服务地址。填写你所在环境的地址后添加，再在“编辑”里填 Token。",
+            )}
+          </p>
+          <ul className="mcp-builtin-list">
+            {builtins
+              .filter((item) => !item.present)
+              .map((item) => (
+                <li key={item.server.id} className="mcp-builtin-item">
+                  <span>
+                    {item.server.name ?? item.server.id}
+                    {item.description ? ` · ${item.description}` : ""}
+                  </span>
+                  {(item.endpoints ?? []).map((field) => (
+                    <label key={field.key} className="mcp-secret-row">
+                      <span>
+                        {t(field.label)}（{item.server.id}）
+                      </span>
+                      <input
+                        aria-label={t("{{label}}（{{id}}）", {
+                          label: t(field.label),
+                          id: item.server.id,
+                        })}
+                        placeholder={t("手动输入")}
+                        value={builtinInputs[item.server.id]?.[field.key] ?? ""}
+                        onChange={(e) =>
+                          setBuiltinInputs({
+                            ...builtinInputs,
+                            [item.server.id]: {
+                              ...(builtinInputs[item.server.id] ?? {}),
+                              [field.key]: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                      {field.hint && <span className="caption">{t(field.hint)}</span>}
+                    </label>
+                  ))}
+                  <button
+                    type="button"
+                    aria-label={t("按模板添加 {{id}}", { id: item.server.id })}
+                    onClick={() => void addBuiltin(item)}
+                  >
+                    {t("按模板添加")}
+                  </button>
+                </li>
+              ))}
+          </ul>
+        </div>
+      )}
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card-heading-row">
@@ -561,6 +688,19 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
       <p style={{ color: "#666", fontSize: 12 }}>
         日志抽屉在 S17 流程页接入（记录流/审计抽屉同源）。
       </p>
+
+      {editingId && (
+        <McpServerEditor
+          bridge={bridge}
+          serverId={editingId}
+          onClose={() => setEditingId(null)}
+          onSaved={(message) => {
+            setServerActionResult(message);
+            setError(null);
+            void refresh();
+          }}
+        />
+      )}
     </section>
   );
 }

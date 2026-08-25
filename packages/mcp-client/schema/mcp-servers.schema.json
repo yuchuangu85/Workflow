@@ -35,6 +35,10 @@
         }
       }
     },
+    "removedBuiltins": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "servers": {
       "type": "array",
       "items": {

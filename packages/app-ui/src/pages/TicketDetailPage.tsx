@@ -5,6 +5,7 @@ import { taskApi, ticketApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import type { TicketDetail } from "../types";
 import { DuplicatePanel } from "../components/DuplicatePanel";
+import { RichText } from "../components/RichText";
 import { StatusBadge } from "../components/StatusBadge";
 import { useTranslation } from "react-i18next";
 
@@ -94,7 +95,11 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
       <div className="split-grid">
         <div className="card">
           <h3>{t("描述")}</h3>
-          <p style={{ whiteSpace: "pre-wrap" }}>{detail.descriptionMd || t("（无描述）")}</p>
+          <RichText
+            value={detail.descriptionMd}
+            emptyText={t("（无描述）")}
+            aria-label={t("工单描述")}
+          />
           <h3>{t("字段")}</h3>
           <table>
             <tbody>
@@ -148,7 +153,7 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
           {detail.comments.map((c) => (
             <div key={c.id} style={{ marginBottom: 8 }}>
               <strong>{c.author}</strong> <span style={{ color: "#888" }}>{c.created}</span>
-              <p style={{ margin: "2px 0", whiteSpace: "pre-wrap" }}>{c.body}</p>
+              <RichText value={c.body} emptyText={t("（无内容）")} aria-label={t("评论内容")} />
             </div>
           ))}
         </div>

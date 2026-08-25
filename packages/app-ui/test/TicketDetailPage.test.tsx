@@ -1,0 +1,108 @@
+// 工单详情页富文本描述渲染：Jira HTML 按渲染结果展示，可切原文，纯文本仍按原样。
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { IpcBridge } from "../src/bridge";
+import { TicketDetailPage } from "../src/pages/TicketDetailPage";
+
+const JIRA_HTML =
+  '<p><span style="font-size:10.5pt; font-weight:bolder">DEFECT DESCRIPTION:</span></p>\n' +
+  '<p style="margin-bottom:14px">Home screen grid从4*5更改为5*5后，文件夹的第二屏应用消失</p>\n' +
+  "<script>alert(1)</script>";
+
+function detail(descriptionMd: string, comments: unknown[] = []) {
+  return {
+    key: "MX-1",
+    title: "文件夹第二屏应用消失",
+    type: "Defect",
+    status: "Open",
+    priority: "High",
+    assignee: null,
+    reporter: null,
+    project: "MX",
+    components: [],
+    labels: [],
+    fixVersions: [],
+    affectsVersions: [],
+    descriptionMd,
+    environment: null,
+    url: "",
+    createdAt: null,
+    updatedAt: "2026-08-25T00:00:00.000Z",
+    attachments: [],
+    comments,
+  };
+}
+
+function bridge(ticketDetail: unknown): IpcBridge {
+  return {
+    invoke: vi.fn(async (channel: string) => {
+      if (channel === "ticket.get") return { ok: true, data: ticketDetail };
+      if (channel === "task.list") return { ok: true, data: [] };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    }),
+    on: vi.fn(() => () => undefined),
+  };
+}
+
+function renderPage(ticketDetail: unknown): void {
+  render(
+    <TicketDetailPage
+      bridge={bridge(ticketDetail)}
+      ticketKey="MX-1"
+      onBack={() => undefined}
+      onOpenFlow={() => undefined}
+    />,
+  );
+}
+
+describe("工单详情页描述渲染", () => {
+  it("Jira HTML 描述按 HTML 渲染，样式与脚本被剥离", async () => {
+    renderPage(detail(JIRA_HTML));
+
+    const block = await screen.findByLabelText("工单描述");
+    // 标签被真正解析，而不是当成纯文本显示出尖括号。
+    expect(block.querySelector("p")).toBeTruthy();
+    expect(block.textContent).toContain("DEFECT DESCRIPTION:");
+    expect(block.textContent).toContain("文件夹的第二屏应用消失");
+    expect(block.textContent).not.toContain("<p>");
+    expect(block.innerHTML).not.toContain("style=");
+    expect(block.querySelector("script")).toBeNull();
+    expect(screen.getByText(/已过滤不安全标签/)).toBeTruthy();
+  });
+
+  it("可切换查看 HTML 原文再切回渲染结果", async () => {
+    renderPage(detail(JIRA_HTML));
+    fireEvent.click(await screen.findByRole("button", { name: "切换描述原文" }));
+
+    // 原文视图里能看到标签本身。
+    await waitFor(() => expect(screen.getByText(/<span style=/)).toBeTruthy());
+    expect(screen.queryByLabelText("工单描述")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "切换描述原文" }));
+    await waitFor(() => expect(screen.getByLabelText("工单描述")).toBeTruthy());
+  });
+
+  it("纯文本描述保持原样，不出现 HTML 切换入口", async () => {
+    renderPage(detail("1.桌面存在超过一屏内容的文件夹\n2.长按桌面空白处"));
+
+    const block = await screen.findByLabelText("工单描述");
+    expect(block.textContent).toContain("1.桌面存在超过一屏内容的文件夹");
+    expect(screen.queryByRole("button", { name: "切换描述原文" })).toBeNull();
+  });
+
+  it("空描述显示占位文案", async () => {
+    renderPage(detail(""));
+    expect(await screen.findByText("（无描述）")).toBeTruthy();
+  });
+
+  it("评论体是 HTML 时同样净化后渲染", async () => {
+    renderPage(
+      detail("纯文本描述", [
+        { id: "c1", author: "马志欣", created: "2026-08-25", body: "<p><b>已复现</b></p>" },
+      ]),
+    );
+
+    const comment = await screen.findByLabelText("评论内容");
+    expect(comment.querySelector("b")?.textContent).toBe("已复现");
+  });
+});

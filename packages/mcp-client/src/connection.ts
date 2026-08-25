@@ -68,6 +68,9 @@ export class McpConnection extends EventEmitter {
   constructor(
     private readonly config: McpServerConfig,
     private readonly transportFactory: (c: McpServerConfig) => Transport = createTransport,
+    // 建连前解析 headers 里的 vault:// 引用；缺省时原样使用配置（凭证不入配置，见 secrets.ts）。
+    private readonly prepareConfig: (c: McpServerConfig) => Promise<McpServerConfig> = async (c) =>
+      c,
   ) {
     super();
     this.state = config.enabled === false ? "DISABLED" : "IDLE";
@@ -198,7 +201,8 @@ export class McpConnection extends EventEmitter {
     this.closedByUser = false;
     this.setState(this.config.transport === "stdio" ? "SPAWNING" : "CONNECTING");
     try {
-      const transport = this.transportFactory(this.config);
+      // 每次建连都重新解析凭证：用户改完 Token 手动重连即可生效，不必重启应用。
+      const transport = this.transportFactory(await this.prepareConfig(this.config));
       this.wire(transport);
       this.transport = transport;
       await transport.start();
@@ -291,9 +295,10 @@ export class McpConnection extends EventEmitter {
 export async function testConnection(
   config: McpServerConfig,
   factory: (c: McpServerConfig) => Transport = createTransport,
+  prepareConfig?: (c: McpServerConfig) => Promise<McpServerConfig>,
 ): Promise<TestConnectionResult> {
   const start = Date.now();
-  const conn = new McpConnection({ ...config, enabled: true }, factory);
+  const conn = new McpConnection({ ...config, enabled: true }, factory, prepareConfig);
   await conn.connect();
   const result: TestConnectionResult = {
     protocolVersion: conn.initialized?.protocolVersion ?? "unknown",

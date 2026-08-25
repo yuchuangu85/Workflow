@@ -64,6 +64,63 @@ describe("MCPConnection（S4）", () => {
     expect(conn.currentState).toBe("DISABLED");
   });
 
+  it("建连前解析 headers 的 vault 引用，每次重连都重新读取凭证", async () => {
+    const seenTokens: Array<string | undefined> = [];
+    let token = "first-token";
+    const conn = new McpConnection(
+      {
+        id: "vault-http",
+        enabled: true,
+        transport: "http",
+        url: "https://mcp.invalid",
+        headers: { "X-JIRA-TOKEN": "vault://mcp-jira-token" },
+        retry: { max: 0 },
+      },
+      (config) => {
+        seenTokens.push(config.headers?.["X-JIRA-TOKEN"]);
+        return {
+          start: async () => undefined,
+          send: async () => {
+            throw new Error("stub");
+          },
+          onMessage: () => undefined,
+          onClose: () => undefined,
+          close: async () => undefined,
+        };
+      },
+      async (config) => ({ ...config, headers: { "X-JIRA-TOKEN": token } }),
+    );
+
+    await expect(conn.connect()).rejects.toThrow("stub");
+    token = "rotated-token";
+    await expect(conn.retry()).rejects.toThrow("stub");
+
+    expect(seenTokens).toEqual(["first-token", "rotated-token"]);
+  });
+
+  it("凭证解析失败进入 FAILED 且错误可展示", async () => {
+    const conn = new McpConnection(
+      {
+        id: "missing-secret",
+        enabled: true,
+        transport: "http",
+        url: "https://mcp.invalid",
+        headers: { "X-JIRA-TOKEN": "vault://mcp-jira-token" },
+        retry: { max: 0 },
+      },
+      () => {
+        throw new Error("不该建立传输");
+      },
+      async () => {
+        throw new Error("请求头 X-JIRA-TOKEN 的 vault 条目 mcp-jira-token 未配置");
+      },
+    );
+
+    await expect(conn.connect()).rejects.toThrow("vault 条目 mcp-jira-token 未配置");
+    expect(conn.currentState).toBe("FAILED");
+    expect(conn.lastError).toContain("mcp-jira-token 未配置");
+  });
+
   it("异步发送失败立即终止请求并保留可展示的错误原因", async () => {
     const transport: Transport = {
       start: async () => undefined,

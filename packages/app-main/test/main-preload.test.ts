@@ -4,8 +4,18 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("electron", () => {
   const ipcHandlers = new Map<string, unknown>();
   const exposed: Record<string, unknown> = {};
+  const navHandlers = new Map<string, (...a: unknown[]) => void>();
+  const openHandlers: Array<(d: { url: string }) => unknown> = [];
   class FakeWindow {
-    webContents = { send: vi.fn() };
+    webContents = {
+      send: vi.fn(),
+      setWindowOpenHandler: (fn: (d: { url: string }) => unknown) => {
+        openHandlers.push(fn);
+      },
+      on: (event: string, fn: (...a: unknown[]) => void) => {
+        navHandlers.set(event, fn);
+      },
+    };
     loadURL = vi.fn().mockResolvedValue(undefined);
     loadFile = vi.fn().mockResolvedValue(undefined);
     static getAllWindows(): FakeWindow[] {
@@ -22,6 +32,7 @@ vi.mock("electron", () => {
     dialog: {
       showSaveDialog: vi.fn().mockResolvedValue({ canceled: true }),
     },
+    shell: { openExternal: vi.fn().mockResolvedValue(undefined) },
     BrowserWindow: FakeWindow,
     ipcMain: {
       handle: (ch: string, fn: unknown) => {
@@ -41,6 +52,8 @@ vi.mock("electron", () => {
     },
     __ipcHandlers: ipcHandlers,
     __exposed: exposed,
+    __openHandlers: openHandlers,
+    __navHandlers: navHandlers,
   };
 });
 
@@ -70,6 +83,36 @@ describe("main.ts 装配（S21）", () => {
     void ipcMain;
     if (origHome === undefined) delete process.env.MX_AGENT_HOME;
     else process.env.MX_AGENT_HOME = origHome;
+  });
+
+  it("工单描述里的外链走系统浏览器，不在应用内开窗/导航", async () => {
+    await import("../src/main");
+    const hooks = electron as unknown as {
+      __openHandlers: Array<(d: { url: string }) => { action: string }>;
+      __navHandlers: Map<string, (e: { preventDefault: () => void }, url: string) => void>;
+      shell: { openExternal: ReturnType<typeof vi.fn> };
+    };
+    await vi.waitFor(() => expect(hooks.__openHandlers.length).toBeGreaterThan(0));
+
+    // window.open：一律拒绝新窗口，http/mailto 交给系统浏览器。
+    const openHandler = hooks.__openHandlers[0]!;
+    expect(openHandler({ url: "https://jira.example.com/browse/LAUNCHER-1" })).toEqual({
+      action: "deny",
+    });
+    expect(hooks.shell.openExternal).toHaveBeenCalledWith(
+      "https://jira.example.com/browse/LAUNCHER-1",
+    );
+    expect(openHandler({ url: "mailto:someone@example.com" })).toEqual({ action: "deny" });
+
+    // will-navigate：本地页面放行，外链拦下后外跳。
+    const navigate = hooks.__navHandlers.get("will-navigate")!;
+    const localEvent = { preventDefault: vi.fn() };
+    navigate(localEvent, "file:///app/index.html");
+    expect(localEvent.preventDefault).not.toHaveBeenCalled();
+    const remoteEvent = { preventDefault: vi.fn() };
+    navigate(remoteEvent, "https://evil.example.com/");
+    expect(remoteEvent.preventDefault).toHaveBeenCalled();
+    expect(hooks.shell.openExternal).toHaveBeenCalledWith("https://evil.example.com/");
   });
 });
 

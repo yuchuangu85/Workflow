@@ -8,6 +8,11 @@ import type { PullResult, PullStats, SearchResult } from "../types";
 import { DuplicatePanel } from "../components/DuplicatePanel";
 import { FilterPanel } from "../components/FilterPanel";
 import { StatusBadge } from "../components/StatusBadge";
+import {
+  MCP_PROMPT_COMBINED_EXAMPLE,
+  MCP_PROMPT_FORMAT_HINT,
+  MCP_PROMPT_GROUPS,
+} from "../mcp-prompt-templates";
 import { useTranslation } from "react-i18next";
 
 interface Props {
@@ -89,9 +94,50 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
   );
   const stopPullRequested = useRef(false);
   const [searching, setSearching] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [showDup, setShowDup] = useState(false);
+  const [showPromptHints, setShowPromptHints] = useState(false);
   const [jiraMcpConfigured, setJiraMcpConfigured] = useState<boolean | null>(null);
+  const [starting, setStarting] = useState("");
+  const naturalLanguageInput = useRef<HTMLInputElement | null>(null);
+
+  // 开始分析：创建任务后跳流程页。失败必须显式报错——原来 .then 没有 .catch，
+  // 未配置 Jira 之类的 reject 会被静默吞掉，界面表现就是"点了没反应"。
+  const startTask = useCallback(
+    async (key: string): Promise<void> => {
+      setStarting(key);
+      setError("");
+      setNotice("");
+      try {
+        const { taskId } = await tasks.create(key);
+        onStartTask(taskId);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setStarting("");
+      }
+    },
+    [tasks, onStartTask],
+  );
+
+  // 选中模板只填入输入框并聚焦，不自动查询：用户可以先按需改词再回车。
+  const applyPromptTemplate = useCallback((prompt: string): void => {
+    setNaturalLanguageQuery(prompt);
+    setShowPromptHints(false);
+    naturalLanguageInput.current?.focus();
+  }, []);
+
+  // 提示弹窗的 Escape 走全局监听：弹窗本身未必持有焦点，挂在节点上会漏掉按键。
+  useEffect(() => {
+    if (!showPromptHints) return undefined;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") setShowPromptHints(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showPromptHints]);
 
   const searchJql = buildTicketListJql(projectName, keyword, conditions, logic);
 
@@ -137,6 +183,47 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
       setSearching(false);
     }
   }, [tickets, projectName, keyword, conditions, logic, jiraMcpConfigured, t]);
+
+  // 批量导入：勾选的远程工单取全量详情入本地库，随后按当前查询区刷新列表。
+  const importSelected = useCallback(async () => {
+    const keys = [...selected];
+    if (keys.length === 0) return;
+    setImporting(true);
+    setError("");
+    setNotice("");
+    try {
+      const { imported, failed } = await tickets.import(keys);
+      setNotice(
+        failed.length > 0
+          ? t("已导入 {{imported}} 条，{{failed}} 条失败：{{keys}}", {
+              imported: imported.length,
+              failed: failed.length,
+              keys: failed.join("、"),
+            })
+          : t("已导入 {{imported}} 条工单到本地库", { imported: imported.length }),
+      );
+      // 刷新只为回填本地状态；两个查询函数自行捕获错误，不会覆盖导入结果提示。
+      if (queryMode === "mcp") {
+        if (naturalLanguageQuery.trim()) await queryNaturalLanguage();
+      } else if (searchJql) {
+        await queryJiraMcp();
+      }
+    } catch (err) {
+      setNotice("");
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  }, [
+    tickets,
+    selected,
+    queryMode,
+    naturalLanguageQuery,
+    searchJql,
+    queryNaturalLanguage,
+    queryJiraMcp,
+    t,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -235,6 +322,29 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
     <section className="page">
       <div className="page-toolbar">
         <h2 style={{ margin: 0 }}>{t("工单列表")}</h2>
+        <div className="segmented-control" aria-label={t("查询方式")}>
+          <button
+            type="button"
+            className={queryMode === "mcp" ? "active" : undefined}
+            aria-pressed={queryMode === "mcp"}
+            disabled={pulling}
+            onClick={() => {
+              setQueryMode("mcp");
+              setShowFilter(false);
+            }}
+          >
+            {t("MCP 查询")}
+          </button>
+          <button
+            type="button"
+            className={queryMode === "conditions" ? "active" : undefined}
+            aria-pressed={queryMode === "conditions"}
+            disabled={pulling}
+            onClick={() => setQueryMode("conditions")}
+          >
+            {t("Jira 条件查询")}
+          </button>
+        </div>
         <select
           value={group}
           onChange={(e) => setGroup(e.target.value as GroupKey)}
@@ -256,20 +366,11 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           </button>
         )}
         <button
-          disabled={selected.size === 0 || !jiraMcpConfigured}
-          onClick={() => {
-            void tickets
-              .import([...selected])
-              .then(() => {
-                if (projectName.trim()) return queryJiraMcp();
-                return undefined;
-              })
-              .catch((err: unknown) => {
-                setError(err instanceof Error ? err.message : String(err));
-              });
-          }}
+          disabled={selected.size === 0 || !jiraMcpConfigured || importing}
+          aria-label={t("批量导入")}
+          onClick={() => void importSelected()}
         >
-          {t("批量导入")}
+          {importing ? t("导入中…") : `${t("批量导入")}(${selected.size})`}
         </button>
         {queryMode === "conditions" && (
           <button onClick={() => setShowDup(true)}>{t("重复查找")}</button>
@@ -299,33 +400,10 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         )}
       </div>
 
-      <div className="segmented-control" aria-label={t("查询方式")}>
-        <button
-          type="button"
-          className={queryMode === "mcp" ? "active" : undefined}
-          aria-pressed={queryMode === "mcp"}
-          disabled={pulling}
-          onClick={() => {
-            setQueryMode("mcp");
-            setShowFilter(false);
-          }}
-        >
-          {t("MCP 查询")}
-        </button>
-        <button
-          type="button"
-          className={queryMode === "conditions" ? "active" : undefined}
-          aria-pressed={queryMode === "conditions"}
-          disabled={pulling}
-          onClick={() => setQueryMode("conditions")}
-        >
-          {t("Jira 条件查询")}
-        </button>
-      </div>
-
       {queryMode === "mcp" ? (
         <div className="ticket-query-bar">
           <input
+            ref={naturalLanguageInput}
             aria-label={t("自然语言查询")}
             disabled={pulling}
             value={naturalLanguageQuery}
@@ -342,6 +420,17 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
             onClick={() => void queryNaturalLanguage()}
           >
             {searching ? t("查询中…") : t("MCP 自然语言查询")}
+          </button>
+          <button
+            type="button"
+            className="hint-icon-button"
+            aria-label={t("查询提示")}
+            title={t("查询提示")}
+            aria-haspopup="dialog"
+            aria-expanded={showPromptHints}
+            onClick={() => setShowPromptHints(true)}
+          >
+            ?
           </button>
         </div>
       ) : (
@@ -387,6 +476,12 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
       )}
 
       {error && <p className="error-message">{error}</p>}
+
+      {notice && (
+        <p className="success-message" role="status" aria-label={t("导入结果")}>
+          {notice}
+        </p>
+      )}
 
       {queryMode === "conditions" && showFilter && (
         <FilterPanel
@@ -501,11 +596,10 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
                 <button onClick={() => onOpen(r.key)}>{t("查看")}</button>
                 <button
                   className="primary"
-                  onClick={() => {
-                    void tasks.create(r.key).then(({ taskId }) => onStartTask(taskId));
-                  }}
+                  disabled={starting === r.key}
+                  onClick={() => void startTask(r.key)}
                 >
-                  {t("开始")}
+                  {starting === r.key ? t("启动中…") : t("开始")}
                 </button>
               </td>
             </tr>
@@ -546,6 +640,58 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           onClose={() => setShowDup(false)}
           onOpenTicket={onOpen}
         />
+      )}
+
+      {showPromptHints && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          // 点遮罩关闭；事件源判断避免点在弹窗内部时冒泡关闭。
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setShowPromptHints(false);
+          }}
+        >
+          <div
+            className="modal-sheet prompt-hint-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("查询提示")}
+          >
+            <div className="card-heading-row">
+              <h3>{t("查询提示")}</h3>
+              <button
+                type="button"
+                aria-label={t("关闭")}
+                onClick={() => setShowPromptHints(false)}
+              >
+                {t("关闭")}
+              </button>
+            </div>
+            <p className="muted">{t(MCP_PROMPT_FORMAT_HINT)}</p>
+            <p className="muted">
+              {t("多个条件可以写在一句里，例如")}：{t(MCP_PROMPT_COMBINED_EXAMPLE)}
+            </p>
+            {MCP_PROMPT_GROUPS.map((group) => (
+              <div className="prompt-hint-group" key={group.title}>
+                <h4>{t(group.title)}</h4>
+                <ul className="prompt-hint-list">
+                  {group.prompts.map((prompt) => (
+                    <li key={prompt}>
+                      <button
+                        type="button"
+                        className="prompt-hint-item"
+                        onClick={() => applyPromptTemplate(t(prompt))}
+                      >
+                        {t(prompt)}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+            <p className="caption">{t("选择后会填入输入框，可直接修改再查询。")}</p>
+          </div>
+        </div>
       )}
     </section>
   );

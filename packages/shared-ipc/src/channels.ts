@@ -54,9 +54,12 @@ export const CHANNELS = {
   },
   mcp: {
     list: "mcp.list",
+    get: "mcp.get",
+    builtins: "mcp.builtins",
     tools: "mcp.tools",
     add: "mcp.add",
     update: "mcp.update",
+    setSecret: "mcp.setSecret",
     importConfig: "mcp.importConfig",
     exportConfig: "mcp.exportConfig",
     remove: "mcp.remove",
