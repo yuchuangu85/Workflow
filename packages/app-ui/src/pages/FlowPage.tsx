@@ -619,6 +619,9 @@ function FlowConfirmationCard(props: {
     revision?: number;
     conversation?: Array<{ role?: string; content?: string; revision?: number }>;
     repositories?: Array<{ id: string; name?: string; path: string }>;
+    sourceRepository?: { id?: string; name?: string; path?: string };
+    suspects?: Array<{ repoId?: string; file?: string; line?: number; symbol?: string; evidence?: string }>;
+    agentResult?: { hypotheses?: Array<{ statement?: string; confidence?: number }> } | null;
     [k: string]: unknown;
   };
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
@@ -741,6 +744,42 @@ function FlowConfirmationCard(props: {
                 </label>
               ))}
             </fieldset>
+          </div>
+        ) : props.pending.gate === "SOURCE_LOCATE_CONFIRM" ? (
+          <div>
+            <p>{p.reason ?? "源码定位已完成，请确认定位结果后继续。"}</p>
+            {p.sourceRepository && (
+              <p>
+                源码：<strong>{p.sourceRepository.name ?? p.sourceRepository.id ?? "—"}</strong>
+                {p.sourceRepository.path && <code style={{ marginLeft: 8 }}>{p.sourceRepository.path}</code>}
+              </p>
+            )}
+            {Array.isArray(p.suspects) && p.suspects.length > 0 ? (
+              <div aria-label="源码定位候选">
+                <strong>候选源码位置</strong>
+                <ul>
+                  {p.suspects.map((suspect, index) => (
+                    <li key={`${suspect.repoId ?? "repo"}-${suspect.file ?? "file"}-${suspect.line ?? index}`}>
+                      {suspect.file ?? "未知文件"}:{suspect.line ?? "—"}
+                      {suspect.symbol ? ` · ${suspect.symbol}` : ""}
+                      {suspect.evidence ? <span className="muted">（{suspect.evidence}）</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="muted">当前未得到具体文件候选，请确认后让修复方案 Agent 继续分析。</p>
+            )}
+            {p.agentResult?.hypotheses && p.agentResult.hypotheses.length > 0 && (
+              <div>
+                <strong>分析提示</strong>
+                <ul>
+                  {p.agentResult.hypotheses.map((hypothesis, index) => (
+                    <li key={index}>{hypothesis.statement ?? "—"}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         ) : props.pending.gate === "G4" && Array.isArray(p.transitions) ? (
           <div>
@@ -883,6 +922,15 @@ function FlowConfirmationCard(props: {
               onClick={() => void decide("approve", { repositoryId })}
             >
               已处理，继续下一步
+            </button>
+          ) : props.pending.gate === "SOURCE_LOCATE_CONFIRM" ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => void decide("approve")}
+            >
+              定位合理，继续生成修复方案
             </button>
           ) : (
             <>

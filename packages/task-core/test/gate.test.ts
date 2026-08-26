@@ -27,6 +27,7 @@ describe("Gate（S12）", () => {
       "LOG_ANALYSIS",
       "SOURCE_CONFIG",
       "SOURCE_SELECT",
+      "SOURCE_LOCATE_CONFIRM",
       "G1",
       "G2",
       "G3",

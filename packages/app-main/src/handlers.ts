@@ -948,7 +948,7 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
     /**
      * 任务中心列表（IPC 契约 §5.4 task.list { filter? }）。
      * 内存 runner 与 task_session 归档行按 taskId 合并：runner 优先（带 output/pending）。
-     * 主进程启动时会恢复未结束任务：带人工 pending 的保留审批检查点，无 pending 的 RUNNING 检查点转为可继续状态；其余历史行保持 live=false。
+     * 主进程启动时会恢复未结束任务：带人工 pending 的保留审批检查点，无 pending 的 RUNNING 检查点转为可继续状态；FAILED 检查点恢复为可重试 runner；其余历史行保持 live=false。
      */
     list(payload?: unknown): TaskView[] {
       const p = (payload ?? {}) as { filter?: { group?: string; ticketKey?: string } };
@@ -968,7 +968,7 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
     },
     /**
      * 单个任务详情。与 list 一致：registry 优先，退到 task_session 归档行。
-     * 重启恢复的人工 pending 由 registry 返回 live=true；终态或不可恢复行仍可查看但只读。
+     * 重启恢复的人工 pending 和 FAILED 检查点由 registry 返回 live=true；DONE/ABORTED 或不可恢复行仍可查看但只读。
      */
     get(payload: unknown): TaskView {
       const p = (payload ?? {}) as { taskId?: string };

@@ -298,6 +298,65 @@ describe("task.get 任务详情", () => {
     expect(continued.pending?.gate).not.toBe("LOG_DOWNLOAD_DECISION");
   });
 
+  it("主进程重启后恢复 FAILED 任务，并允许从流程页重试", async () => {
+    const taskId = "task_MX-107_1";
+    tickets.upsert({
+      key: "MX-107",
+      title: "失败后可重试",
+      type: "Bug",
+      status: "Open",
+      priority: "P1",
+      assignee: null,
+      reporter: null,
+      project: "MX",
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "描述",
+      environment: null,
+      url: "",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    taskDao.upsert({
+      id: taskId,
+      ticket_key: "MX-107",
+      phase: "FAILED",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 4,
+      output_json: JSON.stringify({ ticket: fakeTicket("MX-107") }),
+      pending_json: null,
+      last_error: "分析失败",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    const isolatedTasks = {
+      list: () => {
+        const row = taskDao.get(taskId);
+        return row ? [row] : [];
+      },
+      get: (id: string) => taskDao.get(id),
+      upsert: (row: Parameters<TaskDao["upsert"]>[0]) => taskDao.upsert(row),
+    } as unknown as TaskDao;
+    const { registry, handlers } = makeHarness({}, isolatedTasks);
+
+    registry.restorePersisted();
+    expect(handlers.get({ taskId })).toMatchObject({
+      live: true,
+      phase: "FAILED",
+      status: "PAUSED",
+      lastError: "分析失败",
+    });
+
+    await handlers.retry({ taskId });
+    expect(handlers.get({ taskId }).live).toBe(true);
+    expect(handlers.get({ taskId }).phase).not.toBe("FAILED");
+  });
+
   it("重启后没有 pending 的未结束任务显示可继续执行，并可恢复到流程节点", async () => {
     const taskId = "task_MX-106_1";
     tickets.upsert({
@@ -391,6 +450,9 @@ describe("并发槽与 FIFO 队列", () => {
     const first = await registry.create("MX-QUEUE-3");
     await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
     await first.decide(first.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => first.pending?.gate === "SOURCE_LOCATE_CONFIRM" || first.state.phase === "FAILED");
+    expect(first.pending?.gate).toBe("SOURCE_LOCATE_CONFIRM");
+    await first.decide(first.pending!.approvalId, "approve");
     await until(() => first.pending?.gate === "G1" || first.state.phase === "FAILED");
     expect(first.pending?.gate).toBe("G1");
 

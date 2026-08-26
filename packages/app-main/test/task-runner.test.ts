@@ -87,9 +87,13 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
   }
 }
 
-async function skipLogsForSourceLocation(runner: TaskRunner): Promise<void> {
+async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = true): Promise<void> {
   await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+  if (confirmSource) {
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
+  }
 }
 
 beforeAll(() => {});
@@ -159,6 +163,9 @@ describe("TaskRunner（S17 全流程）", () => {
     await waitFor(() => runner.state.phase === "VERIFIED" && runner.pending?.gate === "VERIFY");
     // 验证不通过 → 回 ANALYZING（FSM 回退路径）
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(runner.state.phase).not.toBe("FAILED");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     expect(runner.state.phase).toBe("PLAN_READY");
   });
@@ -170,6 +177,9 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "方案不可行");
     expect(runner.state.phase).toBe("FAILED");
     runner.retry();
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(runner.state.phase).not.toBe("FAILED");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY");
     expect(runner.state.status).toBe("RUNNING");
   });
@@ -292,7 +302,7 @@ describe("TaskRunner N5 源码配置门禁", () => {
     const sources: Array<{ id: string; name: string; path: string }> = [];
     const sourceRegistry = createSourceRegistry(sources);
     const runner = await sourceRegistry.create("MX-SOURCE-1");
-    await skipLogsForSourceLocation(runner);
+    await skipLogsForSourceLocation(runner, false);
     await waitFor(
       () => runner.pending?.gate === "SOURCE_CONFIG" || runner.state.phase === "FAILED",
     );
@@ -305,10 +315,30 @@ describe("TaskRunner N5 源码配置门禁", () => {
     const sourcePath = fs.mkdtempSync(path.join(dir, "source-configured-"));
     sources.push({ id: "configured", name: "已配置源码", path: sourcePath });
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(runner.state.phase).not.toBe("FAILED");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
 
     expect(runner.state.phase).not.toBe("FAILED");
     expect(runner.output.sourceRepository).toMatchObject({ id: "configured", path: sourcePath });
+  });
+
+  it("源码定位完成后必须人工确认，确认后才进入修复方案", async () => {
+    const sourceRegistry = createSourceRegistry([
+      { id: "configured-confirm", name: "待确认源码", path: dir },
+    ]);
+    const runner = await sourceRegistry.create("MX-SOURCE-CONFIRM");
+    await skipLogsForSourceLocation(runner, false);
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    expect(runner.state.phase).toBe("LOCATING");
+    expect(runner.pending?.payload).toMatchObject({
+      title: "确认源码定位结果",
+      sourceRepository: { id: "configured-confirm" },
+    });
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.pending?.gate === "G1");
+    expect(runner.state.phase).toBe("PLAN_READY");
   });
 
   it("配置多个源码时停在 N5，必须选择有效源码后继续", async () => {
@@ -319,7 +349,7 @@ describe("TaskRunner N5 源码配置门禁", () => {
       { id: "library", name: "基础库", path: sourceB },
     ]);
     const runner = await sourceRegistry.create("MX-SOURCE-2");
-    await skipLogsForSourceLocation(runner);
+    await skipLogsForSourceLocation(runner, false);
     await waitFor(
       () => runner.pending?.gate === "SOURCE_SELECT" || runner.state.phase === "FAILED",
     );
@@ -333,6 +363,9 @@ describe("TaskRunner N5 源码配置门禁", () => {
     expect(runner.pending?.gate).toBe("SOURCE_SELECT");
 
     await runner.decide(runner.pending!.approvalId, "approve", { repositoryId: "library" });
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(runner.state.phase).not.toBe("FAILED");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
 
     expect(runner.state.phase).not.toBe("FAILED");
@@ -397,7 +430,12 @@ describe("TaskRunner G1 修复方案多轮人机确认", () => {
 
 describe("TaskRunner Agent 分析集成", () => {
   it("N4 路由、N5 源码定位调用已启用 Agent，N6 使用其方案草稿进入 G1", async () => {
-    const calls: Array<{ stage: string; agentIds?: string[]; sourceRepository?: { id: string } }> = [];
+    const calls: Array<{
+      stage: string;
+      agentIds?: string[];
+      sourceRepository?: { id: string };
+      history?: Array<{ actor: "human" | "ai"; note: string }>;
+    }> = [];
     const agentRegistry = new TaskRegistry({
       tickets,
       tasks,
@@ -419,7 +457,12 @@ describe("TaskRunner Agent 分析集成", () => {
           };
         },
         async analyze(input, agentIds) {
-          calls.push({ stage: "analyze", agentIds, sourceRepository: input.sourceRepository });
+          calls.push({
+            stage: "analyze",
+            agentIds,
+            sourceRepository: input.sourceRepository,
+            history: input.history?.map(({ actor, note }) => ({ actor, note })),
+          });
           return [
             {
               agentId: "checkout-agent",
@@ -479,5 +522,30 @@ describe("TaskRunner Agent 分析集成", () => {
       files: ["CheckoutViewModel.kt"],
       agentId: "checkout-agent",
     });
+
+    const firstApprovalId = runner.pending!.approvalId;
+    await runner.decide(firstApprovalId, "approve", {
+      action: "revise",
+      feedback: "请增加重复回调和异常回滚的验证。",
+    });
+    await waitFor(() => runner.pending?.gate === "G1");
+    const analyzeCalls = calls.filter((call) => call.stage === "analyze");
+    expect(analyzeCalls).toHaveLength(2);
+    expect(analyzeCalls[1]).toMatchObject({
+      stage: "analyze",
+      sourceRepository: { id: "source-agent" },
+      history: expect.arrayContaining([
+        { actor: "human", note: "请增加重复回调和异常回滚的验证。" },
+      ]),
+    });
+    expect(runner.output.plan).toMatchObject({
+      revision: 2,
+      summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
+    });
+    expect(runner.output.planConversation).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: "human", content: "请增加重复回调和异常回滚的验证。" }),
+      ]),
+    );
   });
 });

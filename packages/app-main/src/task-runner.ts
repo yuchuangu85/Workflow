@@ -84,6 +84,7 @@ const RESTORABLE_GATES = new Set<GateKind | "VERIFY">([
   "LOG_ANALYSIS",
   "SOURCE_CONFIG",
   "SOURCE_SELECT",
+  "SOURCE_LOCATE_CONFIRM",
   "G1",
   "G2",
   "G3",
@@ -155,7 +156,7 @@ function queueStateFromRow(value: string): QueueState | null {
 }
 
 function taskStateFromRow(row: TaskSessionRow, restoredQueueState?: QueueState): TaskState | null {
-  if (!LINEAR_PHASES.includes(row.phase as TaskPhase)) return null;
+  if (row.phase !== "FAILED" && !LINEAR_PHASES.includes(row.phase as TaskPhase)) return null;
   const queueState = restoredQueueState ?? queueStateFromRow(row.queue_state);
   if (!queueState) return null;
   return {
@@ -187,7 +188,10 @@ export class TaskRunner {
     return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
   }
 
-  private agentInput(sourceRepository?: SourceRepository): AgentExecutionInput {
+  private agentInput(
+    sourceRepository?: SourceRepository,
+    history?: AgentExecutionInput["history"],
+  ): AgentExecutionInput {
     const ticket = this.output.ticket as JiraTicket | undefined;
     const evidence = (this.output.evidence ?? {
       summary: "尚未收集到日志证据，依据工单描述进行源码分析。",
@@ -203,6 +207,7 @@ export class TaskRunner {
       },
       evidence,
       sourceRepository,
+      history,
     };
   }
 
@@ -578,7 +583,15 @@ export class TaskRunner {
           } else {
             this.output.suspects = (this.output.suspects as unknown[]) ?? [];
           }
-          return { nextPhase: "LOCATING" };
+          // 源码定位结果必须由人工确认后才能进入修复方案，避免 AI 定位误判直接触发后续动作。
+          this.gateRequest("SOURCE_LOCATE_CONFIRM", {
+            title: "确认源码定位结果",
+            reason: "源码定位已完成，请检查候选文件、行号和分析依据；确认合理后再生成修复方案。",
+            sourceRepository,
+            suspects: this.output.suspects ?? [],
+            agentResult: this.output.agentResult ?? null,
+          });
+          return { nextPhase: "LOCATING", waitingHuman: true };
         },
       },
       // N6 方案（LOCATING → PLAN_READY，G1 门禁）
@@ -836,6 +849,23 @@ export class TaskRunner {
     if (!pending || pending.approvalId !== approvalId) {
       throw new TypedError("E_GATE_REQUIRED", "审批凭证不存在或已处理");
     }
+    if (pending.gate === "SOURCE_LOCATE_CONFIRM") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "请确认源码定位结果后继续；如需人工处理可先暂停流程");
+      }
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "source_location.confirmed",
+        taskId: this.state.id,
+        payload: { approvalId, note },
+      });
+      this.pending = null;
+      // N5 已完成，推进到 N6；不重跑源码定位。
+      this.fsm.state.nodeIndex += 1;
+      await this.continuePipeline();
+      return;
+    }
     if (pending.gate === "SOURCE_CONFIG") {
       if (decision !== "approve" || (payload as { mode?: unknown } | undefined)?.mode !== "retry") {
         throw new TypedError("E_VALIDATION", "请先配置源码路径，再重新检测");
@@ -987,18 +1017,65 @@ export class TaskRunner {
         if (feedback.trim().length > 4000) {
           throw new TypedError("E_VALIDATION", "修复方案反馈不能超过 4000 个字符");
         }
-        this.deps.gate.approve(approvalId, note);
         const currentPlan = (this.output.plan as Record<string, unknown> | undefined) ?? {};
         const revision = (typeof currentPlan.revision === "number" ? currentPlan.revision : 1) + 1;
-        const response =
-          `第 ${revision} 轮待确认方案：已记录人工反馈“${feedback.trim()}”。` +
-          "请依据该反馈复核修复范围、风险和回归测试后，再确认是否开始修复。";
-        this.output.plan = { ...currentPlan, summary: response, revision };
-        this.output.planConversation = [
+        const feedbackText = feedback.trim();
+        const now = new Date().toISOString();
+        const conversation = [
           ...this.planConversation(),
-          { role: "human", content: feedback.trim(), createdAt: new Date().toISOString() },
+          { role: "human", content: feedbackText, createdAt: now },
+        ] satisfies PlanConversationMessage[];
+        const sourceRepository = this.output.sourceRepository as SourceRepository | undefined;
+        let nextPlan: Record<string, unknown>;
+        if (this.deps.agentExecution) {
+          const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
+          const agentIds = [...(route?.agents ?? ["general"]), ...(route?.parallel ?? [])];
+          const results = await this.deps.agentExecution.analyze(
+            this.agentInput(sourceRepository, conversation.map((message) => ({
+              at: message.createdAt,
+              actor: message.role === "human" ? "human" : "ai",
+              note: message.content,
+            }))),
+            [...new Set(agentIds)],
+          );
+          if (results.length === 0) throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
+          const nextAgentResult = [...results].sort((a, b) => b.confidence - a.confidence)[0]!;
+          this.output.agentResults = results;
+          this.output.agentResult = nextAgentResult;
+          this.output.suspects = nextAgentResult.suspects;
+          const draft = nextAgentResult.planDraft;
+          nextPlan = {
+            summary: draft?.summary ?? "Agent 已根据人工反馈重新生成修复方案。",
+            rootCause: draft?.rootCause ?? currentPlan.rootCause,
+            files: draft?.files ?? currentPlan.files ?? [],
+            risk: draft?.risk,
+            testPlan: draft?.testPlan,
+            strategy: draft?.strategy,
+            agentId: nextAgentResult.agentId,
+            revision,
+          };
+          this.deps.audit.append({
+            actor: "system",
+            action: "agent.plan.reanalyzed",
+            taskId: this.state.id,
+            payload: { agentIds: results.map((result) => result.agentId), revision },
+          });
+        } else {
+          nextPlan = {
+            ...currentPlan,
+            summary:
+              `第 ${revision} 轮待确认方案：已记录人工反馈“${feedbackText}”。` +
+              "请依据该反馈复核修复范围、风险和回归测试后，再确认是否开始修复。",
+            revision,
+          };
+        }
+        const response = typeof nextPlan.summary === "string" ? nextPlan.summary : "Agent 已生成新的修复方案。";
+        this.output.plan = nextPlan;
+        this.output.planConversation = [
+          ...conversation,
           { role: "assistant", content: response, revision, createdAt: new Date().toISOString() },
         ] satisfies PlanConversationMessage[];
+        this.deps.gate.approve(approvalId, note);
         this.pending = null;
         const nextPending = this.requestPlanApproval();
         this.deps.audit.append({
@@ -1219,12 +1296,18 @@ export class TaskRegistry {
   restorePersisted(): void {
     for (const row of this.deps.tasks.list(200)) {
       if (this.runners.has(row.id)) continue;
-      if (row.phase === "DONE" || row.phase === "FAILED" || row.queue_state === "ABORTED") continue;
+      if (row.phase === "DONE" || row.queue_state === "ABORTED") continue;
+      const isRetryableFailure = row.phase === "FAILED";
       const queueState = queueStateFromRow(row.queue_state);
       const pending = parsePending(row.pending_json);
-      if (!queueState) continue;
-      const needsManualContinue = queueState === "RUNNING" && !pending;
-      const restoredQueueState: QueueState = needsManualContinue ? "PAUSED_BY_USER" : queueState;
+      // 失败任务不自动重跑，但恢复为暂停 runner，让流程页可以点击“重试”重新开始分析。
+      if (!queueState && !isRetryableFailure) continue;
+      const needsManualContinue = !isRetryableFailure && queueState === "RUNNING" && !pending;
+      const restoredQueueState: QueueState = isRetryableFailure
+        ? "PAUSED_BY_USER"
+        : needsManualContinue
+          ? "PAUSED_BY_USER"
+          : queueState!;
       const state = taskStateFromRow(row, restoredQueueState);
       if (!state) continue;
       const runner = new TaskRunner(this.runnerDeps, state, {
@@ -1233,7 +1316,7 @@ export class TaskRegistry {
         queueState: restoredQueueState,
       });
       this.runners.set(state.id, runner);
-      if (needsManualContinue) runner.persist();
+      if (needsManualContinue || isRetryableFailure) runner.persist();
       if (restoredQueueState === "QUEUED") this.enqueue(runner);
     }
     this.schedule();

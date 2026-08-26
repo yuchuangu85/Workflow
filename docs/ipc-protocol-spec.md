@@ -143,8 +143,8 @@ interface IpcError {
 
 `task.list` 把内存 runner 与 `task_session` 归档行按 taskId 合并，runner 优先。主进程启动时会从
 `task_session` 恢复未完成且带人工 `pending` 的安全检查点（不自动续跑），因此例如
-`LOG_DOWNLOAD_DECISION` 仍返回 `TaskView.live=true`，流程页可以继续审批；终态或无可恢复
-人工检查点的历史行保持 `live=false`。`task.get` 使用同一套回退（runner 优先，退到归档行）；
+`LOG_DOWNLOAD_DECISION`、`SOURCE_LOCATE_CONFIRM` 等人工检查点仍返回 `TaskView.live=true`，流程页可以继续处理；FAILED 检查点也会恢复为可重试 runner；DONE、ABORTED
+或无可恢复人工检查点的历史行保持 `live=false`。`task.get` 使用同一套回退（runner 优先，退到归档行）；
 两边都没有该 taskId 时才抛 `E_NOT_FOUND`。控制类通道（`task.pause`/`resume`/`abort`/`retry`/`approve`）
 仍要求内存 runner 存在，重启恢复的 pending runner 可直接复用这些通道。
 `filter.group` 取 `active | human | done | failed`（映射见 `ui-design.md` §8.1，与本地状态筛选
@@ -292,8 +292,8 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.add, repo.list, repo.remove, repo.sync, vault.delete, vault.list, vault.set
-- 已注册但未进入 CHANNELS：ticket.duplicateConfirm
+- 常量中未注册 handler：app.notify, app.openPath, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.sync, vault.delete, vault.list, vault.set
+- 已注册但未进入 CHANNELS：dataBackup.export, dataBackup.import, logDownload.delete, logDownload.getConfig, logDownload.list, logDownload.saveConfig, repo.selectDirectory, ticket.duplicateConfirm
 - TOPICS 中尚无生产发送点：filter.applied, logs.entry, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
@@ -309,7 +309,9 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 中设为 1~5。手动置顶/移除、仓库锁和 provider 信号量仍属于 `task-queue-concurrency.md` 的后续范围。
 
 已注册但未进入 `CHANNELS` 的 `ticket.duplicateConfirm` 是旧命名，另有规范内的
-`ticket.duplicate.confirm` handler。后续应通过代码变更消除，而不是把它默认为稳定协议。
+`ticket.duplicate.confirm` handler。`dataBackup.*`、`logDownload.*` 与 `repo.selectDirectory`
+是当前已落地但尚未纳入协议常量的扩展通道；后续应通过代码变更将它们纳入常量，而不是把
+差异默认为稳定协议。
 
 ### 11.2 preload 白名单状态
 

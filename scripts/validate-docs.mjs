@@ -124,7 +124,7 @@ const sourceErrorCodes = new Set(
 );
 for (const file of ["docs/ipc-protocol-spec.md", "docs/error-code-spec.md"]) {
   const codes = new Set(
-    [...read(file).matchAll(/^\| (E_[A-Z_]+)(?:（[^）]+）)? \|/gm)].map((match) => match[1]),
+    [...read(file).matchAll(/^\|\s+(E_[A-Z_]+)(?:（[^）]+）)?\s+\|/gm)].map((match) => match[1]),
   );
   const missing = [...sourceErrorCodes].filter((code) => !codes.has(code));
   const extra = [...codes].filter((code) => !sourceErrorCodes.has(code));
@@ -222,7 +222,7 @@ let variableScope;
 for (const line of variableDoc.split(/\r?\n/)) {
   const heading = /^## (?:[2-9]|10)\..*scope=(all|commit|transition)/.exec(line);
   if (heading) variableScope = heading[1];
-  const row = /^\| \$([a-zA-Z][a-zA-Z0-9.]*) \| (string\[\]|string|number|boolean) \|/.exec(line);
+  const row = /^\|\s+\$([a-zA-Z][a-zA-Z0-9.]*)\s+\|\s+(string\[\]|string|number|boolean)\s+\|/.exec(line);
   if (row) documentedVariables.set(row[1], { type: row[2], scope: variableScope });
 }
 
@@ -245,10 +245,10 @@ for (const name of documentedVariables.keys()) {
 
 const testCatalog = read("docs/test-case-catalog.md");
 const testCounts = {
-  unit: new Set([...testCatalog.matchAll(/\| (U-[A-Z]+-\d+) \|/g)].map((match) => match[1])).size,
-  integration: new Set([...testCatalog.matchAll(/\| (I-[A-Z]+-\d+) \|/g)].map((match) => match[1]))
+  unit: new Set([...testCatalog.matchAll(/\|\s+(U-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1])).size,
+  integration: new Set([...testCatalog.matchAll(/\|\s+(I-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1]))
     .size,
-  e2e: new Set([...testCatalog.matchAll(/\| (E2E-\d+) \|/g)].map((match) => match[1])).size,
+  e2e: new Set([...testCatalog.matchAll(/\|\s+(E2E-\d+)\s+\|/g)].map((match) => match[1])).size,
 };
 for (const [kind, count] of Object.entries(testCounts)) {
   const label = { unit: "单元", integration: "集成", e2e: "E2E" }[kind];

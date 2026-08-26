@@ -199,6 +199,12 @@ describe("E2E 主路径（S21）", () => {
       decision: "approve",
       payload: { mode: "skip" },
     });
+    const sourceConfirm = await waitPending("SOURCE_LOCATE_CONFIRM");
+    await invoke("task.approve", {
+      taskId,
+      approvalId: sourceConfirm.approvalId,
+      decision: "approve",
+    });
     const g1 = await waitPending("G1");
 
     // 3) G1 → G2 → G3 → 验证 → G4 逐级批准

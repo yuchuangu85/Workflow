@@ -128,6 +128,41 @@ describe("FlowPage（S17）", () => {
     });
   });
 
+  it("源码定位结果需要人工确认后才能进入修复方案", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "LOCATING",
+      nodeIndex: 5,
+      pending: {
+        approvalId: "ap-source-confirm",
+        gate: "SOURCE_LOCATE_CONFIRM",
+        payload: {
+          title: "确认源码定位结果",
+          reason: "源码定位已完成，请检查候选文件、行号和分析依据。",
+          sourceRepository: { id: "repo-main", name: "主源码", path: "/src/main" },
+          suspects: [{ repoId: "repo-main", file: "App.kt", line: 42, evidence: "stack frame" }],
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "确认源码定位结果（SOURCE_LOCATE_CONFIRM）" })).toBeTruthy();
+    expect(screen.getByText("App.kt:42")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "定位合理，继续生成修复方案" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-source-confirm",
+          decision: "approve",
+        },
+      });
+    });
+  });
+
   it("G1 可由人工确认方案合理后开始修复", async () => {
     const { bridge, calls } = makeBridge(baseView);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);

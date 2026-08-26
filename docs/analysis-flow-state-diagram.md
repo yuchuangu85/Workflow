@@ -16,7 +16,7 @@
 人工门禁也是流程检查点的一部分：
 
 - 日志决策：`LOG_DOWNLOAD_DECISION`、`LOG_DOWNLOAD`、`LOG_ANALYSIS`
-- 源码决策：`SOURCE_CONFIG`、`SOURCE_SELECT`
+- 源码决策：`SOURCE_CONFIG`、`SOURCE_SELECT`、`SOURCE_LOCATE_CONFIRM`
 - 修复与提交：`G1`、`G2`、`G3`
 - 验证与走单：`VERIFY`、`G4`
 
@@ -63,9 +63,9 @@ flowchart TD
     SRC -->|没有可用源码| SC[SOURCE_CONFIG\n提示配置源码]
     SC -->|配置源码后重新检测| N5
     SRC -->|配置多个源码| SS[SOURCE_SELECT\n人工选择对应源码]
-    SS -->|选择有效源码后继续| N5
-    SRC -->|只有一个可用源码| N6[N6 生成修复方案\nLOCATING → PLAN_READY]
-    SS --> N6
+    SS -->|选择源码后重新定位| N5
+    SRC -->|源码已定位| SCF[SOURCE_LOCATE_CONFIRM\n人工确认定位结果]
+    SCF -->|定位合理，继续| N6[N6 生成修复方案\nLOCATING → PLAN_READY]
 
     N6 --> G1{G1 修复方案人工处理}
     G1 -->|提交反馈| G1_REV[生成下一轮方案\n保留多轮对话记录]
@@ -180,7 +180,8 @@ stateDiagram-v2
 | `LOG_DOWNLOAD` | N2 / `FETCHED` | 已手动下载，继续，或不需要日志 | 继续时下载目录必须存在 `.log`、`.txt`、`.gz` 文件 | 无文件时停留当前节点并提示 |
 | `LOG_ANALYSIS` | N3 / `LOGS_DOWNLOADED` | 已处理，继续下一步，或不分析日志直接源码定位 | 必须明确选择 `analyze` 或 `skip` | 未选择不能通过 |
 | `SOURCE_CONFIG` | N5 / `ROUTING` | 配置源码，或配置完成后重新检测 | 必须存在有效源码目录 | 重新检测仍无源码时继续停留 |
-| `SOURCE_SELECT` | N5 / `ROUTING` | 选择源码后已处理，继续下一步 | 必须选择有效且存在的源码目录 | 未选择或路径无效不能通过 |
+| `SOURCE_SELECT` | N5 / `ROUTING` | 选择源码后重新执行定位 | 必须选择有效且存在的源码目录 | 未选择或路径无效不能通过 |
+| `SOURCE_LOCATE_CONFIRM` | N5 / `LOCATING` | 检查候选文件、行号和分析依据，确认后生成修复方案 | 人工点击“定位合理，继续生成修复方案” | 只能暂停人工处理，不能直接进入 N6 |
 | `G1` | N6 / `PLAN_READY` | 已处理，继续下一步；也可提交反馈重新生成方案 | 多轮反馈必须填写非空内容 | 驳回进入 `FAILED` |
 | `G2` | N10 / `COMMITTED` | 已处理，继续下一步 | 无额外表单 | 驳回进入 `FAILED` |
 | `G3` | N12 / `RESOLVED_LOCAL` | 已处理，继续下一步 | 无额外表单 | 驳回进入 `FAILED` |
