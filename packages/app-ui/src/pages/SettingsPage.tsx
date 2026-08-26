@@ -681,29 +681,31 @@ export function SettingsPage({
               导出应用托管的配置、工单与任务数据、报告、Skill 和 Agent 文件。普通备份不包含凭证、运行日志、源码缓存、任务工作区、备份目录和外部日志下载路径。
             </p>
           </div>
-          {dataBackupMessage && (
-            <p className="settings-feedback" role="status">
-              {dataBackupMessage}
-            </p>
-          )}
-          <div className="settings-actions">
-            <button
-              type="button"
-              className="primary"
-              disabled={dataBackupBusy}
-              onClick={() => void exportDataBackup()}
-            >
-              {dataBackupBusy ? "处理中…" : "导出完整数据备份"}
-            </button>
-            <button
-              type="button"
-              disabled={dataBackupBusy}
-              onClick={() => void importDataBackup()}
-            >
-              导入备份并合并
-            </button>
+          <div className="settings-card-footer">
+            {dataBackupMessage && (
+              <p className="settings-feedback" role="status">
+                {dataBackupMessage}
+              </p>
+            )}
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={dataBackupBusy}
+                onClick={() => void exportDataBackup()}
+              >
+                {dataBackupBusy ? "处理中…" : "导出完整数据备份"}
+              </button>
+              <button
+                type="button"
+                disabled={dataBackupBusy}
+                onClick={() => void importDataBackup()}
+              >
+                导入备份并合并
+              </button>
+            </div>
+            <p className="muted">合并导入只新增或更新备份中的数据，不会删除本机备份中没有的数据。</p>
           </div>
-          <p className="muted">合并导入只新增或更新备份中的数据，不会删除本机备份中没有的数据。</p>
         </section>
       );
     }
