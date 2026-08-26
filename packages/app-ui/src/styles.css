@@ -1342,6 +1342,11 @@ td button + button,
   margin-top: 18px;
 }
 
+/* Keep editable fields aligned with the card heading and row content. */
+.settings-view-card > .settings-form {
+  padding-inline: 20px;
+}
+
 .settings-form label {
   display: grid;
   gap: 6px;
