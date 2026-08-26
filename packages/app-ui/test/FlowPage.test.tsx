@@ -105,6 +105,9 @@ describe("FlowPage（S17）", () => {
 
     expect(await screen.findByText("N1 拉取工单 完成")).toBeTruthy();
     expect(screen.getByText("等待审批：G1")).toBeTruthy();
+    const recordsContent = screen.getByLabelText("记录流内容");
+    expect(recordsContent.className).toContain("flow-records-content");
+    expect(recordsContent.getAttribute("tabindex")).toBe("0");
   });
 
   it("等待人工处理时在流程页内展示确认卡，不用遮罩弹窗阻断流程查看", async () => {
@@ -219,6 +222,49 @@ describe("FlowPage（S17）", () => {
         },
       });
     });
+  });
+
+  it("日志下载决策展示云盘、描述链接和 Jira 附件压缩包", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-log-sources",
+        gate: "LOG_DOWNLOAD_DECISION",
+        payload: {
+          title: "是否下载日志",
+          downloadSources: [
+            {
+              kind: "cloud-share",
+              name: "SOC17MT6878NA-21680.zip",
+              url: "https://pan.tcl.com/s/HvkmKrEYTq0",
+            },
+            {
+              kind: "description-archive",
+              name: "bugtrace.zip",
+              url: "https://downloads.example.com/bugtrace.zip",
+            },
+            {
+              kind: "attachment-archive",
+              name: "device-logs.zip",
+              attachmentId: "attachment-zip",
+              size: 2 * 1024 * 1024,
+            },
+          ],
+        },
+      },
+    };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByLabelText("待下载日志来源")).toBeTruthy();
+    expect(screen.getByText(/SOC17MT6878NA-21680\.zip/)).toBeTruthy();
+    expect(screen.getByText(/device-logs\.zip/)).toBeTruthy();
+    expect(screen.getByText(/2\.0 MB/)).toBeTruthy();
+    expect(screen.getAllByRole("link", { name: "打开下载链接" })[0]?.getAttribute("href")).toBe(
+      "https://pan.tcl.com/s/HvkmKrEYTq0",
+    );
   });
 
   it("日志下载决策要求人工确认是否需要日志", async () => {
@@ -568,6 +614,52 @@ describe("FlowPage（S17）", () => {
         initialGetCount,
       );
     });
+  });
+
+  it("用户终止后显示重试，重试时清空上一轮记录流", async () => {
+    const abortedView: TaskView = {
+      ...baseView,
+      pending: null,
+      phase: "ANALYZING",
+      status: "ABORTED",
+      nodeIndex: 3,
+      lastError: "用户中止",
+    };
+    const restartedView: TaskView = {
+      ...abortedView,
+      phase: "FETCHED",
+      status: "RUNNING",
+      lastError: undefined,
+    };
+    let restarted = false;
+    const calls: Array<{ channel: string; payload: unknown }> = [];
+    const bridge: IpcBridge = {
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === "task.retry") {
+          restarted = true;
+          return { ok: true, data: { ok: true } };
+        }
+        if (channel === "task.get") return { ok: true, data: restarted ? restartedView : abortedView };
+        if (channel === "task.records") {
+          return {
+            ok: true,
+            data: restarted
+              ? [{ id: 20, ts: "10:01:00", actor: "human", text: "重新开始分析，已清空上一轮记录流" }]
+              : [{ id: 10, ts: "10:00:00", actor: "system", text: "上一轮记录" }],
+          };
+        }
+        return { ok: true, data: {} };
+      },
+      on: () => () => undefined,
+    };
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("上一轮记录")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => expect(calls).toContainEqual({ channel: "task.retry", payload: { taskId: "t1" } }));
+    expect(await screen.findByText("重新开始分析，已清空上一轮记录流")).toBeTruthy();
+    expect(screen.queryByText("上一轮记录")).toBeNull();
   });
 
   it("重试失败时显示错误而不是静默", async () => {

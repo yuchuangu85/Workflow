@@ -719,8 +719,38 @@ button.sidebar-item.active {
 
 .split-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  /* 记录流从原先约 3/4 的宽度缩至约 3/5，腾出的空间交给源码/节点详情。 */
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   gap: 16px;
+}
+
+.flow-records-panel {
+  min-width: 0;
+}
+
+/* 记录流独立双向滚动；单条记录保持一行，超出本栏宽度时可横向查看完整文本。 */
+.flow-records-content {
+  max-height: 360px;
+  overflow-x: auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  font-size: 13px;
+}
+
+.flow-record-item {
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+  gap: 8px;
+  padding: 2px 0;
+  border-bottom: 1px solid #f5f5f5;
+  white-space: nowrap;
+}
+
+.flow-record-time {
+  flex-shrink: 0;
+  color: #888;
 }
 
 .inspector-panel {
@@ -1155,8 +1185,9 @@ td button + button,
   text-align: center;
 }
 
+/* 设置页与其他 .page 页面共用 1440px 内容宽度，避免产生额外的左右留白。 */
 .settings-page {
-  max-width: 1120px;
+  max-width: none;
 }
 
 .page-context {

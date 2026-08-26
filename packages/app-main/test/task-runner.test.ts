@@ -8,7 +8,7 @@ import type { JiraRestClient } from "@mx/jira-client";
 import { GateManager } from "@mx/task-core";
 import type { JiraWorkflowService } from "@mx/task-core";
 import type { JiraTicket } from "@mx/jira-client";
-import { TaskRegistry, type TaskRunner } from "../src/task-runner";
+import { findLogDownloadSources, TaskRegistry, type TaskRunner } from "../src/task-runner";
 
 function fakeTicket(key: string): JiraTicket {
   return {
@@ -98,6 +98,108 @@ async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = tru
 
 beforeAll(() => {});
 afterAll(() => db.close());
+
+describe("日志下载来源扫描", () => {
+  it("识别云盘分享文件、描述 ZIP 链接和 Jira 附件压缩包", () => {
+    const sources = findLogDownloadSources(
+      [
+        "分享文件：SOC17MT6878NA-21680.zip",
+        "云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
+        "直链：https://downloads.example.com/logs/bugtrace.zip?token=abc",
+      ].join("\n"),
+      [
+        {
+          id: "attachment-zip",
+          filename: "device-logs.zip",
+          size: 2 * 1024 * 1024,
+          mimeType: "application/zip",
+          created: "2026-08-26T00:00:00.000Z",
+        },
+        {
+          id: "attachment-png",
+          filename: "screen.png",
+          size: 100,
+          mimeType: "image/png",
+          created: "2026-08-26T00:00:00.000Z",
+        },
+      ],
+    );
+
+    expect(sources).toEqual(
+      expect.arrayContaining([
+        {
+          kind: "cloud-share",
+          name: "SOC17MT6878NA-21680.zip",
+          url: "https://pan.tcl.com/s/HvkmKrEYTq0",
+        },
+        {
+          kind: "description-archive",
+          name: "bugtrace.zip",
+          url: "https://downloads.example.com/logs/bugtrace.zip?token=abc",
+        },
+        {
+          kind: "attachment-archive",
+          name: "device-logs.zip",
+          attachmentId: "attachment-zip",
+          size: 2 * 1024 * 1024,
+        },
+      ]),
+    );
+  });
+
+  it("N2 把扫描结果持久化到日志下载确认检查点", async () => {
+    const ticket = {
+      ...fakeTicket("MX-LOG-SOURCES"),
+      descriptionMd: "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
+    };
+    const sourceRegistry = new TaskRegistry({
+      tickets,
+      tasks,
+      audit,
+      gate: new GateManager(),
+      jira: {
+        getIssue: async () => ticket,
+        listAttachments: async () => [
+          {
+            id: "attachment-zip",
+            filename: "device-logs.zip",
+            size: 1024,
+            mimeType: "application/zip",
+            created: "2026-08-26T00:00:00.000Z",
+          },
+        ],
+      } as unknown as JiraRestClient,
+      workflow,
+      downloadRoot: path.join(dir, "downloads-source-scan"),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      onEvent: () => undefined,
+      upsertTicket: (value) =>
+        tickets.upsert({
+          ...value,
+          components: JSON.stringify(value.components),
+          labels: JSON.stringify(value.labels),
+          fix_versions: JSON.stringify(value.fixVersions),
+          affects_versions: JSON.stringify(value.affectsVersions),
+          description_md: value.descriptionMd,
+          created_at: value.createdAt,
+          updated_at: value.updatedAt,
+        }),
+    });
+
+    const runner = await sourceRegistry.create(ticket.key);
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    const payload = runner.pending!.payload as { downloadSources?: unknown[] };
+    expect(payload.downloadSources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "cloud-share", name: "SOC17MT6878NA-21680.zip" }),
+        expect.objectContaining({ kind: "attachment-archive", name: "device-logs.zip" }),
+      ]),
+    );
+    expect(JSON.parse(tasks.get(runner.state.id)?.output_json ?? "{}")).toMatchObject({
+      logDownloadSources: payload.downloadSources,
+    });
+  });
+});
 
 describe("TaskRunner（S17 全流程）", () => {
   it("开始→自动节点→G1 等待方案审批", async () => {

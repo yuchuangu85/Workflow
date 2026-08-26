@@ -42,10 +42,11 @@ function makeHarness(
   taskStore: TaskDao = taskDao,
 ) {
   const events: Array<{ topic: string; payload: unknown }> = [];
+  const audit = new AuditWriter(db);
   const registry = new TaskRegistry({
     tickets,
     tasks: taskStore,
-    audit: new AuditWriter(db),
+    audit,
     gate: new GateManager(),
     jira: undefined,
     ticketSource: { getIssue: vi.fn(async (key: string) => fakeTicket(key)) },
@@ -68,10 +69,10 @@ function makeHarness(
   const handlers = createTaskHandlers({
     registry,
     tasks: taskStore,
-    audit: new AuditWriter(db),
+    audit,
     tickets,
   });
-  return { registry, handlers, events };
+  return { registry, handlers, events, audit };
 }
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -125,6 +126,31 @@ describe("task.list 任务中心列表", () => {
     expect(records.length).toBeGreaterThan(0);
     expect(records.some((record) => record.text.includes("N1 拉取工单"))).toBe(true);
     expect(records.every((record) => record.id > 0 && record.ts && record.actor && record.text)).toBe(true);
+  });
+
+  it("用户中止后可重试，记录流仅展示新一轮记录且审计仍保留", async () => {
+    const { registry, handlers, audit } = makeHarness();
+    const runner = await registry.create("MX-RETRY-ABORT");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    audit.append({
+      actor: "system",
+      action: "previous.run.record",
+      taskId: runner.state.id,
+      payload: { reason: "上一轮专属记录" },
+    });
+
+    runner.abort("用户中止");
+    expect(runner.state.status).toBe("ABORTED");
+    handlers.retry({ taskId: runner.state.id });
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+
+    expect(runner.state.status).toBe("RUNNING");
+    expect(handlers.records({ taskId: runner.state.id }).map((record) => record.text)).toEqual(
+      expect.arrayContaining(["重新开始分析，已清空上一轮记录流"]),
+    );
+    expect(handlers.records({ taskId: runner.state.id }).some((record) => record.text === "上一轮专属记录")).toBe(false);
+    // 用户可见记录流已重置，但审计事件保持只增可追溯。
+    expect(audit.query({ taskId: runner.state.id, limit: 500 }).some((row) => row.action === "previous.run.record")).toBe(true);
   });
 
   it("按 filter.group 过滤，并支持按工单号取该单的任务", async () => {

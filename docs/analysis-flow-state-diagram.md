@@ -37,7 +37,8 @@ flowchart TD
     RUN --> N1[N1 拉取工单\nQUERYING → FETCHED]
     N1 --> N2[N2 下载日志\n当前相位 FETCHED]
 
-    N2 --> LD{人工确认是否下载日志\nLOG_DOWNLOAD_DECISION}
+    N2 --> LSCAN[扫描描述中的云盘/ZIP 链接及 Jira 附件压缩包]
+    LSCAN --> LD{人工确认是否下载日志\nLOG_DOWNLOAD_DECISION}
     LD -->|不需要日志| N2_SKIP[记录 skip\n不下载日志]
     N2_SKIP --> N3[N3 日志分析\n无日志，直接进入源码定位]
     LD -->|下载日志并分析| AUTO_DL{能否自动下载}
@@ -176,7 +177,7 @@ stateDiagram-v2
 
 | 检查点 | 所在节点/相位 | 继续操作 | 必填条件 | 失败/回退行为 |
 | --- | --- | --- | --- | --- |
-| `LOG_DOWNLOAD_DECISION` | N2 / `FETCHED` | 下载日志并分析，或不需要日志直接源码定位 | 必须明确选择 `download` 或 `skip` | 未选择不能通过 |
+| `LOG_DOWNLOAD_DECISION` | N2 / `FETCHED` | 展示描述云盘分享、ZIP 直链和附件压缩包；下载日志并分析，或不需要日志直接源码定位 | 必须明确选择 `download` 或 `skip` | 未选择不能通过；云盘/压缩包需人工下载并解压 |
 | `LOG_DOWNLOAD` | N2 / `FETCHED` | 已手动下载，继续，或不需要日志 | 继续时下载目录必须存在 `.log`、`.txt`、`.gz` 文件 | 无文件时停留当前节点并提示 |
 | `LOG_ANALYSIS` | N3 / `LOGS_DOWNLOADED` | 已处理，继续下一步，或不分析日志直接源码定位 | 必须明确选择 `analyze` 或 `skip` | 未选择不能通过 |
 | `SOURCE_CONFIG` | N5 / `ROUTING` | 配置源码，或配置完成后重新检测 | 必须存在有效源码目录 | 重新检测仍无源码时继续停留 |

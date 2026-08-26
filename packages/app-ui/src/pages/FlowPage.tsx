@@ -196,8 +196,13 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   // 控制类操作既走事件推送，也在成功后主动刷新，避免事件延迟让点击看似无效。
   // IPC 失败必须落到页面错误区，不能把 rejected Promise 丢给浏览器。
   const runTaskAction = useCallback(
-    async (action: () => Promise<unknown>): Promise<void> => {
+    async (action: () => Promise<unknown>, clearRecordStream = false): Promise<void> => {
       setError("");
+      if (clearRecordStream) {
+        // 后端重试会返回一条新的记录流起点；先清除本地实时缓存，不能把上一轮记录合并回来。
+        setRecords([]);
+        seq.current = 0;
+      }
       try {
         await action();
         await load();
@@ -352,8 +357,8 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               ⏹ {t("中止")}
             </button>
           )}
-          {view.live && view.phase === "FAILED" && (
-            <button onClick={() => void runTaskAction(() => tasks.retry(taskId))}>
+          {view.live && (view.phase === "FAILED" || view.status === "ABORTED") && (
+            <button onClick={() => void runTaskAction(() => tasks.retry(taskId), true)}>
               {t("重试")}
             </button>
           )}
@@ -439,7 +444,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
 
       <div className="split-grid">
         {/* 记录流（实时）+ 状态时间线 */}
-        <div className="card">
+        <div className="card flow-records-panel">
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
             <strong>记录流</strong>
             <select
@@ -452,20 +457,12 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               <option>human</option>
             </select>
           </div>
-          <div style={{ maxHeight: 360, overflow: "auto", fontSize: 13 }}>
+          <div className="flow-records-content" aria-label="记录流内容" tabIndex={0}>
             {filtered.length === 0 && <p className="muted">暂无记录（事件实时追加）</p>}
             {filtered.map((r) => (
-              <div
-                key={r.id}
-                style={{
-                  display: "flex",
-                  gap: 8,
-                  padding: "2px 0",
-                  borderBottom: "1px solid #f5f5f5",
-                }}
-              >
-                <span style={{ color: "#888", flexShrink: 0 }}>{r.ts}</span>
-                <span style={{ flexShrink: 0 }}>[{r.actor}]</span>
+              <div className="flow-record-item" key={r.id}>
+                <span className="flow-record-time">{r.ts}</span>
+                <span>[{r.actor}]</span>
                 <span>{r.text}</span>
               </div>
             ))}
@@ -600,6 +597,63 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   );
 }
 
+interface DownloadSourceView {
+  kind?: "cloud-share" | "description-archive" | "attachment-archive";
+  name?: string;
+  url?: string;
+  attachmentId?: string;
+  size?: number;
+}
+
+function formatFileSize(bytes: number | undefined): string {
+  if (!Number.isFinite(bytes) || bytes === undefined || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function LogDownloadSources({
+  sources,
+  attachmentScanWarning,
+}: {
+  sources: DownloadSourceView[];
+  attachmentScanWarning?: string;
+}): JSX.Element | null {
+  if (sources.length === 0 && !attachmentScanWarning) return null;
+  const sourceLabel = (source: DownloadSourceView): string => {
+    if (source.kind === "cloud-share") return "云盘分享文件";
+    if (source.kind === "description-archive") return "描述中的压缩包链接";
+    return "Jira 附件压缩包（下载后需解压）";
+  };
+  return (
+    <div aria-label="待下载日志来源" style={{ marginTop: 12 }}>
+      <strong>发现的待下载日志来源</strong>
+      <p className="muted" style={{ margin: "4px 0" }}>
+        云盘和压缩包需要人工下载；压缩包解压出 .log、.txt 或 .gz 后，再回到此流程继续。
+      </p>
+      {sources.length > 0 && (
+        <ul style={{ margin: "6px 0", paddingLeft: 20 }}>
+          {sources.map((source, index) => (
+            <li key={`${source.kind ?? "source"}-${source.attachmentId ?? source.url ?? source.name ?? index}`}>
+              <strong>{sourceLabel(source)}</strong>：{source.name ?? "未命名文件"}
+              {source.size !== undefined && <span className="muted">（{formatFileSize(source.size)}）</span>}
+              {source.url && (
+                <>
+                  {" · "}
+                  <a href={source.url} target="_blank" rel="noreferrer">
+                    打开下载链接
+                  </a>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {attachmentScanWarning && <p className="error-message">{attachmentScanWarning}</p>}
+    </div>
+  );
+}
+
 function FlowConfirmationCard(props: {
   bridge: IpcBridge;
   taskId: string;
@@ -619,6 +673,8 @@ function FlowConfirmationCard(props: {
     revision?: number;
     conversation?: Array<{ role?: string; content?: string; revision?: number }>;
     repositories?: Array<{ id: string; name?: string; path: string }>;
+    downloadSources?: DownloadSourceView[];
+    attachmentScanWarning?: string;
     sourceRepository?: { id?: string; name?: string; path?: string };
     suspects?: Array<{ repoId?: string; file?: string; line?: number; symbol?: string; evidence?: string }>;
     agentResult?: { hypotheses?: Array<{ statement?: string; confidence?: number }> } | null;
@@ -707,6 +763,14 @@ function FlowConfirmationCard(props: {
               />
             </label>
           </div>
+        ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
+          <div>
+            <p>{p.reason ?? "请确认当前问题是否需要下载并分析日志。"}</p>
+            <LogDownloadSources
+              sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
+              attachmentScanWarning={p.attachmentScanWarning}
+            />
+          </div>
         ) : props.pending.gate === "LOG_DOWNLOAD" ? (
           <div>
             <p>{p.reason ?? "未检测到可分析日志。"}</p>
@@ -714,6 +778,10 @@ function FlowConfirmationCard(props: {
             {p.downloadDir && (
               <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
             )}
+            <LogDownloadSources
+              sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
+              attachmentScanWarning={p.attachmentScanWarning}
+            />
             <p style={{ color: "#666", fontSize: 12 }}>
               系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
             </p>

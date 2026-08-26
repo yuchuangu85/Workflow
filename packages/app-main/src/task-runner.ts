@@ -6,7 +6,7 @@ import * as path from "path";
 import { TypedError } from "@mx/shared-ipc";
 import { createLogger } from "@mx/shared-telemetry";
 import type { AuditWriter, TaskDao, TaskSessionRow, TicketDao } from "@mx/core-storage";
-import type { JiraRestClient, JiraTicket } from "@mx/jira-client";
+import type { JiraAttachment, JiraRestClient, JiraTicket } from "@mx/jira-client";
 import { analyzeLogs, createTask, downloadLogs, Pipeline, TaskFSM } from "@mx/task-core";
 import type {
   GateKind,
@@ -34,6 +34,82 @@ export interface SourceRepository {
   id: string;
   name?: string;
   path: string;
+}
+
+/** 在“是否下载日志”节点展示的、需要人工下载或解压的候选来源。 */
+export interface LogDownloadSource {
+  kind: "cloud-share" | "description-archive" | "attachment-archive";
+  name: string;
+  url?: string;
+  attachmentId?: string;
+  size?: number;
+}
+
+const ARCHIVE_FILE_PATTERN = /\.(?:zip|rar|7z|tar|tgz|tar\.gz)(?:[?#].*)?$/i;
+const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+
+function trimUrlPunctuation(value: string): string {
+  return value.replace(/[),.;，。；：）】》]+$/u, "");
+}
+
+function archiveNameFromUrl(url: string): string {
+  try {
+    const pathname = new URL(url).pathname;
+    const file = pathname.split("/").at(-1);
+    return file ? decodeURIComponent(file) : url;
+  } catch {
+    return url;
+  }
+}
+
+function isArchiveUrl(url: string): boolean {
+  try {
+    return ARCHIVE_FILE_PATTERN.test(new URL(url).pathname);
+  } catch {
+    return ARCHIVE_FILE_PATTERN.test(url);
+  }
+}
+
+/**
+ * 从工单描述和 Jira 附件中提取需要人工下载/解压的日志压缩包来源。
+ * 云盘分享常见格式为“分享文件：xxx.zip\n云盘链接：https://…”。
+ */
+export function findLogDownloadSources(
+  description: string | null | undefined,
+  attachments: JiraAttachment[] = [],
+): LogDownloadSource[] {
+  const sources: LogDownloadSource[] = [];
+  const seen = new Set<string>();
+  const add = (source: LogDownloadSource): void => {
+    const key = `${source.kind}:${source.attachmentId ?? source.url ?? source.name}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      sources.push(source);
+    }
+  };
+  const text = description ?? "";
+  const sharedFilePattern =
+    /(?:分享文件|文件名)[：:]\s*([^\r\n]+?\.(?:zip|rar|7z|tar|tgz|tar\.gz))(?:\s*[\r\n]+|\s+)(?:云盘链接|分享链接|下载链接)[：:]\s*(https?:\/\/[^\s<>"']+)/gi;
+  for (const match of text.matchAll(sharedFilePattern)) {
+    const name = match[1].trim();
+    const url = trimUrlPunctuation(match[2]);
+    add({ kind: "cloud-share", name, url });
+  }
+  for (const rawUrl of text.match(HTTP_URL_PATTERN) ?? []) {
+    const url = trimUrlPunctuation(rawUrl);
+    if (isArchiveUrl(url)) add({ kind: "description-archive", name: archiveNameFromUrl(url), url });
+  }
+  for (const attachment of attachments) {
+    if (ARCHIVE_FILE_PATTERN.test(attachment.filename)) {
+      add({
+        kind: "attachment-archive",
+        name: attachment.filename,
+        attachmentId: attachment.id,
+        size: attachment.size,
+      });
+    }
+  }
+  return sources;
 }
 
 export interface TaskRuntimeDeps {
@@ -186,6 +262,28 @@ export class TaskRunner {
 
   private downloadRoot(): string {
     return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
+  }
+
+  private async scanLogDownloadSources(): Promise<{
+    sources: LogDownloadSource[];
+    attachmentScanWarning?: string;
+  }> {
+    const ticket = this.output.ticket as JiraTicket | undefined;
+    let attachments: JiraAttachment[] = [];
+    let attachmentScanWarning: string | undefined;
+    if (this.deps.jira) {
+      try {
+        attachments = await this.deps.jira.listAttachments(this.state.ticketKey);
+      } catch (err) {
+        attachmentScanWarning =
+          "未能读取 Jira 附件列表；仍已展示工单描述中识别到的下载链接。";
+        log.warn({ taskId: this.state.id, err }, "扫描日志附件失败");
+      }
+    }
+    return {
+      sources: findLogDownloadSources(ticket?.descriptionMd, attachments),
+      attachmentScanWarning,
+    };
   }
 
   private agentInput(
@@ -427,10 +525,15 @@ export class TaskRunner {
           const downloadDecision = this.output.logDownloadDecision as string | undefined;
           if (downloadDecision === "skip") return { nextPhase: "LOGS_DOWNLOADED" };
           if (downloadDecision !== "download") {
+            const { sources, attachmentScanWarning } = await this.scanLogDownloadSources();
+            // 候选来源随任务检查点保存，重启后仍能在人工确认卡里查看。
+            this.output.logDownloadSources = sources;
             this.gateRequest("LOG_DOWNLOAD_DECISION", {
               title: "是否下载日志",
               reason: "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
               downloadDir,
+              downloadSources: sources,
+              attachmentScanWarning,
             });
             return { waitingHuman: true };
           }
@@ -441,16 +544,26 @@ export class TaskRunner {
               title: "日志下载处理",
               reason: "未配置 Jira 实例，未能自动下载日志附件。",
               downloadDir,
+              downloadSources: this.output.logDownloadSources ?? [],
             });
             return { waitingHuman: true };
           }
           const atts = await jira().listAttachments(key);
           const logIds = atts.filter((a) => /\.(log|txt|gz)$/i.test(a.filename)).map((a) => a.id);
+          const sources = findLogDownloadSources(
+            (this.output.ticket as JiraTicket | undefined)?.descriptionMd,
+            atts,
+          );
+          this.output.logDownloadSources = sources;
           if (logIds.length === 0) {
+            const hasArchives = sources.some((source) => source.kind === "attachment-archive");
             this.gateRequest("LOG_DOWNLOAD", {
               title: "日志下载处理",
-              reason: "工单中未发现 .log、.txt 或 .gz 日志附件。",
+              reason: hasArchives
+                ? "未发现可自动分析的 .log、.txt 或 .gz 附件；检测到压缩包，请下载并解压后再继续。"
+                : "工单中未发现 .log、.txt 或 .gz 日志附件。",
               downloadDir,
+              downloadSources: sources,
             });
             return { waitingHuman: true };
           }
@@ -1155,11 +1268,37 @@ export class TaskRunner {
   }
 
   retry(): void {
-    if (this.state.phase !== "FAILED") throw new TypedError("E_TASK_STATE", "仅失败任务可重试");
+    const retryable = this.state.phase === "FAILED" || this.state.status === "ABORTED";
+    if (!retryable) throw new TypedError("E_TASK_STATE", "仅失败或已中止任务可重试");
+
+    const previous = {
+      phase: this.state.phase,
+      status: this.state.status,
+      lastError: this.state.lastError,
+    };
+    // 中止时可能正停在人工门禁；作废旧凭证，避免重试后误操作上一轮审批。
+    const pending = this.pending;
+    if (pending && pending.gate !== "VERIFY") {
+      try {
+        this.deps.gate.reject(pending.approvalId, "任务已重试");
+      } catch {
+        // 重启恢复、过期或已处理的旧凭证不应阻止重新分析。
+      }
+    }
+    this.pending = null;
+    this.walkOrder = null;
+    // 审计仍保留以满足可追溯性；记录流读取时从这条标记开始展示，等同清空上一轮可见记录。
+    this.deps.audit.append({
+      actor: "human",
+      action: "task.retry.started",
+      taskId: this.state.id,
+      payload: previous,
+    });
     this.state.phase = "QUERYING";
     this.state.nodeIndex = 0;
     this.state.status = "RUNNING";
     this.state.lastError = undefined;
+    this.state.updatedAt = new Date().toISOString();
     this.queueState = "QUEUED";
     this.persist();
     this.deps.onQueueStateChanged?.(this.state.id);
