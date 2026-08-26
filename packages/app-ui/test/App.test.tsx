@@ -15,13 +15,14 @@ describe("App 壳（S15/S16）", () => {
     expect(screen.queryByRole("button", { name: "增量拉取" })).toBeNull();
   });
 
-  it("从侧边栏进入设置并打开外观子模块", async () => {
+  it("从侧边栏进入设置，并在通用页面展示外观设置", async () => {
     render(<App />);
     await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: /设置/ }));
     expect(screen.getByRole("heading", { name: "设置" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /外观/ }));
+    expect(screen.queryByRole("button", { name: /外观/ })).toBeNull();
+    expect(screen.getByRole("heading", { name: "外观" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: /跟随系统/ })).toBeTruthy();
     expect(screen.getByRole("radio", { name: /亮色模式/ })).toBeTruthy();
     expect(screen.getByRole("radio", { name: /暗色模式/ })).toBeTruthy();
@@ -137,7 +138,7 @@ describe("App 壳（S15/S16）", () => {
 
     expect(screen.getByRole("heading", { name: "Settings" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Tickets/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Appearance/ })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Appearance" })).toBeTruthy();
     expect(localStorage.getItem("mx.language")).toBe("en");
     expect(document.documentElement.lang).toBe("en");
 

@@ -13,8 +13,9 @@ describe("主题设置", () => {
 
   it("默认跟随系统，并允许切换及持久化亮色/暗色模式", () => {
     render(<SettingsPage />);
-    fireEvent.click(screen.getByRole("button", { name: /外观/ }));
 
+    expect(screen.queryByRole("button", { name: /外观/ })).toBeNull();
+    expect(screen.getByRole("heading", { name: "外观" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: /跟随系统/ })).toHaveProperty("checked", true);
 
     fireEvent.click(screen.getByRole("radio", { name: /暗色模式/ }));

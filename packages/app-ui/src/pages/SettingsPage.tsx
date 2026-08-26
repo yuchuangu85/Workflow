@@ -7,7 +7,6 @@ import { changeAppLanguage, normalizeLanguage, type AppLanguage } from "../i18n"
 type SettingsModuleId =
   | "general"
   | "source"
-  | "appearance"
   | "jira-mcp"
   | "integrations"
   | "notifications"
@@ -23,7 +22,6 @@ const SETTINGS_MODULES: Array<{
 }> = [
   { id: "general", label: "通用", description: "工作区与启动行为", icon: "⚙" },
   { id: "source", label: "源码", description: "本地源码路径与定位", icon: "⌘" },
-  { id: "appearance", label: "外观", description: "主题与显示方式", icon: "◐" },
   { id: "jira-mcp", label: "Jira MCP", description: "工单数据源（必填）", icon: "J" },
   { id: "integrations", label: "集成", description: "MCP、Skill 与 Jira", icon: "⌘" },
   { id: "notifications", label: "通知", description: "提醒与任务状态", icon: "♢" },
@@ -516,53 +514,6 @@ export function SettingsPage({
         </section>
       );
     }
-    if (activeModule === "appearance") {
-      return (
-        <section className="settings-group" aria-labelledby="appearance-heading">
-          <div className="settings-copy">
-            <h3 id="appearance-heading">{t("外观")}</h3>
-            <p className="muted">{t("选择应用主题。更改会立即生效，并在下次启动时保留。")}</p>
-          </div>
-
-          <fieldset className="theme-picker">
-            <legend className="sr-only">{t("应用主题")}</legend>
-            {OPTIONS.map((option) => (
-              <label
-                key={option.value}
-                className={`theme-option${theme === option.value ? " selected" : ""}`}
-              >
-                <input
-                  type="radio"
-                  name="theme"
-                  value={option.value}
-                  checked={theme === option.value}
-                  onChange={() => selectTheme(option.value)}
-                />
-                <span className={`theme-preview theme-preview-${option.value}`} aria-hidden="true">
-                  <span className="theme-preview-sidebar" />
-                  <span className="theme-preview-content">
-                    <span />
-                    <span />
-                  </span>
-                  <span className="theme-preview-icon">{option.icon}</span>
-                </span>
-                <span className="theme-option-label">{t(option.label)}</span>
-                <span className="theme-option-description">{t(option.description)}</span>
-              </label>
-            ))}
-          </fieldset>
-
-          <p className="settings-footnote">
-            {t("系统当前使用{{appearance}}外观{{mode}}", {
-              appearance: systemDark ? t("暗色") : t("亮色"),
-              mode:
-                theme === "system" ? t("，应用会随系统自动切换。") : t("，当前已使用手动设置。"),
-            })}
-          </p>
-        </section>
-      );
-    }
-
     if (activeModule === "integrations") {
       return (
         <section className="settings-view-card" aria-labelledby="integrations-heading">
@@ -800,15 +751,6 @@ export function SettingsPage({
           </div>
           <div className="settings-row">
             <div>
-              <strong>{t("外观偏好")}</strong>
-              <p>{t("主题设置会自动保存并在应用启动时恢复。")}</p>
-            </div>
-            <button type="button" onClick={() => setActiveModule("appearance")}>
-              {t("设置主题")}
-            </button>
-          </div>
-          <div className="settings-row">
-            <div>
               <strong>{t("语言")}</strong>
               <p>{t("选择应用界面语言，更改会立即生效。")}</p>
             </div>
@@ -822,6 +764,48 @@ export function SettingsPage({
             </select>
           </div>
         </div>
+        <section className="settings-theme-section" aria-labelledby="appearance-heading">
+          <div className="settings-copy">
+            <h3 id="appearance-heading">{t("外观")}</h3>
+            <p className="muted">{t("选择应用主题。更改会立即生效，并在下次启动时保留。")}</p>
+          </div>
+
+          <fieldset className="theme-picker">
+            <legend className="sr-only">{t("应用主题")}</legend>
+            {OPTIONS.map((option) => (
+              <label
+                key={option.value}
+                className={`theme-option${theme === option.value ? " selected" : ""}`}
+              >
+                <input
+                  type="radio"
+                  name="theme"
+                  value={option.value}
+                  checked={theme === option.value}
+                  onChange={() => selectTheme(option.value)}
+                />
+                <span className={`theme-preview theme-preview-${option.value}`} aria-hidden="true">
+                  <span className="theme-preview-sidebar" />
+                  <span className="theme-preview-content">
+                    <span />
+                    <span />
+                  </span>
+                  <span className="theme-preview-icon">{option.icon}</span>
+                </span>
+                <span className="theme-option-label">{t(option.label)}</span>
+                <span className="theme-option-description">{t(option.description)}</span>
+              </label>
+            ))}
+          </fieldset>
+
+          <p className="settings-footnote">
+            {t("系统当前使用{{appearance}}外观{{mode}}", {
+              appearance: systemDark ? t("暗色") : t("亮色"),
+              mode:
+                theme === "system" ? t("，应用会随系统自动切换。") : t("，当前已使用手动设置。"),
+            })}
+          </p>
+        </section>
       </section>
     );
   };
