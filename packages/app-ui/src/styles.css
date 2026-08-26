@@ -1212,6 +1212,8 @@ td button + button,
 }
 
 .settings-view-card {
+  --settings-content-inset: 20px;
+
   overflow: hidden;
   border: 1px solid var(--mac-separator-soft);
   border-radius: 12px;
@@ -1220,7 +1222,7 @@ td button + button,
 }
 
 .settings-view-heading {
-  padding: 20px;
+  padding: var(--settings-content-inset);
   border-bottom: 1px solid var(--mac-separator-soft);
 }
 
@@ -1236,7 +1238,7 @@ td button + button,
 }
 
 .settings-row-list {
-  padding: 0 20px;
+  padding: 0 var(--settings-content-inset);
 }
 
 .settings-row {
@@ -1344,7 +1346,7 @@ td button + button,
 
 /* Keep editable fields aligned with the card heading and row content. */
 .settings-view-card > .settings-form {
-  padding-inline: 20px;
+  padding-inline: var(--settings-content-inset);
 }
 
 .settings-form label {
@@ -1370,8 +1372,20 @@ td button + button,
   margin: 12px 0 0;
 }
 
+.settings-view-card > .settings-feedback {
+  margin-inline: var(--settings-content-inset);
+}
+
+.settings-view-card > .settings-actions {
+  margin-inline: var(--settings-content-inset);
+}
+
+.settings-view-card > .jira-mcp-required-note {
+  margin: var(--settings-content-inset) var(--settings-content-inset) 0;
+}
+
 .settings-card-footer {
-  padding: 0 20px 20px;
+  padding: 0 var(--settings-content-inset) var(--settings-content-inset);
 }
 
 .settings-card-footer > .muted {
@@ -1382,7 +1396,7 @@ td button + button,
   display: grid;
   justify-items: center;
   gap: 7px;
-  padding: 56px 24px;
+  padding: 56px var(--settings-content-inset);
   color: var(--mac-text-secondary);
   text-align: center;
 }
@@ -1414,7 +1428,7 @@ td button + button,
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr);
   gap: 28px;
-  padding: 20px;
+  padding: var(--settings-content-inset);
   border-top: 1px solid var(--mac-separator-soft);
 }
 
