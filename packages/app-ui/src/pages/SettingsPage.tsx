@@ -23,7 +23,6 @@ const SETTINGS_MODULES: Array<{
   { id: "general", label: "通用", description: "工作区与启动行为", icon: "⚙" },
   { id: "source", label: "源码", description: "本地源码路径与定位", icon: "⌘" },
   { id: "jira-mcp", label: "Jira MCP", description: "工单数据源（必填）", icon: "J" },
-  { id: "integrations", label: "集成", description: "MCP、Skill 与 Jira", icon: "⌘" },
   { id: "notifications", label: "通知", description: "提醒与任务状态", icon: "♢" },
   { id: "logs", label: "日志下载与管理", description: "下载路径与日志文件", icon: "▤" },
   { id: "data", label: "数据与隐私", description: "本地数据、凭证与备份", icon: "▣" },
@@ -687,7 +686,7 @@ export function SettingsPage({
                 {dataBackupMessage}
               </p>
             )}
-            <div className="settings-actions">
+            <div className="settings-actions settings-backup-actions">
               <button
                 type="button"
                 className="primary"

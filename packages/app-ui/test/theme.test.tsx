@@ -46,10 +46,8 @@ describe("主题设置", () => {
     expect(screen.getByRole("heading", { name: "数据与隐私" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "通用" })).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /集成/ }));
-    expect(screen.getByRole("heading", { name: "集成" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "打开 MCP 管理" }));
-    expect(onNavigate).toHaveBeenCalledWith("MCP 管理");
+    expect(screen.queryByRole("button", { name: /集成/ })).toBeNull();
+    expect(onNavigate).not.toHaveBeenCalled();
   });
 
   it("Jira MCP 子模块保存必填的独立数据源配置", async () => {

@@ -143,6 +143,7 @@ describe("设置 > 完整数据备份", () => {
     render(<SettingsPage bridge={bridge} initialModule="data" />);
 
     expect(screen.queryByLabelText("日志下载路径")).toBeNull();
+    expect(screen.getByRole("button", { name: "导出完整数据备份" }).closest(".settings-backup-actions")).not.toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "导出完整数据备份" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("dataBackup.export", {}));
     expect(await screen.findByText(/已导出 8 个应用数据文件/)).toBeTruthy();

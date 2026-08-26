@@ -1367,6 +1367,11 @@ td button + button,
   margin-top: 18px;
 }
 
+/* 备份操作与上方标题和说明共用内容左边距。 */
+.settings-backup-actions {
+  justify-content: flex-start;
+}
+
 .settings-feedback {
   color: var(--text-secondary);
   margin: 12px 0 0;
