@@ -36,6 +36,21 @@ const PHASE_BADGES: Record<string, LocalStatusBadge> = {
   FAILED: { label: "失败", tone: "red" },
 };
 
+/** 任务中心展示的当前运行状态；终态优先于 FSM 的 RUNNING 标记。 */
+export function taskCurrentStatusBadge(
+  phase: string,
+  status?: string,
+  queueState?: string,
+): LocalStatusBadge {
+  if (queueState === "QUEUED") return { label: "排队中", tone: "purple" };
+  if (phase === "DONE") return { label: "已完成", tone: "green" };
+  if (phase === "FAILED") return { label: "失败", tone: "red" };
+  if (status === "ABORTED") return { label: "已中止", tone: "gray" };
+  if (status === "PAUSED") return { label: "已暂停", tone: "yellow" };
+  if (status === "RUNNING") return { label: "运行中", tone: "blue" };
+  return { label: status || phase, tone: "gray" };
+}
+
 export function localStatusBadge(phase: string, status?: string): LocalStatusBadge {
   // 控制状态盖过相位：暂停/中止时相位停在原处，显示相位会让人以为还在跑。
   if (status === "ABORTED") return { label: "已中止", tone: "gray" };

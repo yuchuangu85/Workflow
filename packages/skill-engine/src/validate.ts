@@ -13,7 +13,7 @@ const SCHEMA = {
     id: { type: "string", pattern: "^[a-z][a-z0-9._-]*$" },
     name: { type: "string" },
     version: { type: "string", pattern: "^\\d+\\.\\d+\\.\\d+$" },
-    bindTo: { enum: ["n12.commit", "n16.transition"] },
+    bindTo: { enum: ["n3.log-analysis", "n8.code-fix", "n12.commit", "n16.transition"] },
     prompt: { type: "string" },
     variables: {
       type: "object",

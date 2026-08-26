@@ -75,7 +75,7 @@ const registry = new TaskRegistry({
       created_at: t.createdAt,
       updated_at: t.updatedAt,
     }),
-});
+}, { maxConcurrentTasks: 5 });
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -105,7 +105,7 @@ describe("TaskRunner（S17 全流程）", () => {
     const checkpoint = tasks.get(runner.state.id);
     expect(checkpoint).toMatchObject({
       phase: runner.state.phase,
-      queue_state: runner.state.status,
+      queue_state: runner.queueState,
       node_index: runner.state.nodeIndex,
       pending_json: JSON.stringify(runner.pending),
     });

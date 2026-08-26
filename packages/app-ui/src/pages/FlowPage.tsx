@@ -1,10 +1,13 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { IpcBridge } from "../bridge";
+import type { ReactNode } from "react";
+import type { IpcBridge, TaskRecordView } from "../bridge";
 import { useTranslation } from "react-i18next";
-import { reportApi, taskApi } from "../bridge";
+import { appApi, reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import { RichText } from "../components/RichText";
+import { looksLikeHtml } from "../rich-text";
 
 interface Props {
   bridge: IpcBridge;
@@ -35,12 +38,7 @@ const STAGES: Array<{ title: string; nodes: string[] }> = [
 
 type NodeState = "pending" | "running" | "done" | "waiting" | "failed" | "paused";
 
-interface RecordItem {
-  id: number;
-  ts: string;
-  actor: string;
-  text: string;
-}
+type RecordItem = TaskRecordView;
 
 const NODE_TONES: Record<NodeState, string> = {
   pending: "gray",
@@ -51,9 +49,97 @@ const NODE_TONES: Record<NodeState, string> = {
   paused: "yellow",
 };
 
+const CODE_FIELD_NAMES = new Set([
+  "code",
+  "source",
+  "sourcecode",
+  "sourcecontent",
+  "snippet",
+  "diff",
+  "diffpreview",
+  "patch",
+  "content",
+  "htmlsource",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function inspectorLabel(key: string): string {
+  return key
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/^./, (char) => char.toUpperCase());
+}
+
+function isCodeField(path: string, value: string): boolean {
+  const key = path.split(".").at(-1)?.toLowerCase() ?? "";
+  if (CODE_FIELD_NAMES.has(key)) return true;
+  return value.includes("\n") && /(?:trace|evidence|filechanges|message|output)/i.test(path);
+}
+
+function InspectorValue({ value, path }: { value: unknown; path: string }): ReactNode {
+  if (value === null || value === undefined || value === "") {
+    return <span className="muted">—</span>;
+  }
+  if (typeof value === "string") {
+    if (isCodeField(path, value)) {
+      return (
+        <pre className="inspector-code" data-language={path.split(".").at(-1) ?? "text"}>
+          <code>{value}</code>
+        </pre>
+      );
+    }
+    if (looksLikeHtml(value)) {
+      return <RichText value={value} emptyText="—" aria-label={inspectorLabel(path)} />;
+    }
+    return <span className="inspector-text">{value}</span>;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return <span className="inspector-text">{String(value)}</span>;
+  }
+  if (Array.isArray(value)) {
+    return (
+      <div className="inspector-list">
+        {value.length === 0 ? (
+          <span className="muted">—</span>
+        ) : (
+          value.map((item, index) => (
+            <div className="inspector-list-item" key={`${path}.${index}`}>
+              <InspectorValue value={item} path={`${path}.${index}`} />
+            </div>
+          ))
+        )}
+      </div>
+    );
+  }
+  if (isRecord(value)) {
+    const entries = Object.entries(value);
+    return (
+      <div className="inspector-fields">
+        {entries.length === 0 ? (
+          <span className="muted">—</span>
+        ) : (
+          entries.map(([key, child]) => (
+            <div className="inspector-field" key={`${path}.${key}`}>
+              <div className="inspector-field-label">{inspectorLabel(key)}</div>
+              <div className="inspector-field-value">
+                <InspectorValue value={child} path={`${path}.${key}`} />
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    );
+  }
+  return <span className="inspector-text">{String(value)}</span>;
+}
+
 export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props): JSX.Element {
   const { t } = useTranslation();
   const tasks = useMemo(() => taskApi(bridge), [bridge]);
+  const app = useMemo(() => appApi(bridge), [bridge]);
   const reports = reportApi(bridge);
   const [view, setView] = useState<TaskView | null>(null);
   const [records, setRecords] = useState<RecordItem[]>([]);
@@ -64,6 +150,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const [exportFormat, setExportFormat] = useState<"md" | "html">("md");
   const [exportName, setExportName] = useState("");
   const [exportResult, setExportResult] = useState("");
+  const [exportedReportPath, setExportedReportPath] = useState("");
   const [copied, setCopied] = useState(false);
   const seq = useRef(0);
 
@@ -75,8 +162,23 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
 
   const load = useCallback(async () => {
     try {
-      const v = await tasks.get(taskId);
+      const [v, storedRecords] = await Promise.all([tasks.get(taskId), tasks.records(taskId)]);
       setView(v);
+      if (Array.isArray(storedRecords)) {
+        setRecords((previous) => {
+          const merged = new Map<number, RecordItem>();
+          for (const item of storedRecords) merged.set(item.id, item);
+          // 保留事件刚到达但尚未完成审计查询的实时记录，避免刷新时闪退。
+          for (const item of previous) {
+            if (!merged.has(item.id)) merged.set(item.id, item);
+          }
+          return [...merged.values()].sort((a, b) => a.id - b.id).slice(-200);
+        });
+        seq.current = Math.max(
+          seq.current,
+          ...storedRecords.map((item) => item.id),
+        );
+      }
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -160,6 +262,12 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   };
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
+  const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
+  const canContinue =
+    view.live &&
+    !taskFinished &&
+    !view.pending &&
+    (view.status === "PAUSED" || view.queueState === "QUEUED");
   const savedPendingTitle =
     view.pending &&
     typeof view.pending.payload === "object" &&
@@ -177,9 +285,19 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         fileName: exportName.trim() || undefined,
       });
       setExportResult("已导出: " + res.path);
+      setExportedReportPath(res.path);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setShowExport(false);
+    }
+  };
+
+  const openExportedReport = async (reveal = false): Promise<void> => {
+    if (!exportedReportPath) return;
+    try {
+      await app.openPath(exportedReportPath, reveal);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -220,9 +338,9 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               ⏸ {t("暂停")}
             </button>
           )}
-          {view.live && view.status === "PAUSED" && (
+          {canContinue && (
             <button onClick={() => void runTaskAction(() => tasks.resume(taskId))}>
-              ▶ {t("恢复")}
+              ▶ {t("继续执行")}
             </button>
           )}
           {view.live && view.status !== "ABORTED" && (
@@ -239,6 +357,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
             onClick={() => {
               setShowExport(true);
               setExportResult("");
+              setExportedReportPath("");
               setExportName(view.ticketKey + "-analysis-report." + exportFormat);
             }}
           >
@@ -360,7 +479,9 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
                 <p>
                   <strong>{selected}</strong>
                 </p>
-                <pre className="inspector-output">{JSON.stringify(view.output, null, 2)}</pre>
+                <div className="inspector-rendered-output">
+                  <InspectorValue value={view.output} path="output" />
+                </div>
               </div>
             )}
           </div>
@@ -448,13 +569,25 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
             {exportResult && <p className="success-message">{exportResult}</p>}
             <div className="modal-actions">
               <button onClick={() => setShowExport(false)}>关闭</button>
-              <button
-                className="primary"
-                disabled={!exportName.trim()}
-                onClick={() => void doExport()}
-              >
-                导出
-              </button>
+              {exportedReportPath ? (
+                <>
+                  <button
+                    className="primary"
+                    onClick={() => void openExportedReport()}
+                  >
+                    打开报告
+                  </button>
+                  <button onClick={() => void openExportedReport(true)}>打开报告位置</button>
+                </>
+              ) : (
+                <button
+                  className="primary"
+                  disabled={!exportName.trim()}
+                  onClick={() => void doExport()}
+                >
+                  导出
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -667,7 +800,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { action: "confirm" })}
               >
-                确认方案合理，开始修复
+                已处理，继续下一步
               </button>
             </>
           ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
@@ -685,7 +818,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "skip" })}
               >
-                不需要日志，直接源码定位
+                已处理，继续下一步
               </button>
             </>
           ) : props.pending.gate === "LOG_DOWNLOAD" ? (
@@ -695,7 +828,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "manual" })}
               >
-                已手动下载，进入分析确认
+                已处理，继续下一步
               </button>
               <button
                 type="button"
@@ -713,7 +846,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "analyze" })}
               >
-                分析日志
+                已处理，继续下一步
               </button>
               <button
                 type="button"
@@ -735,7 +868,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "retry" })}
               >
-                重新检测
+                已处理，继续下一步
               </button>
             </>
           ) : props.pending.gate === "SOURCE_SELECT" ? (
@@ -745,7 +878,7 @@ function FlowConfirmationCard(props: {
               disabled={busy || !repositoryId}
               onClick={() => void decide("approve", { repositoryId })}
             >
-              使用所选源码继续
+              已处理，继续下一步
             </button>
           ) : (
             <>
@@ -763,7 +896,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy || (props.pending.gate === "G4" && !transitionId)}
                 onClick={() => void decide("approve")}
               >
-                批准
+                已处理，继续下一步
               </button>
             </>
           )}

@@ -32,7 +32,11 @@ vi.mock("electron", () => {
     dialog: {
       showSaveDialog: vi.fn().mockResolvedValue({ canceled: true }),
     },
-    shell: { openExternal: vi.fn().mockResolvedValue(undefined) },
+    shell: {
+      openExternal: vi.fn().mockResolvedValue(undefined),
+      openPath: vi.fn().mockResolvedValue(""),
+      showItemInFolder: vi.fn(),
+    },
     BrowserWindow: FakeWindow,
     ipcMain: {
       handle: (ch: string, fn: unknown) => {
@@ -78,7 +82,11 @@ describe("main.ts 装配（S21）", () => {
     expect(map.size).toBeGreaterThan(20);
     expect(map.has("ticket.searchLocal")).toBe(true);
     expect(map.has("task.create")).toBe(true);
+    expect(map.has("report.getConfig")).toBe(true);
+    expect(map.has("report.saveConfig")).toBe(true);
+    expect(map.has("report.selectDirectory")).toBe(true);
     expect(map.has("report.export")).toBe(true);
+    expect(map.has("app.openPath")).toBe(true);
     expect(map.has("mcp.reconnect")).toBe(true);
     void ipcMain;
     if (origHome === undefined) delete process.env.MX_AGENT_HOME;

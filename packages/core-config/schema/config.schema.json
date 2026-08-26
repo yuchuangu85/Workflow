@@ -60,6 +60,13 @@
         "approvalTtlSeconds": { "type": "integer", "minimum": 60, "default": 3600 }
       }
     },
+    "taskQueue": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxConcurrentTasks": { "type": "integer", "minimum": 1, "maximum": 5, "default": 3 }
+      }
+    },
     "workspace": {
       "type": "object",
       "additionalProperties": false,
@@ -70,6 +77,13 @@
           "additionalProperties": false,
           "properties": {
             "root": { "type": "string", "default": "~/Downloads" }
+          }
+        },
+        "reports": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "root": { "type": "string", "default": "~/.mx-jira-agent/reports" }
           }
         }
       }

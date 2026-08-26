@@ -448,7 +448,7 @@ interface ToolResult {
 | 服务器列表    | 状态灯（§4.1 七色）、名称、transport 图标、工具数、P95 延迟、启用开关、编辑/测试/删除                                                                                                           |
 | 添加/编辑表单 | transport 切换显示不同字段（stdio：命令/参数/env；http/sse：URL/headers/auth）；高级折叠区（timeout/retry/healthCheck/priority/toolPolicy）；凭证字段只接受 vault:// 引用，附「存入钥匙串」按钮 |
 | 测试连接      | 一键 initialize + list_tools，展示协议版本、能力列表、工具数、延迟；错误逐字段定位                                                                                                              |
-| Jira MCP 设置 | 设置页独立必填子模块；只选择服务器，运行时通过 `list_tools` 与 `inputSchema` 自动识别查询能力，保存后可执行一条工单拨测                                                                         |
+| Jira MCP 设置 | MCP 管理页中的独立必填配置区；只选择服务器，运行时通过 `list_tools` 与 `inputSchema` 自动识别查询能力，保存后可执行一条工单拨测                                                                         |
 | 工具浏览      | 按服务器分组；每工具：名称、描述、inputSchema 预览、启用开关、requiresApproval 标记                                                                                                             |
 | 日志抽屉      | 该服务器最近审计事件与原始错误流                                                                                                                                                                |
 

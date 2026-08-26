@@ -143,7 +143,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
 
   const queryNaturalLanguage = useCallback(async () => {
     if (!jiraMcpConfigured) {
-      setError(t("必须先在设置 > Jira MCP 完成配置"));
+      setError(t("必须先在 MCP 管理中完成 Jira MCP 配置"));
       return;
     }
     const query = naturalLanguageQuery.trim();
@@ -166,7 +166,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
 
   const queryJiraMcp = useCallback(async () => {
     if (!jiraMcpConfigured) {
-      setError(t("必须先在设置 > Jira MCP 完成配置"));
+      setError(t("必须先在 MCP 管理中完成 Jira MCP 配置"));
       return;
     }
     const project = projectName.trim();
@@ -243,7 +243,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
   // 增量拉取：按当前条件循环分页直到 finished（UI §5.2），进度经 ticket.pulled 事件。
   const startPull = useCallback(async () => {
     if (!jiraMcpConfigured) {
-      setError(t("必须先在设置 > Jira MCP 完成配置"));
+      setError(t("必须先在 MCP 管理中完成 Jira MCP 配置"));
       return;
     }
     const project = projectName.trim();
@@ -470,7 +470,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         <div className="jira-mcp-blocker" role="alert">
           <strong>{t("需要配置 Jira MCP")}</strong>
           <span>
-            {t("工单远程数据只能通过独立的 Jira MCP 配置读取。请前往“设置 > Jira MCP”完成必填项。")}
+            {t("工单远程数据只能通过独立的 Jira MCP 配置读取。请前往“MCP 管理”完成必填项。")}
           </span>
         </div>
       )}

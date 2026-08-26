@@ -47,6 +47,16 @@ interface ToolItem {
   source: string;
 }
 
+interface JiraMcpDraft {
+  version: 1;
+  serverId: string;
+}
+
+const EMPTY_JIRA_MCP: JiraMcpDraft = {
+  version: 1,
+  serverId: "",
+};
+
 const STATE_TONE: Record<string, "green" | "yellow" | "red" | "gray"> = {
   READY: "green",
   DEGRADED: "yellow",
@@ -105,6 +115,10 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
   const [trialResult, setTrialResult] = useState<string | null>(null);
   const [trialBusy, setTrialBusy] = useState(false);
   const [messages, setMessages] = useState<unknown[]>([]);
+  const [jiraMcp, setJiraMcp] = useState<JiraMcpDraft>(EMPTY_JIRA_MCP);
+  const [jiraConfigured, setJiraConfigured] = useState(false);
+  const [jiraMessage, setJiraMessage] = useState<string | null>(null);
+  const [jiraBusy, setJiraBusy] = useState(false);
 
   const refresh = async (): Promise<void> => {
     const r = await bridge.invoke("mcp.list", {});
@@ -115,6 +129,12 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     if (m.ok) setMessages(m.data as unknown[]);
     const b = await bridge.invoke("mcp.builtins", {});
     if (b.ok) setBuiltins(b.data as BuiltinItem[]);
+    const j = await bridge.invoke("jiraMcp.getConfig", {});
+    if (j.ok) {
+      const value = j.data as { configured?: boolean; config?: JiraMcpDraft | null };
+      setJiraConfigured(Boolean(value.configured));
+      setJiraMcp(value.config ?? EMPTY_JIRA_MCP);
+    }
   };
 
   /**
@@ -146,6 +166,34 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
     setBuiltinInputs({ ...builtinInputs, [item.server.id]: {} });
     setServerActionResult(t("已按模板添加 {{id}}，请在“编辑”里填写 Token", { id: item.server.id }));
     await refresh();
+  };
+
+  const saveJiraMcp = async (): Promise<void> => {
+    if (jiraBusy || !jiraMcp.serverId) return;
+    setJiraBusy(true);
+    setJiraMessage(null);
+    const result = await bridge.invoke("jiraMcp.saveConfig", jiraMcp);
+    if (result.ok) {
+      setJiraConfigured(true);
+      setJiraMessage("Jira MCP 配置已保存");
+    } else {
+      setJiraMessage(result.error?.message ?? "保存 Jira MCP 配置失败");
+    }
+    setJiraBusy(false);
+  };
+
+  const testJiraMcp = async (): Promise<void> => {
+    if (jiraBusy || !jiraConfigured) return;
+    setJiraBusy(true);
+    setJiraMessage(null);
+    const result = await bridge.invoke("jiraMcp.test", {});
+    if (result.ok) {
+      const data = result.data as { total?: number };
+      setJiraMessage(`连接成功，可读取 ${data.total ?? 0} 条工单`);
+    } else {
+      setJiraMessage(result.error?.message ?? "测试 Jira MCP 失败");
+    }
+    setJiraBusy(false);
   };
 
   const runTrial = async (): Promise<void> => {
@@ -427,6 +475,58 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
         </tbody>
       </table>
 
+      <div className="card jira-mcp-card" style={{ marginTop: 16 }}>
+        <div className="card-heading-row">
+          <div>
+            <h3>Jira MCP</h3>
+            <p className="field-help">
+              工单中心的搜索、拉取、导入和状态刷新使用此独立数据源。请选择一个已配置的 MCP 服务器。
+            </p>
+          </div>
+          <StatusBadge
+            text={jiraConfigured ? "已配置" : "必须配置"}
+            tone={jiraConfigured ? "green" : "yellow"}
+          />
+        </div>
+        <div className="mcp-form-row">
+          <label>
+            MCP 服务器 *
+            <select
+              aria-label="Jira MCP 服务器"
+              value={jiraMcp.serverId}
+              onChange={(event) => setJiraMcp({ ...jiraMcp, serverId: event.target.value })}
+            >
+              <option value="">请选择 MCP 服务器</option>
+              {servers.map((server) => (
+                <option key={server.id} value={server.id}>
+                  {server.name ?? server.id} · {server.state}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="primary"
+            disabled={jiraBusy || !jiraMcp.serverId}
+            onClick={() => void saveJiraMcp()}
+          >
+            {jiraBusy ? "处理中…" : "保存配置"}
+          </button>
+          <button
+            type="button"
+            disabled={jiraBusy || !jiraConfigured}
+            onClick={() => void testJiraMcp()}
+          >
+            测试读取
+          </button>
+        </div>
+        {jiraMessage && (
+          <p className="settings-feedback" role="status">
+            {jiraMessage}
+          </p>
+        )}
+      </div>
+
       {builtins.some((item) => !item.present) && (
         <div className="card" style={{ marginTop: 16 }}>
           <div className="card-heading-row">
@@ -671,8 +771,7 @@ export function McpPage({ bridge }: { bridge: IpcBridge }): JSX.Element {
 
       <h3>{t("工具浏览（高级权限控制）")}</h3>
       <p className="field-help">
-        Jira MCP 无需在此手动选择。应用会从“设置 &gt; Jira
-        MCP”选中的服务器自动识别并启用所需的只读查询工具；其他 MCP 工具仍可在这里逐个启用或禁用。
+        Jira MCP 会使用上方选中的服务器自动识别并启用所需的只读查询工具；其他 MCP 工具仍可在这里逐个启用或禁用。
       </p>
       <ul>
         {tools.map((t) => (

@@ -47,6 +47,34 @@ export class GateManager {
     return rec;
   }
 
+  /**
+   * 从 task_session 恢复尚未处理的审批凭证。主进程重启后，GateManager 的内存记录会丢失，
+   * 但 TaskRunner.pending 已通过检查点保存；恢复凭证后即可继续走现有 approve/reject 路径。
+   */
+  restorePending(input: {
+    approvalId: string;
+    taskId: string;
+    kind: GateKind;
+    payload: unknown;
+    createdAt?: number;
+    expiresAt?: number;
+  }): ApprovalRecord {
+    const existing = this.records.get(input.approvalId);
+    if (existing) return existing;
+    const now = this.now();
+    const rec: ApprovalRecord = {
+      approvalId: input.approvalId,
+      taskId: input.taskId,
+      kind: input.kind,
+      payload: input.payload,
+      status: "pending",
+      createdAt: input.createdAt ?? now,
+      expiresAt: input.expiresAt ?? now + this.ttlSeconds * 1000,
+    };
+    this.records.set(rec.approvalId, rec);
+    return rec;
+  }
+
   private require(approvalId: string): ApprovalRecord {
     const rec = this.records.get(approvalId);
     if (!rec) throw new TypedError("E_GATE_REQUIRED", "审批记录不存在");

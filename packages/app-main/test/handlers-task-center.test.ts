@@ -37,11 +37,14 @@ const db = openDatabase(path.join(dir, "t.db"));
 const tickets = new TicketDao(db);
 const taskDao = new TaskDao(db);
 
-function makeHarness() {
+function makeHarness(
+  options: { maxConcurrentTasks?: number } = {},
+  taskStore: TaskDao = taskDao,
+) {
   const events: Array<{ topic: string; payload: unknown }> = [];
   const registry = new TaskRegistry({
     tickets,
-    tasks: taskDao,
+    tasks: taskStore,
     audit: new AuditWriter(db),
     gate: new GateManager(),
     jira: undefined,
@@ -61,10 +64,10 @@ function makeHarness() {
         created_at: t.createdAt,
         updated_at: t.updatedAt,
       }),
-  });
+  }, options);
   const handlers = createTaskHandlers({
     registry,
-    tasks: taskDao,
+    tasks: taskStore,
     audit: new AuditWriter(db),
     tickets,
   });
@@ -111,6 +114,17 @@ describe("task.list 任务中心列表", () => {
     expect(row?.ticketTitle).toBe("标题MX-101");
     expect(row?.jiraStatus).toBe("Open");
     expect(row?.live).toBe(true);
+  });
+
+  it("task.records 从审计表返回可恢复的记录流", async () => {
+    const { registry, handlers } = makeHarness();
+    const runner = await registry.create("MX-103");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+
+    const records = handlers.records({ taskId: runner.state.id });
+    expect(records.length).toBeGreaterThan(0);
+    expect(records.some((record) => record.text.includes("N1 拉取工单"))).toBe(true);
+    expect(records.every((record) => record.id > 0 && record.ts && record.actor && record.text)).toBe(true);
   });
 
   it("按 filter.group 过滤，并支持按工单号取该单的任务", async () => {
@@ -253,11 +267,141 @@ describe("task.get 任务详情", () => {
     expect(view.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
   });
 
+  it("主进程重启后恢复 LOG_DOWNLOAD_DECISION，并可继续处理", async () => {
+    const first = makeHarness();
+    const runner = await first.registry.create("MX-105");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
+
+    // 新 registry + 新 GateManager 模拟主进程重启；恢复不应自动执行，仍等待人工选择。
+    const restarted = makeHarness();
+    restarted.registry.restorePersisted();
+    const restored = restarted.handlers.get({ taskId: runner.state.id });
+    expect(restored).toMatchObject({
+      live: true,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: { gate: "LOG_DOWNLOAD_DECISION", approvalId: runner.pending?.approvalId },
+    });
+
+    await restarted.handlers.approve({
+      taskId: runner.state.id,
+      approvalId: restored.pending?.approvalId,
+      decision: "approve",
+      payload: { mode: "skip" },
+    });
+    const continued = restarted.handlers.get({ taskId: runner.state.id });
+    expect(continued.output).toMatchObject({
+      logDownloadDecision: "skip",
+      logDownloadMode: "skip",
+    });
+    expect(continued.pending?.gate).not.toBe("LOG_DOWNLOAD_DECISION");
+  });
+
+  it("重启后没有 pending 的未结束任务显示可继续执行，并可恢复到流程节点", async () => {
+    const taskId = "task_MX-106_1";
+    tickets.upsert({
+      key: "MX-106",
+      title: "可继续任务",
+      type: "Bug",
+      status: "Open",
+      priority: "P1",
+      assignee: null,
+      reporter: null,
+      project: "MX",
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "",
+      environment: null,
+      url: "",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    taskDao.upsert({
+      id: taskId,
+      ticket_key: "MX-106",
+      phase: "QUERYING",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 0,
+      output_json: "{}",
+      pending_json: null,
+      last_error: null,
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    // 该测试只恢复目标任务，避免共享测试数据库中的其他未结束任务占用并发槽。
+    const isolatedTasks = {
+      list: () => {
+        const row = taskDao.get(taskId);
+        return row ? [row] : [];
+      },
+      get: (id: string) => taskDao.get(id),
+      upsert: (row: Parameters<TaskDao["upsert"]>[0]) => taskDao.upsert(row),
+    } as unknown as TaskDao;
+    const { registry, handlers } = makeHarness({}, isolatedTasks);
+
+    registry.restorePersisted();
+    const restored = handlers.get({ taskId });
+    expect(restored).toMatchObject({
+      live: true,
+      status: "PAUSED",
+      queueState: "PAUSED_BY_USER",
+      phase: "QUERYING",
+      pending: null,
+    });
+
+    await handlers.resume({ taskId });
+    await until(() => handlers.get({ taskId }).pending?.gate === "LOG_DOWNLOAD_DECISION");
+    expect(handlers.get({ taskId }).status).toBe("RUNNING");
+  });
+
   it("两边都查不到才报 E_NOT_FOUND", () => {
     const { handlers } = makeHarness();
     expect(() => handlers.get({ taskId: "task_NOPE_1" })).toThrowError(
       expect.objectContaining({ code: "E_NOT_FOUND" }),
     );
+  });
+});
+
+describe("并发槽与 FIFO 队列", () => {
+  it("最多运行一个时第 2 个进入队列，释放槽位后按 FIFO 补位", async () => {
+    const { registry, handlers } = makeHarness({ maxConcurrentTasks: 1 });
+    const first = await registry.create("MX-QUEUE-1");
+    await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
+    expect(first.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
+
+    const second = await registry.create("MX-QUEUE-2");
+    expect(second.queueState).toBe("QUEUED");
+    expect(handlers.queueCounts()).toMatchObject({ queued: 1, waitingHuman: 1, running: 0 });
+
+    first.abort("测试释放并发槽");
+    await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
+    expect(second.queueState).toBe("RUNNING");
+    expect(taskDao.get(first.state.id)?.queue_state).toBe("ABORTED");
+    expect(handlers.queueCounts()).toMatchObject({ queued: 0, paused: 0 });
+  });
+
+  it("任务终态结束后自动释放槽位并放行队首", async () => {
+    const { registry, handlers } = makeHarness({ maxConcurrentTasks: 1 });
+    const first = await registry.create("MX-QUEUE-3");
+    await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
+    await first.decide(first.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => first.pending?.gate === "G1" || first.state.phase === "FAILED");
+    expect(first.pending?.gate).toBe("G1");
+
+    const second = await registry.create("MX-QUEUE-4");
+    expect(second.queueState).toBe("QUEUED");
+
+    await first.decide(first.pending!.approvalId, "reject", undefined, "测试终止");
+    await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
+    expect(first.state.phase).toBe("FAILED");
+    expect(second.queueState).toBe("RUNNING");
+    expect(handlers.queueCounts().queued).toBe(0);
   });
 });
 
@@ -273,7 +417,7 @@ describe("queue.changed 与队列计数", () => {
     const paused = handlers.queueCounts();
     expect(paused.paused).toBe(1);
     expect(paused.waitingHuman).toBe(0);
-    // 调度器尚未落地（task-queue-concurrency §2 planned），queued 恒为 0。
+    // 暂停任务释放槽位；当前没有排队任务，因此 queued 为 0。
     expect(paused.queued).toBe(0);
   });
 

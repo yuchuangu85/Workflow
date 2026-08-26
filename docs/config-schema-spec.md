@@ -33,7 +33,7 @@
 | ------------------------------------------- | -------------------------------------- |
 | `version`、`jira`                           | 已实现；均为必需字段                   |
 | `llm`、`repositories`、`projectRepoMapping` | 已实现                                 |
-| `logging`、`routing`、`gate`、`workspace`   | 已实现                                 |
+| `logging`、`routing`、`gate`、`taskQueue`、`workspace` | 已实现                         |
 | `budgets`、`dataLifecycle`                  | **planned / 未实现**；不得写入当前配置 |
 
 当前根对象设置 `additionalProperties: false`。因此向 `config.json` 写入 `budgets`、
@@ -291,7 +291,7 @@
     "id": { "type": "string", "pattern": "^[a-z][a-z0-9._-]*$" },
     "name": { "type": "string" },
     "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
-    "bindTo": { "enum": ["n12.commit", "n16.transition"] },
+    "bindTo": { "enum": ["n3.log-analysis", "n8.code-fix", "n12.commit", "n16.transition"] },
     "prompt": { "type": "string" },
     "variables": {
       "type": "object",
@@ -339,7 +339,7 @@
 ```
 
 - 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。
-- `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root` 已属于当前 v1 Schema。
+- `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root` 与 `workspace.reports.root` 已属于当前 v1 Schema。
 
 ---
 

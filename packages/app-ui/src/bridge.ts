@@ -72,6 +72,17 @@ async function unwrap<T>(res: Promise<BridgeInvokeResult>): Promise<T> {
   return r.data as T;
 }
 
+export interface AppApi {
+  openPath(path: string, reveal?: boolean): Promise<{ ok: true }>;
+}
+
+export function appApi(bridge: IpcBridge): AppApi {
+  return {
+    openPath: (path, reveal = false) =>
+      unwrap(bridge.invoke("app.openPath", { path, reveal })),
+  };
+}
+
 export interface TicketApi {
   searchLocal(payload: {
     query?: string;
@@ -116,6 +127,7 @@ export interface TaskView {
   ticketKey: string;
   phase: string;
   status: string;
+  queueState?: "QUEUED" | "RUNNING" | "PAUSED_BY_USER";
   nodeIndex: number;
   updatedAt: string;
   lastError?: string;
@@ -136,12 +148,20 @@ export interface QueueCounts {
   paused: number;
 }
 
+export interface TaskRecordView {
+  id: number;
+  ts: string;
+  actor: string;
+  text: string;
+}
+
 export interface TaskApi {
   create(key: string): Promise<{ taskId: string }>;
   queue(keys: string[]): Promise<{ queued: string[] }>;
   list(filter?: { group?: string; ticketKey?: string }): Promise<TaskView[]>;
   queueCounts(): Promise<QueueCounts>;
   get(taskId: string): Promise<TaskView>;
+  records(taskId: string): Promise<TaskRecordView[]>;
   pause(taskId: string): Promise<{ ok: true }>;
   abort(taskId: string, reason?: string): Promise<{ ok: true }>;
   resume(taskId: string): Promise<{ ok: true }>;
@@ -163,6 +183,7 @@ export function taskApi(bridge: IpcBridge): TaskApi {
     list: (filter) => unwrap(bridge.invoke("task.list", filter ? { filter } : {})),
     queueCounts: () => unwrap(bridge.invoke("task.queueCounts", {})),
     get: (taskId) => unwrap(bridge.invoke("task.get", { taskId })),
+    records: (taskId) => unwrap(bridge.invoke("task.records", { taskId })),
     pause: (taskId) => unwrap(bridge.invoke("task.pause", { taskId })),
     abort: (taskId, reason) => unwrap(bridge.invoke("task.abort", { taskId, reason })),
     resume: (taskId) => unwrap(bridge.invoke("task.resume", { taskId })),
@@ -213,9 +234,12 @@ export interface TestRenderResult {
   comment?: string;
 }
 
+export type SkillBindTo = "n3.log-analysis" | "n8.code-fix" | "n12.commit" | "n16.transition";
+
 export interface SkillApi {
   list(): Promise<SkillEntryView[]>;
   save(payload: { manifest: unknown; level: string }): Promise<{ id: string }>;
+  rebind(id: string, bindTo: SkillBindTo): Promise<{ id: string; bindTo: SkillBindTo }>;
   delete(id: string): Promise<{ ok: true }>;
   restore(id: string): Promise<{ ok: true }>;
   purge(id: string): Promise<{ ok: true }>;
@@ -223,13 +247,13 @@ export interface SkillApi {
   setEnabled(id: string, enabled: boolean): Promise<{ ok: true }>;
   export(id: string): Promise<string>;
   import(content: string): Promise<{ imported: number; conflicts: Array<{ id: string }> }>;
-  importDirectory(bindTo: "n12.commit" | "n16.transition"): Promise<{
+  importDirectory(bindTo: SkillBindTo): Promise<{
     canceled: boolean;
     imported: number;
     conflicts: Array<{ id: string }>;
     sourcePath?: string;
     id?: string;
-    bindTo?: "n12.commit" | "n16.transition";
+    bindTo?: SkillBindTo;
   }>;
   testRender(payload: {
     manifest: unknown;
@@ -241,6 +265,7 @@ export function skillApi(bridge: IpcBridge): SkillApi {
   return {
     list: () => unwrap(bridge.invoke("skill.list", {})),
     save: (payload) => unwrap(bridge.invoke("skill.save", payload)),
+    rebind: (id, bindTo) => unwrap(bridge.invoke("skill.rebind", { id, bindTo })),
     delete: (id) => unwrap(bridge.invoke("skill.delete", { id })),
     restore: (id) => unwrap(bridge.invoke("skill.restore", { id })),
     purge: (id) => unwrap(bridge.invoke("skill.purge", { id })),

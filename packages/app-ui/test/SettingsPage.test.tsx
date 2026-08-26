@@ -124,6 +124,38 @@ describe("设置 > 日志下载与管理", () => {
   });
 });
 
+describe("设置 > 报告导出", () => {
+  it("加载、选择并保存报告导出路径", async () => {
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "report.getConfig") {
+        return { ok: true, data: { root: "/reports/current", configured: true } };
+      }
+      if (channel === "report.selectDirectory") return { ok: true, data: "/reports/selected" };
+      if (channel === "report.saveConfig") {
+        return {
+          ok: true,
+          data: { root: (payload as { root: string }).root, configured: true },
+        };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<SettingsPage bridge={bridge} initialModule="reports" />);
+
+    const input = await screen.findByLabelText("报告导出路径");
+    expect((input as HTMLInputElement).value).toBe("/reports/current");
+    fireEvent.click(screen.getByRole("button", { name: "选择报告目录…" }));
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe("/reports/selected"));
+    expect(invoke).toHaveBeenCalledWith("report.selectDirectory", {});
+
+    fireEvent.click(screen.getByRole("button", { name: "保存报告导出路径" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("report.saveConfig", { root: "/reports/selected" }),
+    );
+    expect(await screen.findByText("报告导出路径已保存")).toBeTruthy();
+  });
+});
+
 describe("设置 > 完整数据备份", () => {
   it("导出完整应用数据，并默认使用保留本机额外数据的合并导入", async () => {
     const invoke = vi.fn(async (channel: string) => {

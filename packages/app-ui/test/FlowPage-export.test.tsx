@@ -61,6 +61,23 @@ describe("FlowPage 导出（S19）", () => {
     });
     const exp = calls.find((c) => c.channel === "report.export");
     expect(exp?.payload).toMatchObject({ taskId: "t1", format: "html" });
+
+    expect(await screen.findByRole("button", { name: "打开报告" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开报告位置" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "打开报告" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "app.openPath",
+        payload: { path: "/tmp/MX-1-analysis-report.md", reveal: false },
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "打开报告位置" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "app.openPath",
+        payload: { path: "/tmp/MX-1-analysis-report.md", reveal: true },
+      });
+    });
   });
 
   it("DONE 总结卡：一键复制复盘报告", async () => {

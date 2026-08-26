@@ -5,7 +5,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { TypedError } from "@mx/shared-ipc";
 import { createLogger } from "@mx/shared-telemetry";
-import type { AuditWriter, TaskDao, TicketDao } from "@mx/core-storage";
+import type { AuditWriter, TaskDao, TaskSessionRow, TicketDao } from "@mx/core-storage";
 import type { JiraRestClient, JiraTicket } from "@mx/jira-client";
 import { analyzeLogs, createTask, downloadLogs, Pipeline, TaskFSM } from "@mx/task-core";
 import type {
@@ -26,6 +26,9 @@ import type { JiraTicketSource } from "./jira-mcp-source";
 const log = createLogger("app.task");
 
 export type TaskEventSink = (topic: string, payload: unknown) => void;
+
+export type QueueState = "QUEUED" | "RUNNING" | "PAUSED_BY_USER";
+export const DEFAULT_MAX_CONCURRENT_TASKS = 3;
 
 export interface SourceRepository {
   id: string;
@@ -56,6 +59,10 @@ export interface TaskRuntimeDeps {
   skillStore?: SkillStore;
   /** 已启用 Agent 的路由与只读分析服务；未注入时保持原有流程兼容。 */
   agentExecution?: AgentExecutionService;
+  /** 调度器回调：任务从暂停/排队变为可调度时触发。 */
+  onQueueStateChanged?: (taskId: string) => void;
+  /** 调度器回调：一次 pipeline 运行轮结束后触发，用于补位。 */
+  onTaskRunSettled?: (taskId: string) => void;
 }
 
 export interface PendingApproval {
@@ -64,6 +71,25 @@ export interface PendingApproval {
   gate: GateKind | "VERIFY";
   payload: unknown;
 }
+
+interface RestoredCheckpoint {
+  output?: Record<string, unknown>;
+  pending?: PendingApproval | null;
+  queueState?: QueueState;
+}
+
+const RESTORABLE_GATES = new Set<GateKind | "VERIFY">([
+  "LOG_DOWNLOAD_DECISION",
+  "LOG_DOWNLOAD",
+  "LOG_ANALYSIS",
+  "SOURCE_CONFIG",
+  "SOURCE_SELECT",
+  "G1",
+  "G2",
+  "G3",
+  "G4",
+  "VERIFY",
+]);
 
 interface PlanConversationMessage {
   role: "assistant" | "human";
@@ -94,15 +120,68 @@ const LINEAR_PHASES: TaskPhase[] = [
   "DONE",
 ];
 
+function parseOutput(json: string | undefined): Record<string, unknown> {
+  if (!json) return {};
+  try {
+    const value: unknown = JSON.parse(json);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parsePending(json: string | null | undefined): PendingApproval | null {
+  if (!json) return null;
+  try {
+    const value: unknown = JSON.parse(json);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    const gate = record.gate;
+    if (typeof record.approvalId !== "string" || typeof gate !== "string") return null;
+    if (!RESTORABLE_GATES.has(gate as GateKind | "VERIFY")) return null;
+    return { approvalId: record.approvalId, gate: gate as GateKind | "VERIFY", payload: record.payload };
+  } catch {
+    return null;
+  }
+}
+
+function queueStateFromRow(value: string): QueueState | null {
+  if (value === "QUEUED") return "QUEUED";
+  if (value === "PAUSED_BY_USER" || value === "PAUSED") return "PAUSED_BY_USER";
+  if (value === "RUNNING") return "RUNNING";
+  return null;
+}
+
+function taskStateFromRow(row: TaskSessionRow, restoredQueueState?: QueueState): TaskState | null {
+  if (!LINEAR_PHASES.includes(row.phase as TaskPhase)) return null;
+  const queueState = restoredQueueState ?? queueStateFromRow(row.queue_state);
+  if (!queueState) return null;
+  return {
+    id: row.id,
+    ticketKey: row.ticket_key,
+    phase: row.phase as TaskPhase,
+    status: queueState === "PAUSED_BY_USER" ? "PAUSED" : "RUNNING",
+    nodeIndex: Number.isInteger(row.node_index) && (row.node_index ?? 0) >= 0 ? row.node_index! : 0,
+    updatedAt: row.updated_at,
+    lastError: row.last_error ?? undefined,
+  };
+}
+
 export class TaskRunner {
   readonly fsm: TaskFSM;
   readonly output: Record<string, unknown> = {};
   pending: PendingApproval | null = null;
+  queueState: QueueState;
   private walkOrder: WalkOrderRequest | null = null;
   private readonly pipeline: Pipeline;
   private running = false;
   private lastPhase: string;
   private nodeStartPhase: string;
+  private lastRecordedPhase: string;
+  private lastRecordedStatus: string;
+  private lastRecordedQueueState: QueueState;
 
   private downloadRoot(): string {
     return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
@@ -130,9 +209,24 @@ export class TaskRunner {
   constructor(
     private readonly deps: TaskRuntimeDeps,
     public readonly state: TaskState,
+    checkpoint: RestoredCheckpoint = {},
   ) {
     this.lastPhase = state.phase;
     this.nodeStartPhase = state.phase;
+    this.queueState = checkpoint.queueState ?? "RUNNING";
+    this.lastRecordedPhase = state.phase;
+    this.lastRecordedStatus = state.status;
+    this.lastRecordedQueueState = this.queueState;
+    Object.assign(this.output, checkpoint.output ?? {});
+    this.pending = checkpoint.pending ?? null;
+    if (this.pending && this.pending.gate !== "VERIFY") {
+      this.deps.gate.restorePending({
+        approvalId: this.pending.approvalId,
+        taskId: state.id,
+        kind: this.pending.gate,
+        payload: this.pending.payload,
+      });
+    }
     this.fsm = new TaskFSM(state);
     this.pipeline = new Pipeline(this.fsm, {
       nodes: this.buildNodes(),
@@ -187,11 +281,20 @@ export class TaskRunner {
   }
 
   persist(from?: string): void {
+    const transitionFrom = from ?? this.lastPhase;
+    const stateChanged =
+      transitionFrom !== this.state.phase ||
+      this.lastRecordedPhase !== this.state.phase ||
+      this.lastRecordedStatus !== this.state.status ||
+      this.lastRecordedQueueState !== this.queueState;
+
     this.deps.tasks.upsert({
       id: this.state.id,
       ticket_key: this.state.ticketKey,
       phase: this.state.phase,
-      queue_state: this.state.status,
+      // 旧表结构将队列态与控制态共用 queue_state；终态中止必须保留 ABORTED，
+      // 否则重启后归档行会被误还原成 PAUSED。
+      queue_state: this.state.status === "ABORTED" ? "ABORTED" : this.queueState,
       workspace: null,
       source_repos: JSON.stringify(
         typeof (this.output.sourceRepository as { id?: unknown } | undefined)?.id === "string"
@@ -206,10 +309,26 @@ export class TaskRunner {
       created_at: this.state.updatedAt,
       updated_at: this.state.updatedAt,
     });
+    if (stateChanged) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "state.changed",
+        taskId: this.state.id,
+        payload: {
+          from: transitionFrom,
+          to: this.state.phase,
+          status: this.state.status,
+          queueState: this.queueState,
+        },
+      });
+      this.lastRecordedPhase = this.state.phase;
+      this.lastRecordedStatus = this.state.status;
+      this.lastRecordedQueueState = this.queueState;
+    }
     // IPC 契约 §6：task.state_changed { taskId, from, to, by }（附 phase/status 便于渲染）。
     this.emit("task.state_changed", {
       taskId: this.state.id,
-      from: from ?? this.lastPhase,
+      from: transitionFrom,
       to: this.state.phase,
       by: "system",
       phase: this.state.phase,
@@ -637,6 +756,7 @@ export class TaskRunner {
 
   async start(): Promise<TaskState> {
     if (this.running) return this.state;
+    if (this.queueState !== "RUNNING") return this.state;
     this.running = true;
     try {
       const before = this.state.phase;
@@ -645,26 +765,64 @@ export class TaskRunner {
       return this.state;
     } finally {
       this.running = false;
+      this.deps.onTaskRunSettled?.(this.state.id);
     }
   }
 
   pause(): void {
     this.fsm.pause();
+    this.queueState = "PAUSED_BY_USER";
     this.persist();
+    this.deps.onQueueStateChanged?.(this.state.id);
   }
 
   async resume(): Promise<void> {
-    if (this.state.status !== "PAUSED") {
-      throw new TypedError("E_TASK_STATE", "仅暂停任务可恢复");
+    if (this.state.phase === "DONE" || this.state.phase === "FAILED" || this.state.status === "ABORTED") {
+      throw new TypedError("E_TASK_STATE", "已结束任务不能继续执行");
     }
-    this.fsm.resume();
-    this.persist();
-    await this.pipeline.resume();
+    if (this.pending) {
+      throw new TypedError("E_GATE_REQUIRED", "当前任务正在等待人工处理，请先完成当前节点操作");
+    }
+    if (this.state.status === "PAUSED") {
+      this.fsm.resume();
+      this.queueState = "QUEUED";
+      this.persist();
+      this.deps.onQueueStateChanged?.(this.state.id);
+      return;
+    }
+    if (this.queueState === "QUEUED") {
+      // 已在队列中的任务无需绕过调度器，重复点击只触发一次调度检查。
+      this.persist();
+      this.deps.onQueueStateChanged?.(this.state.id);
+      return;
+    }
+    // 允许从已保存但尚无 pending 的 RUNNING 检查点继续执行。
+    await this.start();
   }
 
   abort(reason: string): void {
     this.fsm.abort(reason);
+    this.queueState = "PAUSED_BY_USER";
     this.persist();
+    this.deps.onQueueStateChanged?.(this.state.id);
+  }
+
+  private async continuePipeline(): Promise<void> {
+    this.fsm.state.status = "RUNNING";
+    if (this.queueState !== "RUNNING") {
+      if (this.queueState === "PAUSED_BY_USER") this.queueState = "QUEUED";
+      this.persist();
+      this.deps.onQueueStateChanged?.(this.state.id);
+      return;
+    }
+    this.persist();
+    try {
+      await this.pipeline.resume();
+    } finally {
+      // 审批续跑可能直接走到 DONE/FAILED；此时 start() 不会再次包住这轮，
+      // 必须通知调度器释放槽位并放行 FIFO 队首任务。
+      this.deps.onTaskRunSettled?.(this.state.id);
+    }
   }
 
   // 人工审批/验证决定（task.approve → gate 处理 + 续跑）。
@@ -691,9 +849,7 @@ export class TaskRunner {
       });
       // N5 未完成，保持 nodeIndex 不变并重新读取刚保存的配置。
       this.pending = null;
-      this.fsm.state.status = "RUNNING";
-      this.persist();
-      await this.pipeline.resume();
+      await this.continuePipeline();
       return;
     }
     if (pending.gate === "SOURCE_SELECT") {
@@ -723,9 +879,7 @@ export class TaskRunner {
       });
       this.pending = null;
       // N5 仍未执行完成：保留 nodeIndex，带着选择结果重跑 N5 后再进入 N6。
-      this.fsm.state.status = "RUNNING";
-      this.persist();
-      await this.pipeline.resume();
+      await this.continuePipeline();
       return;
     }
     if (pending.gate === "LOG_DOWNLOAD_DECISION") {
@@ -751,9 +905,7 @@ export class TaskRunner {
         payload: { approvalId, mode },
       });
       this.pending = null;
-      this.fsm.state.status = "RUNNING";
-      this.persist();
-      await this.pipeline.resume();
+      await this.continuePipeline();
       return;
     }
     if (pending.gate === "LOG_ANALYSIS") {
@@ -776,9 +928,7 @@ export class TaskRunner {
         payload: { approvalId, mode },
       });
       this.pending = null;
-      this.fsm.state.status = "RUNNING";
-      this.persist();
-      await this.pipeline.resume();
+      await this.continuePipeline();
       return;
     }
     if (pending.gate === "LOG_DOWNLOAD") {
@@ -824,9 +974,7 @@ export class TaskRunner {
       this.pending = null;
       // N2 等待期间 nodeIndex 保持在 1；在用户明确选择后才推进到 N3。
       this.fsm.state.nodeIndex += 1;
-      this.fsm.state.status = "RUNNING";
-      this.persist();
-      await this.pipeline.resume();
+      await this.continuePipeline();
       return;
     }
     if (pending.gate === "G1" && decision === "approve") {
@@ -915,20 +1063,18 @@ export class TaskRunner {
       if (pending.gate === "VERIFY") {
         this.fsm.state.nodeIndex = 3;
         this.fsm.state.phase = "ANALYZING";
-        this.fsm.state.status = "RUNNING";
-        this.persist();
-        await this.pipeline.resume();
+        await this.continuePipeline();
         return;
       }
       this.fsm.fail("审批驳回（" + pending.gate + "）");
       this.persist();
+      // 终态驳回释放并发槽，继续调度排队任务。
+      this.deps.onTaskRunSettled?.(this.state.id);
       return;
     }
     // 审批通过：推进节点索引，从下一节点继续。先落检查点，避免续跑前进程退出丢失审批结果。
     this.fsm.state.nodeIndex += 1;
-    this.fsm.state.status = "RUNNING";
-    this.persist();
-    await this.pipeline.resume();
+    await this.continuePipeline();
   }
 
   retry(): void {
@@ -937,17 +1083,16 @@ export class TaskRunner {
     this.state.nodeIndex = 0;
     this.state.status = "RUNNING";
     this.state.lastError = undefined;
+    this.queueState = "QUEUED";
     this.persist();
-    void this.start();
+    this.deps.onQueueStateChanged?.(this.state.id);
   }
 }
 
 /**
  * 队列计数（IPC 契约 §6 queue.changed，UI §14 N1 队列角标）。
  *
- * `queued` 目前恒为 0：TaskRegistry.create 直接启动任务，没有调度器，
- * 也就没有任何任务停在 QUEUED（队列模型见 task-queue-concurrency.md §2，标注 planned）。
- * 等 P1-6 的并发槽落地后由调度器填这个字段，届时不需要改事件契约。
+ * `queued` 是等待并发槽的任务数；等待人工的任务仍占用 RUNNING 槽位，暂停任务释放槽位。
  */
 export interface QueueCounts {
   queued: number;
@@ -957,12 +1102,26 @@ export interface QueueCounts {
   paused: number;
 }
 
+export interface TaskRegistryOptions {
+  /** 全局并发槽数量，设计默认 3，允许配置范围 1~5。 */
+  maxConcurrentTasks?: number;
+}
+
+function normalizeMaxConcurrentTasks(value: number | undefined): number {
+  if (!Number.isFinite(value)) return DEFAULT_MAX_CONCURRENT_TASKS;
+  return Math.min(5, Math.max(1, Math.trunc(value as number)));
+}
+
 export class TaskRegistry {
   private readonly runners = new Map<string, TaskRunner>();
+  private readonly queuedIds: string[] = [];
+  private readonly maxConcurrentTasks: number;
+  private scheduling = false;
   /** runner 用的 deps：事件先原样转发，再补一条 queue.changed。 */
   private readonly runnerDeps: TaskRuntimeDeps;
 
-  constructor(private readonly deps: TaskRuntimeDeps) {
+  constructor(private readonly deps: TaskRuntimeDeps, options: TaskRegistryOptions = {}) {
+    this.maxConcurrentTasks = normalizeMaxConcurrentTasks(options.maxConcurrentTasks);
     this.runnerDeps = {
       ...deps,
       onEvent: (topic, payload) => {
@@ -972,6 +1131,8 @@ export class TaskRegistry {
           deps.onEvent("queue.changed", this.queueCounts());
         }
       },
+      onQueueStateChanged: (taskId) => this.onQueueStateChanged(taskId),
+      onTaskRunSettled: () => this.schedule(),
     };
   }
 
@@ -981,11 +1142,101 @@ export class TaskRegistry {
     let waitingHuman = 0;
     let paused = 0;
     for (const r of this.runners.values()) {
-      if (r.state.status === "PAUSED") paused += 1;
+      if (r.queueState === "QUEUED" || r.state.status === "ABORTED") continue;
+      if (r.state.status === "PAUSED" || r.queueState === "PAUSED_BY_USER") paused += 1;
       else if (r.pending) waitingHuman += 1;
-      else if (r.state.status === "RUNNING") running += 1;
+      else if (this.occupiesSlot(r)) running += 1;
     }
-    return { queued: 0, running, waitingHuman, paused };
+    return { queued: this.queuedIds.length, running, waitingHuman, paused };
+  }
+
+  private occupiesSlot(runner: TaskRunner): boolean {
+    return (
+      runner.queueState === "RUNNING" &&
+      runner.state.status === "RUNNING" &&
+      runner.state.phase !== "DONE" &&
+      runner.state.phase !== "FAILED"
+    );
+  }
+
+  private activeCount(): number {
+    let count = 0;
+    for (const runner of this.runners.values()) if (this.occupiesSlot(runner)) count += 1;
+    return count;
+  }
+
+  private removeFromQueue(taskId: string): void {
+    let index = this.queuedIds.indexOf(taskId);
+    while (index >= 0) {
+      this.queuedIds.splice(index, 1);
+      index = this.queuedIds.indexOf(taskId);
+    }
+  }
+
+  private enqueue(runner: TaskRunner): void {
+    if (runner.queueState !== "QUEUED" || runner.state.status !== "RUNNING") return;
+    if (!this.queuedIds.includes(runner.state.id)) this.queuedIds.push(runner.state.id);
+  }
+
+  private onQueueStateChanged(taskId: string): void {
+    const runner = this.runners.get(taskId);
+    if (!runner) return;
+    if (runner.queueState === "QUEUED") this.enqueue(runner);
+    else this.removeFromQueue(taskId);
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.scheduling) return;
+    this.scheduling = true;
+    try {
+      let active = this.activeCount();
+      while (active < this.maxConcurrentTasks && this.queuedIds.length > 0) {
+        const taskId = this.queuedIds.shift();
+        if (!taskId) break;
+        const runner = this.runners.get(taskId);
+        if (!runner || runner.queueState !== "QUEUED" || runner.state.status !== "RUNNING") continue;
+        runner.queueState = "RUNNING";
+        runner.persist();
+        active += 1;
+        void runner.start().catch((err) => {
+          log.error({ taskId, err }, "任务运行失败");
+          runner.fsm.fail(err instanceof Error ? err.message : String(err));
+          runner.persist();
+          this.schedule();
+        });
+      }
+    } finally {
+      this.scheduling = false;
+    }
+  }
+
+  /**
+   * 主进程启动时恢复未结束任务。带 pending 的任务保留人工检查点；
+   * 没有 pending 的 RUNNING 检查点转为暂停，等待流程页点击“继续执行”，避免重启后无提示自动跑。
+   * 已持久化的 QUEUED 任务仍按 FIFO 重新占用并发槽。
+   */
+  restorePersisted(): void {
+    for (const row of this.deps.tasks.list(200)) {
+      if (this.runners.has(row.id)) continue;
+      if (row.phase === "DONE" || row.phase === "FAILED" || row.queue_state === "ABORTED") continue;
+      const queueState = queueStateFromRow(row.queue_state);
+      const pending = parsePending(row.pending_json);
+      if (!queueState) continue;
+      const needsManualContinue = queueState === "RUNNING" && !pending;
+      const restoredQueueState: QueueState = needsManualContinue ? "PAUSED_BY_USER" : queueState;
+      const state = taskStateFromRow(row, restoredQueueState);
+      if (!state) continue;
+      const runner = new TaskRunner(this.runnerDeps, state, {
+        output: parseOutput(row.output_json),
+        pending,
+        queueState: restoredQueueState,
+      });
+      this.runners.set(state.id, runner);
+      if (needsManualContinue) runner.persist();
+      if (restoredQueueState === "QUEUED") this.enqueue(runner);
+    }
+    this.schedule();
   }
 
   // 创建任务前确保本地库已有该单（task_session 外键约束；缺失时远程兜底拉取）。
@@ -1003,21 +1254,16 @@ export class TaskRegistry {
       this.deps.upsertTicket(t);
     }
     const existing = this.byTicket(ticketKey);
-    if (existing) {
-      if (existing.state.status === "RUNNING") {
-        throw new TypedError("E_CONFLICT", "工单已有进行中任务: " + existing.state.id);
-      }
-      this.runners.delete(existing.state.id);
+    if (existing && existing.state.phase !== "FAILED" && existing.state.phase !== "DONE" && existing.state.status !== "ABORTED") {
+      throw new TypedError("E_CONFLICT", "工单已有任务在队列或运行中: " + existing.state.id);
     }
+    if (existing) this.runners.delete(existing.state.id);
     const state = createTask(ticketKey);
-    const runner = new TaskRunner(this.runnerDeps, state);
+    const runner = new TaskRunner(this.runnerDeps, state, { queueState: "QUEUED" });
     this.runners.set(state.id, runner);
     runner.persist();
-    void runner.start().catch((err) => {
-      log.error({ taskId: state.id, err }, "任务启动失败");
-      runner.fsm.fail(err instanceof Error ? err.message : String(err));
-      runner.persist();
-    });
+    this.enqueue(runner);
+    this.schedule();
     return runner;
   }
 

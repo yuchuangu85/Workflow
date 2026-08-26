@@ -66,6 +66,7 @@ export interface GateConfig {
 export interface WorkspaceConfig {
   root?: string;
   downloads?: { root?: string };
+  reports?: { root?: string };
 }
 
 export interface AppConfig {
@@ -77,5 +78,6 @@ export interface AppConfig {
   logging?: LoggingConfig;
   routing?: RoutingConfig;
   gate?: GateConfig;
+  taskQueue?: { maxConcurrentTasks?: number };
   workspace?: WorkspaceConfig;
 }

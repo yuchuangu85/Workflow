@@ -3,14 +3,16 @@ import { useCallback, useEffect, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import { useTranslation } from "react-i18next";
 import { skillApi } from "../bridge";
-import type { SkillEntryView, TestRenderResult } from "../bridge";
+import type { SkillBindTo, SkillEntryView, TestRenderResult } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface Props {
   bridge: IpcBridge;
 }
 
-const BIND_TO = [
+const BIND_TO: Array<{ value: SkillBindTo; label: string }> = [
+  { value: "n3.log-analysis", label: "n3.log-analysis（日志分析）" },
+  { value: "n8.code-fix", label: "n8.code-fix（代码修复）" },
   { value: "n12.commit", label: "n12.commit（提交）" },
   { value: "n16.transition", label: "n16.transition（走单）" },
 ];
@@ -38,7 +40,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
   const [testResult, setTestResult] = useState<TestRenderResult | null>(null);
   const [error, setError] = useState("");
   const [importText, setImportText] = useState("");
-  const [folderImportBindTo, setFolderImportBindTo] = useState("n12.commit");
+  const [folderImportBindTo, setFolderImportBindTo] = useState<SkillBindTo>("n12.commit");
 
   const load = useCallback(async () => {
     try {
@@ -172,6 +174,26 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                     >
                       {t("编辑")}
                     </button>
+                    {e.level !== "builtin" && (
+                      <label>
+                        修改导入节点
+                        <select
+                          aria-label={`修改 ${e.id} 的导入节点`}
+                          value={e.bindTo}
+                          onChange={(event) => {
+                            const bindTo = event.target.value as SkillBindTo;
+                            if (bindTo === e.bindTo) return;
+                            void skills.rebind(e.id, bindTo).then(load).catch((err: Error) => setError(err.message));
+                          }}
+                        >
+                          {BIND_TO.map((binding) => (
+                            <option key={binding.value} value={binding.value}>
+                              {binding.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                     <button
                       onClick={() =>
                         void skills.setEnabled(e.id, e.status !== "enabled").then(load)
@@ -225,7 +247,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
           <select
             aria-label="Skill 文件夹导入节点"
             value={folderImportBindTo}
-            onChange={(event) => setFolderImportBindTo(event.target.value)}
+            onChange={(event) => setFolderImportBindTo(event.target.value as SkillBindTo)}
           >
             {BIND_TO.map((binding) => (
               <option key={binding.value} value={binding.value}>
@@ -238,7 +260,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
           type="button"
           onClick={() => {
             void skills
-              .importDirectory(folderImportBindTo as "n12.commit" | "n16.transition")
+              .importDirectory(folderImportBindTo)
               .then(async (result) => {
                 if (result.canceled) return;
                 const conflictIds = result.conflicts.map((conflict) => conflict.id).join(", ");

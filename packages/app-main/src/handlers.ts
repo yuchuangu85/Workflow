@@ -17,7 +17,7 @@ import {
   TicketDao,
   TicketSearch,
 } from "@mx/core-storage";
-import type { FilterPresetRow, TaskSessionRow, TicketRow } from "@mx/core-storage";
+import type { AuditRow, FilterPresetRow, TaskSessionRow, TicketRow } from "@mx/core-storage";
 import { JiraRestClient } from "@mx/jira-client";
 import { compileJql } from "@mx/jira-client";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
@@ -48,7 +48,7 @@ import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task
 import { phaseIndexOf, TaskRegistry } from "./task-runner";
 import { createLogDownloadHandlers, readConfiguredDownloadRoot } from "./log-download-handlers";
 import { createDataBackupHandlers } from "./data-backup-handlers";
-import type { QueueCounts, TaskRunner } from "./task-runner";
+import type { QueueCounts, QueueState, TaskRunner } from "./task-runner";
 import { renderHtml, renderMarkdown } from "@mx/report-engine";
 import { defaultReportFileName } from "@mx/report-engine";
 import type { ReportData } from "@mx/report-engine";
@@ -633,11 +633,20 @@ export interface TaskHandlersDeps {
   tickets?: TicketDao;
 }
 
+export interface TaskRecordView {
+  id: number;
+  ts: string;
+  actor: string;
+  text: string;
+}
+
 export interface TaskView {
   taskId: string;
   ticketKey: string;
   phase: string;
   status: string;
+  /** 调度状态：QUEUED/RUNNING/PAUSED_BY_USER；兼容旧归档行。 */
+  queueState?: QueueState;
   nodeIndex: number;
   updatedAt: string;
   lastError?: string;
@@ -646,8 +655,8 @@ export interface TaskView {
   /** 任务中心分组（UI §5 分组 / §8.1 徽标）：active/human/done/failed。 */
   group: TaskGroup;
   /**
-   * 是否仍在内存 registry 中。false 表示只剩 task_session 归档行：
-   * 可以看，但暂停/恢复/中止/审批这些要 runner 的操作都无法执行。
+   * 是否有可操作的内存 runner。终态或没有可安全恢复审批检查点的归档任务为 false；
+   * 主进程重启后带 pending 的未完成任务会先恢复为 true。
    */
   live: boolean;
   /** 工单标题与 Jira 状态（有 TicketDao 时补齐，缺失不影响列表渲染）。 */
@@ -674,6 +683,37 @@ export function taskGroupOf(phase: string, status?: string, hasPending = false):
   return "active";
 }
 
+function auditRecordText(row: AuditRow): string {
+  try {
+    const payload = JSON.parse(row.payload) as {
+      node?: unknown;
+      gate?: unknown;
+      reason?: unknown;
+      mode?: unknown;
+      decision?: unknown;
+    };
+    if (typeof payload.node === "string") {
+      if (row.action === "node.started") return `${payload.node} 开始`;
+      if (row.action === "node.finished") return `${payload.node} 完成`;
+      return payload.node;
+    }
+    if (typeof payload.gate === "string") return `${row.action}：${payload.gate}`;
+    if (typeof payload.reason === "string") return payload.reason;
+    if (typeof payload.mode === "string") return `${row.action}：${payload.mode}`;
+    if (typeof payload.decision === "string") return `${row.action}：${payload.decision}`;
+  } catch {
+    // 损坏的审计 payload 仍回退到动作名，保证记录流可读。
+  }
+  return row.action;
+}
+
+function taskRecords(audit: AuditWriter, taskId: string): TaskRecordView[] {
+  return audit
+    .query({ taskId, limit: 500 })
+    .reverse()
+    .map((row) => ({ id: row.id, ts: row.ts, actor: row.actor, text: auditRecordText(row) }));
+}
+
 function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
   const ticket = tickets?.get(r.state.ticketKey);
   return {
@@ -681,6 +721,7 @@ function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
     ticketKey: r.state.ticketKey,
     phase: r.state.phase,
     status: r.state.status,
+    queueState: r.queueState,
     nodeIndex: r.state.nodeIndex,
     updatedAt: r.state.updatedAt,
     lastError: r.state.lastError,
@@ -721,15 +762,23 @@ function decodePendingApproval(json: string | null | undefined): TaskView["pendi
   }
 }
 
-/** 归档行（进程重启后 registry 已空）→ TaskView：还原精确检查点，但保持只读。 */
+/** 归档行 → TaskView：还原精确检查点；只有未被恢复为 runner 的任务保持只读。 */
 function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
   const ticket = tickets?.get(row.ticket_key);
   const pending = decodePendingApproval(row.pending_json);
+  const queueState: QueueState =
+    row.queue_state === "QUEUED"
+      ? "QUEUED"
+      : row.queue_state === "PAUSED" || row.queue_state === "PAUSED_BY_USER"
+        ? "PAUSED_BY_USER"
+        : "RUNNING";
+  const status = row.queue_state === "ABORTED" ? "ABORTED" : queueState === "PAUSED_BY_USER" ? "PAUSED" : "RUNNING";
   return {
     taskId: row.id,
     ticketKey: row.ticket_key,
     phase: row.phase,
-    status: row.queue_state,
+    status,
+    queueState,
     nodeIndex:
       typeof row.node_index === "number" && Number.isInteger(row.node_index) && row.node_index >= 0
         ? row.node_index
@@ -738,7 +787,7 @@ function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
     lastError: row.last_error ?? undefined,
     output: decodeCheckpointObject(row.output_json),
     pending,
-    group: taskGroupOf(row.phase, row.queue_state, pending !== null),
+    group: taskGroupOf(row.phase, status, pending !== null),
     live: false,
     ticketTitle: ticket?.title ?? undefined,
     jiraStatus: ticket?.status ?? undefined,
@@ -898,8 +947,8 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
     },
     /**
      * 任务中心列表（IPC 契约 §5.4 task.list { filter? }）。
-     * 内存 runner 与 task_session 归档行按 taskId 合并：runner 优先（带 output/pending），
-     * 重启后 registry 为空也仍能看到历史任务，只是 live=false 不能操作。
+     * 内存 runner 与 task_session 归档行按 taskId 合并：runner 优先（带 output/pending）。
+     * 主进程启动时会恢复未结束任务：带人工 pending 的保留审批检查点，无 pending 的 RUNNING 检查点转为可继续状态；其余历史行保持 live=false。
      */
     list(payload?: unknown): TaskView[] {
       const p = (payload ?? {}) as { filter?: { group?: string; ticketKey?: string } };
@@ -919,8 +968,7 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
     },
     /**
      * 单个任务详情。与 list 一致：registry 优先，退到 task_session 归档行。
-     * 只查 registry 会让重启后（或任务跑完出队后）任务中心里点「查看」直接报
-     * 「任务不存在」——列表看得见、详情打不开。归档行 live=false，只能看。
+     * 重启恢复的人工 pending 由 registry 返回 live=true；终态或不可恢复行仍可查看但只读。
      */
     get(payload: unknown): TaskView {
       const p = (payload ?? {}) as { taskId?: string };
@@ -930,6 +978,15 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       const row = deps.tasks.get(p.taskId);
       if (!row) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
       return rowToView(row, deps.tickets);
+    },
+    /** 记录流从只增不改的审计表恢复，重新进入流程页或主进程重启后仍可查看。 */
+    records(payload: unknown): TaskRecordView[] {
+      const p = (payload ?? {}) as { taskId?: string };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      if (!deps.registry.get(p.taskId) && !deps.tasks.get(p.taskId)) {
+        throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
+      }
+      return taskRecords(deps.audit, p.taskId);
     },
     pause(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { taskId?: string };
@@ -1001,7 +1058,14 @@ const SKILL_DIRECTORY_MANIFESTS = ["skill.json", "skill-manifest.json"];
 const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 
 function asSkillBindTo(value: unknown): SkillBindTo {
-  if (value === "n12.commit" || value === "n16.transition") return value;
+  if (
+    value === "n3.log-analysis" ||
+    value === "n8.code-fix" ||
+    value === "n12.commit" ||
+    value === "n16.transition"
+  ) {
+    return value;
+  }
   throw new TypedError("E_VALIDATION", "请选择 Skill 绑定节点");
 }
 
@@ -1094,6 +1158,11 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       const p = (payload ?? {}) as { manifest?: SkillManifest; level?: SkillLevel };
       if (!p.manifest || !p.level) throw new TypedError("E_VALIDATION", "缺少 manifest 或 level");
       return deps.store.save(p.manifest, p.level);
+    },
+    rebind(payload: unknown): { id: string; bindTo: SkillBindTo } {
+      const p = (payload ?? {}) as { id?: string; bindTo?: unknown };
+      if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
+      return deps.store.rebind(p.id, asSkillBindTo(p.bindTo));
     },
     delete(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { id?: string };
@@ -1192,11 +1261,76 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
 }
 
 // —— S19 报告导出 handlers（IPC 契约 §5.6 report.export，主设计 N18/UI §7.5）——
+export interface ReportConfigView {
+  root: string;
+  configured: boolean;
+}
+
 export interface ReportHandlersDeps {
   registry: TaskRegistry;
   audit: AuditWriter;
   /** 默认报告目录（~/.mx-jira-agent/reports/）。 */
   reportsRoot: string;
+  /** 用户配置文件；测试和 CLI 可省略，继续使用 reportsRoot。 */
+  configFile?: string;
+  selectDirectory?: () => Promise<string | null>;
+}
+
+function readReportConfig(configFile: string): Record<string, unknown> {
+  if (!fs.existsSync(configFile)) return {};
+  try {
+    const value = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("根节点不是对象");
+    }
+    return value as Record<string, unknown>;
+  } catch {
+    throw new TypedError("E_VALIDATION", "现有配置文件不是合法 JSON，无法保存报告导出路径");
+  }
+}
+
+function configuredReportRoot(configFile?: string): string | undefined {
+  if (!configFile) return undefined;
+  try {
+    const workspace = readReportConfig(configFile).workspace;
+    if (!workspace || typeof workspace !== "object" || Array.isArray(workspace)) return undefined;
+    const reports = (workspace as Record<string, unknown>).reports;
+    if (!reports || typeof reports !== "object" || Array.isArray(reports)) return undefined;
+    const root = (reports as Record<string, unknown>).root;
+    return typeof root === "string" && root.trim() ? path.resolve(root.trim()) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readConfiguredReportRoot(configFile: string, defaultRoot: string): string {
+  return configuredReportRoot(configFile) ?? defaultRoot;
+}
+
+function writeReportConfig(configFile: string, config: Record<string, unknown>): void {
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n");
+}
+
+function validateReportRoot(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new TypedError("E_VALIDATION", "请输入报告导出路径");
+  }
+  const root = path.resolve(value.trim());
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(root);
+  } catch {
+    throw new TypedError("E_NOT_FOUND", "报告导出路径不存在: " + root);
+  }
+  if (!stat.isDirectory()) {
+    throw new TypedError("E_VALIDATION", "报告导出路径必须是目录: " + root);
+  }
+  return root;
+}
+
+function resolveReportRoot(deps: ReportHandlersDeps): string {
+  return configuredReportRoot(deps.configFile) ?? deps.reportsRoot;
 }
 
 export function buildReportData(runner: TaskRunner, audit: AuditWriter): ReportData {
@@ -1368,6 +1502,35 @@ export function createDiagHandlers(deps: DiagHandlersDeps) {
 
 export function createReportHandlers(deps: ReportHandlersDeps) {
   return {
+    getConfig(): ReportConfigView {
+      return {
+        root: resolveReportRoot(deps),
+        configured: configuredReportRoot(deps.configFile) !== undefined,
+      };
+    },
+    async selectDirectory(): Promise<string | null> {
+      return deps.selectDirectory ? await deps.selectDirectory() : null;
+    },
+    saveConfig(payload: unknown): ReportConfigView {
+      if (!deps.configFile) {
+        throw new TypedError("E_INTERNAL", "当前运行环境不支持保存报告导出路径");
+      }
+      const nextRoot = validateReportRoot((payload as { root?: unknown } | undefined)?.root);
+      const config = readReportConfig(deps.configFile);
+      const existingWorkspace = config.workspace;
+      const workspace =
+        existingWorkspace && typeof existingWorkspace === "object" && !Array.isArray(existingWorkspace)
+          ? { ...(existingWorkspace as Record<string, unknown>) }
+          : {};
+      const existingReports = workspace.reports;
+      workspace.reports =
+        existingReports && typeof existingReports === "object" && !Array.isArray(existingReports)
+          ? { ...(existingReports as Record<string, unknown>), root: nextRoot }
+          : { root: nextRoot };
+      config.workspace = workspace;
+      writeReportConfig(deps.configFile, config);
+      return { root: nextRoot, configured: true };
+    },
     /** 导出报告（UI §7.5）：格式单选、文件名默认 <JIRA-KEY>、默认目录 reports/<key>/。 */
     export(payload: unknown): { path: string; fileName: string } {
       const p = (payload ?? {}) as {
@@ -1384,7 +1547,7 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
         p.fileName ?? "",
         defaultReportFileName(runner.state.ticketKey, format),
       );
-      const destDir = p.destDir ?? path.join(deps.reportsRoot, runner.state.ticketKey);
+      const destDir = p.destDir ?? path.join(resolveReportRoot(deps), runner.state.ticketKey);
       fs.mkdirSync(destDir, { recursive: true });
       const data = buildReportData(runner, deps.audit);
       const content = format === "html" ? renderHtml(data) : renderMarkdown(data);
@@ -1427,7 +1590,11 @@ export interface ArchiveHandlersDeps {
   tasks: TaskDao;
   tickets: TicketDao;
   audit: AuditWriter;
-  reportsRoot: string;
+  reportsRoot: string | (() => string);
+}
+
+function resolveArchiveReportsRoot(value: string | (() => string)): string {
+  return typeof value === "function" ? value() : value;
 }
 
 function reportFormatOf(fileName: string): "md" | "html" | null {
@@ -1451,7 +1618,7 @@ function archiveReportPath(root: string, ticketKey: string, fileName: string): s
 
 export function createArchiveHandlers(deps: ArchiveHandlersDeps) {
   const reportItems = (): ArchiveItem[] => {
-    const root = path.resolve(deps.reportsRoot);
+    const root = path.resolve(resolveArchiveReportsRoot(deps.reportsRoot));
     if (!fs.existsSync(root)) return [];
     const items: ArchiveItem[] = [];
     for (const ticketEntry of fs.readdirSync(root, { withFileTypes: true })) {
@@ -1520,7 +1687,11 @@ export function createArchiveHandlers(deps: ArchiveHandlersDeps) {
         const parts = p.id.slice("report:".length).split(":");
         const fileName = parts.pop() ?? "";
         const ticketKey = parts.join(":");
-        const reportPath = archiveReportPath(deps.reportsRoot, ticketKey, fileName);
+        const reportPath = archiveReportPath(
+          resolveArchiveReportsRoot(deps.reportsRoot),
+          ticketKey,
+          fileName,
+        );
         return { ...item, reportContent: fs.readFileSync(reportPath, "utf8"), timeline: [] };
       }
       const taskId = item.taskId ?? "";
@@ -2154,7 +2325,21 @@ export interface IpcRegistrationOptions {
   selectSourceDirectory?: () => Promise<string | null>;
   selectSkillDirectory?: () => Promise<string | null>;
   selectAgentDirectory?: () => Promise<string | null>;
+  selectReportDirectory?: () => Promise<string | null>;
   jiraMcpSource?: JiraTicketSource;
+}
+
+function readMaxConcurrentTasks(configFile: string): number {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
+      taskQueue?: { maxConcurrentTasks?: unknown };
+    };
+    const value = cfg.taskQueue?.maxConcurrentTasks;
+    if (typeof value === "number" && Number.isFinite(value)) return Math.min(5, Math.max(1, Math.trunc(value)));
+  } catch {
+    // 配置缺失或损坏时使用设计默认值。
+  }
+  return 3;
 }
 
 export function registerIpcHandlers(
@@ -2267,7 +2452,9 @@ export function registerIpcHandlers(
     onEvent: broadcast,
     upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
     skillStore,
-  });
+  }, { maxConcurrentTasks: readMaxConcurrentTasks(configFile) });
+  // 主进程重启后恢复未结束检查点：人工审批仍停在原节点，无 pending 的 RUNNING 任务转为暂停，等待流程页点击继续执行。
+  registry.restorePersisted();
   const task = createTaskHandlers({
     registry,
     tasks: taskDao,
@@ -2280,6 +2467,8 @@ export function registerIpcHandlers(
     registry,
     audit,
     reportsRoot: paths.reports,
+    configFile,
+    selectDirectory: options.selectReportDirectory,
   });
 
   // S23 历史归档：从 task_session 与 reports/ 读取只读历史，不依赖内存 registry。
@@ -2287,7 +2476,7 @@ export function registerIpcHandlers(
     tasks: taskDao,
     tickets: deps.tickets,
     audit,
-    reportsRoot: paths.reports,
+    reportsRoot: () => report.getConfig().root,
   });
 
   // S20 重复问题查找与克隆（UI §5.3）。
@@ -2350,6 +2539,7 @@ export function registerIpcHandlers(
   ipcMain.handle("task.queue", (_e, payload: unknown) => task.queue(payload));
   ipcMain.handle("task.list", (_e, payload: unknown) => task.list(payload));
   ipcMain.handle("task.get", (_e, payload: unknown) => task.get(payload));
+  ipcMain.handle("task.records", (_e, payload: unknown) => task.records(payload));
   ipcMain.handle("task.pause", (_e, payload: unknown) => task.pause(payload));
   ipcMain.handle("task.abort", (_e, payload: unknown) => task.abort(payload));
   ipcMain.handle("task.resume", (_e, payload: unknown) => task.resume(payload));
@@ -2369,6 +2559,7 @@ export function registerIpcHandlers(
   ipcMain.handle("dataBackup.import", () => dataBackup.import());
   ipcMain.handle("skill.list", () => skill.list());
   ipcMain.handle("skill.save", (_e, payload: unknown) => skill.save(payload));
+  ipcMain.handle("skill.rebind", (_e, payload: unknown) => skill.rebind(payload));
   ipcMain.handle("skill.delete", (_e, payload: unknown) => skill.delete(payload));
   ipcMain.handle("skill.restore", (_e, payload: unknown) => skill.restore(payload));
   ipcMain.handle("skill.purge", (_e, payload: unknown) => skill.purge(payload));
@@ -2395,6 +2586,9 @@ export function registerIpcHandlers(
     return agents.importDirectory(options.selectAgentDirectory);
   });
   ipcMain.handle("agent.export", (_e, payload: unknown) => agents.export((payload as { id?: string })?.id ?? ""));
+  ipcMain.handle("report.getConfig", () => report.getConfig());
+  ipcMain.handle("report.saveConfig", (_e, payload: unknown) => report.saveConfig(payload));
+  ipcMain.handle("report.selectDirectory", () => report.selectDirectory());
   ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));
   ipcMain.handle("archive.list", (_e, payload: unknown) => archive.list(payload));
   ipcMain.handle("archive.get", (_e, payload: unknown) => archive.get(payload));

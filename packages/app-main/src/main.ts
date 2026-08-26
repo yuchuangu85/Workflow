@@ -99,6 +99,28 @@ void app.whenReady().then(() => {
       });
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
+    selectReportDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        title: "选择报告导出目录",
+        buttonLabel: "选择此目录",
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
+  });
+  ipcMain.handle("app.openPath", async (_event, payload: unknown) => {
+    const requested = (payload ?? {}) as { path?: unknown; reveal?: unknown };
+    if (typeof requested.path !== "string" || !requested.path.trim()) {
+      throw new Error("缺少要打开的文件路径");
+    }
+    const target = requested.path.trim();
+    if (requested.reveal === true) {
+      shell.showItemInFolder(target);
+      return { ok: true as const };
+    }
+    const error = await shell.openPath(target);
+    if (error) throw new Error(error);
+    return { ok: true as const };
   });
   createWindow();
   app.on("activate", () => {

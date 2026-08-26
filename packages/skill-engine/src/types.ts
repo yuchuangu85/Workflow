@@ -1,6 +1,10 @@
 // Skill 类型（config-schema-spec §6 skillManifest + 主设计 §12.4 三级覆盖）。
 
-export type SkillBindTo = "n12.commit" | "n16.transition";
+export type SkillBindTo =
+  | "n3.log-analysis"
+  | "n8.code-fix"
+  | "n12.commit"
+  | "n16.transition";
 
 export interface SkillRule {
   field: string;
@@ -63,5 +67,10 @@ export const LEVEL_PRIORITY: Record<SkillLevel, number> = {
 };
 
 export function isSkillBindTo(v: unknown): v is SkillBindTo {
-  return v === "n12.commit" || v === "n16.transition";
+  return (
+    v === "n3.log-analysis" ||
+    v === "n8.code-fix" ||
+    v === "n12.commit" ||
+    v === "n16.transition"
+  );
 }

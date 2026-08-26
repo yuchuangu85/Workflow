@@ -739,11 +739,82 @@ button.sidebar-item.active {
   scrollbar-gutter: stable;
 }
 
-.inspector-output {
-  margin: 0;
-  white-space: pre-wrap;
+.inspector-rendered-output {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inspector-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inspector-field {
+  min-width: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--mac-separator-soft);
+}
+
+.inspector-field:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.inspector-field-label {
+  margin-bottom: 3px;
+  color: var(--mac-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: none;
+}
+
+.inspector-field-value,
+.inspector-text {
+  min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.inspector-code {
+  max-height: 360px;
+  margin: 0;
+  padding: 9px 10px;
+  overflow: auto;
+  border: 1px solid var(--mac-separator-soft);
+  border-radius: 6px;
+  background: var(--mac-fill);
+  color: var(--mac-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  line-height: 1.55;
+  tab-size: 2;
+  white-space: pre;
+}
+
+.inspector-code code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.inspector-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.inspector-list-item {
+  min-width: 0;
+  padding: 6px 8px;
+  border-left: 2px solid var(--mac-separator);
+  background: var(--mac-fill);
 }
 
 .muted,
@@ -1437,6 +1508,14 @@ td button + button,
   border-top: 1px solid var(--mac-separator-soft);
 }
 
+.settings-notification-section {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  gap: 28px;
+  padding: var(--settings-content-inset);
+  border-top: 1px solid var(--mac-separator-soft);
+}
+
 .settings-copy h3 {
   margin-top: 0;
 }
@@ -1728,6 +1807,10 @@ li {
     grid-template-columns: 1fr;
   }
 
+  .settings-notification-section {
+    grid-template-columns: 1fr;
+  }
+
   .settings-footnote {
     grid-column: 1;
   }
@@ -1902,12 +1985,27 @@ li {
   display: grid;
   grid-template-columns: minmax(300px, 0.85fr) minmax(420px, 1.5fr);
   gap: 16px;
-  min-height: 520px;
+  height: clamp(360px, calc(100vh - 150px), 680px);
+  min-height: 0;
 }
 
 .archive-list-panel,
 .archive-detail-panel {
   min-width: 0;
+  min-height: 0;
+}
+
+/* 两个归档区域各自滚动，避免查看长列表时带动整个历史归档页面。 */
+.archive-list-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.archive-detail-panel {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .archive-search-label input {
@@ -1916,7 +2014,12 @@ li {
 
 .archive-items {
   display: grid;
+  flex: 1;
+  min-height: 0;
   gap: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 button.archive-item {
@@ -2004,6 +2107,12 @@ button.archive-item.selected {
 @media (max-width: 900px) {
   .archive-layout {
     grid-template-columns: 1fr;
+    height: auto;
+  }
+
+  .archive-list-panel,
+  .archive-detail-panel {
+    max-height: 480px;
   }
 
   .archive-search-label input {
@@ -2012,7 +2121,7 @@ button.archive-item.selected {
 }
 
 /*
- * 任务表优先在常见桌面窗口中完整展示六列；窄窗口仍允许横向滚动，
+ * 任务表优先在常见桌面窗口中完整展示七列；窄窗口仍允许横向滚动，
  * 不能让 table 的 overflow:hidden 把操作按钮裁掉。标题列有限宽并截断，
  * 为工单、状态、更新时间和操作等关键列保留可读宽度。
  */
@@ -2051,12 +2160,17 @@ button.archive-item.selected {
 
 .task-table th:nth-child(5),
 .task-table td:nth-child(5) {
-  width: 170px;
+  width: 105px;
 }
 
 .task-table th:nth-child(6),
 .task-table td:nth-child(6) {
-  width: 245px;
+  width: 170px;
+}
+
+.task-table th:nth-child(7),
+.task-table td:nth-child(7) {
+  width: 105px;
 }
 
 .cell-ellipsis {

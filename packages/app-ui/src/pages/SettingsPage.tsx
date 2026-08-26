@@ -7,10 +7,9 @@ import { changeAppLanguage, normalizeLanguage, type AppLanguage } from "../i18n"
 type SettingsModuleId =
   | "general"
   | "source"
-  | "jira-mcp"
   | "integrations"
-  | "notifications"
   | "logs"
+  | "reports"
   | "data"
   | "advanced";
 
@@ -22,9 +21,8 @@ const SETTINGS_MODULES: Array<{
 }> = [
   { id: "general", label: "通用", description: "工作区与启动行为", icon: "⚙" },
   { id: "source", label: "源码", description: "本地源码路径与定位", icon: "⌘" },
-  { id: "jira-mcp", label: "Jira MCP", description: "工单数据源（必填）", icon: "J" },
-  { id: "notifications", label: "通知", description: "提醒与任务状态", icon: "♢" },
   { id: "logs", label: "日志下载与管理", description: "下载路径与日志文件", icon: "▤" },
+  { id: "reports", label: "报告导出", description: "报告保存路径", icon: "▥" },
   { id: "data", label: "数据与隐私", description: "本地数据、凭证与备份", icon: "▣" },
   { id: "advanced", label: "高级", description: "诊断与开发选项", icon: "⌁" },
 ];
@@ -68,21 +66,10 @@ interface DownloadLogFile {
   modifiedAt: string;
 }
 
-interface JiraMcpDraft {
-  version: 1;
-  serverId: string;
+interface ReportConfig {
+  root: string;
+  configured: boolean;
 }
-
-interface McpServerItem {
-  id: string;
-  name?: string;
-  state: string;
-}
-
-const EMPTY_JIRA_MCP: JiraMcpDraft = {
-  version: 1,
-  serverId: "",
-};
 
 export function SettingsPage({
   bridge,
@@ -102,11 +89,6 @@ export function SettingsPage({
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
       : false,
   );
-  const [jiraMcp, setJiraMcp] = useState<JiraMcpDraft>(EMPTY_JIRA_MCP);
-  const [jiraConfigured, setJiraConfigured] = useState(false);
-  const [mcpServers, setMcpServers] = useState<McpServerItem[]>([]);
-  const [jiraMessage, setJiraMessage] = useState("");
-  const [jiraBusy, setJiraBusy] = useState(false);
   const [sourceRepositories, setSourceRepositories] = useState<SourceRepository[]>([]);
   const [sourcePath, setSourcePath] = useState("");
   const [sourceName, setSourceName] = useState("");
@@ -117,6 +99,9 @@ export function SettingsPage({
   const [selectedDownloadLogs, setSelectedDownloadLogs] = useState<Set<string>>(new Set());
   const [downloadLogMessage, setDownloadLogMessage] = useState("");
   const [downloadLogBusy, setDownloadLogBusy] = useState(false);
+  const [reportRoot, setReportRoot] = useState("");
+  const [reportMessage, setReportMessage] = useState("");
+  const [reportBusy, setReportBusy] = useState(false);
   const [dataBackupMessage, setDataBackupMessage] = useState("");
   const [dataBackupBusy, setDataBackupBusy] = useState(false);
 
@@ -164,21 +149,13 @@ export function SettingsPage({
   }, [activeModule, bridge]);
 
   useEffect(() => {
-    if (activeModule !== "jira-mcp" || !bridge) return;
+    if (activeModule !== "reports" || !bridge) return;
     let active = true;
-    void Promise.all([bridge.invoke("jiraMcp.getConfig", {}), bridge.invoke("mcp.list", {})]).then(
-      ([configResult, serversResult]) => {
-        if (!active) return;
-        if (configResult.ok) {
-          const value = configResult.data as { configured?: boolean; config?: JiraMcpDraft | null };
-          setJiraConfigured(Boolean(value.configured));
-          if (value.config) setJiraMcp(value.config);
-        } else {
-          setJiraMessage(configResult.error?.message ?? "读取 Jira MCP 配置失败");
-        }
-        if (serversResult.ok) setMcpServers(serversResult.data as McpServerItem[]);
-      },
-    );
+    void bridge.invoke("report.getConfig", {}).then((result) => {
+      if (!active) return;
+      if (result.ok) setReportRoot((result.data as ReportConfig).root);
+      else setReportMessage(result.error?.message ?? "读取报告导出路径失败");
+    });
     return () => {
       active = false;
     };
@@ -190,20 +167,6 @@ export function SettingsPage({
   };
 
   const module = SETTINGS_MODULES.find((item) => item.id === activeModule)!;
-
-  const saveJiraMcp = async (): Promise<void> => {
-    if (!bridge) return;
-    setJiraBusy(true);
-    setJiraMessage("");
-    const result = await bridge.invoke("jiraMcp.saveConfig", jiraMcp);
-    if (result.ok) {
-      setJiraConfigured(true);
-      setJiraMessage("Jira MCP 配置已保存");
-    } else {
-      setJiraMessage(result.error?.message ?? "保存失败");
-    }
-    setJiraBusy(false);
-  };
 
   const loadSourceRepositories = async (): Promise<void> => {
     if (!bridge) return;
@@ -362,18 +325,35 @@ export function SettingsPage({
     setDataBackupBusy(false);
   };
 
-  const testJiraMcp = async (): Promise<void> => {
+  const selectReportDirectory = async (): Promise<void> => {
     if (!bridge) return;
-    setJiraBusy(true);
-    setJiraMessage("");
-    const result = await bridge.invoke("jiraMcp.test", {});
+    setReportBusy(true);
+    setReportMessage("");
+    const result = await bridge.invoke("report.selectDirectory", {});
     if (result.ok) {
-      const data = result.data as { total?: number };
-      setJiraMessage(`连接成功，可读取 ${data.total ?? 0} 条工单`);
+      const selectedPath = typeof result.data === "string" ? result.data : "";
+      if (selectedPath) {
+        setReportRoot(selectedPath);
+        setReportMessage(`已选择报告目录：${selectedPath}`);
+      }
     } else {
-      setJiraMessage(result.error?.message ?? "测试失败");
+      setReportMessage(result.error?.message ?? "打开系统目录选择器失败");
     }
-    setJiraBusy(false);
+    setReportBusy(false);
+  };
+
+  const saveReportRoot = async (): Promise<void> => {
+    if (!bridge) return;
+    setReportBusy(true);
+    setReportMessage("");
+    const result = await bridge.invoke("report.saveConfig", { root: reportRoot });
+    if (result.ok) {
+      setReportRoot((result.data as ReportConfig).root);
+      setReportMessage("报告导出路径已保存");
+    } else {
+      setReportMessage(result.error?.message ?? "保存报告导出路径失败");
+    }
+    setReportBusy(false);
   };
 
   const renderModule = (): JSX.Element => {
@@ -451,68 +431,6 @@ export function SettingsPage({
       );
     }
 
-    if (activeModule === "jira-mcp") {
-      return (
-        <section className="settings-view-card" aria-labelledby="jira-mcp-heading">
-          <div className="settings-view-heading settings-heading-with-status">
-            <div>
-              <h3 id="jira-mcp-heading">Jira MCP</h3>
-              <p>{t("工单中心的搜索、拉取、导入和状态刷新必须使用此独立数据源。")}</p>
-            </div>
-            <span className={`settings-status ${jiraConfigured ? "success" : "required"}`}>
-              {jiraConfigured ? t("已配置") : t("必须配置")}
-            </span>
-          </div>
-          <div className="jira-mcp-required-note">
-            {t(
-              "只需选择 Jira MCP 服务器。应用会自动发现其工单查询工具，并按工具的输入 Schema 适配 JQL、分页和工单键参数。",
-            )}
-          </div>
-          <div className="settings-form">
-            <label>
-              <span>{t("MCP 服务器 *")}</span>
-              <select
-                aria-label={t("Jira MCP 服务器")}
-                value={jiraMcp.serverId}
-                onChange={(event) => setJiraMcp({ ...jiraMcp, serverId: event.target.value })}
-              >
-                <option value="">{t("请选择 MCP 服务器")}</option>
-                {mcpServers.map((server) => (
-                  <option key={server.id} value={server.id}>
-                    {server.name ?? server.id} · {server.state}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          {jiraMessage && (
-            <p className="settings-feedback" role="status">
-              {jiraMessage}
-            </p>
-          )}
-          <div className="settings-actions">
-            <button type="button" onClick={() => onNavigate?.("MCP 管理")}>
-              {t("管理 MCP 服务器")}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={jiraBusy || !jiraMcp.serverId}
-              onClick={() => void saveJiraMcp()}
-            >
-              {jiraBusy ? t("处理中…") : t("保存配置")}
-            </button>
-            <button
-              type="button"
-              disabled={jiraBusy || !jiraConfigured}
-              onClick={() => void testJiraMcp()}
-            >
-              {t("测试读取")}
-            </button>
-          </div>
-        </section>
-      );
-    }
     if (activeModule === "integrations") {
       return (
         <section className="settings-view-card" aria-labelledby="integrations-heading">
@@ -539,29 +457,6 @@ export function SettingsPage({
                 {t("打开 Skill 管理")}
               </button>
             </div>
-            <div className="settings-row">
-              <div>
-                <strong>{t("Jira 连接")}</strong>
-                <p>{t("Jira 站点与凭证继续使用项目配置和系统钥匙串管理。")}</p>
-              </div>
-              <span className="settings-status">{t("项目配置")}</span>
-            </div>
-          </div>
-        </section>
-      );
-    }
-
-    if (activeModule === "notifications") {
-      return (
-        <section className="settings-view-card" aria-labelledby="notifications-heading">
-          <div className="settings-view-heading">
-            <h3 id="notifications-heading">{t("通知")}</h3>
-            <p>{t("任务完成、人工确认与连接异常提醒将在此统一管理。")}</p>
-          </div>
-          <div className="settings-placeholder">
-            <span aria-hidden="true">♢</span>
-            <strong>{t("通知偏好尚未开放")}</strong>
-            <p>{t("当前仅展示应用内状态，系统通知开关将在通知通道接入后提供。")}</p>
           </div>
         </section>
       );
@@ -646,6 +541,50 @@ export function SettingsPage({
             )}
           </div>
 
+        </section>
+      );
+    }
+
+    if (activeModule === "reports") {
+      return (
+        <section className="settings-view-card" aria-labelledby="reports-heading">
+          <div className="settings-view-heading">
+            <h3 id="reports-heading">报告导出</h3>
+            <p>配置导出报告的默认保存目录。目录需要已存在，报告会按工单编号自动分目录保存。</p>
+          </div>
+          <div className="settings-form">
+            <label>
+              <span>报告导出路径 *</span>
+              <input
+                aria-label="报告导出路径"
+                value={reportRoot}
+                placeholder="/Users/me/Documents/reports"
+                onChange={(event) => setReportRoot(event.target.value)}
+              />
+            </label>
+          </div>
+          {reportMessage && (
+            <p className="settings-feedback" role="status">
+              {reportMessage}
+            </p>
+          )}
+          <div className="settings-actions">
+            <button
+              type="button"
+              disabled={reportBusy}
+              onClick={() => void selectReportDirectory()}
+            >
+              选择报告目录…
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={reportBusy || !reportRoot.trim()}
+              onClick={() => void saveReportRoot()}
+            >
+              {reportBusy ? "处理中…" : "保存报告导出路径"}
+            </button>
+          </div>
         </section>
       );
     }
@@ -806,6 +745,17 @@ export function SettingsPage({
                 theme === "system" ? t("，应用会随系统自动切换。") : t("，当前已使用手动设置。"),
             })}
           </p>
+        </section>
+        <section className="settings-notification-section" aria-labelledby="notifications-heading">
+          <div className="settings-copy">
+            <h3 id="notifications-heading">{t("通知")}</h3>
+            <p className="muted">{t("任务完成、人工确认与连接异常提醒将在此统一管理。")}</p>
+          </div>
+          <div className="settings-placeholder">
+            <span aria-hidden="true">♢</span>
+            <strong>{t("通知偏好尚未开放")}</strong>
+            <p>{t("当前仅展示应用内状态，系统通知开关将在通知通道接入后提供。")}</p>
+          </div>
         </section>
       </section>
     );

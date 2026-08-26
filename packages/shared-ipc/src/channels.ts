@@ -38,6 +38,7 @@ export const CHANNELS = {
     queue: "task.queue",
     list: "task.list",
     get: "task.get",
+    records: "task.records",
     pause: "task.pause",
     abort: "task.abort",
     resume: "task.resume",
@@ -78,6 +79,7 @@ export const CHANNELS = {
   skill: {
     list: "skill.list",
     save: "skill.save",
+    rebind: "skill.rebind",
     delete: "skill.delete",
     restore: "skill.restore",
     purge: "skill.purge",
@@ -99,7 +101,12 @@ export const CHANNELS = {
     export: "agent.export",
     setEnabled: "agent.setEnabled",
   },
-  report: { export: "report.export" },
+  report: {
+    getConfig: "report.getConfig",
+    saveConfig: "report.saveConfig",
+    selectDirectory: "report.selectDirectory",
+    export: "report.export",
+  },
   archive: {
     list: "archive.list",
     get: "archive.get",

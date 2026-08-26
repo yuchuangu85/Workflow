@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { taskApi } from "../bridge";
 import type { IpcBridge, TaskGroup, TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
-import { jiraStatusTone, localStatusBadge, TASK_GROUP_LABELS } from "../task-status";
+import { jiraStatusTone, localStatusBadge, taskCurrentStatusBadge, TASK_GROUP_LABELS } from "../task-status";
 
 interface Props {
   bridge: IpcBridge;
@@ -26,10 +26,7 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
   const [rows, setRows] = useState<TaskView[]>([]);
   const [tab, setTab] = useState<GroupTab>("all");
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState("");
   const [loaded, setLoaded] = useState(false);
-  const [abortTarget, setAbortTarget] = useState<TaskView | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -53,29 +50,6 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
     const offs = topics.map((topic) => bridge.on(topic, () => void load()));
     return () => offs.forEach((off) => off());
   }, [bridge, load]);
-
-  /**
-   * 任务操作统一包装：失败必须显式报错。
-   * 归档任务（live=false）在主进程没有 runner，pause/abort 之类会返回
-   * E_NOT_FOUND；按钮已按 live 禁用，这里再兜一层错误展示。
-   */
-  const run = useCallback(
-    async (taskId: string, label: string, action: () => Promise<unknown>): Promise<void> => {
-      setBusy(taskId);
-      setError("");
-      setNotice("");
-      try {
-        await action();
-        setNotice(t("{{label}}已执行", { label }));
-        await load();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy("");
-      }
-    },
-    [load, t],
-  );
 
   const counts = useMemo(() => {
     const acc: Record<GroupTab, number> = {
@@ -115,8 +89,6 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
       </div>
 
       {error && <p className="error-message">{error}</p>}
-      {notice && <p className="success-message">{notice}</p>}
-
       {!loaded ? (
         <p className="muted">{t("加载任务中…")}</p>
       ) : filtered.length === 0 ? (
@@ -132,6 +104,7 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
                 <th scope="col">{t("标题")}</th>
                 <th scope="col">{t("Jira 状态")}</th>
                 <th scope="col">{t("本地状态")}</th>
+                <th scope="col">{t("状态")}</th>
                 <th scope="col">{t("更新时间")}</th>
                 <th scope="col">{t("操作")}</th>
               </tr>
@@ -141,30 +114,13 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
                 <TaskRow
                   key={r.taskId}
                   row={r}
-                  busy={busy === r.taskId}
                   onOpenFlow={onOpenFlow}
                   onOpenTicket={onOpenTicket}
-                  onPause={() => void run(r.taskId, t("暂停"), () => tasks.pause(r.taskId))}
-                  onResume={() => void run(r.taskId, t("恢复"), () => tasks.resume(r.taskId))}
-                  onRetry={() => void run(r.taskId, t("重试"), () => tasks.retry(r.taskId))}
-                  onAbort={() => setAbortTarget(r)}
                 />
               ))}
             </tbody>
           </table>
         </div>
-      )}
-
-      {abortTarget && (
-        <AbortDialog
-          taskKey={abortTarget.ticketKey}
-          onCancel={() => setAbortTarget(null)}
-          onConfirm={(reason) => {
-            const target = abortTarget;
-            setAbortTarget(null);
-            void run(target.taskId, t("中止"), () => tasks.abort(target.taskId, reason));
-          }}
-        />
       )}
     </section>
   );
@@ -172,18 +128,13 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
 
 function TaskRow(props: {
   row: TaskView;
-  busy: boolean;
   onOpenFlow: (taskId: string) => void;
   onOpenTicket: (key: string) => void;
-  onPause: () => void;
-  onResume: () => void;
-  onRetry: () => void;
-  onAbort: () => void;
 }): JSX.Element {
   const { t } = useTranslation();
-  const { row, busy } = props;
+  const { row } = props;
   const local = localStatusBadge(row.phase, row.status);
-  const aborted = row.status === "ABORTED";
+  const current = taskCurrentStatusBadge(row.phase, row.status, row.queueState);
   return (
     <tr>
       <td>
@@ -211,78 +162,13 @@ function TaskRow(props: {
           </div>
         )}
       </td>
+      <td>
+        <StatusBadge text={t(current.label)} tone={current.tone} />
+      </td>
       <td className="cell-nowrap">{new Date(row.updatedAt).toLocaleString()}</td>
       <td className="task-actions">
-        {row.pending ? (
-          <button className={row.live ? "primary" : undefined} onClick={() => props.onOpenFlow(row.taskId)}>
-            {row.live ? "进入分析流程" : t("查看")}
-          </button>
-        ) : (
-          <button onClick={() => props.onOpenFlow(row.taskId)}>
-            {row.group === "active" ? t("继续") : t("查看")}
-          </button>
-        )}
-        {/* 归档任务（live=false）主进程已无 runner：只能查看，控制类按钮全部禁用。 */}
-        {row.live && !aborted && row.status === "RUNNING" && (
-          <button disabled={busy} onClick={props.onPause}>
-            {t("暂停")}
-          </button>
-        )}
-        {row.live && row.status === "PAUSED" && (
-          <button disabled={busy} onClick={props.onResume}>
-            {t("恢复")}
-          </button>
-        )}
-        {row.live && row.phase === "FAILED" && (
-          <button disabled={busy} onClick={props.onRetry}>
-            {t("重试")}
-          </button>
-        )}
-        {row.live && !aborted && (
-          <button className="danger" disabled={busy} onClick={props.onAbort}>
-            {t("中止")}
-          </button>
-        )}
+        <button onClick={() => props.onOpenFlow(row.taskId)}>{t("查看")}</button>
       </td>
     </tr>
-  );
-}
-
-/**
- * 中止确认（task-pause-abort-resume §4：ABORTED 是终态、不可恢复，原因必填）。
- * 因此这里必须二次确认并要求填写原因，不做一键中止。
- */
-function AbortDialog(props: {
-  taskKey: string;
-  onCancel: () => void;
-  onConfirm: (reason: string) => void;
-}): JSX.Element {
-  const { t } = useTranslation();
-  const [reason, setReason] = useState("");
-  return (
-    <div className="modal-backdrop">
-      <div className="modal-sheet" style={{ width: 420 }}>
-        <h3>{t("中止任务")}</h3>
-        <p>{t("中止后不可恢复，只能重新开始；工作副本与分支会保留供人工查看。")}</p>
-        <p className="muted">{props.taskKey}</p>
-        <label htmlFor="abort-reason">{t("中止原因")}</label>
-        <textarea
-          id="abort-reason"
-          value={reason}
-          onChange={(e) => setReason(e.target.value)}
-          style={{ width: "100%" }}
-        />
-        <div className="modal-actions">
-          <button onClick={props.onCancel}>{t("取消")}</button>
-          <button
-            className="danger"
-            disabled={reason.trim().length === 0}
-            onClick={() => props.onConfirm(reason.trim())}
-          >
-            {t("确认中止")}
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }

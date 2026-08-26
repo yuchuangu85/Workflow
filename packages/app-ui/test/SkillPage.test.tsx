@@ -23,6 +23,23 @@ const entries: SkillEntryView[] = [
     },
   },
   {
+    id: "folder.review-helper",
+    name: "导入的审查 Skill",
+    bindTo: "n12.commit",
+    version: "1.0.0",
+    level: "user",
+    status: "enabled",
+    isDefault: false,
+    effective: true,
+    manifest: {
+      skillManifest: 1,
+      id: "folder.review-helper",
+      name: "导入的审查 Skill",
+      version: "1.0.0",
+      bindTo: "n12.commit",
+    },
+  },
+  {
     id: "transition.default",
     name: "默认走单规范",
     bindTo: "n16.transition",
@@ -51,7 +68,8 @@ function makeBridge(): { bridge: IpcBridge; calls: Array<{ channel: string; payl
         channel === "skill.delete" ||
         channel === "skill.restore" ||
         channel === "skill.setEnabled" ||
-        channel === "skill.setDefault"
+        channel === "skill.setDefault" ||
+        channel === "skill.rebind"
       ) {
         return { ok: true, data: { ok: true } };
       }
@@ -92,6 +110,8 @@ describe("SkillPage（S18）", () => {
     const { bridge } = makeBridge();
     render(<SkillPage bridge={bridge} />);
     expect(await screen.findByText("默认提交规范")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "n3.log-analysis（日志分析）" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "n8.code-fix（代码修复）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n12.commit（提交）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n16.transition（走单）" })).toBeTruthy();
     expect(screen.getByText(/默认走单规范/)).toBeTruthy(); // 回收站
@@ -111,20 +131,37 @@ describe("SkillPage（S18）", () => {
     });
   });
 
+  it("已导入的 Skill 可直接修改导入节点", async () => {
+    const { bridge, calls } = makeBridge();
+    render(<SkillPage bridge={bridge} />);
+    await screen.findByText("导入的审查 Skill");
+
+    fireEvent.change(screen.getByLabelText("修改 folder.review-helper 的导入节点"), {
+      target: { value: "n8.code-fix" },
+    });
+
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "skill.rebind",
+        payload: { id: "folder.review-helper", bindTo: "n8.code-fix" },
+      });
+    });
+  });
+
   it("选择 Skill 文件夹后按选定节点导入，并刷新列表", async () => {
     const { bridge, calls } = makeBridge();
     render(<SkillPage bridge={bridge} />);
     await screen.findByText("默认提交规范");
 
     fireEvent.change(screen.getByLabelText("Skill 文件夹导入节点"), {
-      target: { value: "n16.transition" },
+      target: { value: "n3.log-analysis" },
     });
     fireEvent.click(screen.getByRole("button", { name: "选择 Skill 文件夹导入" }));
 
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "skill.importDirectory",
-        payload: { bindTo: "n16.transition" },
+        payload: { bindTo: "n3.log-analysis" },
       });
     });
     expect(await screen.findByText(/已从 \/skills\/review-helper 导入 folder.review-helper/)).toBeTruthy();

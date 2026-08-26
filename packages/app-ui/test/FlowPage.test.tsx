@@ -65,6 +65,44 @@ describe("FlowPage（S17）", () => {
     expect(screen.getByText(/long-output-/)).toBeTruthy();
   });
 
+  it("节点详情将源码按代码块展示，并将 HTML 内容渲染为富文本", async () => {
+    const view: TaskView = {
+      ...baseView,
+      pending: null,
+      output: {
+        sourceCode: "fun main() {\n  println(\"ok\")\n}",
+        html: "<p><strong>根因</strong>：初始化顺序错误。</p>",
+      },
+    };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /N1 拉取工单/ }));
+    const code = screen.getByText(/fun main\(\)/).closest("code");
+    expect(code).toBeTruthy();
+    expect(code?.parentElement?.className).toContain("inspector-code");
+    expect(screen.getByText("根因").tagName).toBe("STRONG");
+    expect(screen.queryByText(/"sourceCode"/)).toBeNull();
+  });
+
+  it("重新进入流程页时恢复已持久化的记录流", async () => {
+    const { bridge } = makeBridge(baseView, (channel) =>
+      channel === "task.records"
+        ? {
+            ok: true,
+            data: [
+              { id: 11, ts: "2026-08-26T01:00:00.000Z", actor: "system", text: "N1 拉取工单 完成" },
+              { id: 12, ts: "2026-08-26T01:00:01.000Z", actor: "human", text: "等待审批：G1" },
+            ],
+          }
+        : undefined,
+    );
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("N1 拉取工单 完成")).toBeTruthy();
+    expect(screen.getByText("等待审批：G1")).toBeTruthy();
+  });
+
   it("等待人工处理时在流程页内展示确认卡，不用遮罩弹窗阻断流程查看", async () => {
     const { bridge } = makeBridge(baseView);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
@@ -90,7 +128,7 @@ describe("FlowPage（S17）", () => {
     const { bridge, calls } = makeBridge(baseView);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
     expect(await screen.findByText("修复方案审批（G1）")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "确认方案合理，开始修复" }));
+    fireEvent.click(screen.getByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "task.approve",
@@ -164,7 +202,7 @@ describe("FlowPage（S17）", () => {
 
     expect(await screen.findByRole("heading", { name: "是否下载日志（LOG_DOWNLOAD_DECISION）" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
+    expect(screen.getByRole("button", { name: "已处理，继续下一步" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "下载日志并分析" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
@@ -181,7 +219,7 @@ describe("FlowPage（S17）", () => {
     unmount();
     const { bridge: skipBridge, calls: skipCalls } = makeBridge(view);
     render(<FlowPage bridge={skipBridge} taskId="t1" onBack={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "不需要日志，直接源码定位" }));
+    fireEvent.click(await screen.findByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(skipCalls).toContainEqual({
         channel: "task.approve",
@@ -215,7 +253,7 @@ describe("FlowPage（S17）", () => {
 
     expect(await screen.findByRole("heading", { name: "日志下载确认（LOG_DOWNLOAD）" })).toBeTruthy();
     expect(screen.getByText("/tmp/downloads/MX-1")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "已手动下载，进入分析确认" }));
+    fireEvent.click(screen.getByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "task.approve",
@@ -266,8 +304,8 @@ describe("FlowPage（S17）", () => {
 
     expect(await screen.findByRole("heading", { name: "是否分析日志（LOG_ANALYSIS）" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "分析日志" }));
+    expect(screen.getByRole("button", { name: "已处理，继续下一步" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "task.approve",
@@ -323,7 +361,7 @@ describe("FlowPage（S17）", () => {
     expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "配置源码" }));
     expect(onConfigureSources).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    fireEvent.click(screen.getByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "task.approve",
@@ -357,7 +395,7 @@ describe("FlowPage（S17）", () => {
     const { bridge, calls } = makeBridge(view);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
 
-    const continueButton = await screen.findByRole("button", { name: "使用所选源码继续" });
+    const continueButton = await screen.findByRole("button", { name: "已处理，继续下一步" });
     expect((continueButton as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("radio", { name: /基础库/ }));
     expect((continueButton as HTMLButtonElement).disabled).toBe(false);
@@ -390,7 +428,7 @@ describe("FlowPage（S17）", () => {
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
 
     expect(await screen.findByRole("heading", { name: "确认提交（G2）" })).toBeTruthy();
-    const button = screen.getByRole("button", { name: decision === "approve" ? "批准" : "驳回" });
+    const button = screen.getByRole("button", { name: decision === "approve" ? "已处理，继续下一步" : "驳回" });
     expect((button as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(button);
 
@@ -416,11 +454,11 @@ describe("FlowPage（S17）", () => {
     );
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
 
-    const approve = await screen.findByRole("button", { name: "批准" });
+    const approve = await screen.findByRole("button", { name: "已处理，继续下一步" });
     fireEvent.click(approve);
 
     expect(await screen.findByText("审批凭证已过期")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "批准" }) as HTMLButtonElement).disabled).toBe(
+    expect((screen.getByRole("button", { name: "已处理，继续下一步" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
     expect((screen.getByRole("button", { name: "驳回" }) as HTMLButtonElement).disabled).toBe(
@@ -444,10 +482,10 @@ describe("FlowPage（S17）", () => {
     expect(screen.getByRole("button", { name: /done N9 修复完成/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /waiting N10 确认提交\(G2\)/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /pending N11 提交/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "已处理，继续下一步" })).toBeNull();
   });
 
-  it("G4 走单表单：未选流转禁用批准", async () => {
+  it("G4 走单表单：未选流转时禁止已处理继续", async () => {
     const view: TaskView = {
       ...baseView,
       phase: "TRANSITIONING",
@@ -467,11 +505,11 @@ describe("FlowPage（S17）", () => {
     const { bridge, calls } = makeBridge(view);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
     expect(await screen.findByText("走单（G4）")).toBeTruthy();
-    const approveBtn = screen.getByText("批准") as HTMLButtonElement;
+    const approveBtn = screen.getByRole("button", { name: "已处理，继续下一步" }) as HTMLButtonElement;
     expect(approveBtn.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText("目标流转"), { target: { value: "21" } });
-    expect((screen.getByText("批准") as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(screen.getByText("批准"));
+    expect((screen.getByRole("button", { name: "已处理，继续下一步" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(calls.some((c) => c.channel === "task.approve")).toBe(true);
     });
@@ -515,11 +553,30 @@ describe("FlowPage（S17）", () => {
     expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
   });
 
-  it("暂停/中止按钮按状态显示", async () => {
-    const view: TaskView = { ...baseView, pending: null, status: "PAUSED" };
+  it("未结束的暂停任务显示继续执行并调用恢复 IPC", async () => {
+    const view: TaskView = {
+      ...baseView,
+      pending: null,
+      phase: "ANALYZING",
+      nodeIndex: 3,
+      status: "PAUSED",
+      queueState: "PAUSED_BY_USER",
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /继续执行/ }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({ channel: "task.resume", payload: { taskId: "t1" } });
+    });
+    expect(screen.queryByText("⏸ 暂停")).toBeNull();
+  });
+
+  it("运行中且未结束的任务仍显示暂停和中止操作", async () => {
+    const view: TaskView = { ...baseView, pending: null, phase: "ANALYZING", nodeIndex: 3 };
     const { bridge } = makeBridge(view);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
-    expect(await screen.findByText("▶ 恢复")).toBeTruthy();
-    expect(screen.queryByText("⏸ 暂停")).toBeNull();
+    expect(await screen.findByText("⏸ 暂停")).toBeTruthy();
+    expect(screen.getByText("⏹ 中止")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /继续执行/ })).toBeNull();
   });
 });

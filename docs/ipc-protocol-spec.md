@@ -80,7 +80,7 @@ interface IpcError {
 | ---------------- | ------------------ | ------------------------------------- | ----------------- |
 | protocol.version | {}                 | { transport, version }                | 握手              |
 | app.getState     | {}                 | { mcpAggStatus, queueCount, version } | 全局状态          |
-| app.openPath     | { path }           | { ok }                                | 打开本地目录/文件 |
+| app.openPath     | { path, reveal? }  | { ok }                                | 打开本地文件，`reveal=true` 时打开文件所在位置 |
 | app.notify       | { level, message } | { ok }                                | 系统通知          |
 
 ### 5.2 配置与凭证
@@ -120,6 +120,7 @@ interface IpcError {
 | task.queue         | { keys[] }                                                               | { queued[] } | 批量入队              |
 | task.list          | { filter?: { group?, ticketKey? } }                                      | TaskView[]   | 任务中心              |
 | task.get           | { taskId }                                                               | TaskView     | 含当前节点/记录流游标 |
+| task.records       | { taskId }                                                               | TaskRecordView[] | 从持久化审计记录恢复流程页记录流 |
 | task.pause         | { taskId }                                                               | { ok }       | 暂停（可暂停节点）    |
 | task.abort         | { taskId, reason? }                                                      | { ok }       | 中止并清理            |
 | task.resume        | { taskId }                                                               | { ok }       | 恢复                  |
@@ -140,11 +141,12 @@ interface IpcError {
 `reports/<ticketKey>/` 下的 Markdown 或 HTML 文件。
 `archive.get` 仅接受由 `archive.list` 返回的条目 id，报告读取会限制在 reports 根目录内，防止路径穿越。
 
-`task.list` 把内存 runner 与 `task_session` 归档行按 taskId 合并，runner 优先：主进程重启后
-registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲染层据此禁用暂停/恢复/中止/审批。
-`task.get` 用同一套回退（runner 优先，退到归档行），否则列表里点得开的归档任务会报
-`E_NOT_FOUND`；两边都没有该 taskId 时才抛 `E_NOT_FOUND`。控制类通道
-（`task.pause`/`resume`/`abort`/`retry`/`approve`）不回退，仍要求内存 runner 存在。
+`task.list` 把内存 runner 与 `task_session` 归档行按 taskId 合并，runner 优先。主进程启动时会从
+`task_session` 恢复未完成且带人工 `pending` 的安全检查点（不自动续跑），因此例如
+`LOG_DOWNLOAD_DECISION` 仍返回 `TaskView.live=true`，流程页可以继续审批；终态或无可恢复
+人工检查点的历史行保持 `live=false`。`task.get` 使用同一套回退（runner 优先，退到归档行）；
+两边都没有该 taskId 时才抛 `E_NOT_FOUND`。控制类通道（`task.pause`/`resume`/`abort`/`retry`/`approve`）
+仍要求内存 runner 存在，重启恢复的 pending runner 可直接复用这些通道。
 `filter.group` 取 `active | human | done | failed`（映射见 `ui-design.md` §8.1，与本地状态筛选
 共用 `core-storage` 的 `localStatusPhases`），`all` 或缺省返回全部。
 
@@ -180,6 +182,9 @@ registry 为空也仍能看到历史任务，此时 `TaskView.live=false`，渲�
 | skill.import / export                | { content? / ids? }                                     | 结果 / json                                                          | 导入导出                                                           |
 | skill.setDefault                     | { node, id }                                            | { ok }                                                               | 每节点默认 skill                                                   |
 | skill.testRender                     | { id, sampleContext? }                                  | { output, ruleResults[] }                                            | 测试渲染                                                           |
+| report.getConfig                     | {}                                                           | { root, configured }                                                  | 读取报告导出路径                                                   |
+| report.saveConfig                    | { root }                                                     | { root, configured }                                                  | 保存报告导出路径                                                   |
+| report.selectDirectory               | {}                                                           | string \| null                                                        | 调用系统目录选择器                                                 |
 | report.export                        | { taskId, format: "md" \| "html", fileName?, dir? }     | { path, jobId? }                                                     | 报告导出                                                           |
 | repo.list / add / remove             | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                       |
 | repo.sync                            | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                           |
@@ -292,15 +297,16 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 - TOPICS 中尚无生产发送点：filter.applied, logs.entry, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
-按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.export` 已注册；
+按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.getConfig`、`report.saveConfig`、`report.selectDirectory`、`report.export` 已注册；
 `app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`
 尚未注册。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
 `task.waiting_human`、`queue.changed`、`ticket.pulled`、`mcp.status_changed`。
 
 `queue.changed` 由 `TaskRegistry` 在 `task.state_changed` / `task.waiting_human` 之后补发，
 载荷为 `{ queued, running, waitingHuman, paused }`（比契约表多两个计数字段，顶栏角标直接用）。
-其中 `queued` 恒为 0：`TaskRegistry.create` 直接启动任务，没有调度器，也就没有任务停在
-QUEUED（队列模型见 `task-queue-concurrency.md` §2，标注 planned）。
+当前 `TaskRegistry` 已按默认 3 个全局并发槽执行 FIFO 调度：超过槽位的任务进入 `QUEUED`，
+等待人工的任务继续占槽，暂停/中止/完成/失败会释放槽位并自动补位；配置可在 `taskQueue.maxConcurrentTasks`
+中设为 1~5。手动置顶/移除、仓库锁和 provider 信号量仍属于 `task-queue-concurrency.md` 的后续范围。
 
 已注册但未进入 `CHANNELS` 的 `ticket.duplicateConfirm` 是旧命名，另有规范内的
 `ticket.duplicate.confirm` handler。后续应通过代码变更消除，而不是把它默认为稳定协议。

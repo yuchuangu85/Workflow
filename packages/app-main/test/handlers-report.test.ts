@@ -111,6 +111,39 @@ describe("report handlers（S19）", () => {
     expect(data.hypotheses).toBeDefined();
   });
 
+  it("读取并保存报告导出路径，导出默认使用已保存目录", async () => {
+    seedTicket("MX-24");
+    const runner = await registry.create("MX-24");
+    const configFile = path.join(dir, "config-report.json");
+    const configuredRoot = path.join(dir, "custom-reports");
+    fs.mkdirSync(configuredRoot, { recursive: true });
+    const h = createReportHandlers({
+      registry,
+      audit,
+      reportsRoot: path.join(dir, "fallback-reports"),
+      configFile,
+      selectDirectory: async () => configuredRoot,
+    });
+
+    expect(h.getConfig()).toEqual({
+      root: path.join(dir, "fallback-reports"),
+      configured: false,
+    });
+    expect(await h.selectDirectory()).toBe(configuredRoot);
+    expect(h.saveConfig({ root: configuredRoot })).toEqual({
+      root: configuredRoot,
+      configured: true,
+    });
+    expect(JSON.parse(fs.readFileSync(configFile, "utf8"))).toMatchObject({
+      workspace: { reports: { root: configuredRoot } },
+    });
+    expect(h.getConfig()).toEqual({ root: configuredRoot, configured: true });
+
+    const result = h.export({ taskId: runner.state.id, format: "md" });
+    expect(result.path).toBe(path.join(configuredRoot, "MX-24", result.fileName));
+    expect(fs.existsSync(result.path)).toBe(true);
+  });
+
   it("参数校验与任务不存在", () => {
     const h = createReportHandlers({ registry, audit, reportsRoot: path.join(dir, "reports") });
     expect(() => h.export({ format: "md" })).toThrow();

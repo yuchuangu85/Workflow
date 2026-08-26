@@ -33,6 +33,16 @@ describe("IPC skill handlers（S18）", () => {
     expect(list.some((e) => e.id === "transition.default" && e.level === "builtin")).toBe(true);
   });
 
+  it("允许保存日志分析与代码修复节点的 Skill", () => {
+    for (const [id, bindTo] of [
+      ["log.analysis", "n3.log-analysis"],
+      ["code.fix", "n8.code-fix"],
+    ] as const) {
+      expect(h.save({ manifest: { ...manifest, id, bindTo }, level: "user" })).toEqual({ id });
+      expect(h.list().find((entry) => entry.id === id)?.bindTo).toBe(bindTo);
+    }
+  });
+
   it("save 新创建默认禁用 → setEnabled 启用 → setDefault", () => {
     expect(h.save({ manifest, level: "user" })).toEqual({ id: "commit.test" });
     expect(h.list().find((e) => e.id === "commit.test")?.status).toBe("disabled");
@@ -40,6 +50,22 @@ describe("IPC skill handlers（S18）", () => {
     expect(h.list().find((e) => e.id === "commit.test")?.status).toBe("enabled");
     h.setDefault({ bindTo: "n12.commit", id: "commit.test" });
     expect(h.list().find((e) => e.id === "commit.test")?.isDefault).toBe(true);
+  });
+
+  it("已添加的 Skill 可修改导入节点，并清除旧节点默认设置", () => {
+    h.setEnabled({ id: "commit.test", enabled: true });
+    h.setDefault({ bindTo: "n12.commit", id: "commit.test" });
+
+    expect(h.rebind({ id: "commit.test", bindTo: "n3.log-analysis" })).toEqual({
+      id: "commit.test",
+      bindTo: "n3.log-analysis",
+    });
+    expect(h.list().find((entry) => entry.id === "commit.test")).toMatchObject({
+      bindTo: "n3.log-analysis",
+      isDefault: false,
+    });
+    expect(store.resolve("n12.commit")?.id).toBe("commit.conventional");
+    expect(store.resolve("n3.log-analysis")?.id).toBe("commit.test");
   });
 
   it("delete 软删除 → restore 恢复（自定义恢复为禁用态）", () => {

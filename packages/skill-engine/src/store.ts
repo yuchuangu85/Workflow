@@ -6,7 +6,7 @@ import { createLogger } from "@mx/shared-telemetry";
 import { BUILTIN_SKILLS } from "./builtin";
 import { assertValidManifest } from "./validate";
 import { LEVEL_PRIORITY } from "./types";
-import type { SkillEntry, SkillLevel, SkillManifest } from "./types";
+import type { SkillBindTo, SkillEntry, SkillLevel, SkillManifest } from "./types";
 
 const log = createLogger("skill.store");
 
@@ -163,6 +163,7 @@ export class SkillStore {
     if (level === "builtin") {
       throw new TypedError("E_PERMISSION", "内置 skill 不可覆盖，请另存为用户/项目级");
     }
+    const previousBindTo = this.get(manifest.id)?.bindTo;
     const dir = level === "project" ? this.opts.projectDir : this.opts.userDir;
     if (!dir) throw new TypedError("E_VALIDATION", "未配置对应级别技能目录");
     fs.mkdirSync(dir, { recursive: true });
@@ -176,8 +177,23 @@ export class SkillStore {
     st.level = level;
     st.deleted = false;
     st.deletedAt = undefined;
+    if (previousBindTo && previousBindTo !== manifest.bindTo && this.state.defaults[previousBindTo] === manifest.id) {
+      delete this.state.defaults[previousBindTo];
+    }
     this.persist();
     return { id: manifest.id };
+  }
+
+  /**
+   * 将已添加的用户级或项目级 Skill 移到另一个流程节点。
+   * 若原节点默认指向该 Skill，会清除旧节点的默认配置，避免遗留无效默认项。
+   */
+  rebind(id: string, bindTo: SkillBindTo): { id: string; bindTo: SkillBindTo } {
+    const entry = this.get(id);
+    if (!entry) throw new TypedError("E_NOT_FOUND", "skill 不存在: " + id);
+    if (entry.level === "builtin") throw new TypedError("E_PERMISSION", "内置 skill 不可修改导入节点");
+    if (entry.bindTo !== bindTo) this.save({ ...entry.manifest, bindTo }, entry.level);
+    return { id, bindTo };
   }
 
   /** 软删除：进回收站（内置不物理删除；UI 层负责二次确认）。 */

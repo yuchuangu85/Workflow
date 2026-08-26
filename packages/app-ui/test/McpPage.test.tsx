@@ -137,14 +137,27 @@ describe("McpPage（S6）", () => {
     expect(await screen.findByText("已导入 1 个服务器，更新 0 个，当前共 1 个。")).toBeTruthy();
   });
 
-  it("说明 Jira MCP 工具由应用自动选择", async () => {
+  it("在 MCP 管理中选择并保存 Jira MCP 数据源", async () => {
     const b = bridge({
-      "mcp.list": async () => [],
+      "mcp.list": async () => [{ id: "jira-prod", name: "Jira", state: "READY", toolsCount: 2 }],
       "mcp.tools": async () => [],
+      "jiraMcp.getConfig": async () => ({ configured: false, config: null }),
+      "jiraMcp.saveConfig": async (payload: unknown) => ({ ok: true, config: payload }),
     });
     render(<McpPage bridge={b} />);
 
-    expect(await screen.findByText(/Jira MCP 无需在此手动选择/)).toBeTruthy();
+    expect(await screen.findByText("必须配置")).toBeTruthy();
+    fireEvent.change(await screen.findByLabelText("Jira MCP 服务器"), {
+      target: { value: "jira-prod" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() =>
+      expect(b.invoke).toHaveBeenCalledWith("jiraMcp.saveConfig", {
+        version: 1,
+        serverId: "jira-prod",
+      }),
+    );
+    expect(await screen.findByText("Jira MCP 配置已保存")).toBeTruthy();
   });
 
   it("导出当前 MCP 配置并将 JSON 载入编辑器", async () => {
