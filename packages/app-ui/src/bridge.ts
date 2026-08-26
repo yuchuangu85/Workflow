@@ -223,6 +223,14 @@ export interface SkillApi {
   setEnabled(id: string, enabled: boolean): Promise<{ ok: true }>;
   export(id: string): Promise<string>;
   import(content: string): Promise<{ imported: number; conflicts: Array<{ id: string }> }>;
+  importDirectory(bindTo: "n12.commit" | "n16.transition"): Promise<{
+    canceled: boolean;
+    imported: number;
+    conflicts: Array<{ id: string }>;
+    sourcePath?: string;
+    id?: string;
+    bindTo?: "n12.commit" | "n16.transition";
+  }>;
   testRender(payload: {
     manifest: unknown;
     context?: Record<string, unknown>;
@@ -240,6 +248,7 @@ export function skillApi(bridge: IpcBridge): SkillApi {
     setEnabled: (id, enabled) => unwrap(bridge.invoke("skill.setEnabled", { id, enabled })),
     export: (id) => unwrap(bridge.invoke("skill.export", { id })),
     import: (content) => unwrap(bridge.invoke("skill.import", { content })),
+    importDirectory: (bindTo) => unwrap(bridge.invoke("skill.importDirectory", { bindTo })),
     testRender: (payload) => unwrap(bridge.invoke("skill.testRender", payload)),
   };
 }

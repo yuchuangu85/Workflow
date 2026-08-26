@@ -83,6 +83,14 @@ void app.whenReady().then(() => {
       });
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
+    selectSkillDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        title: "选择 Skill 文件夹（包含 SKILL.md 或 skill.json）",
+        buttonLabel: "导入此 Skill",
+        properties: ["openDirectory"],
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
   });
   createWindow();
   app.on("activate", () => {

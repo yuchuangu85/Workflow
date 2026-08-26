@@ -38,6 +38,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
   const [testResult, setTestResult] = useState<TestRenderResult | null>(null);
   const [error, setError] = useState("");
   const [importText, setImportText] = useState("");
+  const [folderImportBindTo, setFolderImportBindTo] = useState("n12.commit");
 
   const load = useCallback(async () => {
     try {
@@ -218,6 +219,45 @@ export function SkillPage({ bridge }: Props): JSX.Element {
       ))}
 
       <h3>{t("导入")}</h3>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
+        <label>
+          导入到节点
+          <select
+            aria-label="Skill 文件夹导入节点"
+            value={folderImportBindTo}
+            onChange={(event) => setFolderImportBindTo(event.target.value)}
+          >
+            {BIND_TO.map((binding) => (
+              <option key={binding.value} value={binding.value}>
+                {binding.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => {
+            void skills
+              .importDirectory(folderImportBindTo as "n12.commit" | "n16.transition")
+              .then(async (result) => {
+                if (result.canceled) return;
+                const conflictIds = result.conflicts.map((conflict) => conflict.id).join(", ");
+                setError(
+                  result.imported > 0
+                    ? `已从 ${result.sourcePath ?? "Skill 文件夹"} 导入 ${result.id ?? "Skill"}（绑定 ${result.bindTo}）`
+                    : `未导入：Skill id 冲突${conflictIds ? `（${conflictIds}）` : ""}`,
+                );
+                await load();
+              })
+              .catch((err: Error) => setError(err.message));
+          }}
+        >
+          选择 Skill 文件夹导入
+        </button>
+      </div>
+      <p className="muted" style={{ marginTop: 0 }}>
+        选择包含 SKILL.md 的目录后，系统将读取正文作为 Skill 内容；走单节点会预填可编辑的 Done 目标状态和评论模板。如目录包含 skill.json 或 skill-manifest.json，则按清单导入并保留其绑定节点。
+      </p>
       <textarea
         value={importText}
         onChange={(e) => setImportText(e.target.value)}

@@ -62,11 +62,18 @@ import type { FindResult, TicketFeature } from "@mx/duplicate-detector";
 import { redactObject } from "@mx/shared-telemetry";
 import {
   SkillStore,
+  assertValidManifest,
   renderAndValidate,
   renderCommentTemplate,
   validateManifest,
 } from "@mx/skill-engine";
-import type { RenderContext, SkillEntry, SkillLevel, SkillManifest } from "@mx/skill-engine";
+import type {
+  RenderContext,
+  SkillBindTo,
+  SkillEntry,
+  SkillLevel,
+  SkillManifest,
+} from "@mx/skill-engine";
 import {
   JiraMcpConfigStore,
   JiraMcpTicketSource,
@@ -985,6 +992,96 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
 // —— S18 Skill handlers（IPC 契约 §5.6 skill.*，UI §10 管理页）——
 export interface SkillHandlersDeps {
   store: SkillStore;
+  /** 由 Electron 主进程提供；目录路径不会暴露给渲染进程。 */
+  selectDirectory?: () => Promise<string | null>;
+}
+
+const SKILL_DIRECTORY_MANIFESTS = ["skill.json", "skill-manifest.json"];
+const MAX_SKILL_FILE_BYTES = 1024 * 1024;
+
+function asSkillBindTo(value: unknown): SkillBindTo {
+  if (value === "n12.commit" || value === "n16.transition") return value;
+  throw new TypedError("E_VALIDATION", "请选择 Skill 绑定节点");
+}
+
+function readSmallTextFile(file: string): string {
+  const stat = fs.statSync(file);
+  if (!stat.isFile()) throw new TypedError("E_VALIDATION", `不是文件：${path.basename(file)}`);
+  if (stat.size > MAX_SKILL_FILE_BYTES) {
+    throw new TypedError("E_VALIDATION", `${path.basename(file)} 不能超过 1 MB`);
+  }
+  return fs.readFileSync(file, "utf8");
+}
+
+function folderSkillId(directory: string): string {
+  const source = path.basename(path.resolve(directory));
+  const normalized = source
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `folder.${normalized || "imported-skill"}`;
+}
+
+function markdownSkillManifest(content: string, directory: string, bindTo: SkillBindTo): SkillManifest {
+  const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const metadata = new Map<string, string>();
+  if (frontmatter) {
+    for (const line of frontmatter[1].split(/\r?\n/)) {
+      const match = line.match(/^([A-Za-z][A-Za-z0-9_-]*):\s*(.+?)\s*$/);
+      if (!match) continue;
+      const raw = match[2];
+      metadata.set(match[1], raw.replace(/^(["'])(.*)\1$/, "$2"));
+    }
+  }
+  const prompt = content.slice(frontmatter?.[0].length ?? 0).trim();
+  if (!prompt) throw new TypedError("E_VALIDATION", "SKILL.md 没有可导入的内容");
+  const directoryName = path.basename(path.resolve(directory));
+  const name = metadata.get("name") || directoryName;
+  return {
+    skillManifest: 1,
+    id: folderSkillId(directory),
+    name,
+    version: metadata.get("version") || "1.0.0",
+    bindTo,
+    prompt,
+    ...(bindTo === "n16.transition"
+      ? {
+          defaults: { targetStatus: metadata.get("targetStatus") || "Done" },
+          commentTemplate: metadata.get("commentTemplate") || `已按 Skill「${name}」完成走单。`,
+        }
+      : {}),
+    requiresApproval: true,
+  };
+}
+
+function readSkillDirectoryManifest(directory: string, fallbackBindTo: SkillBindTo): SkillManifest {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(directory);
+  } catch {
+    throw new TypedError("E_NOT_FOUND", "选择的 Skill 文件夹不存在");
+  }
+  if (!stat.isDirectory()) throw new TypedError("E_VALIDATION", "请选择 Skill 文件夹");
+
+  for (const fileName of SKILL_DIRECTORY_MANIFESTS) {
+    const candidate = path.join(directory, fileName);
+    if (!fs.existsSync(candidate)) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readSmallTextFile(candidate));
+    } catch {
+      throw new TypedError("E_VALIDATION", `${fileName} 不是有效的 skillManifest JSON`);
+    }
+    assertValidManifest(parsed);
+    return parsed as SkillManifest;
+  }
+
+  const skillMarkdown = path.join(directory, "SKILL.md");
+  if (!fs.existsSync(skillMarkdown)) {
+    throw new TypedError("E_NOT_FOUND", "Skill 文件夹必须包含 SKILL.md、skill.json 或 skill-manifest.json");
+  }
+  return markdownSkillManifest(readSmallTextFile(skillMarkdown), directory, fallbackBindTo);
 }
 
 export function createSkillHandlers(deps: SkillHandlersDeps) {
@@ -1038,6 +1135,31 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       const p = (payload ?? {}) as { content?: string };
       if (!p.content) throw new TypedError("E_VALIDATION", "缺少导入内容");
       return deps.store.import(p.content);
+    },
+    async importDirectory(payload: unknown): Promise<{
+      canceled: boolean;
+      imported: number;
+      conflicts: Array<{ id: string }>;
+      sourcePath?: string;
+      id?: string;
+      bindTo?: SkillBindTo;
+    }> {
+      const p = (payload ?? {}) as { bindTo?: unknown };
+      const bindTo = asSkillBindTo(p.bindTo);
+      if (!deps.selectDirectory) {
+        throw new TypedError("E_INTERNAL", "当前运行环境不支持选择 Skill 文件夹");
+      }
+      const directory = await deps.selectDirectory();
+      if (!directory) return { canceled: true, imported: 0, conflicts: [] };
+      const manifest = readSkillDirectoryManifest(directory, bindTo);
+      const result = deps.store.import(JSON.stringify(manifest));
+      return {
+        canceled: false,
+        ...result,
+        sourcePath: directory,
+        id: manifest.id,
+        bindTo: manifest.bindTo,
+      };
     },
     /** 测试渲染（UI §10.2）：样例上下文渲染 prompt + rules + 走单评论，逐字段定位。 */
     testRender(payload: unknown): {
@@ -2029,6 +2151,7 @@ export interface IpcRegistrationOptions {
   selectDataBackupExportDirectory?: (suggestedName: string) => Promise<string | null>;
   selectDataBackupImportDirectory?: () => Promise<string | null>;
   selectSourceDirectory?: () => Promise<string | null>;
+  selectSkillDirectory?: () => Promise<string | null>;
   jiraMcpSource?: JiraTicketSource;
 }
 
@@ -2118,7 +2241,10 @@ export function registerIpcHandlers(
     userDir: paths.skills,
     stateFile: path.join(paths.root, "skills-state.json"),
   });
-  const skill = createSkillHandlers({ store: skillStore });
+  const skill = createSkillHandlers({
+    store: skillStore,
+    selectDirectory: options.selectSkillDirectory,
+  });
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
@@ -2245,6 +2371,7 @@ export function registerIpcHandlers(
   ipcMain.handle("skill.setDefault", (_e, payload: unknown) => skill.setDefault(payload));
   ipcMain.handle("skill.setEnabled", (_e, payload: unknown) => skill.setEnabled(payload));
   ipcMain.handle("skill.import", (_e, payload: unknown) => skill.import(payload));
+  ipcMain.handle("skill.importDirectory", (_e, payload: unknown) => skill.importDirectory(payload));
   ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
   ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
   ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));

@@ -82,6 +82,7 @@ export const CHANNELS = {
     restore: "skill.restore",
     purge: "skill.purge",
     import: "skill.import",
+    importDirectory: "skill.importDirectory",
     export: "skill.export",
     setDefault: "skill.setDefault",
     setEnabled: "skill.setEnabled",

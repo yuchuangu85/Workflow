@@ -55,6 +55,19 @@ function makeBridge(): { bridge: IpcBridge; calls: Array<{ channel: string; payl
       ) {
         return { ok: true, data: { ok: true } };
       }
+      if (channel === "skill.importDirectory") {
+        return {
+          ok: true,
+          data: {
+            canceled: false,
+            imported: 1,
+            conflicts: [],
+            sourcePath: "/skills/review-helper",
+            id: "folder.review-helper",
+            bindTo: (payload as { bindTo: string }).bindTo,
+          },
+        };
+      }
       if (channel === "skill.testRender") {
         return {
           ok: true,
@@ -79,8 +92,8 @@ describe("SkillPage（S18）", () => {
     const { bridge } = makeBridge();
     render(<SkillPage bridge={bridge} />);
     expect(await screen.findByText("默认提交规范")).toBeTruthy();
-    expect(screen.getByText("n12.commit（提交）")).toBeTruthy();
-    expect(screen.getByText("n16.transition（走单）")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "n12.commit（提交）" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "n16.transition（走单）" })).toBeTruthy();
     expect(screen.getByText(/默认走单规范/)).toBeTruthy(); // 回收站
     expect(screen.getByText("恢复")).toBeTruthy();
   });
@@ -96,6 +109,25 @@ describe("SkillPage（S18）", () => {
     await vi.waitFor(() => {
       expect(calls.some((c) => c.channel === "skill.delete")).toBe(true);
     });
+  });
+
+  it("选择 Skill 文件夹后按选定节点导入，并刷新列表", async () => {
+    const { bridge, calls } = makeBridge();
+    render(<SkillPage bridge={bridge} />);
+    await screen.findByText("默认提交规范");
+
+    fireEvent.change(screen.getByLabelText("Skill 文件夹导入节点"), {
+      target: { value: "n16.transition" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "选择 Skill 文件夹导入" }));
+
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "skill.importDirectory",
+        payload: { bindTo: "n16.transition" },
+      });
+    });
+    expect(await screen.findByText(/已从 \/skills\/review-helper 导入 folder.review-helper/)).toBeTruthy();
   });
 
   it("新建编辑 → 测试渲染展示输出", async () => {

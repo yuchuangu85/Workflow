@@ -65,6 +65,55 @@ describe("IPC skill handlers（S18）", () => {
     expect(res.conflicts).toEqual([{ id: "commit.test" }]);
   });
 
+  it("从 Skill 文件夹读取 SKILL.md，并使用用户选择的绑定节点导入", async () => {
+    const folder = path.join(dir, "review-helper");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(
+      path.join(folder, "SKILL.md"),
+      "---\nname: Review helper\ndescription: Review instructions\n---\n# Review\n\nRead the diff and report risks.",
+    );
+    const folderHandlers = createSkillHandlers({
+      store,
+      selectDirectory: async () => folder,
+    });
+
+    const result = await folderHandlers.importDirectory({ bindTo: "n16.transition" });
+
+    expect(result).toMatchObject({
+      canceled: false,
+      imported: 1,
+      id: "folder.review-helper",
+      bindTo: "n16.transition",
+      sourcePath: folder,
+    });
+    const entry = folderHandlers.list().find((item) => item.id === "folder.review-helper");
+    expect(entry?.name).toBe("Review helper");
+    expect(entry?.bindTo).toBe("n16.transition");
+    expect(entry?.manifest.prompt).toContain("Read the diff and report risks.");
+    expect(entry?.manifest.defaults?.targetStatus).toBe("Done");
+    expect(entry?.manifest.commentTemplate).toContain("Review helper");
+  });
+
+  it("文件夹包含 JSON 清单时保留清单中的绑定节点", async () => {
+    const folder = path.join(dir, "manifest-skill");
+    fs.mkdirSync(folder, { recursive: true });
+    const jsonManifest: SkillManifest = {
+      ...manifest,
+      id: "folder.json-manifest",
+      name: "JSON 清单 Skill",
+      bindTo: "n12.commit",
+    };
+    fs.writeFileSync(path.join(folder, "skill.json"), JSON.stringify(jsonManifest));
+    const folderHandlers = createSkillHandlers({
+      store,
+      selectDirectory: async () => folder,
+    });
+
+    const result = await folderHandlers.importDirectory({ bindTo: "n16.transition" });
+
+    expect(result).toMatchObject({ imported: 1, id: "folder.json-manifest", bindTo: "n12.commit" });
+  });
+
   it("testRender 渲染样例上下文并定位告警", () => {
     const out = h.testRender({
       manifest: { ...manifest, id: "commit.trender" },
