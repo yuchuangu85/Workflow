@@ -215,7 +215,7 @@ function TaskRow(props: {
       <td className="task-actions">
         {row.pending ? (
           <button className={row.live ? "primary" : undefined} onClick={() => props.onOpenFlow(row.taskId)}>
-            {row.live ? t("审批") : t("查看")}
+            {row.live ? "进入分析流程" : t("查看")}
           </button>
         ) : (
           <button onClick={() => props.onOpenFlow(row.taskId)}>

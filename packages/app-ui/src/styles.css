@@ -727,6 +727,23 @@ button.sidebar-item.active {
   align-self: start;
   position: sticky;
   top: 0;
+  min-width: 0;
+}
+
+/* 节点详情可能包含完整任务输出：限定内容区高度，让详情独立滚动，避免撑高整个流程页。 */
+.inspector-content {
+  max-height: min(56vh, 520px);
+  margin-top: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.inspector-output {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .muted,

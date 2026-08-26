@@ -49,6 +49,43 @@ describe("FlowPage（S17）", () => {
     expect(screen.getByText("验证走单")).toBeTruthy();
   });
 
+  it("节点详情使用独立滚动内容区，超长输出不会撑高流程页", async () => {
+    const view: TaskView = {
+      ...baseView,
+      pending: null,
+      output: { trace: "long-output-".repeat(2_000) },
+    };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /N1 拉取工单/ }));
+    const content = screen.getByLabelText("节点详情内容");
+    expect(content.className).toContain("inspector-content");
+    expect(content.getAttribute("tabindex")).toBe("0");
+    expect(screen.getByText(/long-output-/)).toBeTruthy();
+  });
+
+  it("等待人工处理时在流程页内展示确认卡，不用遮罩弹窗阻断流程查看", async () => {
+    const { bridge } = makeBridge(baseView);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("region", { name: "流程人工处理" })).toBeTruthy();
+    expect(screen.getByText("当前流程已在此节点暂停。请根据下方信息继续执行；如需线下或手动处理，可先保留此流程页处理上下文，完成后再继续。")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("记录流")).toBeTruthy();
+    expect(screen.getByText("N1 拉取工单")).toBeTruthy();
+  });
+
+  it("确认卡可暂停流程交给人工处理，同时保留当前流程上下文", async () => {
+    const { bridge, calls } = makeBridge(baseView);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "暂停流程，人工处理" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({ channel: "task.pause", payload: { taskId: "t1" } });
+    });
+  });
+
   it("G1 可由人工确认方案合理后开始修复", async () => {
     const { bridge, calls } = makeBridge(baseView);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);

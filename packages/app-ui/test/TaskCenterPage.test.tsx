@@ -61,7 +61,7 @@ describe("任务中心", () => {
     expect(screen.queryByText("MX-3")).toBeNull();
   });
 
-  it("等待审批的任务显示门禁号并直达流程页", async () => {
+  it("等待审批的任务显示门禁号并可进入分析流程页", async () => {
     const onOpenFlow = vi.fn();
     const { bridge } = makeBridge([
       view({
@@ -73,7 +73,7 @@ describe("任务中心", () => {
     render(<TaskCenterPage bridge={bridge} onOpenFlow={onOpenFlow} onOpenTicket={vi.fn()} />);
 
     expect(await screen.findByText("G1")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "审批" }));
+    fireEvent.click(screen.getByRole("button", { name: "进入分析流程" }));
     expect(onOpenFlow).toHaveBeenCalledWith("t1");
   });
 

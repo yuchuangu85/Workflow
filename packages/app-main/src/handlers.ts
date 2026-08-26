@@ -793,8 +793,14 @@ export function readConfiguredSourceRepositories(configFile: string): SourceRepo
 }
 
 /** 设置页的本地源码路径配置。复用 AppConfig.repositories，不把业务源码混入 workspace.root。 */
-export function createRepoHandlers(deps: { configFile: string }) {
+export function createRepoHandlers(deps: {
+  configFile: string;
+  selectDirectory?: () => Promise<string | null>;
+}) {
   return {
+    async selectDirectory(): Promise<string | null> {
+      return deps.selectDirectory ? await deps.selectDirectory() : null;
+    },
     list(): SourceRepositoryView[] {
       return readConfiguredSourceRepositories(deps.configFile);
     },
@@ -2022,6 +2028,7 @@ export interface IpcRegistrationOptions {
   selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
   selectDataBackupExportDirectory?: (suggestedName: string) => Promise<string | null>;
   selectDataBackupImportDirectory?: () => Promise<string | null>;
+  selectSourceDirectory?: () => Promise<string | null>;
   jiraMcpSource?: JiraTicketSource;
 }
 
@@ -2078,7 +2085,7 @@ export function registerIpcHandlers(
     }
   }
   const handlers = createSearchHandlers(deps);
-  const repo = createRepoHandlers({ configFile });
+  const repo = createRepoHandlers({ configFile, selectDirectory: options.selectSourceDirectory });
   const defaultDownloadRoot = path.join(os.homedir(), "Downloads");
   const logDownload = createLogDownloadHandlers({ configFile, defaultRoot: defaultDownloadRoot });
   const downloadRootResolver = () => readConfiguredDownloadRoot(configFile, defaultDownloadRoot);
@@ -2221,6 +2228,7 @@ export function registerIpcHandlers(
   ipcMain.handle("task.overrideRoute", (_e, payload: unknown) => task.overrideRoute(payload));
   ipcMain.handle("task.queueCounts", () => task.queueCounts());
   ipcMain.handle("repo.list", () => repo.list());
+  ipcMain.handle("repo.selectDirectory", () => repo.selectDirectory());
   ipcMain.handle("repo.add", (_e, payload: unknown) => repo.add(payload));
   ipcMain.handle("repo.remove", (_e, payload: unknown) => repo.remove(payload));
   ipcMain.handle("logDownload.getConfig", () => logDownload.getConfig());

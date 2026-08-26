@@ -11,6 +11,7 @@ type SettingsModuleId =
   | "jira-mcp"
   | "integrations"
   | "notifications"
+  | "logs"
   | "data"
   | "advanced";
 
@@ -26,7 +27,8 @@ const SETTINGS_MODULES: Array<{
   { id: "jira-mcp", label: "Jira MCP", description: "工单数据源（必填）", icon: "J" },
   { id: "integrations", label: "集成", description: "MCP、Skill 与 Jira", icon: "⌘" },
   { id: "notifications", label: "通知", description: "提醒与任务状态", icon: "♢" },
-  { id: "data", label: "数据与隐私", description: "本地数据与凭证", icon: "▣" },
+  { id: "logs", label: "日志下载与管理", description: "下载路径与日志文件", icon: "▤" },
+  { id: "data", label: "数据与隐私", description: "本地数据、凭证与备份", icon: "▣" },
   { id: "advanced", label: "高级", description: "诊断与开发选项", icon: "⌁" },
 ];
 
@@ -148,7 +150,7 @@ export function SettingsPage({
   }, [activeModule, bridge]);
 
   useEffect(() => {
-    if (activeModule !== "data" || !bridge) return;
+    if (activeModule !== "logs" || !bridge) return;
     let active = true;
     void Promise.all([bridge.invoke("logDownload.getConfig", {}), bridge.invoke("logDownload.list", {})]).then(
       ([configResult, filesResult]) => {
@@ -211,6 +213,23 @@ export function SettingsPage({
     const result = await bridge.invoke("repo.list", {});
     if (result.ok) setSourceRepositories(result.data as SourceRepository[]);
     else setSourceMessage(result.error?.message ?? "读取源码配置失败");
+  };
+
+  const selectSourceDirectory = async (): Promise<void> => {
+    if (!bridge) return;
+    setSourceBusy(true);
+    setSourceMessage("");
+    const result = await bridge.invoke("repo.selectDirectory", {});
+    if (result.ok) {
+      const selectedPath = typeof result.data === "string" ? result.data : "";
+      if (selectedPath) {
+        setSourcePath(selectedPath);
+        setSourceMessage(`已选择源码目录：${selectedPath}`);
+      }
+    } else {
+      setSourceMessage(result.error?.message ?? "打开系统目录选择器失败");
+    }
+    setSourceBusy(false);
   };
 
   const addSourceRepository = async (): Promise<void> => {
@@ -394,6 +413,13 @@ export function SettingsPage({
             </p>
           )}
           <div className="settings-actions">
+            <button
+              type="button"
+              disabled={sourceBusy || !bridge}
+              onClick={() => void selectSourceDirectory()}
+            >
+              选择源码文件夹…
+            </button>
             <button
               type="button"
               className="primary"
@@ -591,35 +617,14 @@ export function SettingsPage({
       );
     }
 
-    if (activeModule === "data") {
+    if (activeModule === "logs") {
       const allDownloadLogsSelected =
         downloadLogs.length > 0 && selectedDownloadLogs.size === downloadLogs.length;
       return (
-        <section className="settings-view-card" aria-labelledby="data-heading">
+        <section className="settings-view-card" aria-labelledby="logs-heading">
           <div className="settings-view-heading">
-            <h3 id="data-heading">{t("数据与隐私")}</h3>
-            <p>{t("了解应用如何保存工作区数据、日志和凭证。")}</p>
-          </div>
-          <div className="settings-row-list">
-            <div className="settings-row">
-              <div>
-                <strong>{t("工作区数据")}</strong>
-                <p>{t("工单索引、任务状态和配置保存在本机工作区。")}</p>
-              </div>
-              <span className="settings-status">{t("仅本地")}</span>
-            </div>
-            <div className="settings-row">
-              <div>
-                <strong>{t("敏感凭证")}</strong>
-                <p>{t("配置文件只保存 vault 引用，凭证由系统安全存储提供。")}</p>
-              </div>
-              <span className="settings-status">{t("受保护")}</span>
-            </div>
-          </div>
-
-          <div className="settings-view-heading">
-            <h4>日志下载与管理</h4>
-            <p>附件日志按“下载路径 / 工单号 / 文件”保存。保存后，后续下载会立即使用新路径。</p>
+            <h3 id="logs-heading">日志下载与管理</h3>
+            <p>管理附件日志的下载目录和已下载日志文件。路径保存后，后续下载会立即使用新目录。</p>
           </div>
           <div className="settings-form">
             <label>
@@ -689,6 +694,34 @@ export function SettingsPage({
                 ))}
               </>
             )}
+          </div>
+
+        </section>
+      );
+    }
+
+    if (activeModule === "data") {
+      return (
+        <section className="settings-view-card" aria-labelledby="data-heading">
+          <div className="settings-view-heading">
+            <h3 id="data-heading">{t("数据与隐私")}</h3>
+            <p>{t("了解应用如何保存工作区数据、凭证与备份。")}</p>
+          </div>
+          <div className="settings-row-list">
+            <div className="settings-row">
+              <div>
+                <strong>{t("工作区数据")}</strong>
+                <p>{t("工单索引、任务状态和配置保存在本机工作区。")}</p>
+              </div>
+              <span className="settings-status">{t("仅本地")}</span>
+            </div>
+            <div className="settings-row">
+              <div>
+                <strong>{t("敏感凭证")}</strong>
+                <p>{t("配置文件只保存 vault 引用，凭证由系统安全存储提供。")}</p>
+              </div>
+              <span className="settings-status">{t("受保护")}</span>
+            </div>
           </div>
 
           <div className="settings-view-heading">

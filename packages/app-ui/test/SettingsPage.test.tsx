@@ -45,6 +45,23 @@ describe("设置 > 源码路径", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("repo.remove", { id: "app" }));
   });
 
+  it("可调起系统目录选择器并回填源码路径", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "repo.list") return { ok: true, data: [] };
+      if (channel === "repo.selectDirectory") return { ok: true, data: "/src/selected-by-system" };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<SettingsPage bridge={bridge} initialModule="source" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "选择源码文件夹…" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("repo.selectDirectory", {}));
+    expect((screen.getByRole("textbox", { name: "源码路径" }) as HTMLInputElement).value).toBe(
+      "/src/selected-by-system",
+    );
+    expect(await screen.findByText("已选择源码目录：/src/selected-by-system")).toBeTruthy();
+  });
+
   it("从流程跳转时显示返回分析流程按钮", () => {
     const onBackToFlow = vi.fn();
     render(<SettingsPage initialModule="source" onBackToFlow={onBackToFlow} />);
@@ -87,7 +104,7 @@ describe("设置 > 日志下载与管理", () => {
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });
     const bridge: IpcBridge = { invoke, on: () => () => undefined };
-    render(<SettingsPage bridge={bridge} initialModule="data" />);
+    render(<SettingsPage bridge={bridge} initialModule="logs" />);
 
     expect(await screen.findByText("app.bin")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("日志下载路径"), { target: { value: "/logs/new" } });
@@ -125,6 +142,7 @@ describe("设置 > 完整数据备份", () => {
     const bridge: IpcBridge = { invoke, on: () => () => undefined };
     render(<SettingsPage bridge={bridge} initialModule="data" />);
 
+    expect(screen.queryByLabelText("日志下载路径")).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "导出完整数据备份" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("dataBackup.export", {}));
     expect(await screen.findByText(/已导出 8 个应用数据文件/)).toBeTruthy();

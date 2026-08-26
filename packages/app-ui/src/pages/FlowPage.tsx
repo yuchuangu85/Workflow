@@ -294,6 +294,26 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         ))}
       </div>
 
+      {/* 任务门禁嵌入流程页：不使用遮罩弹窗，节点/记录/证据始终可查看。 */}
+      {view.pending && view.live && (
+        <FlowConfirmationCard
+          key={view.pending.approvalId}
+          bridge={bridge}
+          taskId={taskId}
+          pending={view.pending}
+          onDone={() => void load()}
+          onConfigureSources={onConfigureSources}
+        />
+      )}
+      {view.pending && !view.live && (
+        <div className="card" role="status" style={{ marginBottom: 16 }}>
+          <strong>
+            已保存的审批状态：{savedPendingTitle}（{view.pending.gate}）
+          </strong>
+          <p className="muted">任务主进程已重启；当前仅展示已保存的流程检查点，不能继续处理。</p>
+        </div>
+      )}
+
       <div className="split-grid">
         {/* 记录流（实时）+ 状态时间线 */}
         <div className="card">
@@ -332,18 +352,18 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         {/* 节点详情 */}
         <div className="card inspector-panel">
           <strong>节点详情</strong>
-          {!selected ? (
-            <p className="muted">点击流程节点查看详情与证据</p>
-          ) : (
-            <div style={{ fontSize: 13 }}>
-              <p>
-                <strong>{selected}</strong>
-              </p>
-              <p style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-                {JSON.stringify(view.output, null, 2)}
-              </p>
-            </div>
-          )}
+          <div className="inspector-content" aria-label="节点详情内容" tabIndex={0}>
+            {!selected ? (
+              <p className="muted">点击流程节点查看详情与证据</p>
+            ) : (
+              <div style={{ fontSize: 13 }}>
+                <p>
+                  <strong>{selected}</strong>
+                </p>
+                <pre className="inspector-output">{JSON.stringify(view.output, null, 2)}</pre>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -368,26 +388,6 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
           </p>
           <button onClick={() => void copySummary()}>一键复制复盘报告</button>
           {copied && <span style={{ color: "#2e7d32" }}> 已复制</span>}
-        </div>
-      )}
-
-      {/* 审批弹窗（task.waiting_human）。重启后仅回显保存检查点，不伪装成可继续审批的 live runner。 */}
-      {view.pending && view.live && (
-        <ApprovalDialog
-          key={view.pending.approvalId}
-          bridge={bridge}
-          taskId={taskId}
-          pending={view.pending}
-          onDone={() => void load()}
-          onConfigureSources={onConfigureSources}
-        />
-      )}
-      {view.pending && !view.live && (
-        <div className="card" role="status" style={{ marginTop: 12 }}>
-          <strong>
-            已保存的审批状态：{savedPendingTitle}（{view.pending.gate}）
-          </strong>
-          <p className="muted">任务主进程已重启；当前仅展示已保存的流程检查点，不能继续审批。</p>
         </div>
       )}
 
@@ -463,7 +463,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   );
 }
 
-function ApprovalDialog(props: {
+function FlowConfirmationCard(props: {
   bridge: IpcBridge;
   taskId: string;
   pending: NonNullable<TaskView["pending"]>;
@@ -512,22 +512,33 @@ function ApprovalDialog(props: {
     }
   };
 
+  const pauseForManualHandling = async (): Promise<void> => {
+    setBusy(true);
+    setError("");
+    try {
+      await tasks.pause(props.taskId);
+      props.onDone();
+    } catch (err) {
+      setBusy(false);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
-    <div
-      className="modal-backdrop"
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(0,0,0,0.3)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-      }}
+    <section
+      className="card flow-confirmation-card"
+      aria-label="流程人工处理"
+      style={{ marginBottom: 16, border: "1px solid #e2b96a" }}
     >
-      <div className="modal-sheet" style={{ width: 420 }}>
-        <h3>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "baseline" }}>
+        <h3 style={{ margin: 0 }}>
           {p.title ?? props.pending.gate}（{props.pending.gate}）
         </h3>
+        <span className="gate-hint">等待人工处理</span>
+      </div>
+      <p className="muted" style={{ marginTop: 8 }}>
+        当前流程已在此节点暂停。请根据下方信息继续执行；如需线下或手动处理，可先保留此流程页处理上下文，完成后再继续。
+      </p>
         {props.pending.gate === "G1" ? (
           <div>
             <p>
@@ -637,7 +648,10 @@ function ApprovalDialog(props: {
             {error}
           </p>
         )}
-        <div className="modal-actions">
+        <div className="modal-actions" style={{ marginTop: 12 }}>
+          <button type="button" disabled={busy} onClick={() => void pauseForManualHandling()}>
+            暂停流程，人工处理
+          </button>
           {props.pending.gate === "G1" ? (
             <>
               <button
@@ -753,8 +767,7 @@ function ApprovalDialog(props: {
               </button>
             </>
           )}
-        </div>
       </div>
-    </div>
+    </section>
   );
 }

@@ -75,6 +75,14 @@ void app.whenReady().then(() => {
       });
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
+    selectSourceDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        title: "选择本地源码目录",
+        buttonLabel: "选择此目录",
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
   });
   createWindow();
   app.on("activate", () => {
