@@ -19,9 +19,19 @@ describe("Gate（S12）", () => {
     expect(() => gate.approve(rec.approvalId)).toThrow(TypedError);
   });
 
-  it("四道门禁独立记录", () => {
+  it("日志下载与分析确认和四道审批门禁均独立记录", () => {
     const gate = new GateManager();
-    for (const k of ["G1", "G2", "G3", "G4"] as const) {
+    for (const k of [
+      "LOG_DOWNLOAD_DECISION",
+      "LOG_DOWNLOAD",
+      "LOG_ANALYSIS",
+      "SOURCE_CONFIG",
+      "SOURCE_SELECT",
+      "G1",
+      "G2",
+      "G3",
+      "G4",
+    ] as const) {
       expect(gate.request("t1", k, {}).kind).toBe(k);
     }
   });

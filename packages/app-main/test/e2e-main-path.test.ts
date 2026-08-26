@@ -113,7 +113,11 @@ beforeAll(async () => {
   baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
   fs.writeFileSync(
     path.join(home, "config.json"),
-    JSON.stringify({ version: 1, jira: { instanceUrl: baseUrl } }),
+    JSON.stringify({
+      version: 1,
+      jira: { instanceUrl: baseUrl },
+      repositories: [{ id: "e2e-source", name: "E2E Source", kind: "local", path: home }],
+    }),
   );
   // PAT 入 vault（凭证不入配置，D8）。
   const vault = new FileVault(path.join(home, "vault"));
@@ -178,8 +182,24 @@ describe("E2E 主路径（S21）", () => {
       }
       throw new Error("等待审批超时: " + gate);
     };
-    const g1 = await waitPending("G1");
+    const logDecision = await waitPending("LOG_DOWNLOAD_DECISION");
     expect(events.some((e) => e.topic === "task.waiting_human")).toBe(true);
+    // 是否下载日志必须人工确认；本 fixture 无附件，确认下载后进入手动下载/无需日志兜底门禁。
+    await invoke("task.approve", {
+      taskId,
+      approvalId: logDecision.approvalId,
+      decision: "approve",
+      payload: { mode: "download" },
+    });
+    const logDownload = await waitPending("LOG_DOWNLOAD");
+    // 用户确认当前问题无需日志，N3 会根据工单描述生成 evidence 后继续源码定位。
+    await invoke("task.approve", {
+      taskId,
+      approvalId: logDownload.approvalId,
+      decision: "approve",
+      payload: { mode: "skip" },
+    });
+    const g1 = await waitPending("G1");
 
     // 3) G1 → G2 → G3 → 验证 → G4 逐级批准
     await invoke("task.approve", {

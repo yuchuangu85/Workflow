@@ -72,14 +72,14 @@ describe("ArchivePage（S23）", () => {
     const onOpenTicket = vi.fn();
     render(<ArchivePage bridge={bridge} onOpenTicket={onOpenTicket} />);
 
-    fireEvent.click(await screen.findByRole("listitem", { name: /MX-401/ }));
+    fireEvent.click(await screen.findByText("MX-401"));
     expect(await screen.findByText("node.finished")).toBeTruthy();
     expect(screen.getByText("N14")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "查看工单" }));
     expect(onOpenTicket).toHaveBeenCalledWith("MX-401");
 
     fireEvent.click(screen.getByRole("button", { name: "复盘报告" }));
-    fireEvent.click(await screen.findByRole("listitem", { name: /MX-402/ }));
+    fireEvent.click(await screen.findByText("MX-402"));
     expect(await screen.findByText("# 登录失败复盘")).toBeTruthy();
   });
 });

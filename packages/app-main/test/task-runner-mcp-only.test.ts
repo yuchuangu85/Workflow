@@ -1,5 +1,5 @@
 // 只配了 Jira MCP（没有 REST 实例）时也能"开始分析"：
-// create 用 MCP 取单兜底，N1 走同一个源，N2 跳过附件下载而不是整条失败。
+// create 用 MCP 取单兜底，N1 走同一个源；N2 无法自动下载时必须等待人工确认。
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -47,6 +47,7 @@ function makeRegistry(options: { withSource: boolean }) {
     ticketSource: options.withSource ? { getIssue } : undefined,
     workflow: undefined,
     downloadRoot: path.join(dir, "downloads"),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
     onEvent: () => undefined,
     upsertTicket: (t) =>
       tickets.upsert({
@@ -86,18 +87,59 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     expect(tickets.get("LAUNCHER-30001")).toBeTruthy();
   });
 
-  it("没有 REST 也不卡在 N2：跳过附件下载并推进到 G1 审批", async () => {
+  it("没有 REST 时先确认是否需要日志；选择无需日志后按测试步骤进入源码定位", async () => {
     const { registry } = makeRegistry({ withSource: true });
 
     const runner = await registry.create("LAUNCHER-30002");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+
+    expect(runner.state.phase).toBe("FETCHED");
+    expect(runner.state.nodeIndex).toBe(1);
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
+    expect(String((runner.pending?.payload as { reason?: string }).reason)).toContain(
+      "是否需要下载并分析日志",
+    );
+    expect(runner.output.evidence).toBeUndefined();
+
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
 
     expect(runner.state.phase).not.toBe("FAILED");
     expect(runner.pending?.gate).toBe("G1");
     expect(runner.output.logFiles).toEqual([]);
-    // 原因记录下来，流程页能看清是"没配 REST"而不是"工单没有日志"。
-    expect(String(runner.output.logSkipReason)).toContain("未配置 Jira 实例");
-    expect((runner.output.evidence as { summary: string }).summary).toContain("未配置 Jira 实例");
+    expect(runner.output.logDownloadMode).toBe("skip");
+    expect(String(runner.output.logSkipReason)).toContain("人工确认不需要日志");
+    expect(String((runner.output.evidence as { summary?: string }).summary)).toContain("测试步骤/描述");
+  });
+
+  it("已手动下载必须检测到日志才允许从 N2 继续", async () => {
+    const { registry } = makeRegistry({ withSource: true });
+    const key = "LAUNCHER-30003";
+    const runner = await registry.create(key);
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" }),
+    ).rejects.toThrow("未检测到可分析日志");
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD");
+    expect(runner.state.phase).toBe("FETCHED");
+    expect(runner.state.nodeIndex).toBe(1);
+
+    const logDir = path.join(dir, "downloads", key);
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(path.join(logDir, "manual.log"), "FATAL EXCEPTION: test");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" });
+    await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
+    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+    await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+
+    expect(runner.state.phase).not.toBe("FAILED");
+    expect(runner.output.logDownloadMode).toBe("manual");
+    expect(runner.output.logFiles).toContain(path.join(logDir, "manual.log"));
+    expect((runner.output.evidence as { summary: string }).summary).toContain("FATAL");
   });
 
   it("两个源都没有时给出可操作的错误，而不是静默失败", async () => {

@@ -5,7 +5,14 @@ import type { IpcBridge } from "../bridge";
 import { changeAppLanguage, normalizeLanguage, type AppLanguage } from "../i18n";
 
 type SettingsModuleId =
-  "general" | "appearance" | "jira-mcp" | "integrations" | "notifications" | "data" | "advanced";
+  | "general"
+  | "source"
+  | "appearance"
+  | "jira-mcp"
+  | "integrations"
+  | "notifications"
+  | "data"
+  | "advanced";
 
 const SETTINGS_MODULES: Array<{
   id: SettingsModuleId;
@@ -14,6 +21,7 @@ const SETTINGS_MODULES: Array<{
   icon: string;
 }> = [
   { id: "general", label: "通用", description: "工作区与启动行为", icon: "⚙" },
+  { id: "source", label: "源码", description: "本地源码路径与定位", icon: "⌘" },
   { id: "appearance", label: "外观", description: "主题与显示方式", icon: "◐" },
   { id: "jira-mcp", label: "Jira MCP", description: "工单数据源（必填）", icon: "J" },
   { id: "integrations", label: "集成", description: "MCP、Skill 与 Jira", icon: "⌘" },
@@ -36,6 +44,29 @@ const OPTIONS: Array<{
 interface SettingsPageProps {
   bridge?: IpcBridge;
   onNavigate?: (page: string) => void;
+  initialModule?: SettingsModuleId;
+  onBackToFlow?: () => void;
+}
+
+interface SourceRepository {
+  id: string;
+  name?: string;
+  path: string;
+  enabled: boolean;
+}
+
+interface DownloadLogConfig {
+  root: string;
+  configured: boolean;
+}
+
+interface DownloadLogFile {
+  id: string;
+  ticketKey: string;
+  name: string;
+  relativePath: string;
+  size: number;
+  modifiedAt: string;
 }
 
 interface JiraMcpDraft {
@@ -54,13 +85,18 @@ const EMPTY_JIRA_MCP: JiraMcpDraft = {
   serverId: "",
 };
 
-export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JSX.Element {
+export function SettingsPage({
+  bridge,
+  onNavigate,
+  initialModule,
+  onBackToFlow,
+}: SettingsPageProps = {}): JSX.Element {
   const { t, i18n } = useTranslation();
   const language = normalizeLanguage(i18n.resolvedLanguage ?? i18n.language);
   const setLanguage = (next: AppLanguage): void => {
     void changeAppLanguage(next);
   };
-  const [activeModule, setActiveModule] = useState<SettingsModuleId>("general");
+  const [activeModule, setActiveModule] = useState<SettingsModuleId>(initialModule ?? "general");
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [systemDark, setSystemDark] = useState(() =>
     typeof window.matchMedia === "function"
@@ -72,6 +108,22 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
   const [mcpServers, setMcpServers] = useState<McpServerItem[]>([]);
   const [jiraMessage, setJiraMessage] = useState("");
   const [jiraBusy, setJiraBusy] = useState(false);
+  const [sourceRepositories, setSourceRepositories] = useState<SourceRepository[]>([]);
+  const [sourcePath, setSourcePath] = useState("");
+  const [sourceName, setSourceName] = useState("");
+  const [sourceMessage, setSourceMessage] = useState("");
+  const [sourceBusy, setSourceBusy] = useState(false);
+  const [downloadLogRoot, setDownloadLogRoot] = useState("");
+  const [downloadLogs, setDownloadLogs] = useState<DownloadLogFile[]>([]);
+  const [selectedDownloadLogs, setSelectedDownloadLogs] = useState<Set<string>>(new Set());
+  const [downloadLogMessage, setDownloadLogMessage] = useState("");
+  const [downloadLogBusy, setDownloadLogBusy] = useState(false);
+  const [dataBackupMessage, setDataBackupMessage] = useState("");
+  const [dataBackupBusy, setDataBackupBusy] = useState(false);
+
+  useEffect(() => {
+    if (initialModule) setActiveModule(initialModule);
+  }, [initialModule]);
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
@@ -81,6 +133,36 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
+
+  useEffect(() => {
+    if (activeModule !== "source" || !bridge) return;
+    let active = true;
+    void bridge.invoke("repo.list", {}).then((result) => {
+      if (!active) return;
+      if (result.ok) setSourceRepositories(result.data as SourceRepository[]);
+      else setSourceMessage(result.error?.message ?? "读取源码配置失败");
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeModule, bridge]);
+
+  useEffect(() => {
+    if (activeModule !== "data" || !bridge) return;
+    let active = true;
+    void Promise.all([bridge.invoke("logDownload.getConfig", {}), bridge.invoke("logDownload.list", {})]).then(
+      ([configResult, filesResult]) => {
+        if (!active) return;
+        if (configResult.ok) setDownloadLogRoot((configResult.data as DownloadLogConfig).root);
+        else setDownloadLogMessage(configResult.error?.message ?? "读取日志下载路径失败");
+        if (filesResult.ok) setDownloadLogs(filesResult.data as DownloadLogFile[]);
+        else setDownloadLogMessage(filesResult.error?.message ?? "读取已下载日志失败");
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [activeModule, bridge]);
 
   useEffect(() => {
     if (activeModule !== "jira-mcp" || !bridge) return;
@@ -124,6 +206,146 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
     setJiraBusy(false);
   };
 
+  const loadSourceRepositories = async (): Promise<void> => {
+    if (!bridge) return;
+    const result = await bridge.invoke("repo.list", {});
+    if (result.ok) setSourceRepositories(result.data as SourceRepository[]);
+    else setSourceMessage(result.error?.message ?? "读取源码配置失败");
+  };
+
+  const addSourceRepository = async (): Promise<void> => {
+    if (!bridge) return;
+    setSourceBusy(true);
+    setSourceMessage("");
+    const result = await bridge.invoke("repo.add", { path: sourcePath, name: sourceName });
+    if (result.ok) {
+      setSourcePath("");
+      setSourceName("");
+      setSourceMessage("源码路径已保存");
+      await loadSourceRepositories();
+    } else {
+      setSourceMessage(result.error?.message ?? "保存源码路径失败");
+    }
+    setSourceBusy(false);
+  };
+
+  const removeSourceRepository = async (id: string): Promise<void> => {
+    if (!bridge) return;
+    setSourceBusy(true);
+    setSourceMessage("");
+    const result = await bridge.invoke("repo.remove", { id });
+    if (result.ok) {
+      setSourceMessage("源码路径已移除");
+      await loadSourceRepositories();
+    } else {
+      setSourceMessage(result.error?.message ?? "移除源码路径失败");
+    }
+    setSourceBusy(false);
+  };
+
+  const loadDownloadLogs = async (): Promise<void> => {
+    if (!bridge) return;
+    const result = await bridge.invoke("logDownload.list", {});
+    if (result.ok) setDownloadLogs(result.data as DownloadLogFile[]);
+    else setDownloadLogMessage(result.error?.message ?? "读取已下载日志失败");
+  };
+
+  const saveDownloadLogRoot = async (): Promise<void> => {
+    if (!bridge) return;
+    setDownloadLogBusy(true);
+    setDownloadLogMessage("");
+    const result = await bridge.invoke("logDownload.saveConfig", { root: downloadLogRoot });
+    if (result.ok) {
+      setDownloadLogRoot((result.data as DownloadLogConfig).root);
+      setDownloadLogMessage("日志下载路径已保存");
+      setSelectedDownloadLogs(new Set());
+      await loadDownloadLogs();
+    } else {
+      setDownloadLogMessage(result.error?.message ?? "保存日志下载路径失败");
+    }
+    setDownloadLogBusy(false);
+  };
+
+  const toggleDownloadLog = (relativePath: string): void => {
+    setSelectedDownloadLogs((current) => {
+      const next = new Set(current);
+      if (next.has(relativePath)) next.delete(relativePath);
+      else next.add(relativePath);
+      return next;
+    });
+  };
+
+  const toggleAllDownloadLogs = (): void => {
+    setSelectedDownloadLogs((current) =>
+      current.size === downloadLogs.length
+        ? new Set()
+        : new Set(downloadLogs.map((file) => file.relativePath)),
+    );
+  };
+
+  const deleteSelectedDownloadLogs = async (): Promise<void> => {
+    if (!bridge || selectedDownloadLogs.size === 0) return;
+    setDownloadLogBusy(true);
+    setDownloadLogMessage("");
+    const paths = [...selectedDownloadLogs];
+    const result = await bridge.invoke("logDownload.delete", { paths });
+    if (result.ok) {
+      const deleted = (result.data as { deleted?: string[] }).deleted ?? paths;
+      setDownloadLogMessage(`已删除 ${deleted.length} 个日志文件`);
+      setSelectedDownloadLogs(new Set());
+      await loadDownloadLogs();
+    } else {
+      setDownloadLogMessage(result.error?.message ?? "删除日志文件失败");
+    }
+    setDownloadLogBusy(false);
+  };
+
+  const formatLogSize = (size: number): string => {
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const exportDataBackup = async (): Promise<void> => {
+    if (!bridge) return;
+    setDataBackupBusy(true);
+    setDataBackupMessage("");
+    const result = await bridge.invoke("dataBackup.export", {});
+    if (result.ok) {
+      const data = result.data as { canceled?: boolean; path?: string; fileCount?: number };
+      setDataBackupMessage(
+        data.canceled
+          ? "已取消数据导出"
+          : `已导出 ${data.fileCount ?? 0} 个应用数据文件：${data.path ?? ""}`,
+      );
+    } else {
+      setDataBackupMessage(result.error?.message ?? "导出数据备份失败");
+    }
+    setDataBackupBusy(false);
+  };
+
+  const importDataBackup = async (): Promise<void> => {
+    if (!bridge) return;
+    setDataBackupBusy(true);
+    setDataBackupMessage("");
+    const result = await bridge.invoke("dataBackup.import", {});
+    if (result.ok) {
+      const data = result.data as {
+        canceled?: boolean;
+        importedFiles?: number;
+        restartRequired?: boolean;
+      };
+      setDataBackupMessage(
+        data.canceled
+          ? "已取消导入数据备份"
+          : `已合并导入 ${data.importedFiles ?? 0} 个文件；本机未包含在备份中的数据已保留${data.restartRequired ? "，请重启应用以完整加载导入状态。" : "。"}`,
+      );
+    } else {
+      setDataBackupMessage(result.error?.message ?? "导入数据备份失败");
+    }
+    setDataBackupBusy(false);
+  };
+
   const testJiraMcp = async (): Promise<void> => {
     if (!bridge) return;
     setJiraBusy(true);
@@ -139,6 +361,73 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
   };
 
   const renderModule = (): JSX.Element => {
+    if (activeModule === "source") {
+      return (
+        <section className="settings-view-card" aria-labelledby="source-heading">
+          <div className="settings-view-heading">
+            <h3 id="source-heading">源码路径</h3>
+            <p>配置本地源码目录。N5 源码定位会使用此处保存的路径；配置多个目录时由任务选择。</p>
+          </div>
+          <div className="settings-form">
+            <label>
+              <span>源码名称（可选）</span>
+              <input
+                aria-label="源码名称"
+                value={sourceName}
+                placeholder="例如：主应用"
+                onChange={(event) => setSourceName(event.target.value)}
+              />
+            </label>
+            <label>
+              <span>源码路径 *</span>
+              <input
+                aria-label="源码路径"
+                value={sourcePath}
+                placeholder="/Users/me/Workspace/project"
+                onChange={(event) => setSourcePath(event.target.value)}
+              />
+            </label>
+          </div>
+          {sourceMessage && (
+            <p className="settings-feedback" role="status">
+              {sourceMessage}
+            </p>
+          )}
+          <div className="settings-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={sourceBusy || !sourcePath.trim()}
+              onClick={() => void addSourceRepository()}
+            >
+              {sourceBusy ? "处理中…" : "添加源码路径"}
+            </button>
+          </div>
+          <div className="settings-row-list" aria-label="已配置源码路径">
+            {sourceRepositories.length === 0 ? (
+              <p className="muted">尚未配置源码路径。</p>
+            ) : (
+              sourceRepositories.map((repository) => (
+                <div className="settings-row" key={repository.id}>
+                  <div>
+                    <strong>{repository.name ?? repository.id}</strong>
+                    <p>{repository.path}</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sourceBusy}
+                    onClick={() => void removeSourceRepository(repository.id)}
+                  >
+                    移除
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      );
+    }
+
     if (activeModule === "jira-mcp") {
       return (
         <section className="settings-view-card" aria-labelledby="jira-mcp-heading">
@@ -303,6 +592,8 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
     }
 
     if (activeModule === "data") {
+      const allDownloadLogsSelected =
+        downloadLogs.length > 0 && selectedDownloadLogs.size === downloadLogs.length;
       return (
         <section className="settings-view-card" aria-labelledby="data-heading">
           <div className="settings-view-heading">
@@ -324,14 +615,111 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
               </div>
               <span className="settings-status">{t("受保护")}</span>
             </div>
-            <div className="settings-row">
-              <div>
-                <strong>运行日志</strong>
-                <p>日志遵循脱敏和保留策略，不在设置页展示敏感值。</p>
-              </div>
-              <span className="settings-status">已脱敏</span>
-            </div>
           </div>
+
+          <div className="settings-view-heading">
+            <h4>日志下载与管理</h4>
+            <p>附件日志按“下载路径 / 工单号 / 文件”保存。保存后，后续下载会立即使用新路径。</p>
+          </div>
+          <div className="settings-form">
+            <label>
+              <span>日志下载路径 *</span>
+              <input
+                aria-label="日志下载路径"
+                value={downloadLogRoot}
+                placeholder="/Users/me/Downloads"
+                onChange={(event) => setDownloadLogRoot(event.target.value)}
+              />
+            </label>
+          </div>
+          {downloadLogMessage && (
+            <p className="settings-feedback" role="status">
+              {downloadLogMessage}
+            </p>
+          )}
+          <div className="settings-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={downloadLogBusy || !downloadLogRoot.trim()}
+              onClick={() => void saveDownloadLogRoot()}
+            >
+              {downloadLogBusy ? "处理中…" : "保存日志下载路径"}
+            </button>
+            <button type="button" disabled={downloadLogBusy} onClick={() => void loadDownloadLogs()}>
+              刷新日志列表
+            </button>
+            <button
+              type="button"
+              disabled={downloadLogBusy || selectedDownloadLogs.size === 0}
+              onClick={() => void deleteSelectedDownloadLogs()}
+            >
+              删除选中（{selectedDownloadLogs.size}）
+            </button>
+          </div>
+          <div className="settings-row-list" aria-label="已下载日志文件">
+            {downloadLogs.length === 0 ? (
+              <p className="muted">当前下载路径下没有可管理的工单日志文件。</p>
+            ) : (
+              <>
+                <label className="settings-row">
+                  <input
+                    type="checkbox"
+                    aria-label="全选日志文件"
+                    checked={allDownloadLogsSelected}
+                    onChange={toggleAllDownloadLogs}
+                  />
+                  <strong>全选日志文件（{downloadLogs.length}）</strong>
+                </label>
+                {downloadLogs.map((file) => (
+                  <label className="settings-row" key={file.id}>
+                    <input
+                      type="checkbox"
+                      aria-label={`选择日志文件 ${file.relativePath}`}
+                      checked={selectedDownloadLogs.has(file.relativePath)}
+                      onChange={() => toggleDownloadLog(file.relativePath)}
+                    />
+                    <div>
+                      <strong>{file.name}</strong>
+                      <p>
+                        {file.ticketKey} · {file.relativePath} · {formatLogSize(file.size)} · {new Date(file.modifiedAt).toLocaleString()}
+                      </p>
+                    </div>
+                  </label>
+                ))}
+              </>
+            )}
+          </div>
+
+          <div className="settings-view-heading">
+            <h4>完整数据备份</h4>
+            <p>
+              导出应用托管的配置、工单与任务数据、报告、Skill 和 Agent 文件。普通备份不包含凭证、运行日志、源码缓存、任务工作区、备份目录和外部日志下载路径。
+            </p>
+          </div>
+          {dataBackupMessage && (
+            <p className="settings-feedback" role="status">
+              {dataBackupMessage}
+            </p>
+          )}
+          <div className="settings-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={dataBackupBusy}
+              onClick={() => void exportDataBackup()}
+            >
+              {dataBackupBusy ? "处理中…" : "导出完整数据备份"}
+            </button>
+            <button
+              type="button"
+              disabled={dataBackupBusy}
+              onClick={() => void importDataBackup()}
+            >
+              导入备份并合并
+            </button>
+          </div>
+          <p className="muted">合并导入只新增或更新备份中的数据，不会删除本机备份中没有的数据。</p>
         </section>
       );
     }
@@ -410,6 +798,11 @@ export function SettingsPage({ bridge, onNavigate }: SettingsPageProps = {}): JS
       <div className="page-toolbar">
         <h2>{t("设置")}</h2>
         <span className="page-context">{t(module.label)}</span>
+        {onBackToFlow && (
+          <button type="button" onClick={onBackToFlow}>
+            ← 返回分析流程
+          </button>
+        )}
       </div>
       <div className="settings-shell">
         <nav className="settings-module-nav" aria-label={t("设置分类")}>

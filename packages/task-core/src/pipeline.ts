@@ -88,12 +88,14 @@ export class Pipeline {
           log.warn({ node: node.name, attempt, err }, "节点失败，重试");
         }
       }
-      events?.onNodeFinished?.(node.name, ctx, Date.now() - start);
       if (!ok) {
         this.fsm.fail(lastErr?.message ?? "节点失败");
+        events?.onNodeFinished?.(node.name, ctx, Date.now() - start);
         break;
       }
+      // 检查点必须记录下一个待执行节点，保证重新进入流程页时已完成节点不会被标成运行中。
       this.fsm.state.nodeIndex += 1;
+      events?.onNodeFinished?.(node.name, ctx, Date.now() - start);
     }
     return this.fsm.state;
   }

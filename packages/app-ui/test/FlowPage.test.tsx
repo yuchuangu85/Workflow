@@ -49,20 +49,365 @@ describe("FlowPage（S17）", () => {
     expect(screen.getByText("验证走单")).toBeTruthy();
   });
 
-  it("pending 时弹出审批弹窗并可批准", async () => {
+  it("G1 可由人工确认方案合理后开始修复", async () => {
     const { bridge, calls } = makeBridge(baseView);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
     expect(await screen.findByText("修复方案审批（G1）")).toBeTruthy();
-    fireEvent.click(screen.getByText("批准"));
+    fireEvent.click(screen.getByRole("button", { name: "确认方案合理，开始修复" }));
     await vi.waitFor(() => {
-      expect(calls.some((c) => c.channel === "task.approve")).toBe(true);
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap1",
+          decision: "approve",
+          payload: { action: "confirm" },
+        },
+      });
     });
-    const approve = calls.find((c) => c.channel === "task.approve");
-    expect(approve?.payload).toMatchObject({
-      taskId: "t1",
-      approvalId: "ap1",
-      decision: "approve",
+  });
+
+  it("G1 支持提交人工反馈以进行多轮修复方案讨论", async () => {
+    const view: TaskView = {
+      ...baseView,
+      pending: {
+        approvalId: "ap-plan-dialog",
+        gate: "G1",
+        payload: {
+          title: "修复方案审批",
+          plan: "增加启动空指针保护。",
+          revision: 2,
+          conversation: [
+            { role: "assistant", content: "初始方案：检查启动初始化链路。", revision: 1 },
+            { role: "human", content: "请补充回归测试范围。" },
+            { role: "assistant", content: "第 2 轮方案：增加空指针保护和回归测试。", revision: 2 },
+          ],
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("第 2 轮待确认方案")).toBeTruthy();
+    expect(screen.getByText("请补充回归测试范围。")).toBeTruthy();
+    const feedback = screen.getByLabelText("对当前修复方案的反馈");
+    fireEvent.change(feedback, { target: { value: "请增加低端机启动回归用例。" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交反馈，重新生成方案" }));
+
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-plan-dialog",
+          decision: "approve",
+          payload: { action: "revise", feedback: "请增加低端机启动回归用例。" },
+        },
+      });
     });
+  });
+
+  it("日志下载决策要求人工确认是否需要日志", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-log-decision",
+        gate: "LOG_DOWNLOAD_DECISION",
+        payload: {
+          title: "是否下载日志",
+          reason: "请确认当前问题是否需要下载并分析日志。",
+          downloadDir: "/tmp/downloads/MX-1",
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    const { unmount } = render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "是否下载日志（LOG_DOWNLOAD_DECISION）" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "下载日志并分析" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-decision",
+          decision: "approve",
+          payload: { mode: "download" },
+        },
+      });
+    });
+
+    unmount();
+    const { bridge: skipBridge, calls: skipCalls } = makeBridge(view);
+    render(<FlowPage bridge={skipBridge} taskId="t1" onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "不需要日志，直接源码定位" }));
+    await vi.waitFor(() => {
+      expect(skipCalls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-decision",
+          decision: "approve",
+          payload: { mode: "skip" },
+        },
+      });
+    });
+  });
+
+  it("无法自动下载时提供手动下载或直接源码定位", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-log-download",
+        gate: "LOG_DOWNLOAD",
+        payload: {
+          title: "日志下载确认",
+          reason: "未配置 Jira 实例，未能自动下载日志附件。",
+          downloadDir: "/tmp/downloads/MX-1",
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    const { unmount } = render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "日志下载确认（LOG_DOWNLOAD）" })).toBeTruthy();
+    expect(screen.getByText("/tmp/downloads/MX-1")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "已手动下载，进入分析确认" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-download",
+          decision: "approve",
+          payload: { mode: "manual" },
+        },
+      });
+    });
+
+    unmount();
+    const { bridge: skipBridge, calls: skipCalls } = makeBridge(view);
+    render(<FlowPage bridge={skipBridge} taskId="t1" onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "不需要日志，直接源码定位" }));
+    await vi.waitFor(() => {
+      expect(skipCalls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-download",
+          decision: "approve",
+          payload: { mode: "skip" },
+        },
+      });
+    });
+  });
+
+  it("日志已准备后仍需人工确认是否分析", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "LOGS_DOWNLOADED",
+      nodeIndex: 2,
+      pending: {
+        approvalId: "ap-log-analysis",
+        gate: "LOG_ANALYSIS",
+        payload: {
+          title: "是否分析日志",
+          reason: "日志已准备完成。请确认是否使用日志分析。",
+          fileCount: 1,
+          downloadDir: "/tmp/downloads/MX-1",
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    const { unmount } = render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "是否分析日志（LOG_ANALYSIS）" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "分析日志" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-analysis",
+          decision: "approve",
+          payload: { mode: "analyze" },
+        },
+      });
+    });
+
+    unmount();
+    const { bridge: skipBridge, calls: skipCalls } = makeBridge(view);
+    render(<FlowPage bridge={skipBridge} taskId="t1" onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "不分析日志，直接源码定位" }));
+    await vi.waitFor(() => {
+      expect(skipCalls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-analysis",
+          decision: "approve",
+          payload: { mode: "skip" },
+        },
+      });
+    });
+  });
+
+  it("N5 未配置源码时提示配置，并允许重新检测", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "ROUTING",
+      nodeIndex: 4,
+      pending: {
+        approvalId: "ap-source-config",
+        gate: "SOURCE_CONFIG",
+        payload: { title: "配置源码", reason: "未配置可用的本地源码路径，无法进行源码定位。" },
+      },
+    };
+    const onConfigureSources = vi.fn();
+    const { bridge, calls } = makeBridge(view);
+    render(
+      <FlowPage
+        bridge={bridge}
+        taskId="t1"
+        onBack={vi.fn()}
+        onConfigureSources={onConfigureSources}
+      />,
+    );
+
+    expect(await screen.findByRole("heading", { name: "配置源码（SOURCE_CONFIG）" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "配置源码" }));
+    expect(onConfigureSources).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-source-config",
+          decision: "approve",
+          payload: { mode: "retry" },
+        },
+      });
+    });
+  });
+
+  it("N5 配置多个源码时必须选定一个再继续", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "ROUTING",
+      nodeIndex: 4,
+      pending: {
+        approvalId: "ap-source-select",
+        gate: "SOURCE_SELECT",
+        payload: {
+          title: "选择源码",
+          repositories: [
+            { id: "app", name: "主应用", path: "/src/app" },
+            { id: "library", name: "基础库", path: "/src/library" },
+          ],
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const continueButton = await screen.findByRole("button", { name: "使用所选源码继续" });
+    expect((continueButton as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: /基础库/ }));
+    expect((continueButton as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(continueButton);
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-source-select",
+          decision: "approve",
+          payload: { repositoryId: "library" },
+        },
+      });
+    });
+  });
+
+  it.each(["approve", "reject"] as const)("G2 确认提交可%s", async (decision) => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "COMMITTED",
+      nodeIndex: 9,
+      pending: {
+        approvalId: "ap2",
+        gate: "G2",
+        payload: { title: "确认提交", files: [], diffPreview: "diff" },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "确认提交（G2）" })).toBeTruthy();
+    const button = screen.getByRole("button", { name: decision === "approve" ? "批准" : "驳回" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button);
+
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: { taskId: "t1", approvalId: "ap2", decision, payload: undefined },
+      });
+    });
+  });
+
+  it("G2 审批失败时显示错误并允许再次操作", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "COMMITTED",
+      nodeIndex: 9,
+      pending: { approvalId: "ap2", gate: "G2", payload: { title: "确认提交" } },
+    };
+    const { bridge } = makeBridge(view, (channel) =>
+      channel === "task.approve"
+        ? { ok: false, error: { code: "E_GATE_REQUIRED", message: "审批凭证已过期" } }
+        : undefined,
+    );
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const approve = await screen.findByRole("button", { name: "批准" });
+    fireEvent.click(approve);
+
+    expect(await screen.findByText("审批凭证已过期")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "批准" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect((screen.getByRole("button", { name: "驳回" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
+  it("重新进入已保存的只读任务时还原已走节点和审批状态", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "COMMITTED",
+      nodeIndex: 9,
+      live: false,
+      pending: { approvalId: "ap2", gate: "G2", payload: { title: "确认提交" } },
+      output: { commit: { hash: "abc123" } },
+    };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("已保存的审批状态：确认提交（G2）")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /done N9 修复完成/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /waiting N10 确认提交\(G2\)/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /pending N11 提交/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
   });
 
   it("G4 走单表单：未选流转禁用批准", async () => {
@@ -105,7 +450,9 @@ describe("FlowPage（S17）", () => {
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({ channel: "task.retry", payload: { taskId: "t1" } });
-      expect(calls.filter((call) => call.channel === "task.get").length).toBeGreaterThan(initialGetCount);
+      expect(calls.filter((call) => call.channel === "task.get").length).toBeGreaterThan(
+        initialGetCount,
+      );
     });
   });
 

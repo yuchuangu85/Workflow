@@ -10,6 +10,7 @@ interface Props {
   bridge: IpcBridge;
   taskId: string;
   onBack: () => void;
+  onConfigureSources?: () => void;
 }
 
 const STAGES: Array<{ title: string; nodes: string[] }> = [
@@ -50,7 +51,7 @@ const NODE_TONES: Record<NodeState, string> = {
   paused: "yellow",
 };
 
-export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
+export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props): JSX.Element {
   const { t } = useTranslation();
   const tasks = useMemo(() => taskApi(bridge), [bridge]);
   const reports = reportApi(bridge);
@@ -159,6 +160,14 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
   };
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
+  const savedPendingTitle =
+    view.pending &&
+    typeof view.pending.payload === "object" &&
+    view.pending.payload !== null &&
+    !Array.isArray(view.pending.payload) &&
+    typeof (view.pending.payload as { title?: unknown }).title === "string"
+      ? String((view.pending.payload as { title: string }).title)
+      : view.pending?.gate;
 
   const doExport = async (): Promise<void> => {
     try {
@@ -362,14 +371,24 @@ export function FlowPage({ bridge, taskId, onBack }: Props): JSX.Element {
         </div>
       )}
 
-      {/* 审批弹窗（task.waiting_human） */}
-      {view.pending && (
+      {/* 审批弹窗（task.waiting_human）。重启后仅回显保存检查点，不伪装成可继续审批的 live runner。 */}
+      {view.pending && view.live && (
         <ApprovalDialog
+          key={view.pending.approvalId}
           bridge={bridge}
           taskId={taskId}
           pending={view.pending}
           onDone={() => void load()}
+          onConfigureSources={onConfigureSources}
         />
+      )}
+      {view.pending && !view.live && (
+        <div className="card" role="status" style={{ marginTop: 12 }}>
+          <strong>
+            已保存的审批状态：{savedPendingTitle}（{view.pending.gate}）
+          </strong>
+          <p className="muted">任务主进程已重启；当前仅展示已保存的流程检查点，不能继续审批。</p>
+        </div>
       )}
 
       {/* 导出对话框（UI §7.5：格式单选/文件名默认 <JIRA-KEY>/路径） */}
@@ -449,6 +468,7 @@ function ApprovalDialog(props: {
   taskId: string;
   pending: NonNullable<TaskView["pending"]>;
   onDone: () => void;
+  onConfigureSources?: () => void;
 }): JSX.Element {
   const tasks = taskApi(props.bridge);
   const p = props.pending.payload as {
@@ -456,6 +476,12 @@ function ApprovalDialog(props: {
     transitions?: Array<{ id: string; name: string }>;
     checklist?: string[];
     prefill?: { targetStatus?: string; resolution?: string; comment?: string };
+    reason?: string;
+    downloadDir?: string;
+    plan?: string;
+    revision?: number;
+    conversation?: Array<{ role?: string; content?: string; revision?: number }>;
+    repositories?: Array<{ id: string; name?: string; path: string }>;
     [k: string]: unknown;
   };
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
@@ -464,23 +490,25 @@ function ApprovalDialog(props: {
   const [transitionId, setTransitionId] = useState(prefillTransitionId);
   const [resolution, setResolution] = useState(p.prefill?.resolution ?? "Fixed");
   const [comment, setComment] = useState(p.prefill?.comment ?? "");
+  const [repositoryId, setRepositoryId] = useState("");
+  const [feedback, setFeedback] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  const decide = async (decision: "approve" | "reject"): Promise<void> => {
+  const decide = async (decision: "approve" | "reject", payload?: unknown): Promise<void> => {
     setBusy(true);
+    setError("");
     try {
       await tasks.approve({
         taskId: props.taskId,
         approvalId: props.pending.approvalId,
         decision,
-        payload: props.pending.gate === "G4" ? { transitionId, resolution, comment } : undefined,
+        payload: props.pending.gate === "G4" ? { transitionId, resolution, comment } : payload,
       });
       props.onDone();
     } catch (err) {
       setBusy(false);
-      // 错误提示由页面 error 区展示；此处直接结束弹窗避免卡死。
-      void err;
-      props.onDone();
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -500,7 +528,73 @@ function ApprovalDialog(props: {
         <h3>
           {p.title ?? props.pending.gate}（{props.pending.gate}）
         </h3>
-        {props.pending.gate === "G4" && Array.isArray(p.transitions) ? (
+        {props.pending.gate === "G1" ? (
+          <div>
+            <p>
+              <strong>第 {typeof p.revision === "number" ? p.revision : 1} 轮待确认方案</strong>
+            </p>
+            <p style={{ whiteSpace: "pre-wrap" }}>{p.plan ?? "待生成修复方案"}</p>
+            {Array.isArray(p.conversation) && p.conversation.length > 0 && (
+              <div aria-label="修复方案对话记录" style={{ maxHeight: 180, overflow: "auto" }}>
+                {p.conversation.map((message, index) => (
+                  <p key={index} style={{ whiteSpace: "pre-wrap", margin: "6px 0" }}>
+                    <strong>{message.role === "human" ? "人工" : "系统"}：</strong>
+                    {message.content}
+                  </p>
+                ))}
+              </div>
+            )}
+            <label style={{ display: "block", marginTop: 12 }}>
+              对当前修复方案的反馈
+              <textarea
+                aria-label="对当前修复方案的反馈"
+                value={feedback}
+                onChange={(event) => setFeedback(event.target.value)}
+                placeholder="说明需要调整的范围、风险或验证要求；可多轮提交。"
+                rows={4}
+                style={{ display: "block", width: "100%", marginTop: 4 }}
+              />
+            </label>
+          </div>
+        ) : props.pending.gate === "LOG_DOWNLOAD" ? (
+          <div>
+            <p>{p.reason ?? "未检测到可分析日志。"}</p>
+            <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
+            {p.downloadDir && (
+              <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
+            )}
+            <p style={{ color: "#666", fontSize: 12 }}>
+              系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
+            </p>
+          </div>
+        ) : props.pending.gate === "SOURCE_CONFIG" ? (
+          <div>
+            <p>{p.reason ?? "未配置可用的本地源码路径。"}</p>
+            <p>请先在“设置 → 源码”中添加本地源码路径，保存后返回本流程重新检测。</p>
+          </div>
+        ) : props.pending.gate === "SOURCE_SELECT" && Array.isArray(p.repositories) ? (
+          <div>
+            <p>{p.reason ?? "请选择本次分析要使用的源码。"}</p>
+            <fieldset style={{ border: 0, margin: 0, padding: 0 }}>
+              <legend className="sr-only">选择源码</legend>
+              {p.repositories.map((repository) => (
+                <label key={repository.id} style={{ display: "block", margin: "8px 0" }}>
+                  <input
+                    type="radio"
+                    name="source-repository"
+                    value={repository.id}
+                    checked={repositoryId === repository.id}
+                    onChange={() => setRepositoryId(repository.id)}
+                  />{" "}
+                  <strong>{repository.name ?? repository.id}</strong>
+                  <small style={{ display: "block", marginLeft: 22, overflowWrap: "anywhere" }}>
+                    {repository.path}
+                  </small>
+                </label>
+              ))}
+            </fieldset>
+          </div>
+        ) : props.pending.gate === "G4" && Array.isArray(p.transitions) ? (
           <div>
             <p>目标状态（当前可达流转，防误走）：</p>
             <select
@@ -538,17 +632,127 @@ function ApprovalDialog(props: {
             {JSON.stringify(p, null, 2)}
           </pre>
         )}
+        {error && (
+          <p className="error-message" role="alert">
+            {error}
+          </p>
+        )}
         <div className="modal-actions">
-          <button className="danger" disabled={busy} onClick={() => void decide("reject")}>
-            驳回
-          </button>
-          <button
-            className="primary"
-            disabled={busy || (props.pending.gate === "G4" && !transitionId)}
-            onClick={() => void decide("approve")}
-          >
-            批准
-          </button>
+          {props.pending.gate === "G1" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy || !feedback.trim()}
+                onClick={() => void decide("approve", { action: "revise", feedback: feedback.trim() })}
+              >
+                提交反馈，重新生成方案
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { action: "confirm" })}
+              >
+                确认方案合理，开始修复
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "download" })}
+              >
+                下载日志并分析
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                不需要日志，直接源码定位
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_DOWNLOAD" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "manual" })}
+              >
+                已手动下载，进入分析确认
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                不需要日志，直接源码定位
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_ANALYSIS" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "analyze" })}
+              >
+                分析日志
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                不分析日志，直接源码定位
+              </button>
+            </>
+          ) : props.pending.gate === "SOURCE_CONFIG" ? (
+            <>
+              <button type="button" disabled={busy} onClick={props.onConfigureSources}>
+                配置源码
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "retry" })}
+              >
+                重新检测
+              </button>
+            </>
+          ) : props.pending.gate === "SOURCE_SELECT" ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || !repositoryId}
+              onClick={() => void decide("approve", { repositoryId })}
+            >
+              使用所选源码继续
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="danger"
+                disabled={busy}
+                onClick={() => void decide("reject")}
+              >
+                驳回
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || (props.pending.gate === "G4" && !transitionId)}
+                onClick={() => void decide("approve")}
+              >
+                批准
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

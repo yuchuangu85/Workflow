@@ -214,8 +214,8 @@ function TaskRow(props: {
       <td className="cell-nowrap">{new Date(row.updatedAt).toLocaleString()}</td>
       <td className="task-actions">
         {row.pending ? (
-          <button className="primary" onClick={() => props.onOpenFlow(row.taskId)}>
-            {t("审批")}
+          <button className={row.live ? "primary" : undefined} onClick={() => props.onOpenFlow(row.taskId)}>
+            {row.live ? t("审批") : t("查看")}
           </button>
         ) : (
           <button onClick={() => props.onOpenFlow(row.taskId)}>

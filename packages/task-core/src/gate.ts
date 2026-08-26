@@ -1,7 +1,8 @@
-// Gate 四道门禁（主设计 §14.1）：请求/审批/驳回/TTL（approvalTtlSeconds）。
+// Gate 人工门禁（主设计 §14.1）：请求/审批/驳回/TTL（approvalTtlSeconds）。
 import { TypedError } from "@mx/shared-ipc";
 
-export type GateKind = "G1" | "G2" | "G3" | "G4";
+export type GateKind =
+  "LOG_DOWNLOAD_DECISION" | "LOG_DOWNLOAD" | "LOG_ANALYSIS" | "SOURCE_CONFIG" | "SOURCE_SELECT" | "G1" | "G2" | "G3" | "G4";
 
 export interface ApprovalRecord {
   approvalId: string;

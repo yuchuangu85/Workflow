@@ -1,6 +1,7 @@
 // S17 任务运行时：TaskRegistry + TaskRunner（主设计 §8 N0~N18 编排落地）。
 // 确定性节点（拉取/下载/分析/路由/走单）用真实能力；AI 定位/修复为 dev 占位（M4 接入 agent 执行器）。
 // 人工门禁 G1~G4 经 GateManager + task.waiting_human 事件 + task.approve 驱动续跑。
+import * as fs from "fs";
 import * as path from "path";
 import { TypedError } from "@mx/shared-ipc";
 import { createLogger } from "@mx/shared-telemetry";
@@ -24,6 +25,12 @@ const log = createLogger("app.task");
 
 export type TaskEventSink = (topic: string, payload: unknown) => void;
 
+export interface SourceRepository {
+  id: string;
+  name?: string;
+  path: string;
+}
+
 export interface TaskRuntimeDeps {
   tickets: TicketDao;
   tasks: TaskDao;
@@ -37,6 +44,10 @@ export interface TaskRuntimeDeps {
   ticketSource?: Pick<JiraTicketSource, "getIssue">;
   workflow?: JiraWorkflowService;
   downloadRoot: string;
+  /** 可选的下载目录动态解析器；设置保存后无需重启即可应用于后续节点。 */
+  downloadRootResolver?: () => string;
+  /** 返回当前已配置、可供 N5 选择的本地源码目录。 */
+  sourceRepositories?: () => SourceRepository[];
   onEvent: TaskEventSink;
   upsertTicket: (t: JiraTicket) => void;
   /** S18：commit/transition skill 渲染（缺失时回退内置格式）。 */
@@ -48,6 +59,14 @@ export interface PendingApproval {
   /** G1~G4 走 GateManager 审批；VERIFY 为人工验证决定（无 TTL 门禁记录）。 */
   gate: GateKind | "VERIFY";
   payload: unknown;
+}
+
+interface PlanConversationMessage {
+  role: "assistant" | "human";
+  content: string;
+  /** assistant 消息对应的方案版本；人工反馈不需要版本号。 */
+  revision?: number;
+  createdAt: string;
 }
 
 // 线性相位表（与 task-core fsm.ts TaskPhase 对齐；FAILED 无节点）。
@@ -80,6 +99,10 @@ export class TaskRunner {
   private running = false;
   private lastPhase: string;
   private nodeStartPhase: string;
+
+  private downloadRoot(): string {
+    return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
+  }
 
   constructor(
     private readonly deps: TaskRuntimeDeps,
@@ -117,6 +140,8 @@ export class TaskRunner {
           this.persist(this.nodeStartPhase);
         },
         onWaitingHuman: (node) => {
+          // 等待门禁时 Pipeline 不会触发 onNodeFinished；此处持久化才能恢复正确的 waiting 节点和审批内容。
+          this.persist(this.nodeStartPhase);
           this.deps.audit.append({
             actor: "system",
             action: "waiting.human",
@@ -145,8 +170,16 @@ export class TaskRunner {
       phase: this.state.phase,
       queue_state: this.state.status,
       workspace: null,
-      source_repos: "[]",
+      source_repos: JSON.stringify(
+        typeof (this.output.sourceRepository as { id?: unknown } | undefined)?.id === "string"
+          ? [(this.output.sourceRepository as { id: string }).id]
+          : [],
+      ),
       branch: null,
+      node_index: this.state.nodeIndex,
+      output_json: JSON.stringify(this.output),
+      pending_json: this.pending ? JSON.stringify(this.pending) : null,
+      last_error: this.state.lastError ?? null,
       created_at: this.state.updatedAt,
       updated_at: this.state.updatedAt,
     });
@@ -162,9 +195,38 @@ export class TaskRunner {
     this.lastPhase = this.state.phase;
   }
 
-  private gateRequest(kind: GateKind, payload: unknown): void {
+  private gateRequest(kind: GateKind, payload: unknown): PendingApproval {
     const rec = this.deps.gate.request(this.state.id, kind, payload);
-    this.pending = { approvalId: rec.approvalId, gate: kind, payload };
+    const pending = { approvalId: rec.approvalId, gate: kind, payload } satisfies PendingApproval;
+    this.pending = pending;
+    return pending;
+  }
+
+  private planConversation(): PlanConversationMessage[] {
+    const value = this.output.planConversation;
+    if (!Array.isArray(value)) return [];
+    return value.filter(
+      (message): message is PlanConversationMessage =>
+        typeof message === "object" &&
+        message !== null &&
+        ((message as Record<string, unknown>).role === "assistant" ||
+          (message as Record<string, unknown>).role === "human") &&
+        typeof (message as Record<string, unknown>).content === "string" &&
+        typeof (message as Record<string, unknown>).createdAt === "string",
+    );
+  }
+
+  private requestPlanApproval(): PendingApproval {
+    const plan = this.output.plan as Record<string, unknown> | undefined;
+    return this.gateRequest("G1", {
+      gate: "G1",
+      title: "修复方案审批",
+      route: this.output.route,
+      hypotheses: this.output.hypotheses ?? [],
+      plan: typeof plan?.summary === "string" ? plan.summary : "待生成修复方案",
+      revision: typeof plan?.revision === "number" ? plan.revision : 1,
+      conversation: this.planConversation(),
+    });
   }
 
   /** 任务上下文 → Skill 渲染变量目录（skill-variable-catalog P0-5）。 */
@@ -210,41 +272,79 @@ export class TaskRunner {
           return { nextPhase: "FETCHED" };
         },
       },
-      // N2 下载日志附件（FETCHED → LOGS_DOWNLOADED；无日志附件时仍线性推进，N3 输出空证据）
+      // N2 下载日志附件（FETCHED → LOGS_DOWNLOADED）：必须先由人工确认是否需要日志。
       {
         name: "N2 下载日志",
         run: async () => {
-          // 附件下载只有 REST 能做（MCP 无附件接口）。未配置 REST 时跳过而不是整条失败：
-          // 后续 N3 会按"无日志附件"输出空证据，任务仍能线性推进到人工门禁。
+          const downloadDir = path.join(this.downloadRoot(), key);
+          const downloadDecision = this.output.logDownloadDecision as string | undefined;
+          if (downloadDecision === "skip") return { nextPhase: "LOGS_DOWNLOADED" };
+          if (downloadDecision !== "download") {
+            this.gateRequest("LOG_DOWNLOAD_DECISION", {
+              title: "是否下载日志",
+              reason: "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
+              downloadDir,
+            });
+            return { waitingHuman: true };
+          }
+          // 附件下载只有 REST 能做（MCP 无附件接口）。用户已明确要求日志但无法自动下载时，
+          // 仍可手动放入下载目录，或再次明确改为无需日志。
           if (!this.deps.jira) {
-            this.output.logFiles = [];
-            this.output.logSkipReason = "未配置 Jira 实例，跳过附件下载（仅按工单描述分析）";
-            return { nextPhase: "LOGS_DOWNLOADED" };
+            this.gateRequest("LOG_DOWNLOAD", {
+              title: "日志下载处理",
+              reason: "未配置 Jira 实例，未能自动下载日志附件。",
+              downloadDir,
+            });
+            return { waitingHuman: true };
           }
           const atts = await jira().listAttachments(key);
           const logIds = atts.filter((a) => /\.(log|txt|gz)$/i.test(a.filename)).map((a) => a.id);
-          const files =
-            logIds.length > 0
-              ? await downloadLogs(key, logIds, {
-                  jira: jira(),
-                  destRoot: this.deps.downloadRoot,
-                })
-              : [];
+          if (logIds.length === 0) {
+            this.gateRequest("LOG_DOWNLOAD", {
+              title: "日志下载处理",
+              reason: "工单中未发现 .log、.txt 或 .gz 日志附件。",
+              downloadDir,
+            });
+            return { waitingHuman: true };
+          }
+          const files = await downloadLogs(key, logIds, {
+            jira: jira(),
+            destRoot: this.downloadRoot(),
+          });
           this.output.logFiles = files;
+          this.output.logDownloadMode = "automatic";
           return { nextPhase: "LOGS_DOWNLOADED" };
         },
       },
-      // N3 日志分析（LOGS_DOWNLOADED → ANALYZING）
+      // N3 日志分析（LOGS_DOWNLOADED → ANALYZING）：有日志也必须由人工确认才分析。
       {
         name: "N3 日志分析",
         run: async () => {
           const files = (this.output.logFiles as string[]) ?? [];
-          if (files.length === 0) {
-            // 区分"没有日志附件"和"没配 REST 所以没下载"，便于流程页看清原因。
-            const skip = this.output.logSkipReason as string | undefined;
-            this.output.evidence = { summary: skip ?? "无日志附件（跳过分析）" };
+          const analysisMode = this.output.logAnalysisMode as string | undefined;
+          if (files.length > 0 && analysisMode !== "analyze" && analysisMode !== "skip") {
+            this.gateRequest("LOG_ANALYSIS", {
+              title: "是否分析日志",
+              reason: "日志已准备完成。请确认是否使用日志分析；如测试步骤已足以推测原因，可跳过日志分析并直接进行源码定位。",
+              downloadDir: path.join(this.downloadRoot(), key),
+              fileCount: files.length,
+            });
+            return { waitingHuman: true };
+          }
+          if (files.length > 0 && analysisMode === "analyze") {
+            this.output.evidence = analyzeLogs(path.join(this.downloadRoot(), key)).evidence;
           } else {
-            this.output.evidence = analyzeLogs(path.join(this.deps.downloadRoot, key)).evidence;
+            const ticket = this.output.ticket as JiraTicket | undefined;
+            const testSteps = ticket?.descriptionMd?.trim();
+            const skip = this.output.logSkipReason as string | undefined;
+            this.output.evidence = {
+              summary:
+                skip ??
+                (testSteps
+                  ? `人工确认不分析日志；根据工单测试步骤/描述推测原因：${testSteps}`
+                  : "人工确认不分析日志；根据工单测试步骤和描述进入源码定位。"),
+              refs: [],
+            };
           }
           return { nextPhase: "ANALYZING" };
         },
@@ -269,10 +369,40 @@ export class TaskRunner {
           return { nextPhase: "ROUTING" };
         },
       },
-      // N5 源码定位（ROUTING → LOCATING）：dev 占位，M4 接入 source-index + LLM。
+      // N5 源码定位（ROUTING → LOCATING）：先明确当前任务应使用哪一个本地源码目录。
       {
         name: "N5 源码定位",
         run: async () => {
+          const candidates = (this.deps.sourceRepositories?.() ?? []).filter((repo) => {
+            try {
+              return Boolean(repo.id && repo.path && fs.statSync(repo.path).isDirectory());
+            } catch {
+              return false;
+            }
+          });
+          if (candidates.length === 0) {
+            this.gateRequest("SOURCE_CONFIG", {
+              title: "配置源码",
+              reason: "未配置可用的本地源码路径，无法进行源码定位。",
+            });
+            return { waitingHuman: true };
+          }
+          const selectedId = this.output.sourceRepositoryId;
+          const selected =
+            typeof selectedId === "string"
+              ? candidates.find((repo) => repo.id === selectedId)
+              : undefined;
+          if (candidates.length > 1 && !selected) {
+            this.gateRequest("SOURCE_SELECT", {
+              title: "选择源码",
+              reason: "已配置多个源码路径，请选择与当前工单对应的源码。",
+              repositories: candidates,
+            });
+            return { waitingHuman: true };
+          }
+          const sourceRepository = selected ?? candidates[0];
+          this.output.sourceRepositoryId = sourceRepository.id;
+          this.output.sourceRepository = sourceRepository;
           this.output.suspects = (this.output.suspects as unknown[]) ?? [];
           return { nextPhase: "LOCATING" };
         },
@@ -285,14 +415,16 @@ export class TaskRunner {
           const planSummary = "dev 占位方案（M4 接入 LLM 生成）";
           // 方案数据落 output（报告导出/后续节点消费）。
           this.output.hypotheses = hypotheses;
-          this.output.plan = { summary: planSummary, rootCause: hypotheses[0], files: [] };
-          this.gateRequest("G1", {
-            gate: "G1",
-            title: "修复方案审批",
-            route: this.output.route,
-            hypotheses,
-            plan: planSummary,
-          });
+          this.output.plan = { summary: planSummary, rootCause: hypotheses[0], files: [], revision: 1 };
+          this.output.planConversation = [
+            {
+              role: "assistant",
+              content: planSummary,
+              revision: 1,
+              createdAt: new Date().toISOString(),
+            } satisfies PlanConversationMessage,
+          ];
+          this.requestPlanApproval();
           return { nextPhase: "PLAN_READY", waitingHuman: true };
         },
       },
@@ -478,6 +610,201 @@ export class TaskRunner {
     if (!pending || pending.approvalId !== approvalId) {
       throw new TypedError("E_GATE_REQUIRED", "审批凭证不存在或已处理");
     }
+    if (pending.gate === "SOURCE_CONFIG") {
+      if (decision !== "approve" || (payload as { mode?: unknown } | undefined)?.mode !== "retry") {
+        throw new TypedError("E_VALIDATION", "请先配置源码路径，再重新检测");
+      }
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "source_config.retry",
+        taskId: this.state.id,
+        payload: { approvalId },
+      });
+      // N5 未完成，保持 nodeIndex 不变并重新读取刚保存的配置。
+      this.pending = null;
+      this.fsm.state.status = "RUNNING";
+      this.persist();
+      await this.pipeline.resume();
+      return;
+    }
+    if (pending.gate === "SOURCE_SELECT") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "请选择源码后继续");
+      }
+      const repositoryId = (payload as { repositoryId?: unknown } | undefined)?.repositoryId;
+      const repository =
+        typeof repositoryId === "string"
+          ? (this.deps.sourceRepositories?.() ?? []).find((repo) => {
+              try {
+                return repo.id === repositoryId && fs.statSync(repo.path).isDirectory();
+              } catch {
+                return false;
+              }
+            })
+          : undefined;
+      if (!repository) throw new TypedError("E_VALIDATION", "请选择有效的源码路径");
+      this.output.sourceRepositoryId = repository.id;
+      this.output.sourceRepository = repository;
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "source_repository.selected",
+        taskId: this.state.id,
+        payload: { approvalId, repositoryId: repository.id },
+      });
+      this.pending = null;
+      // N5 仍未执行完成：保留 nodeIndex，带着选择结果重跑 N5 后再进入 N6。
+      this.fsm.state.status = "RUNNING";
+      this.persist();
+      await this.pipeline.resume();
+      return;
+    }
+    if (pending.gate === "LOG_DOWNLOAD_DECISION") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "请确认是否需要下载日志");
+      }
+      const mode = (payload as { mode?: unknown } | undefined)?.mode;
+      if (mode !== "download" && mode !== "skip") {
+        throw new TypedError("E_VALIDATION", "请选择“下载日志并分析”或“不需要日志，直接源码定位”");
+      }
+      this.output.logDownloadDecision = mode;
+      if (mode === "skip") {
+        this.output.logFiles = [];
+        this.output.logDownloadMode = "skip";
+        this.output.logAnalysisMode = "skip";
+        this.output.logSkipReason = "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+      }
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "log_download.decided",
+        taskId: this.state.id,
+        payload: { approvalId, mode },
+      });
+      this.pending = null;
+      this.fsm.state.status = "RUNNING";
+      this.persist();
+      await this.pipeline.resume();
+      return;
+    }
+    if (pending.gate === "LOG_ANALYSIS") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "请确认是否分析日志");
+      }
+      const mode = (payload as { mode?: unknown } | undefined)?.mode;
+      if (mode !== "analyze" && mode !== "skip") {
+        throw new TypedError("E_VALIDATION", "请选择“分析日志”或“不分析日志，直接源码定位”");
+      }
+      this.output.logAnalysisMode = mode;
+      if (mode === "skip") {
+        this.output.logSkipReason = "人工确认不分析日志；根据测试步骤/描述直接进入源码定位";
+      }
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "log_analysis.decided",
+        taskId: this.state.id,
+        payload: { approvalId, mode },
+      });
+      this.pending = null;
+      this.fsm.state.status = "RUNNING";
+      this.persist();
+      await this.pipeline.resume();
+      return;
+    }
+    if (pending.gate === "LOG_DOWNLOAD") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "日志下载确认只能选择继续方式");
+      }
+      const mode = (payload as { mode?: unknown } | undefined)?.mode;
+      if (mode !== "manual" && mode !== "skip") {
+        throw new TypedError("E_VALIDATION", "请选择“已手动下载，进入分析确认”或“不需要日志，直接源码定位”");
+      }
+      if (mode === "manual") {
+        const downloadDir = path.join(this.downloadRoot(), this.state.ticketKey);
+        let result: ReturnType<typeof analyzeLogs>;
+        try {
+          result = analyzeLogs(downloadDir);
+        } catch (err) {
+          throw new TypedError(
+            "E_VALIDATION",
+            "未检测到可分析日志，请先下载 .log、.txt 或 .gz 文件后再继续",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        if (result.files.length === 0) {
+          throw new TypedError("E_VALIDATION", "未检测到可分析日志，请先下载日志后再继续");
+        }
+        this.output.logFiles = result.files;
+        this.output.logDownloadMode = "manual";
+        delete this.output.logSkipReason;
+      } else {
+        this.output.logFiles = [];
+        this.output.logDownloadDecision = "skip";
+        this.output.logDownloadMode = "skip";
+        this.output.logAnalysisMode = "skip";
+        this.output.logSkipReason = "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+      }
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "log_download.resolved",
+        taskId: this.state.id,
+        payload: { approvalId, mode },
+      });
+      this.pending = null;
+      // N2 等待期间 nodeIndex 保持在 1；在用户明确选择后才推进到 N3。
+      this.fsm.state.nodeIndex += 1;
+      this.fsm.state.status = "RUNNING";
+      this.persist();
+      await this.pipeline.resume();
+      return;
+    }
+    if (pending.gate === "G1" && decision === "approve") {
+      const action = (payload as { action?: unknown } | undefined)?.action;
+      if (action === "revise") {
+        const feedback = (payload as { feedback?: unknown } | undefined)?.feedback;
+        if (typeof feedback !== "string" || !feedback.trim()) {
+          throw new TypedError("E_VALIDATION", "请填写对修复方案的反馈");
+        }
+        if (feedback.trim().length > 4000) {
+          throw new TypedError("E_VALIDATION", "修复方案反馈不能超过 4000 个字符");
+        }
+        this.deps.gate.approve(approvalId, note);
+        const currentPlan = (this.output.plan as Record<string, unknown> | undefined) ?? {};
+        const revision = (typeof currentPlan.revision === "number" ? currentPlan.revision : 1) + 1;
+        const response =
+          `第 ${revision} 轮待确认方案：已记录人工反馈“${feedback.trim()}”。` +
+          "请依据该反馈复核修复范围、风险和回归测试后，再确认是否开始修复。";
+        this.output.plan = { ...currentPlan, summary: response, revision };
+        this.output.planConversation = [
+          ...this.planConversation(),
+          { role: "human", content: feedback.trim(), createdAt: new Date().toISOString() },
+          { role: "assistant", content: response, revision, createdAt: new Date().toISOString() },
+        ] satisfies PlanConversationMessage[];
+        this.pending = null;
+        const nextPending = this.requestPlanApproval();
+        this.deps.audit.append({
+          actor: "human",
+          action: "plan.feedback.submitted",
+          taskId: this.state.id,
+          payload: { approvalId, revision, feedback: feedback.trim() },
+        });
+        this.deps.audit.append({
+          actor: "system",
+          action: "plan.revision.requested",
+          taskId: this.state.id,
+          payload: { approvalId: nextPending.approvalId, revision },
+        });
+        this.persist();
+        this.emit("task.waiting_human", { taskId: this.state.id, ...nextPending });
+        return;
+      }
+      if (action !== undefined && action !== "confirm") {
+        throw new TypedError("E_VALIDATION", "修复方案操作无效");
+      }
+    }
     if (pending.gate === "G4" && decision === "approve") {
       const p = (payload ?? {}) as WalkOrderRequest;
       if (!p.transitionId) throw new TypedError("E_VALIDATION", "走单缺少 transitionId");
@@ -529,9 +856,10 @@ export class TaskRunner {
       this.persist();
       return;
     }
-    // 审批通过：推进节点索引，从下一节点继续。
+    // 审批通过：推进节点索引，从下一节点继续。先落检查点，避免续跑前进程退出丢失审批结果。
     this.fsm.state.nodeIndex += 1;
     this.fsm.state.status = "RUNNING";
+    this.persist();
     await this.pipeline.resume();
   }
 

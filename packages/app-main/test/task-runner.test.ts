@@ -8,7 +8,7 @@ import type { JiraRestClient } from "@mx/jira-client";
 import { GateManager } from "@mx/task-core";
 import type { JiraWorkflowService } from "@mx/task-core";
 import type { JiraTicket } from "@mx/jira-client";
-import { TaskRegistry } from "../src/task-runner";
+import { TaskRegistry, type TaskRunner } from "../src/task-runner";
 
 function fakeTicket(key: string): JiraTicket {
   return {
@@ -43,7 +43,8 @@ const events: Array<{ topic: string; payload: Record<string, unknown> }> = [];
 const transitionCalls: Array<Record<string, unknown>> = [];
 const fakeJira = {
   getIssue: async (key: string) => fakeTicket(key),
-  listAttachments: async () => [],
+  listAttachments: async () => [{ id: "log-1", filename: "device.log" }],
+  downloadAttachment: async () => Buffer.from("FATAL EXCEPTION: test"),
   getTransitions: async () => [{ id: "21", name: "Resolve" }],
 } as unknown as JiraRestClient;
 const workflow = {
@@ -61,6 +62,7 @@ const registry = new TaskRegistry({
   jira: fakeJira,
   workflow,
   downloadRoot: path.join(dir, "downloads"),
+  sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
   onEvent: (topic, payload) => events.push({ topic, payload: payload as Record<string, unknown> }),
   upsertTicket: (t) =>
     tickets.upsert({
@@ -85,14 +87,29 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
   }
 }
 
+async function skipLogsForSourceLocation(runner: TaskRunner): Promise<void> {
+  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+}
+
 beforeAll(() => {});
 afterAll(() => db.close());
 
 describe("TaskRunner（S17 全流程）", () => {
   it("开始→自动节点→G1 等待方案审批", async () => {
     const runner = await registry.create("MX-1");
+    await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     expect(runner.pending?.approvalId).toBeTruthy();
+    // 在停到门禁的同一时刻落完整检查点；重启后流程页据此还原当前等待节点与已走节点。
+    const checkpoint = tasks.get(runner.state.id);
+    expect(checkpoint).toMatchObject({
+      phase: runner.state.phase,
+      queue_state: runner.state.status,
+      node_index: runner.state.nodeIndex,
+      pending_json: JSON.stringify(runner.pending),
+    });
+    expect(JSON.parse(checkpoint?.output_json ?? "{}")).toMatchObject({ ticket: { key: "MX-1" } });
     expect(runner.output.ticket).toMatchObject({ key: "MX-1" });
     expect(runner.output.evidence).toBeDefined();
     expect(events.some((e) => e.topic === "task.node" && e.payload.nodeId === "N1 拉取工单")).toBe(
@@ -132,6 +149,7 @@ describe("TaskRunner（S17 全流程）", () => {
 
   it("验证驳回回 ANALYZING 重分析", async () => {
     const runner = await registry.create("MX-2");
+    await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "COMMITTED" && runner.pending?.gate === "G2");
@@ -147,6 +165,7 @@ describe("TaskRunner（S17 全流程）", () => {
 
   it("G1 驳回任务置失败；重试回 QUERYING", async () => {
     const runner = await registry.create("MX-3");
+    await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "方案不可行");
     expect(runner.state.phase).toBe("FAILED");
@@ -182,6 +201,7 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
     jira: fakeJira,
     workflow,
     downloadRoot: path.join(dir, "downloads"),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
     onEvent: (topic, payload) =>
       events.push({ topic, payload: payload as Record<string, unknown> }),
     upsertTicket: (t) =>
@@ -200,6 +220,7 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
 
   async function runToCommit(key: string): Promise<Record<string, unknown>> {
     const runner = await registry2.create(key);
+    await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "COMMITTED" && runner.pending?.gate === "G2");
@@ -236,5 +257,140 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
     expect(String(commit.message)).not.toContain("fix(MX-11)");
     // 回退内置默认，不影响后续任务。
     skillStore.setDefault("n12.commit", "commit.conventional");
+  });
+});
+
+describe("TaskRunner N5 源码配置门禁", () => {
+  function createSourceRegistry(
+    sources: Array<{ id: string; name: string; path: string }>,
+  ): TaskRegistry {
+    return new TaskRegistry({
+      tickets,
+      tasks,
+      audit,
+      gate: new GateManager(),
+      jira: fakeJira,
+      workflow,
+      downloadRoot: path.join(dir, "downloads"),
+      sourceRepositories: () => sources,
+      onEvent: () => undefined,
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    });
+  }
+
+  it("未配置源码时停在 N5；配置后重新检测才进入 G1", async () => {
+    const sources: Array<{ id: string; name: string; path: string }> = [];
+    const sourceRegistry = createSourceRegistry(sources);
+    const runner = await sourceRegistry.create("MX-SOURCE-1");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_CONFIG" || runner.state.phase === "FAILED",
+    );
+
+    expect(runner.state.phase).toBe("ROUTING");
+    expect(runner.state.nodeIndex).toBe(4);
+    expect(runner.pending?.gate).toBe("SOURCE_CONFIG");
+    expect(runner.output.suspects).toBeUndefined();
+
+    const sourcePath = fs.mkdtempSync(path.join(dir, "source-configured-"));
+    sources.push({ id: "configured", name: "已配置源码", path: sourcePath });
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
+    await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+
+    expect(runner.state.phase).not.toBe("FAILED");
+    expect(runner.output.sourceRepository).toMatchObject({ id: "configured", path: sourcePath });
+  });
+
+  it("配置多个源码时停在 N5，必须选择有效源码后继续", async () => {
+    const sourceA = fs.mkdtempSync(path.join(dir, "source-a-"));
+    const sourceB = fs.mkdtempSync(path.join(dir, "source-b-"));
+    const sourceRegistry = createSourceRegistry([
+      { id: "app", name: "主应用", path: sourceA },
+      { id: "library", name: "基础库", path: sourceB },
+    ]);
+    const runner = await sourceRegistry.create("MX-SOURCE-2");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_SELECT" || runner.state.phase === "FAILED",
+    );
+
+    expect(runner.state.phase).toBe("ROUTING");
+    expect(runner.state.nodeIndex).toBe(4);
+    expect((runner.pending?.payload as { repositories?: unknown[] }).repositories).toHaveLength(2);
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { repositoryId: "missing" }),
+    ).rejects.toThrow("请选择有效的源码路径");
+    expect(runner.pending?.gate).toBe("SOURCE_SELECT");
+
+    await runner.decide(runner.pending!.approvalId, "approve", { repositoryId: "library" });
+    await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+
+    expect(runner.state.phase).not.toBe("FAILED");
+    expect(runner.output.sourceRepository).toMatchObject({ id: "library", path: sourceB });
+    expect(tasks.get(runner.state.id)?.source_repos).toBe(JSON.stringify(["library"]));
+  });
+});
+
+describe("TaskRunner G1 修复方案多轮人机确认", () => {
+  it("人工反馈会保留会话并生成新的待确认方案，确认后才进入修复", async () => {
+    const runner = await registry.create("MX-DIALOG-1");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
+
+    const firstApprovalId = runner.pending!.approvalId;
+    await runner.decide(firstApprovalId, "approve", {
+      action: "revise",
+      feedback: "请先确认启动初始化的空指针防护，并补充回归测试范围。",
+    });
+
+    expect(runner.state.phase).toBe("PLAN_READY");
+    // N6 等待人工时 pipeline 不推进索引；新一轮仍停在同一个方案审批节点。
+    expect(runner.state.nodeIndex).toBe(5);
+    expect(runner.pending?.gate).toBe("G1");
+    expect(runner.pending?.approvalId).not.toBe(firstApprovalId);
+    expect(runner.output.plan).toMatchObject({
+      revision: 2,
+      summary: expect.stringContaining("空指针防护"),
+    });
+    expect(runner.output.planConversation).toEqual([
+      expect.objectContaining({ role: "assistant", revision: 1 }),
+      expect.objectContaining({
+        role: "human",
+        content: "请先确认启动初始化的空指针防护，并补充回归测试范围。",
+      }),
+      expect.objectContaining({ role: "assistant", revision: 2 }),
+    ]);
+    expect((tasks.get(runner.state.id)?.output_json ?? "")).toContain("空指针防护");
+    expect(
+      events.some(
+        (event) =>
+          event.topic === "task.waiting_human" &&
+          event.payload.approvalId === runner.pending?.approvalId,
+      ),
+    ).toBe(true);
+
+    await runner.decide(runner.pending!.approvalId, "approve", { action: "confirm" });
+    await waitFor(() => runner.state.phase === "COMMITTED" && runner.pending?.gate === "G2");
+  });
+
+  it("提交反馈时必须提供具体内容", async () => {
+    const runner = await registry.create("MX-DIALOG-2");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(() => runner.pending?.gate === "G1");
+
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { action: "revise", feedback: "  " }),
+    ).rejects.toThrow("请填写对修复方案的反馈");
+    expect(runner.pending?.gate).toBe("G1");
   });
 });

@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { agentHome, ensureWorkspace, FileVault, workspacePaths } from "@mx/core-config";
+import type { RepositoryConfig } from "@mx/core-config";
 import {
   AuditWriter,
   decodeJson,
@@ -45,6 +46,8 @@ import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
 import { GateManager, JiraWorkflowService } from "@mx/task-core";
 import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
 import { phaseIndexOf, TaskRegistry } from "./task-runner";
+import { createLogDownloadHandlers, readConfiguredDownloadRoot } from "./log-download-handlers";
+import { createDataBackupHandlers } from "./data-backup-handlers";
 import type { QueueCounts, TaskRunner } from "./task-runner";
 import { renderHtml, renderMarkdown } from "@mx/report-engine";
 import { defaultReportFileName } from "@mx/report-engine";
@@ -253,6 +256,8 @@ export interface TicketHandlersDeps {
   filters?: FilterDao;
   /** S16：附件下载落盘根目录（ADR-014 默认 ~/Downloads/<JIRA-KEY>/）。 */
   downloadRoot?: string;
+  /** 设置保存后的目录动态解析器。 */
+  downloadRootResolver?: () => string;
   /** 事件推送（ticket.pulled / task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
 }
@@ -417,7 +422,8 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       }
       if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
       const jobId = "dl_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
-      const root = deps.downloadRoot ?? path.join(os.homedir(), "Downloads");
+      const root =
+        deps.downloadRootResolver?.() ?? deps.downloadRoot ?? path.join(os.homedir(), "Downloads");
       const ticketKey = p.key;
       const attachmentId = p.attachmentId;
       const jira = deps.jira;
@@ -648,9 +654,12 @@ export type TaskGroup = "active" | "human" | "done" | "failed";
  * 相位 → 分组。localStatusPhases 是列表页本地状态筛选的既有映射，
  * 这里复用它，避免任务中心和工单列表对同一个相位给出不同分组。
  */
-export function taskGroupOf(phase: string, status?: string): TaskGroup {
-  // 中止是终态（task-pause-abort-resume §4：ABORTED 不可恢复），按已结束归档。
-  if (status === "ABORTED") return "done";
+export function taskGroupOf(phase: string, status?: string, hasPending = false): TaskGroup {
+  // 终态优先：旧归档数据即使残留 pending，也不能从“已完成/失败”倒退回待人工。
+  if (status === "ABORTED" || phase === "DONE") return "done";
+  if (phase === "FAILED") return "failed";
+  // 任何待人工门禁都应进入“待人工”，即使流程相位仍停在 FETCHED。
+  if (hasPending) return "human";
   for (const group of ["active", "human", "done", "failed"] as const) {
     if ((localStatusPhases(group) ?? []).includes(phase)) return group;
   }
@@ -671,29 +680,169 @@ function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
     pending: r.pending
       ? { approvalId: r.pending.approvalId, gate: r.pending.gate, payload: r.pending.payload }
       : null,
-    group: taskGroupOf(r.state.phase, r.state.status),
+    group: taskGroupOf(r.state.phase, r.state.status, r.pending !== null),
     live: true,
     ticketTitle: ticket?.title ?? undefined,
     jiraStatus: ticket?.status ?? undefined,
   };
 }
 
-/** 归档行（进程重启后 registry 已空）→ TaskView：只读视图，live=false。 */
+function decodeCheckpointObject(json: string | undefined): Record<string, unknown> {
+  if (!json) return {};
+  try {
+    const value = decodeJson<unknown>(json);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function decodePendingApproval(json: string | null | undefined): TaskView["pending"] {
+  if (!json) return null;
+  try {
+    const value = decodeJson<unknown>(json);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const pending = value as Record<string, unknown>;
+    return typeof pending.approvalId === "string" && typeof pending.gate === "string"
+      ? { approvalId: pending.approvalId, gate: pending.gate, payload: pending.payload }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 归档行（进程重启后 registry 已空）→ TaskView：还原精确检查点，但保持只读。 */
 function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
   const ticket = tickets?.get(row.ticket_key);
+  const pending = decodePendingApproval(row.pending_json);
   return {
     taskId: row.id,
     ticketKey: row.ticket_key,
     phase: row.phase,
     status: row.queue_state,
-    nodeIndex: phaseIndexOf(row.phase),
+    nodeIndex:
+      typeof row.node_index === "number" && Number.isInteger(row.node_index) && row.node_index >= 0
+        ? row.node_index
+        : phaseIndexOf(row.phase),
     updatedAt: row.updated_at,
-    output: {},
-    pending: null,
-    group: taskGroupOf(row.phase, row.queue_state),
+    lastError: row.last_error ?? undefined,
+    output: decodeCheckpointObject(row.output_json),
+    pending,
+    group: taskGroupOf(row.phase, row.queue_state, pending !== null),
     live: false,
     ticketTitle: ticket?.title ?? undefined,
     jiraStatus: ticket?.status ?? undefined,
+  };
+}
+
+export interface SourceRepositoryView {
+  id: string;
+  name?: string;
+  path: string;
+  enabled: boolean;
+}
+
+function readRepositoryConfig(configFile: string): RepositoryConfig[] {
+  try {
+    if (!fs.existsSync(configFile)) return [];
+    const value = JSON.parse(fs.readFileSync(configFile, "utf8")) as { repositories?: unknown };
+    return Array.isArray(value.repositories)
+      ? (value.repositories.filter(
+          (repo): repo is RepositoryConfig =>
+            Boolean(repo) && typeof repo === "object" && !Array.isArray(repo),
+        ) as RepositoryConfig[])
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRepositoryConfig(configFile: string, repositories: RepositoryConfig[]): void {
+  let config: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(configFile)) {
+      const raw = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw))
+        config = raw as Record<string, unknown>;
+    }
+  } catch {
+    throw new TypedError("E_VALIDATION", "现有配置文件不是合法 JSON，无法保存源码路径");
+  }
+  config.repositories = repositories;
+  fs.mkdirSync(path.dirname(configFile), { recursive: true });
+  fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n");
+}
+
+export function readConfiguredSourceRepositories(configFile: string): SourceRepositoryView[] {
+  return readRepositoryConfig(configFile)
+    .filter(
+      (repo) =>
+        repo.kind === "local" &&
+        repo.enabled !== false &&
+        typeof repo.id === "string" &&
+        typeof repo.path === "string",
+    )
+    .map((repo) => ({
+      id: repo.id,
+      name: repo.name,
+      path: repo.path!,
+      enabled: repo.enabled !== false,
+    }));
+}
+
+/** 设置页的本地源码路径配置。复用 AppConfig.repositories，不把业务源码混入 workspace.root。 */
+export function createRepoHandlers(deps: { configFile: string }) {
+  return {
+    list(): SourceRepositoryView[] {
+      return readConfiguredSourceRepositories(deps.configFile);
+    },
+    add(payload: unknown): SourceRepositoryView {
+      const p = (payload ?? {}) as { path?: unknown; name?: unknown };
+      if (typeof p.path !== "string" || !p.path.trim()) {
+        throw new TypedError("E_VALIDATION", "请输入源码路径");
+      }
+      const sourcePath = path.resolve(p.path.trim());
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(sourcePath);
+      } catch {
+        throw new TypedError("E_NOT_FOUND", "源码路径不存在: " + sourcePath);
+      }
+      if (!stat.isDirectory())
+        throw new TypedError("E_VALIDATION", "源码路径必须是目录: " + sourcePath);
+      const repositories = readRepositoryConfig(deps.configFile);
+      const existing = repositories.find(
+        (repo) => repo.kind === "local" && repo.path === sourcePath,
+      );
+      const id = existing?.id ?? "local-" + Date.now().toString(36);
+      const repository: RepositoryConfig = {
+        id,
+        name:
+          typeof p.name === "string" && p.name.trim() ? p.name.trim() : path.basename(sourcePath),
+        kind: "local",
+        path: sourcePath,
+        enabled: true,
+      };
+      const next = existing
+        ? repositories.map((repo) => (repo.id === existing.id ? repository : repo))
+        : [...repositories, repository];
+      writeRepositoryConfig(deps.configFile, next);
+      return { id: repository.id, name: repository.name, path: sourcePath, enabled: true };
+    },
+    remove(payload: unknown): { ok: true } {
+      const id = (payload as { id?: unknown } | undefined)?.id;
+      if (typeof id !== "string" || !id) throw new TypedError("E_VALIDATION", "缺少源码 id");
+      const repositories = readRepositoryConfig(deps.configFile);
+      if (!repositories.some((repo) => repo.id === id))
+        throw new TypedError("E_NOT_FOUND", "源码不存在: " + id);
+      writeRepositoryConfig(
+        deps.configFile,
+        repositories.filter((repo) => repo.id !== id),
+      );
+      return { ok: true };
+    },
   };
 }
 
@@ -1871,6 +2020,8 @@ export function createJiraMcpHandlers(deps: {
 // Electron 组装：工作区 DB + 配置里的 Jira 实例（凭证经 vault 解析，S15 无凭证时返回 E_AUTH 提示）。
 export interface IpcRegistrationOptions {
   selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
+  selectDataBackupExportDirectory?: (suggestedName: string) => Promise<string | null>;
+  selectDataBackupImportDirectory?: () => Promise<string | null>;
   jiraMcpSource?: JiraTicketSource;
 }
 
@@ -1927,6 +2078,10 @@ export function registerIpcHandlers(
     }
   }
   const handlers = createSearchHandlers(deps);
+  const repo = createRepoHandlers({ configFile });
+  const defaultDownloadRoot = path.join(os.homedir(), "Downloads");
+  const logDownload = createLogDownloadHandlers({ configFile, defaultRoot: defaultDownloadRoot });
+  const downloadRootResolver = () => readConfiguredDownloadRoot(configFile, defaultDownloadRoot);
 
   // S14 业务闭环：GateManager（G4）+ 审计写入（先脱敏）+ workflow 装配。
   const gate = new GateManager();
@@ -1945,7 +2100,8 @@ export function registerIpcHandlers(
     workflow,
     pullState: new PullStateDao(db),
     filters: new FilterDao(db),
-    downloadRoot: path.join(os.homedir(), "Downloads"),
+    downloadRoot: defaultDownloadRoot,
+    downloadRootResolver,
     onEvent: broadcast,
   });
   const filter = createFilterHandlers({ filters: new FilterDao(db) });
@@ -1968,7 +2124,9 @@ export function registerIpcHandlers(
     // 未配置 REST 实例时用 Jira MCP 取单兜底（工单中心的列表也来自这个源）。
     ticketSource: jiraMcpSource,
     workflow,
-    downloadRoot: path.join(os.homedir(), "Downloads"),
+    downloadRoot: defaultDownloadRoot,
+    downloadRootResolver,
+    sourceRepositories: () => readConfiguredSourceRepositories(configFile),
     onEvent: broadcast,
     upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
     skillStore,
@@ -2019,6 +2177,14 @@ export function registerIpcHandlers(
     source: jiraMcpSource,
     mcpStore,
   });
+  const dataBackup = createDataBackupHandlers({
+    workspaceRoot: paths.root,
+    backupsRoot: paths.backups,
+    db,
+    selectExportDirectory: options.selectDataBackupExportDirectory,
+    selectImportDirectory: options.selectDataBackupImportDirectory,
+    onImported: () => mcpManager.sync(),
+  });
 
   ipcMain.handle("ticket.searchLocal", (_e, payload: unknown) => handlers.searchLocal(payload));
   ipcMain.handle("ticket.searchJira", (_e, payload: unknown) => handlers.searchJira(payload));
@@ -2054,6 +2220,15 @@ export function registerIpcHandlers(
   ipcMain.handle("task.retry", (_e, payload: unknown) => task.retry(payload));
   ipcMain.handle("task.overrideRoute", (_e, payload: unknown) => task.overrideRoute(payload));
   ipcMain.handle("task.queueCounts", () => task.queueCounts());
+  ipcMain.handle("repo.list", () => repo.list());
+  ipcMain.handle("repo.add", (_e, payload: unknown) => repo.add(payload));
+  ipcMain.handle("repo.remove", (_e, payload: unknown) => repo.remove(payload));
+  ipcMain.handle("logDownload.getConfig", () => logDownload.getConfig());
+  ipcMain.handle("logDownload.saveConfig", (_e, payload: unknown) => logDownload.saveConfig(payload));
+  ipcMain.handle("logDownload.list", () => logDownload.list());
+  ipcMain.handle("logDownload.delete", (_e, payload: unknown) => logDownload.delete(payload));
+  ipcMain.handle("dataBackup.export", () => dataBackup.export());
+  ipcMain.handle("dataBackup.import", () => dataBackup.import());
   ipcMain.handle("skill.list", () => skill.list());
   ipcMain.handle("skill.save", (_e, payload: unknown) => skill.save(payload));
   ipcMain.handle("skill.delete", (_e, payload: unknown) => skill.delete(payload));

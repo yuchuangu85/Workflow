@@ -27,6 +27,11 @@ export interface TaskSessionRow {
   workspace: string | null;
   source_repos: string;
   branch: string | null;
+  /** 精确流程检查点；旧行由 DAO 默认值兼容。 */
+  node_index?: number;
+  output_json?: string;
+  pending_json?: string | null;
+  last_error?: string | null;
   created_at: string;
   updated_at: string;
 }

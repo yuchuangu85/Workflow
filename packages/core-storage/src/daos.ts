@@ -159,11 +159,15 @@ export class TaskDao {
 
   constructor(private readonly db: Db) {
     this.upsertStmt = db.prepare(
-      `INSERT INTO task_session (id, ticket_key, phase, queue_state, workspace, source_repos, branch, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO task_session (
+         id, ticket_key, phase, queue_state, workspace, source_repos, branch,
+         node_index, output_json, pending_json, last_error, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
         phase=excluded.phase, queue_state=excluded.queue_state, workspace=excluded.workspace,
-        source_repos=excluded.source_repos, branch=excluded.branch, updated_at=excluded.updated_at`,
+        source_repos=excluded.source_repos, branch=excluded.branch, node_index=excluded.node_index,
+        output_json=excluded.output_json, pending_json=excluded.pending_json,
+        last_error=excluded.last_error, updated_at=excluded.updated_at`,
     );
     this.getStmt = db.prepare("SELECT * FROM task_session WHERE id = ?");
     this.byTicketStmt = db.prepare(
@@ -180,6 +184,10 @@ export class TaskDao {
       t.workspace,
       t.source_repos,
       t.branch,
+      t.node_index ?? 0,
+      t.output_json ?? "{}",
+      t.pending_json ?? null,
+      t.last_error ?? null,
       t.created_at,
       t.updated_at,
     );

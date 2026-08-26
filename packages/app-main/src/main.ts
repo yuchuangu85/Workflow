@@ -59,6 +59,22 @@ void app.whenReady().then(() => {
       });
       return result.canceled ? null : (result.filePath ?? null);
     },
+    selectDataBackupExportDirectory: async (suggestedName) => {
+      const result = await dialog.showOpenDialog({
+        title: `选择“${suggestedName}”的导出目录`,
+        buttonLabel: "导出到此处",
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
+    selectDataBackupImportDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        title: "选择数据备份目录（包含 manifest.json）",
+        buttonLabel: "导入此备份",
+        properties: ["openDirectory"],
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
   });
   createWindow();
   app.on("activate", () => {

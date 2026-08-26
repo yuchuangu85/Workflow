@@ -58,10 +58,20 @@ describe("core-storage（S2）", () => {
       workspace: null,
       source_repos: JSON.stringify(["main-app"]),
       branch: null,
+      node_index: 6,
+      output_json: JSON.stringify({ plan: { summary: "修复方案" } }),
+      pending_json: JSON.stringify({ approvalId: "ap-1", gate: "G1", payload: { title: "审批" } }),
+      last_error: "等待人工审批",
       created_at: now,
       updated_at: now,
     });
     expect(tasks.get("task-1")?.phase).toBe("QUERYING");
+    expect(tasks.get("task-1")).toMatchObject({
+      node_index: 6,
+      output_json: JSON.stringify({ plan: { summary: "修复方案" } }),
+      pending_json: JSON.stringify({ approvalId: "ap-1", gate: "G1", payload: { title: "审批" } }),
+      last_error: "等待人工审批",
+    });
     expect(tasks.latestByTicket("MX-1234")?.id).toBe("task-1");
     const approvals = new ApprovalDao(db);
     approvals.upsert({

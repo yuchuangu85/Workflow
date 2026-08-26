@@ -24,6 +24,8 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
   const [page, setPage] = useState("工单中心");
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [flowTaskId, setFlowTaskId] = useState<string | null>(null);
+  const [settingsModule, setSettingsModule] = useState<"source" | undefined>(undefined);
+  const [returnToFlowFromSettings, setReturnToFlowFromSettings] = useState(false);
   // 流程页/详情页的来源页：从任务中心进去再返回，要回任务中心而不是工单中心。
   const [origin, setOrigin] = useState("工单中心");
 
@@ -46,6 +48,8 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
       onNavigate={(item) => {
         setOpenKey(null);
         setFlowTaskId(null);
+        setSettingsModule(undefined);
+        setReturnToFlowFromSettings(false);
         setOrigin(item);
         setPage(item);
       }}
@@ -87,9 +91,30 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
       ) : page === "Skill 管理" ? (
         <SkillPage bridge={bridge} />
       ) : page === "设置" ? (
-        <SettingsPage bridge={bridge} onNavigate={setPage} />
+        <SettingsPage
+          bridge={bridge}
+          initialModule={settingsModule}
+          onNavigate={setPage}
+          onBackToFlow={
+            returnToFlowFromSettings && flowTaskId
+              ? () => {
+                  setReturnToFlowFromSettings(false);
+                  setPage("分析流程");
+                }
+              : undefined
+          }
+        />
       ) : page === "分析流程" && flowTaskId ? (
-        <FlowPage bridge={bridge} taskId={flowTaskId} onBack={() => setPage(origin)} />
+        <FlowPage
+          bridge={bridge}
+          taskId={flowTaskId}
+          onBack={() => setPage(origin)}
+          onConfigureSources={() => {
+            setSettingsModule("source");
+            setReturnToFlowFromSettings(true);
+            setPage("设置");
+          }}
+        />
       ) : (
         <section className="page">
           <div className="page-toolbar">

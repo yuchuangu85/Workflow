@@ -113,4 +113,11 @@ export const MIGRATIONS: string[] = [
     "  updated_at TEXT NOT NULL",
     ");",
   ].join("\n"),
+  // v3：任务流程检查点。重启后流程页必须准确还原节点、输出、审批和错误，而不是只按 phase 猜测。
+  [
+    "ALTER TABLE task_session ADD COLUMN node_index INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE task_session ADD COLUMN output_json TEXT NOT NULL DEFAULT '{}';",
+    "ALTER TABLE task_session ADD COLUMN pending_json TEXT;",
+    "ALTER TABLE task_session ADD COLUMN last_error TEXT;",
+  ].join("\n"),
 ];

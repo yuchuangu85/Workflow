@@ -21,6 +21,7 @@ const registry = new TaskRegistry({
   audit,
   gate,
   downloadRoot: path.join(dir, "downloads"),
+  sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
   onEvent: () => undefined,
   upsertTicket: (t) =>
     tickets.upsert({

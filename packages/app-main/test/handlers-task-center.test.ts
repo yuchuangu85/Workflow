@@ -48,6 +48,7 @@ function makeHarness() {
     ticketSource: { getIssue: vi.fn(async (key: string) => fakeTicket(key)) },
     workflow: undefined,
     downloadRoot: path.join(dir, "downloads"),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
     onEvent: (topic, payload) => events.push({ topic, payload }),
     upsertTicket: (t) =>
       tickets.upsert({
@@ -88,6 +89,7 @@ describe("相位分组映射", () => {
     expect(taskGroupOf("VERIFYING")).toBe("human");
     expect(taskGroupOf("DONE")).toBe("done");
     expect(taskGroupOf("FAILED")).toBe("failed");
+    expect(taskGroupOf("FETCHED", "RUNNING", true)).toBe("human");
   });
 
   it("中止是终态，按已结束归档而不是留在进行中", () => {
@@ -114,11 +116,15 @@ describe("task.list 任务中心列表", () => {
   it("按 filter.group 过滤，并支持按工单号取该单的任务", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-102");
-    await until(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
 
     const human = handlers.list({ filter: { group: "human" } });
     expect(human.some((v) => v.taskId === runner.state.id)).toBe(true);
     expect(human.every((v) => v.group === "human")).toBe(true);
+    expect(human.find((v) => v.taskId === runner.state.id)).toMatchObject({
+      phase: "FETCHED",
+      pending: { gate: "LOG_DOWNLOAD_DECISION" },
+    });
 
     const byKey = handlers.list({ filter: { ticketKey: "MX-102" } });
     expect(byKey.every((v) => v.ticketKey === "MX-102")).toBe(true);
@@ -155,6 +161,14 @@ describe("task.list 任务中心列表", () => {
       workspace: null,
       source_repos: "[]",
       branch: null,
+      node_index: 9,
+      output_json: JSON.stringify({ commit: { hash: "abc123" } }),
+      pending_json: JSON.stringify({
+        approvalId: "ap_MX-900_1",
+        gate: "G2",
+        payload: { title: "确认提交" },
+      }),
+      last_error: "等待提交确认",
       created_at: "2026-08-01T00:00:00.000Z",
       updated_at: "2026-08-01T00:00:00.000Z",
     });
@@ -164,18 +178,24 @@ describe("task.list 任务中心列表", () => {
     expect(row?.live).toBe(false);
     expect(row?.group).toBe("done");
     expect(row?.ticketTitle).toBe("历史任务");
+    expect(row).toMatchObject({
+      nodeIndex: 9,
+      output: { commit: { hash: "abc123" } },
+      pending: { approvalId: "ap_MX-900_1", gate: "G2", payload: { title: "确认提交" } },
+      lastError: "等待提交确认",
+    });
   });
 
   it("同一任务同时在内存和归档里时只出现一次，且用 runner 的实时数据", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-103");
-    await until(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
 
     const rows = handlers.list().filter((v) => v.taskId === runner.state.id);
     expect(rows).toHaveLength(1);
     // runner 视图才有 pending/output，归档行没有。
     expect(rows[0]?.live).toBe(true);
-    expect(rows[0]?.pending?.gate).toBe("G1");
+    expect(rows[0]?.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
   });
 });
 
@@ -226,11 +246,11 @@ describe("task.get 任务详情", () => {
   it("内存里有 runner 时优先返回实时视图", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-104");
-    await until(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
 
     const view = handlers.get({ taskId: runner.state.id });
     expect(view.live).toBe(true);
-    expect(view.pending?.gate).toBe("G1");
+    expect(view.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
   });
 
   it("两边都查不到才报 E_NOT_FOUND", () => {
@@ -245,7 +265,7 @@ describe("queue.changed 与队列计数", () => {
   it("等待人工的任务计入 waitingHuman，暂停的计入 paused", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-201");
-    await until(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
 
     expect(handlers.queueCounts().waitingHuman).toBe(1);
 
@@ -260,7 +280,7 @@ describe("queue.changed 与队列计数", () => {
   it("状态变化后补发 queue.changed，顶栏角标不用轮询", async () => {
     const { registry, events } = makeHarness();
     const runner = await registry.create("MX-202");
-    await until(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
 
     const queueEvents = events.filter((e) => e.topic === "queue.changed");
     expect(queueEvents.length).toBeGreaterThan(0);

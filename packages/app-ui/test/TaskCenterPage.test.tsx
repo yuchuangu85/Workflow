@@ -77,6 +77,21 @@ describe("任务中心", () => {
     expect(onOpenFlow).toHaveBeenCalledWith("t1");
   });
 
+  it("已保存的待审批任务只显示查看，避免暗示可在重启后直接审批", async () => {
+    const { bridge } = makeBridge([
+      view({
+        live: false,
+        phase: "COMMITTED",
+        group: "human",
+        pending: { approvalId: "ap2", gate: "G2", payload: { title: "确认提交" } },
+      }),
+    ]);
+    render(<TaskCenterPage bridge={bridge} onOpenFlow={vi.fn()} onOpenTicket={vi.fn()} />);
+
+    expect(await screen.findByRole("button", { name: "查看" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "审批" })).toBeNull();
+  });
+
   it("暂停任务后重新拉取列表", async () => {
     const { bridge, invoke } = makeBridge([view({})]);
     render(<TaskCenterPage bridge={bridge} onOpenFlow={vi.fn()} onOpenTicket={vi.fn()} />);
