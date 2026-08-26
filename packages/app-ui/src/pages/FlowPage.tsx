@@ -84,15 +84,19 @@ function InspectorValue({ value, path }: { value: unknown; path: string }): Reac
     return <span className="muted">—</span>;
   }
   if (typeof value === "string") {
+    const fieldName = path.split(".").at(-1)?.toLowerCase() ?? "";
+    if (fieldName === "descriptionmd" || fieldName === "description_md") {
+      return <RichText value={value} format="markdown" emptyText="—" aria-label={inspectorLabel(path)} />;
+    }
+    if (looksLikeHtml(value)) {
+      return <RichText value={value} emptyText="—" aria-label={inspectorLabel(path)} />;
+    }
     if (isCodeField(path, value)) {
       return (
         <pre className="inspector-code" data-language={path.split(".").at(-1) ?? "text"}>
           <code>{value}</code>
         </pre>
       );
-    }
-    if (looksLikeHtml(value)) {
-      return <RichText value={value} emptyText="—" aria-label={inspectorLabel(path)} />;
     }
     return <span className="inspector-text">{value}</span>;
   }

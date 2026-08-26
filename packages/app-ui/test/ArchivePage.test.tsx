@@ -28,11 +28,23 @@ const report = {
   reportPath: "MX-402/MX-402-analysis-report.md",
 };
 
+const htmlReport = {
+  id: "report:MX-403:MX-403-analysis-report.html",
+  kind: "report" as const,
+  ticketKey: "MX-403",
+  title: "界面渲染异常",
+  status: "Open",
+  updatedAt: "2026-08-25T12:00:00.000Z",
+  live: false as const,
+  reportFormat: "html" as const,
+  reportPath: "MX-403/MX-403-analysis-report.html",
+};
+
 function makeBridge(): { bridge: IpcBridge; invoke: ReturnType<typeof vi.fn> } {
   const invoke = vi.fn(async (channel: string, payload: unknown) => {
     if (channel === "archive.list") {
       const kind = (payload as { kind?: string }).kind;
-      const items = kind === "task" ? [task] : kind === "report" ? [report] : [report, task];
+      const items = kind === "task" ? [task] : kind === "report" ? [report, htmlReport] : [report, htmlReport, task];
       return { ok: true, data: items };
     }
     if (channel === "archive.get") {
@@ -43,6 +55,16 @@ function makeBridge(): { bridge: IpcBridge; invoke: ReturnType<typeof vi.fn> } {
           data: {
             ...task,
             timeline: [{ ts: "2026-08-25T10:00:00.000Z", action: "node.finished", text: "N14" }],
+          },
+        };
+      }
+      if (id === htmlReport.id) {
+        return {
+          ok: true,
+          data: {
+            ...htmlReport,
+            timeline: [],
+            reportContent: "<!doctype html><html><head><style>h1{color:red}</style></head><body><h1>界面渲染异常</h1></body></html>",
           },
         };
       }
@@ -81,5 +103,11 @@ describe("ArchivePage（S23）", () => {
     fireEvent.click(screen.getByRole("button", { name: "复盘报告" }));
     fireEvent.click(await screen.findByText("MX-402"));
     expect(await screen.findByText("# 登录失败复盘")).toBeTruthy();
+
+    fireEvent.click(await screen.findByText("MX-403"));
+    const frame = await screen.findByTitle("MX-403 复盘报告");
+    expect(frame.getAttribute("srcdoc")).not.toBeNull();
+    expect((frame as HTMLIFrameElement).srcdoc).toContain("<h1>界面渲染异常</h1>");
+    expect(screen.queryByText("<!doctype html>")).toBeNull();
   });
 });

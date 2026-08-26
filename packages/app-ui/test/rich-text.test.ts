@@ -1,6 +1,6 @@
 // Jira 富文本净化单测：白名单标签保留、脚本/事件/内联样式一律剥离。
 import { describe, expect, it } from "vitest";
-import { looksLikeHtml, sanitizeJiraHtml } from "../src/rich-text";
+import { looksLikeHtml, renderMarkdown, sanitizeJiraHtml } from "../src/rich-text";
 
 describe("Jira HTML 识别", () => {
   it("识别 HTML 片段与纯文本", () => {
@@ -10,6 +10,16 @@ describe("Jira HTML 识别", () => {
     // 纯文本里出现比较符号不应误判成 HTML。
     expect(looksLikeHtml("a < b && c > d")).toBe(false);
     expect(looksLikeHtml("")).toBe(false);
+  });
+});
+
+describe("Markdown 渲染", () => {
+  it("将描述 Markdown 转成安全 HTML 结构", () => {
+    const html = renderMarkdown("# 标题\n\n**重点**：启动失败。\n\n- 复现步骤");
+    expect(html).toContain("<h1>标题</h1>");
+    expect(html).toContain("<strong>重点</strong>");
+    expect(html).toContain("<ul><li>复现步骤</li></ul>");
+    expect(html).not.toContain("<script");
   });
 });
 

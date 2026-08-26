@@ -2008,6 +2008,15 @@ li {
   scrollbar-gutter: stable;
 }
 
+.archive-report-frame {
+  display: block;
+  width: 100%;
+  min-height: min(70vh, 680px);
+  border: 1px solid var(--mac-separator-soft);
+  border-radius: 8px;
+  background: #fff;
+}
+
 .archive-search-label input {
   width: min(280px, 30vw);
 }

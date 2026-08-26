@@ -72,6 +72,7 @@ describe("FlowPage（S17）", () => {
       output: {
         sourceCode: "fun main() {\n  println(\"ok\")\n}",
         html: "<p><strong>根因</strong>：初始化顺序错误。</p>",
+        descriptionMd: "# 问题描述\n\n**加粗内容**：应用启动失败。\n\n- 第一步复现",
       },
     };
     const { bridge } = makeBridge(view);
@@ -82,6 +83,9 @@ describe("FlowPage（S17）", () => {
     expect(code).toBeTruthy();
     expect(code?.parentElement?.className).toContain("inspector-code");
     expect(screen.getByText("根因").tagName).toBe("STRONG");
+    expect(screen.getByRole("heading", { name: "问题描述" })).toBeTruthy();
+    expect(screen.getByText("加粗内容").tagName).toBe("STRONG");
+    expect(screen.getByText("第一步复现").closest("li")).toBeTruthy();
     expect(screen.queryByText(/"sourceCode"/)).toBeNull();
   });
 

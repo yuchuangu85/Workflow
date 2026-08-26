@@ -2,32 +2,40 @@
 // 安全约定：只渲染 sanitizeJiraHtml 的结果，绝不直接把原始串塞进 dangerouslySetInnerHTML。
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { looksLikeHtml, sanitizeJiraHtml } from "../rich-text";
+import { looksLikeHtml, renderMarkdown, sanitizeJiraHtml } from "../rich-text";
 
 interface Props {
   value: string;
   /** 空值时展示的占位文案。 */
   emptyText: string;
   "aria-label"?: string;
+  /** 将内容按 Markdown 渲染；若内容本身是 HTML，仍按安全 HTML 片段渲染。 */
+  format?: "auto" | "markdown";
 }
 
-export function RichText({ value, emptyText, "aria-label": ariaLabel }: Props): JSX.Element {
+export function RichText({ value, emptyText, "aria-label": ariaLabel, format = "auto" }: Props): JSX.Element {
   const { t } = useTranslation();
   const [showSource, setShowSource] = useState(false);
   const isHtml = useMemo(() => looksLikeHtml(value), [value]);
-  const sanitized = useMemo(
-    () => (isHtml ? sanitizeJiraHtml(value) : { html: "", removed: [] }),
-    [isHtml, value],
-  );
+  const sanitized = useMemo(() => {
+    if (isHtml) return sanitizeJiraHtml(value);
+    if (format === "markdown") return sanitizeJiraHtml(renderMarkdown(value));
+    return { html: "", removed: [] };
+  }, [format, isHtml, value]);
+  const isRenderedMarkdown = format === "markdown" && !isHtml;
 
   if (!value.trim()) return <p className="muted">{emptyText}</p>;
 
-  if (!isHtml) {
+  if (!isHtml && !isRenderedMarkdown) {
     return (
       <p style={{ whiteSpace: "pre-wrap" }} aria-label={ariaLabel}>
         {value}
       </p>
     );
+  }
+
+  if (isRenderedMarkdown) {
+    return <div className="rich-text" aria-label={ariaLabel} dangerouslySetInnerHTML={{ __html: sanitized.html }} />;
   }
 
   return (

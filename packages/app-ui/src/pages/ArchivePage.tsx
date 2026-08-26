@@ -153,7 +153,14 @@ function ArchiveDetailPanel({
         <button type="button" onClick={() => onOpenTicket(detail.ticketKey)}>{t("查看工单")}</button>
         <span className="muted">{new Date(detail.updatedAt).toLocaleString()}</span>
       </div>
-      {detail.reportContent ? (
+      {detail.reportContent && detail.reportFormat === "html" ? (
+        <iframe
+          className="archive-report-frame"
+          title={`${detail.ticketKey} ${t("复盘报告")}`}
+          sandbox=""
+          srcDoc={detail.reportContent}
+        />
+      ) : detail.reportContent ? (
         <pre className="archive-report-content">{detail.reportContent}</pre>
       ) : detail.timeline.length > 0 ? (
         <ol className="archive-timeline">

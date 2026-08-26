@@ -67,6 +67,107 @@ export function looksLikeHtml(value: string): boolean {
   );
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function markdownInline(value: string): string {
+  const code: string[] = [];
+  let html = escapeHtml(value).replace(/`([^`\n]+)`/g, (_match, content: string) => {
+    const token = `__MX_CODE_${code.length}__`;
+    code.push(`<code>${content}</code>`);
+    return token;
+  });
+  html = html.replace(
+    /\[([^\]]+)\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g,
+    (_match, label: string, href: string) => `<a href="${href}">${label}</a>`,
+  );
+  html = html
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+    .replace(/_([^_\n]+)_/g, "<em>$1</em>");
+  return html.replace(/__MX_CODE_(\d+)__/g, (_match, index: string) => code[Number(index)] ?? "");
+}
+
+/** 将常用 Markdown 块转换为 HTML；原文先转义，最终仍经过 DOMPurify 白名单净化。 */
+export function renderMarkdown(input: string): string {
+  const lines = input.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: string[] = [];
+  let paragraph: string[] = [];
+  let list: { ordered: boolean; items: string[] } | null = null;
+  let codeBlock: string[] | null = null;
+
+  const flushParagraph = (): void => {
+    if (paragraph.length > 0) {
+      blocks.push(`<p>${paragraph.map(markdownInline).join("<br>")}</p>`);
+      paragraph = [];
+    }
+  };
+  const flushList = (): void => {
+    if (!list) return;
+    const tag = list.ordered ? "ol" : "ul";
+    blocks.push(`<${tag}>${list.items.map((item) => `<li>${markdownInline(item)}</li>`).join("")}</${tag}>`);
+    list = null;
+  };
+  const flushCode = (): void => {
+    if (codeBlock === null) return;
+    blocks.push(`<pre><code>${escapeHtml(codeBlock.join("\n"))}</code></pre>`);
+    codeBlock = null;
+  };
+
+  for (const line of lines) {
+    if (codeBlock !== null) {
+      if (/^```/.test(line.trim())) flushCode();
+      else codeBlock.push(line);
+      continue;
+    }
+    if (/^```/.test(line.trim())) {
+      flushParagraph();
+      flushList();
+      codeBlock = [];
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      flushParagraph();
+      flushList();
+      const level = heading[1].length;
+      blocks.push(`<h${level}>${markdownInline(heading[2])}</h${level}>`);
+      continue;
+    }
+    const unordered = /^\s*[-*+]\s+(.+)$/.exec(line);
+    const ordered = /^\s*\d+[.)]\s+(.+)$/.exec(line);
+    if (unordered || ordered) {
+      flushParagraph();
+      const orderedList = Boolean(ordered);
+      if (!list || list.ordered !== orderedList) {
+        flushList();
+        list = { ordered: orderedList, items: [] };
+      }
+      list.items.push((ordered ?? unordered)![1]);
+      continue;
+    }
+    if (!line.trim()) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    flushList();
+    paragraph.push(line);
+  }
+  flushCode();
+  flushParagraph();
+  flushList();
+  return blocks.join("");
+}
+
 export interface SanitizeResult {
   html: string;
   /** 净化过程中被丢弃的标签名（去重，供界面提示"部分内容已过滤"）。 */
