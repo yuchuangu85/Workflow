@@ -54,6 +54,9 @@ importers:
 
   packages/app-main:
     dependencies:
+      '@mx/agent-runtime':
+        specifier: workspace:*
+        version: link:../agent-runtime
       '@mx/core-config':
         specifier: workspace:*
         version: link:../core-config

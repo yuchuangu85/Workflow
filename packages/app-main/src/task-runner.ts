@@ -19,6 +19,8 @@ import type {
 } from "@mx/task-core";
 import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
 import type { RenderContext, SkillStore } from "@mx/skill-engine";
+import type { AgentResult, EvidenceBundle } from "@mx/agent-runtime";
+import type { AgentExecutionInput, AgentExecutionService } from "./agent-service";
 import type { JiraTicketSource } from "./jira-mcp-source";
 
 const log = createLogger("app.task");
@@ -52,6 +54,8 @@ export interface TaskRuntimeDeps {
   upsertTicket: (t: JiraTicket) => void;
   /** S18：commit/transition skill 渲染（缺失时回退内置格式）。 */
   skillStore?: SkillStore;
+  /** 已启用 Agent 的路由与只读分析服务；未注入时保持原有流程兼容。 */
+  agentExecution?: AgentExecutionService;
 }
 
 export interface PendingApproval {
@@ -102,6 +106,25 @@ export class TaskRunner {
 
   private downloadRoot(): string {
     return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
+  }
+
+  private agentInput(sourceRepository?: SourceRepository): AgentExecutionInput {
+    const ticket = this.output.ticket as JiraTicket | undefined;
+    const evidence = (this.output.evidence ?? {
+      summary: "尚未收集到日志证据，依据工单描述进行源码分析。",
+    }) as EvidenceBundle;
+    return {
+      taskId: this.state.id,
+      ticket: {
+        key: ticket?.key ?? this.state.ticketKey,
+        title: ticket?.title ?? this.state.ticketKey,
+        type: ticket?.type,
+        description: ticket?.descriptionMd,
+        environment: ticket?.environment,
+      },
+      evidence,
+      sourceRepository,
+    };
   }
 
   constructor(
@@ -349,10 +372,22 @@ export class TaskRunner {
           return { nextPhase: "ANALYZING" };
         },
       },
-      // N4 路由（ANALYZING → ROUTING）：dev 版按证据规则路由，LLM 二级路由 M4 接入。
+      // N4 路由（ANALYZING → ROUTING）：优先使用已启用 Agent 的规则路由，未注入时保留旧逻辑。
       {
         name: "N4 路由",
         run: async () => {
+          if (this.deps.agentExecution) {
+            const decision = await this.deps.agentExecution.route(this.agentInput());
+            this.output.route = {
+              agents: decision.primary,
+              parallel: decision.parallel ?? [],
+              basis: decision.reason,
+              confidence: decision.confidence,
+              source: decision.source,
+              evidenceRefs: decision.evidenceRefs,
+            };
+            return { nextPhase: "ROUTING" };
+          }
           const evidence = this.output.evidence as
             { keywords?: string[]; exceptionType?: string[] } | undefined;
           const joined = [...(evidence?.keywords ?? []), ...(evidence?.exceptionType ?? [])].join(
@@ -403,7 +438,27 @@ export class TaskRunner {
           const sourceRepository = selected ?? candidates[0];
           this.output.sourceRepositoryId = sourceRepository.id;
           this.output.sourceRepository = sourceRepository;
-          this.output.suspects = (this.output.suspects as unknown[]) ?? [];
+          if (this.deps.agentExecution) {
+            const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
+            const agentIds = [...(route?.agents ?? ["general"]), ...(route?.parallel ?? [])];
+            const results = await this.deps.agentExecution.analyze(
+              this.agentInput(sourceRepository),
+              [...new Set(agentIds)],
+            );
+            if (results.length === 0) throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
+            const winner = [...results].sort((a, b) => b.confidence - a.confidence)[0]!;
+            this.output.agentResults = results;
+            this.output.agentResult = winner;
+            this.output.suspects = winner.suspects;
+            this.deps.audit.append({
+              actor: "system",
+              action: "agent.analyzed",
+              taskId: this.state.id,
+              payload: { agentIds: results.map((result) => result.agentId), confidence: winner.confidence },
+            });
+          } else {
+            this.output.suspects = (this.output.suspects as unknown[]) ?? [];
+          }
           return { nextPhase: "LOCATING" };
         },
       },
@@ -411,11 +466,24 @@ export class TaskRunner {
       {
         name: "N6 修复方案(G1)",
         run: async () => {
-          const hypotheses = ["dev 占位假设（M4 接入 LLM 分析）"];
-          const planSummary = "dev 占位方案（M4 接入 LLM 生成）";
+          const agentResult = this.output.agentResult as AgentResult | undefined;
+          const hypotheses =
+            agentResult?.hypotheses.length
+              ? agentResult.hypotheses.map((hypothesis) => hypothesis.statement)
+              : ["dev 占位假设（M4 接入 LLM 分析）"];
+          const planDraft = agentResult?.planDraft;
+          const planSummary = planDraft?.summary ?? "dev 占位方案（M4 接入 LLM 生成）";
           // 方案数据落 output（报告导出/后续节点消费）。
           this.output.hypotheses = hypotheses;
-          this.output.plan = { summary: planSummary, rootCause: hypotheses[0], files: [], revision: 1 };
+          this.output.plan = {
+            summary: planSummary,
+            rootCause: planDraft?.rootCause ?? hypotheses[0],
+            files: planDraft?.files ?? [],
+            risk: planDraft?.risk,
+            testPlan: planDraft?.testPlan,
+            agentId: agentResult?.agentId,
+            revision: 1,
+          };
           this.output.planConversation = [
             {
               role: "assistant",

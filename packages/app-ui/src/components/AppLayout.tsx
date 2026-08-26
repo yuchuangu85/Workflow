@@ -22,6 +22,7 @@ const NAV = [
   { id: "history", label: "历史归档", icon: "▣" },
   { id: "mcp", label: "MCP 管理", icon: "⌘" },
   { id: "skills", label: "Skill 管理", icon: "◇" },
+  { id: "agents", label: "Agent 管理", icon: "◈" },
   { id: "settings", label: "设置", icon: "⚙" },
 ] as const;
 

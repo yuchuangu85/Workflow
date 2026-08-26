@@ -7,6 +7,7 @@ export interface BuildContextInput {
   evidence: EvidenceBundle;
   history?: AgentContext["history"];
   budgetTokens?: number;
+  tools?: AgentContext["tools"];
 }
 
 export function estimateTokens(s: string): number {
@@ -38,6 +39,7 @@ export function buildContext(input: BuildContextInput): { ctx: AgentContext; war
       evidence,
       history: input.history,
       budget,
+      tools: input.tools,
     },
     warnings,
   };

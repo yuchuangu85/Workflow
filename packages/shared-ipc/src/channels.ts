@@ -88,6 +88,17 @@ export const CHANNELS = {
     setEnabled: "skill.setEnabled",
     testRender: "skill.testRender",
   },
+  agent: {
+    list: "agent.list",
+    save: "agent.save",
+    delete: "agent.delete",
+    restore: "agent.restore",
+    purge: "agent.purge",
+    import: "agent.import",
+    importDirectory: "agent.importDirectory",
+    export: "agent.export",
+    setEnabled: "agent.setEnabled",
+  },
   report: { export: "report.export" },
   archive: {
     list: "archive.list",

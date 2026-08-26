@@ -253,6 +253,49 @@ export function skillApi(bridge: IpcBridge): SkillApi {
   };
 }
 
+export interface AgentEntryView {
+  id: string;
+  name: string;
+  version: string;
+  category: string[];
+  description: string;
+  level: "builtin" | "user";
+  status: "enabled" | "disabled" | "trashed";
+  manifest: Record<string, unknown>;
+}
+
+export interface AgentApi {
+  list(): Promise<AgentEntryView[]>;
+  save(manifest: unknown): Promise<{ id: string }>;
+  delete(id: string): Promise<{ ok: true }>;
+  restore(id: string): Promise<{ ok: true }>;
+  purge(id: string): Promise<{ ok: true }>;
+  setEnabled(id: string, enabled: boolean): Promise<{ ok: true }>;
+  export(id: string): Promise<string>;
+  import(content: string): Promise<{ imported: number; conflicts: Array<{ id: string }> }>;
+  importDirectory(): Promise<{
+    canceled: boolean;
+    imported: number;
+    conflicts: Array<{ id: string }>;
+    sourcePath?: string;
+    id?: string;
+  }>;
+}
+
+export function agentApi(bridge: IpcBridge): AgentApi {
+  return {
+    list: () => unwrap(bridge.invoke("agent.list", {})),
+    save: (manifest) => unwrap(bridge.invoke("agent.save", { manifest })),
+    delete: (id) => unwrap(bridge.invoke("agent.delete", { id })),
+    restore: (id) => unwrap(bridge.invoke("agent.restore", { id })),
+    purge: (id) => unwrap(bridge.invoke("agent.purge", { id })),
+    setEnabled: (id, enabled) => unwrap(bridge.invoke("agent.setEnabled", { id, enabled })),
+    export: (id) => unwrap(bridge.invoke("agent.export", { id })),
+    import: (content) => unwrap(bridge.invoke("agent.import", { content })),
+    importDirectory: () => unwrap(bridge.invoke("agent.importDirectory", {})),
+  };
+}
+
 export interface DupGroupView {
   id: string;
   representative: string;

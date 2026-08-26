@@ -80,6 +80,7 @@ import {
   type JiraMcpConfig,
   type JiraTicketSource,
 } from "./jira-mcp-source";
+import { AgentService } from "./agent-service";
 
 export interface SearchResult {
   key: string;
@@ -2152,6 +2153,7 @@ export interface IpcRegistrationOptions {
   selectDataBackupImportDirectory?: () => Promise<string | null>;
   selectSourceDirectory?: () => Promise<string | null>;
   selectSkillDirectory?: () => Promise<string | null>;
+  selectAgentDirectory?: () => Promise<string | null>;
   jiraMcpSource?: JiraTicketSource;
 }
 
@@ -2245,6 +2247,7 @@ export function registerIpcHandlers(
     store: skillStore,
     selectDirectory: options.selectSkillDirectory,
   });
+  const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"));
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
@@ -2260,6 +2263,7 @@ export function registerIpcHandlers(
     downloadRoot: defaultDownloadRoot,
     downloadRootResolver,
     sourceRepositories: () => readConfiguredSourceRepositories(configFile),
+    agentExecution: agents,
     onEvent: broadcast,
     upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
     skillStore,
@@ -2374,6 +2378,23 @@ export function registerIpcHandlers(
   ipcMain.handle("skill.importDirectory", (_e, payload: unknown) => skill.importDirectory(payload));
   ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
   ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
+  ipcMain.handle("agent.list", () => agents.list());
+  ipcMain.handle("agent.save", (_e, payload: unknown) => agents.save((payload as { manifest?: unknown })?.manifest));
+  ipcMain.handle("agent.delete", (_e, payload: unknown) => agents.delete((payload as { id?: string })?.id ?? ""));
+  ipcMain.handle("agent.restore", (_e, payload: unknown) => agents.restore((payload as { id?: string })?.id ?? ""));
+  ipcMain.handle("agent.purge", (_e, payload: unknown) => agents.purge((payload as { id?: string })?.id ?? ""));
+  ipcMain.handle("agent.setEnabled", (_e, payload: unknown) => {
+    const p = payload as { id?: string; enabled?: boolean };
+    return agents.setEnabled(p?.id ?? "", p?.enabled ?? false);
+  });
+  ipcMain.handle("agent.import", (_e, payload: unknown) => agents.import((payload as { content?: string })?.content ?? ""));
+  ipcMain.handle("agent.importDirectory", () => {
+    if (!options.selectAgentDirectory) {
+      throw new TypedError("E_INTERNAL", "当前运行环境不支持选择 Agent 文件夹");
+    }
+    return agents.importDirectory(options.selectAgentDirectory);
+  });
+  ipcMain.handle("agent.export", (_e, payload: unknown) => agents.export((payload as { id?: string })?.id ?? ""));
   ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));
   ipcMain.handle("archive.list", (_e, payload: unknown) => archive.list(payload));
   ipcMain.handle("archive.get", (_e, payload: unknown) => archive.get(payload));

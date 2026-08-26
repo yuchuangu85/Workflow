@@ -3,6 +3,7 @@ import { useState } from "react";
 import { createBridge } from "./bridge";
 import type { IpcBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
+import { AgentPage } from "./pages/AgentPage";
 import { ArchivePage } from "./pages/ArchivePage";
 import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
@@ -90,6 +91,8 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (
         <SkillPage bridge={bridge} />
+      ) : page === "Agent 管理" ? (
+        <AgentPage bridge={bridge} />
       ) : page === "设置" ? (
         <SettingsPage
           bridge={bridge}

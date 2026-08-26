@@ -91,6 +91,14 @@ void app.whenReady().then(() => {
       });
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
+    selectAgentDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        title: "选择 Agent 文件夹（包含 manifest.json）",
+        buttonLabel: "导入此 Agent",
+        properties: ["openDirectory"],
+      });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
   });
   createWindow();
   app.on("activate", () => {

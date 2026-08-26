@@ -394,3 +394,90 @@ describe("TaskRunner G1 修复方案多轮人机确认", () => {
     expect(runner.pending?.gate).toBe("G1");
   });
 });
+
+describe("TaskRunner Agent 分析集成", () => {
+  it("N4 路由、N5 源码定位调用已启用 Agent，N6 使用其方案草稿进入 G1", async () => {
+    const calls: Array<{ stage: string; agentIds?: string[]; sourceRepository?: { id: string } }> = [];
+    const agentRegistry = new TaskRegistry({
+      tickets,
+      tasks,
+      audit,
+      gate,
+      jira: fakeJira,
+      workflow,
+      downloadRoot: path.join(dir, "downloads-agent"),
+      sourceRepositories: () => [{ id: "source-agent", name: "Agent 源码", path: dir }],
+      agentExecution: {
+        async route() {
+          calls.push({ stage: "route" });
+          return {
+            primary: ["checkout-agent"],
+            confidence: 0.9,
+            reason: "命中结算关键字",
+            source: "l1",
+            evidenceRefs: ["summary"],
+          };
+        },
+        async analyze(input, agentIds) {
+          calls.push({ stage: "analyze", agentIds, sourceRepository: input.sourceRepository });
+          return [
+            {
+              agentId: "checkout-agent",
+              hypotheses: [
+                {
+                  id: "H-checkout",
+                  statement: "结算状态在边界条件下未正确刷新",
+                  confidence: 0.88,
+                  evidenceRefs: ["summary"],
+                  excluded: false,
+                },
+              ],
+              suspects: [],
+              planDraft: {
+                strategy: "修正结算状态同步",
+                summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
+                rootCause: "结算状态未刷新",
+                files: ["CheckoutViewModel.kt"],
+                risk: "需验证重复回调。",
+                testPlan: "覆盖成功与重复回调场景。",
+              },
+              confidence: 0.88,
+              evidenceRefs: ["summary"],
+            },
+          ];
+        },
+      },
+      onEvent: () => undefined,
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    });
+
+    const runner = await agentRegistry.create("MX-AGENT");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
+
+    expect(calls).toContainEqual({ stage: "route" });
+    expect(calls).toContainEqual({
+      stage: "analyze",
+      agentIds: ["checkout-agent"],
+      sourceRepository: { id: "source-agent", name: "Agent 源码", path: dir },
+    });
+    expect(runner.output.route).toMatchObject({ agents: ["checkout-agent"] });
+    expect(runner.output.agentResult).toMatchObject({ agentId: "checkout-agent" });
+    expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
+    expect(runner.output.plan).toMatchObject({
+      summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
+      files: ["CheckoutViewModel.kt"],
+      agentId: "checkout-agent",
+    });
+  });
+});

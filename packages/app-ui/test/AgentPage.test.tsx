@@ -1,0 +1,70 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { IpcBridge } from "../src/bridge";
+import { AgentPage } from "../src/pages/AgentPage";
+
+const entries = [
+  {
+    id: "general",
+    name: "通用兜底 Agent",
+    version: "1.0.0",
+    category: ["general"],
+    description: "兜底排障",
+    level: "builtin",
+    status: "enabled",
+    manifest: { agentManifest: 1, id: "general" },
+  },
+];
+
+function bridge(): { bridge: IpcBridge; calls: Array<{ channel: string; payload: unknown }> } {
+  const calls: Array<{ channel: string; payload: unknown }> = [];
+  return {
+    calls,
+    bridge: {
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === "agent.list") return { ok: true, data: entries };
+        if (channel === "agent.importDirectory") {
+          return { ok: true, data: { canceled: false, imported: 1, conflicts: [], sourcePath: "/agents/custom", id: "custom" } };
+        }
+        if (channel === "agent.save" || channel === "agent.setEnabled" || channel === "agent.delete") {
+          return { ok: true, data: { ok: true } };
+        }
+        return { ok: true, data: {} };
+      },
+      on: () => () => undefined,
+    },
+  };
+}
+
+describe("AgentPage", () => {
+  it("展示 Agent，并支持从文件夹导入", async () => {
+    const { bridge: ipc, calls } = bridge();
+    render(<AgentPage bridge={ipc} />);
+    expect(await screen.findByText("通用兜底 Agent")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "选择 Agent 文件夹导入" }));
+    await vi.waitFor(() => expect(calls).toContainEqual({ channel: "agent.importDirectory", payload: {} }));
+    expect(await screen.findByText(/已从 \/agents\/custom 导入 custom/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(screen.getByText("确认删除（二次确认）")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    await vi.waitFor(() => expect(calls).toContainEqual({ channel: "agent.delete", payload: { id: "general" } }));
+  });
+
+  it("新建 Agent 后保存清单", async () => {
+    const { bridge: ipc, calls } = bridge();
+    render(<AgentPage bridge={ipc} />);
+    await screen.findByText("通用兜底 Agent");
+    fireEvent.click(screen.getByRole("button", { name: "＋ 新建 Agent" }));
+    fireEvent.change(screen.getByLabelText("Agent id"), { target: { value: "payment" } });
+    fireEvent.change(screen.getByLabelText("Agent 名称"), { target: { value: "支付 Agent" } });
+    fireEvent.change(screen.getByLabelText("Agent 描述"), { target: { value: "分析支付问题" } });
+    fireEvent.change(screen.getByLabelText("Agent prompt"), { target: { value: "分析支付。" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存 Agent" }));
+    await vi.waitFor(() => {
+      expect(calls.some((call) => call.channel === "agent.save" && (call.payload as { manifest: { id: string } }).manifest.id === "payment")).toBe(true);
+    });
+  });
+});

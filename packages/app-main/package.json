@@ -23,6 +23,7 @@
   "dependencies": {
     "@mx/core-config": "workspace:*",
     "@mx/core-storage": "workspace:*",
+    "@mx/agent-runtime": "workspace:*",
     "@mx/duplicate-detector": "workspace:*",
     "@mx/jira-client": "workspace:*",
     "@mx/mcp-client": "workspace:*",
