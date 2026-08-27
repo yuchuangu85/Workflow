@@ -719,18 +719,36 @@ button.sidebar-item.active {
 
 .split-grid {
   display: grid;
-  /* 记录流从原先约 3/4 的宽度缩至约 3/5，腾出的空间交给源码/节点详情。 */
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-columns: minmax(0, 1fr) 320px;
   gap: 16px;
 }
 
-.flow-records-panel {
-  min-width: 0;
+/* 流程页下方双栏共用可视高度：记录流与节点详情始终对齐，内容各自在栏内滚动。 */
+.flow-split-grid {
+  --flow-panel-height: min(56vh, 520px);
+
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  align-items: stretch;
+  height: var(--flow-panel-height);
+  min-height: 0;
 }
 
-/* 记录流独立双向滚动；单条记录保持一行，超出本栏宽度时可横向查看完整文本。 */
+.flow-records-panel,
+.flow-split-grid .inspector-panel {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.flow-records-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 记录流填满左栏的剩余高度；单条记录保持一行，超宽时显示横向滚动条。 */
 .flow-records-content {
-  max-height: 360px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-x: auto;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -754,15 +772,19 @@ button.sidebar-item.active {
 }
 
 .inspector-panel {
-  align-self: start;
   position: sticky;
   top: 0;
-  min-width: 0;
 }
 
-/* 节点详情可能包含完整任务输出：限定内容区高度，让详情独立滚动，避免撑高整个流程页。 */
+.flow-split-grid .inspector-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 节点详情填满右栏剩余高度，完整任务输出只在详情内容区滚动。 */
 .inspector-content {
-  max-height: min(56vh, 520px);
+  flex: 1 1 auto;
+  min-height: 0;
   margin-top: 8px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1780,6 +1802,21 @@ li {
 
   .split-grid {
     grid-template-columns: 1fr;
+  }
+
+  .flow-split-grid {
+    height: auto;
+  }
+
+  .flow-records-panel,
+  .flow-split-grid .inspector-panel {
+    height: auto;
+  }
+
+  .flow-records-content,
+  .inspector-content {
+    flex: none;
+    max-height: min(56vh, 520px);
   }
 
   .inspector-panel {

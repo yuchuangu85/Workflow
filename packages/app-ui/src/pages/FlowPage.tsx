@@ -442,7 +442,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         </div>
       )}
 
-      <div className="split-grid">
+      <div className="split-grid flow-split-grid">
         {/* 记录流（实时）+ 状态时间线 */}
         <div className="card flow-records-panel">
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
