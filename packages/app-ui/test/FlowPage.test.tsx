@@ -660,9 +660,9 @@ describe("FlowPage（S17）", () => {
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
 
     expect(await screen.findByText("上一轮记录")).toBeTruthy();
-    expect(screen.getByText("ABORTED")).toBeTruthy();
+    expect(screen.getByText("中止")).toBeTruthy();
     expect(screen.getByRole("button", { name: /aborted N4 路由/ })).toBeTruthy();
-    expect(screen.getByText("用户中止").className).toContain("flow-terminal-status");
+    expect(screen.queryByText("用户中止")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await vi.waitFor(() => expect(calls).toContainEqual({ channel: "task.retry", payload: { taskId: "t1" } }));
     expect(await screen.findByText("重新开始分析（保留此前记录）")).toBeTruthy();

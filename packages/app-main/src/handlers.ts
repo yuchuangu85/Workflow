@@ -655,8 +655,7 @@ export interface TaskView {
   /** 任务中心分组（UI §5 分组 / §8.1 徽标）：active/human/done/failed。 */
   group: TaskGroup;
   /**
-   * 是否有可操作的内存 runner。终态或没有可安全恢复审批检查点的归档任务为 false；
-   * 主进程重启后带 pending 的未完成任务会先恢复为 true。
+   * 是否有可操作的内存 runner。主进程重启后可安全恢复的任务（包括失败/中止任务）为 true。
    */
   live: boolean;
   /** 工单标题与 Jira 状态（有 TicketDao 时补齐，缺失不影响列表渲染）。 */

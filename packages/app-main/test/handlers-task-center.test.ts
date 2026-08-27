@@ -382,6 +382,69 @@ describe("task.get 任务详情", () => {
     expect(handlers.get({ taskId }).phase).not.toBe("FAILED");
   });
 
+  it("主进程重启后恢复 ABORTED 任务，并显示可重试的 live 流程", async () => {
+    const taskId = "task_MX-108_1";
+    tickets.upsert({
+      key: "MX-108",
+      title: "中止后可重试",
+      type: "Bug",
+      status: "Open",
+      priority: "P1",
+      assignee: null,
+      reporter: null,
+      project: "MX",
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "描述",
+      environment: null,
+      url: "",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    taskDao.upsert({
+      id: taskId,
+      ticket_key: "MX-108",
+      phase: "ANALYZING",
+      queue_state: "ABORTED",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 3,
+      output_json: JSON.stringify({ ticket: fakeTicket("MX-108") }),
+      pending_json: null,
+      last_error: "用户中止",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    const isolatedTasks = {
+      list: () => {
+        const row = taskDao.get(taskId);
+        return row ? [row] : [];
+      },
+      get: (id: string) => taskDao.get(id),
+      upsert: (row: Parameters<TaskDao["upsert"]>[0]) => taskDao.upsert(row),
+    } as unknown as TaskDao;
+    const { registry, handlers } = makeHarness({}, isolatedTasks);
+
+    registry.restorePersisted();
+    expect(handlers.get({ taskId })).toMatchObject({
+      live: true,
+      phase: "ANALYZING",
+      status: "ABORTED",
+      queueState: "PAUSED_BY_USER",
+      lastError: "用户中止",
+    });
+
+    await handlers.retry({ taskId });
+    expect(handlers.get({ taskId })).toMatchObject({
+      live: true,
+      phase: "QUERYING",
+      status: "RUNNING",
+    });
+  });
+
   it("重启后没有 pending 的未结束任务显示可继续执行，并可恢复到流程节点", async () => {
     const taskId = "task_MX-106_1";
     tickets.upsert({

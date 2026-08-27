@@ -1430,25 +1430,28 @@ export class TaskRegistry {
   /**
    * 主进程启动时恢复未结束任务。带 pending 的任务保留人工检查点；
    * 没有 pending 的 RUNNING 检查点转为暂停，等待流程页点击“继续执行”，避免重启后无提示自动跑。
+   * 已中止和失败任务恢复为不自动执行的 live runner，流程页可继续提供“重试”操作。
    * 已持久化的 QUEUED 任务仍按 FIFO 重新占用并发槽。
    */
   restorePersisted(): void {
     for (const row of this.deps.tasks.list(200)) {
       if (this.runners.has(row.id)) continue;
-      if (row.phase === "DONE" || row.queue_state === "ABORTED") continue;
+      if (row.phase === "DONE") continue;
+      const isAborted = row.queue_state === "ABORTED";
       const isRetryableFailure = row.phase === "FAILED";
       const queueState = queueStateFromRow(row.queue_state);
       const pending = parsePending(row.pending_json);
-      // 失败任务不自动重跑，但恢复为暂停 runner，让流程页可以点击“重试”重新开始分析。
-      if (!queueState && !isRetryableFailure) continue;
-      const needsManualContinue = !isRetryableFailure && queueState === "RUNNING" && !pending;
-      const restoredQueueState: QueueState = isRetryableFailure
+      // 失败/中止任务不自动重跑，但恢复为暂停 runner，让流程页可以点击“重试”重新开始分析。
+      if (!queueState && !isRetryableFailure && !isAborted) continue;
+      const needsManualContinue = !isRetryableFailure && !isAborted && queueState === "RUNNING" && !pending;
+      const restoredQueueState: QueueState = isRetryableFailure || isAborted
         ? "PAUSED_BY_USER"
         : needsManualContinue
           ? "PAUSED_BY_USER"
           : queueState!;
       const state = taskStateFromRow(row, restoredQueueState);
       if (!state) continue;
+      if (isAborted) state.status = "ABORTED";
       const runner = new TaskRunner(this.runnerDeps, state, {
         output: parseOutput(row.output_json),
         pending,

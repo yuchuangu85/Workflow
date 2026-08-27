@@ -268,7 +268,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   };
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
-  const flowStatusLabel = view.status === "ABORTED" ? "ABORTED" : view.phase;
+  const flowStatusLabel = view.status === "ABORTED" ? "中止" : view.phase;
   const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
   const canContinue =
     view.live &&
@@ -338,10 +338,8 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
           text={flowStatusLabel}
           tone={view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
         />
-        {view.lastError && (
-          <span className={view.status === "ABORTED" ? "flow-terminal-status" : "error-message"}>
-            {view.lastError}
-          </span>
+        {view.lastError && view.status !== "ABORTED" && (
+          <span className="error-message">{view.lastError}</span>
         )}
         <span className="toolbar-spacer">
           {view.live && view.status === "RUNNING" && (
