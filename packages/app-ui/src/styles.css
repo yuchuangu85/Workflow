@@ -437,6 +437,22 @@ button.sidebar-item.active {
   margin-left: auto;
 }
 
+/* 用户中止是流程终态提示，不使用通用消息卡片的纵向间距；高度与工具栏按钮一致。 */
+.flow-terminal-status {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 29px;
+  margin: 0;
+  padding: 4px 12px;
+  border: 1px solid color-mix(in srgb, var(--mac-red), transparent 70%);
+  border-radius: var(--mac-radius-control);
+  color: var(--mac-red);
+  background: color-mix(in srgb, var(--mac-red), transparent 91%);
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .mcp-export-status {
   max-width: min(52vw, 720px);
   overflow: hidden;

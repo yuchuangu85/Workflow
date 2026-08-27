@@ -1287,7 +1287,7 @@ export class TaskRunner {
     }
     this.pending = null;
     this.walkOrder = null;
-    // 审计仍保留以满足可追溯性；记录流读取时从这条标记开始展示，等同清空上一轮可见记录。
+    // 写入新一轮分析分界；审计和流程记录流均保留此前轮次，方便完整追溯。
     this.deps.audit.append({
       actor: "human",
       action: "task.retry.started",

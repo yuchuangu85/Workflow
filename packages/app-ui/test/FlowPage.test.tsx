@@ -616,7 +616,7 @@ describe("FlowPage（S17）", () => {
     });
   });
 
-  it("用户终止后显示重试，重试时清空上一轮记录流", async () => {
+  it("用户终止后显示重试，保留记录流并按新一轮检查点显示节点状态", async () => {
     const abortedView: TaskView = {
       ...baseView,
       pending: null,
@@ -629,6 +629,7 @@ describe("FlowPage（S17）", () => {
       ...abortedView,
       phase: "FETCHED",
       status: "RUNNING",
+      nodeIndex: 1,
       lastError: undefined,
     };
     let restarted = false;
@@ -645,7 +646,10 @@ describe("FlowPage（S17）", () => {
           return {
             ok: true,
             data: restarted
-              ? [{ id: 20, ts: "10:01:00", actor: "human", text: "重新开始分析，已清空上一轮记录流" }]
+              ? [
+                  { id: 10, ts: "10:00:00", actor: "system", text: "上一轮记录" },
+                  { id: 20, ts: "10:01:00", actor: "human", text: "重新开始分析（保留此前记录）" },
+                ]
               : [{ id: 10, ts: "10:00:00", actor: "system", text: "上一轮记录" }],
           };
         }
@@ -656,10 +660,16 @@ describe("FlowPage（S17）", () => {
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
 
     expect(await screen.findByText("上一轮记录")).toBeTruthy();
+    expect(screen.getByText("ABORTED")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /aborted N4 路由/ })).toBeTruthy();
+    expect(screen.getByText("用户中止").className).toContain("flow-terminal-status");
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await vi.waitFor(() => expect(calls).toContainEqual({ channel: "task.retry", payload: { taskId: "t1" } }));
-    expect(await screen.findByText("重新开始分析，已清空上一轮记录流")).toBeTruthy();
-    expect(screen.queryByText("上一轮记录")).toBeNull();
+    expect(await screen.findByText("重新开始分析（保留此前记录）")).toBeTruthy();
+    expect(screen.getByText("上一轮记录")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /done N1 拉取工单/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /running N2 下载日志/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /pending N3 日志分析/ })).toBeTruthy();
   });
 
   it("重试失败时显示错误而不是静默", async () => {

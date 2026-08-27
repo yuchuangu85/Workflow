@@ -36,7 +36,7 @@ const STAGES: Array<{ title: string; nodes: string[] }> = [
   },
 ];
 
-type NodeState = "pending" | "running" | "done" | "waiting" | "failed" | "paused";
+type NodeState = "pending" | "running" | "done" | "waiting" | "failed" | "paused" | "aborted";
 
 type RecordItem = TaskRecordView;
 
@@ -47,6 +47,7 @@ const NODE_TONES: Record<NodeState, string> = {
   waiting: "orange",
   failed: "red",
   paused: "yellow",
+  aborted: "red",
 };
 
 const CODE_FIELD_NAMES = new Set([
@@ -196,13 +197,8 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   // 控制类操作既走事件推送，也在成功后主动刷新，避免事件延迟让点击看似无效。
   // IPC 失败必须落到页面错误区，不能把 rejected Promise 丢给浏览器。
   const runTaskAction = useCallback(
-    async (action: () => Promise<unknown>, clearRecordStream = false): Promise<void> => {
+    async (action: () => Promise<unknown>): Promise<void> => {
       setError("");
-      if (clearRecordStream) {
-        // 后端重试会返回一条新的记录流起点；先清除本地实时缓存，不能把上一轮记录合并回来。
-        setRecords([]);
-        seq.current = 0;
-      }
       try {
         await action();
         await load();
@@ -262,6 +258,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
 
   const nodeState = (node: string): NodeState => {
     const idx = STAGES.flatMap((s) => s.nodes).indexOf(node);
+    if (view.status === "ABORTED" && idx === view.nodeIndex) return "aborted";
     if (view.phase === "FAILED" && idx === view.nodeIndex) return "failed";
     if (view.status === "PAUSED" && idx === view.nodeIndex) return "paused";
     if (view.pending && idx === view.nodeIndex) return "waiting";
@@ -271,6 +268,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   };
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
+  const flowStatusLabel = view.status === "ABORTED" ? "ABORTED" : view.phase;
   const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
   const canContinue =
     view.live &&
@@ -337,10 +335,14 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
           {view.ticketKey} {t("分析流程")}
         </h2>
         <StatusBadge
-          text={view.phase}
-          tone={view.phase === "FAILED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
+          text={flowStatusLabel}
+          tone={view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
         />
-        {view.lastError && <span className="error-message">{view.lastError}</span>}
+        {view.lastError && (
+          <span className={view.status === "ABORTED" ? "flow-terminal-status" : "error-message"}>
+            {view.lastError}
+          </span>
+        )}
         <span className="toolbar-spacer">
           {view.live && view.status === "RUNNING" && (
             <button onClick={() => void runTaskAction(() => tasks.pause(taskId))}>
@@ -358,7 +360,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
             </button>
           )}
           {view.live && (view.phase === "FAILED" || view.status === "ABORTED") && (
-            <button onClick={() => void runTaskAction(() => tasks.retry(taskId), true)}>
+            <button onClick={() => void runTaskAction(() => tasks.retry(taskId))}>
               {t("重试")}
             </button>
           )}

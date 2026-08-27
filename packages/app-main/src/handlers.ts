@@ -684,7 +684,7 @@ export function taskGroupOf(phase: string, status?: string, hasPending = false):
 }
 
 function auditRecordText(row: AuditRow): string {
-  if (row.action === "task.retry.started") return "重新开始分析，已清空上一轮记录流";
+  if (row.action === "task.retry.started") return "重新开始分析（保留此前记录）";
   try {
     const payload = JSON.parse(row.payload) as {
       node?: unknown;
@@ -709,17 +709,10 @@ function auditRecordText(row: AuditRow): string {
 }
 
 function taskRecords(audit: AuditWriter, taskId: string): TaskRecordView[] {
-  const rows = audit.query({ taskId, limit: 500 }).reverse();
-  // 审计表是只增不改，不能物理删除历史；重试标记划分新的可见记录流。
-  let lastRetryIndex = -1;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    if (rows[index]?.action === "task.retry.started") {
-      lastRetryIndex = index;
-      break;
-    }
-  }
-  return rows
-    .slice(lastRetryIndex >= 0 ? lastRetryIndex : 0)
+  // 记录流完整保留每一轮分析；task.retry.started 是新一轮的可读分界记录。
+  return audit
+    .query({ taskId, limit: 500 })
+    .reverse()
     .map((row) => ({ id: row.id, ts: row.ts, actor: row.actor, text: auditRecordText(row) }));
 }
 
