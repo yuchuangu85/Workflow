@@ -48,6 +48,7 @@ import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task
 import { phaseIndexOf, TaskRegistry } from "./task-runner";
 import { createLogDownloadHandlers, readConfiguredDownloadRoot } from "./log-download-handlers";
 import { createDataBackupHandlers } from "./data-backup-handlers";
+import { Aria2Downloader } from "./aria2-downloader";
 import type { QueueCounts, QueueState, TaskRunner } from "./task-runner";
 import { renderHtml, renderMarkdown } from "@mx/report-engine";
 import { defaultReportFileName } from "@mx/report-engine";
@@ -266,8 +267,48 @@ export interface TicketHandlersDeps {
   downloadRoot?: string;
   /** 设置保存后的目录动态解析器。 */
   downloadRootResolver?: () => string;
+  /** 大文件下载器（aria2 分片/续传）；缺省或二进制不可用时回退内存下载。 */
+  aria2?: AttachmentDownloader;
   /** 事件推送（ticket.pulled / task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
+}
+
+/** aria2 下载器最小契约（供 handler 依赖注入与单测替身）。 */
+export interface AttachmentDownloader {
+  isAvailable(): Promise<boolean>;
+  download(req: {
+    url: string;
+    headers?: Record<string, string>;
+    dir: string;
+    filename: string;
+    onProgress?: (p: { percent: number }) => void;
+  }): Promise<{ path: string }>;
+}
+
+/** 设置页下载引擎状态（只读）：aria2 可用则分片/续传，不可用回退内存下载。 */
+export interface DownloadEngineStatus {
+  engine: "aria2" | "builtin";
+  aria2Available: boolean;
+  description: string;
+}
+
+export function createDownloadHandlers(deps: { aria2?: AttachmentDownloader }) {
+  return {
+    async engineStatus(): Promise<DownloadEngineStatus> {
+      const aria2Available = deps.aria2 ? await deps.aria2.isAvailable().catch(() => false) : false;
+      return aria2Available
+        ? {
+            engine: "aria2",
+            aria2Available: true,
+            description: "aria2 多连接分片下载，支持断点续传",
+          }
+        : {
+            engine: "builtin",
+            aria2Available: false,
+            description: "内置内存下载（aria2 二进制不可用，大文件将占用较多内存）",
+          };
+    },
+  };
 }
 
 /** IPC 契约 §5.3 ticket.get 的 TicketDetail（工单 + 附件元数据 + 评论）。 */
@@ -435,24 +476,45 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       const ticketKey = p.key;
       const attachmentId = p.attachmentId;
       const jira = deps.jira;
+      const aria2 = deps.aria2;
       const destDir = path.join(root, ticketKey);
       void (async () => {
         try {
           deps.onEvent?.("task.progress", {
             jobId,
             phase: "downloading",
-            percent: 10,
+            percent: 0,
             message: "下载附件中",
           });
           const atts = await jira.listAttachments(ticketKey);
           const att = atts.find((a) => a.id === attachmentId);
           // 文件名防路径穿越（仅取 basename）。
           const filename = path.basename(att?.filename ?? attachmentId);
-          const data = await jira.downloadAttachment(attachmentId);
-          if (!data) throw new TypedError("E_SERVER", "附件内容为空");
           fs.mkdirSync(destDir, { recursive: true });
           const saved = path.join(destDir, filename);
-          fs.writeFileSync(saved, data);
+
+          // 优先 aria2：分片下载 + 断点续传 + 实时进度；二进制不可用时回退内存下载。
+          if (aria2 && (await aria2.isAvailable())) {
+            const { url, headers } = await jira.attachmentDownloadDescriptor(attachmentId);
+            await aria2.download({
+              url,
+              headers,
+              dir: destDir,
+              filename,
+              onProgress: ({ percent }) =>
+                deps.onEvent?.("task.progress", {
+                  jobId,
+                  phase: "downloading",
+                  percent,
+                  message: "下载附件中",
+                }),
+            });
+          } else {
+            // 回退：整包读入内存后落盘（大文件有内存压力，仅在 aria2 不可用时使用）。
+            const data = await jira.downloadAttachment(attachmentId);
+            if (!data) throw new TypedError("E_SERVER", "附件内容为空");
+            fs.writeFileSync(saved, data);
+          }
           deps.onEvent?.("task.progress", {
             jobId,
             phase: "done",
@@ -2400,6 +2462,8 @@ export function registerIpcHandlers(
   const defaultDownloadRoot = path.join(os.homedir(), "Downloads");
   const logDownload = createLogDownloadHandlers({ configFile, defaultRoot: defaultDownloadRoot });
   const downloadRootResolver = () => readConfiguredDownloadRoot(configFile, defaultDownloadRoot);
+  // aria2 大文件下载器（守护进程懒启动；二进制不可用时 handler 自动回退内存下载）。
+  const aria2 = new Aria2Downloader();
 
   // S14 业务闭环：GateManager（G4）+ 审计写入（先脱敏）+ workflow 装配。
   const gate = new GateManager();
@@ -2420,6 +2484,7 @@ export function registerIpcHandlers(
     filters: new FilterDao(db),
     downloadRoot: defaultDownloadRoot,
     downloadRootResolver,
+    aria2,
     onEvent: broadcast,
   });
   const filter = createFilterHandlers({ filters: new FilterDao(db) });
@@ -2552,6 +2617,8 @@ export function registerIpcHandlers(
   ipcMain.handle("repo.selectDirectory", () => repo.selectDirectory());
   ipcMain.handle("repo.add", (_e, payload: unknown) => repo.add(payload));
   ipcMain.handle("repo.remove", (_e, payload: unknown) => repo.remove(payload));
+  const download = createDownloadHandlers({ aria2 });
+  ipcMain.handle("download.engineStatus", () => download.engineStatus());
   ipcMain.handle("logDownload.getConfig", () => logDownload.getConfig());
   ipcMain.handle("logDownload.saveConfig", (_e, payload: unknown) => logDownload.saveConfig(payload));
   ipcMain.handle("logDownload.list", () => logDownload.list());

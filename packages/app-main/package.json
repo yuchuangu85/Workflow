@@ -21,9 +21,9 @@
     "dist:linux": "pnpm -r --if-present build && electron-builder --linux --config electron-builder.yml"
   },
   "dependencies": {
+    "@mx/agent-runtime": "workspace:*",
     "@mx/core-config": "workspace:*",
     "@mx/core-storage": "workspace:*",
-    "@mx/agent-runtime": "workspace:*",
     "@mx/duplicate-detector": "workspace:*",
     "@mx/jira-client": "workspace:*",
     "@mx/mcp-client": "workspace:*",
@@ -31,7 +31,8 @@
     "@mx/shared-ipc": "workspace:*",
     "@mx/shared-telemetry": "workspace:*",
     "@mx/skill-engine": "workspace:*",
-    "@mx/task-core": "workspace:*"
+    "@mx/task-core": "workspace:*",
+    "@naria2/node": "^0.1.2"
   },
   "devDependencies": {
     "electron": "^37.0.0",

@@ -132,6 +132,21 @@ export class JiraRestClient {
     return Buffer.from(await resp.arrayBuffer());
   }
 
+  /**
+   * 附件直连下载描述符：给 aria2 等外部下载器用的 URL + 鉴权头。
+   * 把凭证解析留在客户端内（token 不出现在配置或 IPC 响应里），
+   * 交给下载器的 headers 只在主进程内使用，不回传渲染进程。
+   */
+  async attachmentDownloadDescriptor(
+    id: string,
+  ): Promise<{ url: string; headers: Record<string, string> }> {
+    const token = await this.options.tokenProvider();
+    return {
+      url: this.options.baseUrl + "/rest/api/3/attachment/content/" + id,
+      headers: { authorization: "Bearer " + token },
+    };
+  }
+
   async getTransitions(key: string): Promise<JiraTransition[]> {
     const raw = await this.request<{ transitions?: Array<Record<string, unknown>> }>(
       "GET",

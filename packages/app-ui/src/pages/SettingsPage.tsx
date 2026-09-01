@@ -57,6 +57,12 @@ interface DownloadLogConfig {
   configured: boolean;
 }
 
+interface DownloadEngineStatus {
+  engine: "aria2" | "builtin";
+  aria2Available: boolean;
+  description: string;
+}
+
 interface DownloadLogFile {
   id: string;
   ticketKey: string;
@@ -99,6 +105,7 @@ export function SettingsPage({
   const [selectedDownloadLogs, setSelectedDownloadLogs] = useState<Set<string>>(new Set());
   const [downloadLogMessage, setDownloadLogMessage] = useState("");
   const [downloadLogBusy, setDownloadLogBusy] = useState(false);
+  const [downloadEngine, setDownloadEngine] = useState<DownloadEngineStatus | null>(null);
   const [reportRoot, setReportRoot] = useState("");
   const [reportMessage, setReportMessage] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
@@ -134,15 +141,18 @@ export function SettingsPage({
   useEffect(() => {
     if (activeModule !== "logs" || !bridge) return;
     let active = true;
-    void Promise.all([bridge.invoke("logDownload.getConfig", {}), bridge.invoke("logDownload.list", {})]).then(
-      ([configResult, filesResult]) => {
-        if (!active) return;
-        if (configResult.ok) setDownloadLogRoot((configResult.data as DownloadLogConfig).root);
-        else setDownloadLogMessage(configResult.error?.message ?? "读取日志下载路径失败");
-        if (filesResult.ok) setDownloadLogs(filesResult.data as DownloadLogFile[]);
-        else setDownloadLogMessage(filesResult.error?.message ?? "读取已下载日志失败");
-      },
-    );
+    void Promise.all([
+      bridge.invoke("logDownload.getConfig", {}),
+      bridge.invoke("logDownload.list", {}),
+      bridge.invoke("download.engineStatus", {}),
+    ]).then(([configResult, filesResult, engineResult]) => {
+      if (!active) return;
+      if (configResult.ok) setDownloadLogRoot((configResult.data as DownloadLogConfig).root);
+      else setDownloadLogMessage(configResult.error?.message ?? "读取日志下载路径失败");
+      if (filesResult.ok) setDownloadLogs(filesResult.data as DownloadLogFile[]);
+      else setDownloadLogMessage(filesResult.error?.message ?? "读取已下载日志失败");
+      if (engineResult.ok) setDownloadEngine(engineResult.data as DownloadEngineStatus);
+    });
     return () => {
       active = false;
     };
@@ -471,6 +481,14 @@ export function SettingsPage({
             <h3 id="logs-heading">日志下载与管理</h3>
             <p>管理附件日志的下载目录和已下载日志文件。路径保存后，后续下载会立即使用新目录。</p>
           </div>
+          {downloadEngine && (
+            <p className="settings-feedback" role="status" aria-label="下载引擎状态">
+              下载引擎：
+              <strong>{downloadEngine.engine === "aria2" ? "aria2" : "内置下载"}</strong>
+              {" · "}
+              {downloadEngine.description}
+            </p>
+          )}
           <div className="settings-form">
             <label>
               <span>日志下载路径 *</span>

@@ -92,7 +92,7 @@ describe("IPC search handlers（S15）", () => {
 import { encodeJson, type TicketRow } from "@mx/core-storage";
 import type { JiraTicket } from "@mx/jira-client";
 import { JiraWorkflowService } from "@mx/task-core";
-import { createTicketHandlers } from "../src/handlers";
+import { createDownloadHandlers, createTicketHandlers } from "../src/handlers";
 
 function fakeTicket(key: string): JiraTicket {
   return {
@@ -414,5 +414,137 @@ describe("IPC filter handlers（S16）", () => {
     expect(() => h.save({ name: "", conditions: [] })).toThrow();
     expect(() => h.import({ content: "not-json" })).toThrow();
     expect(() => h.delete({})).toThrow();
+  });
+});
+
+describe("ticket.attachmentDownload aria2 接入与回退", () => {
+  const attachDb = openDatabase(":memory:");
+  const attachDao = new TicketDao(attachDb);
+
+  interface ProgressEvt {
+    phase: string;
+    percent: number;
+    message: string;
+  }
+
+  // 等待终态事件（done/failed），attachmentDownload 是 fire-and-forget。
+  function waitTerminal(events: ProgressEvt[]): Promise<ProgressEvt> {
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + 2000;
+      const timer = setInterval(() => {
+        const terminal = events.find((e) => e.phase === "done" || e.phase === "failed");
+        if (terminal) {
+          clearInterval(timer);
+          resolve(terminal);
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          reject(new Error("超时未收到终态事件"));
+        }
+      }, 10);
+    });
+  }
+
+  it("aria2 可用时走分片下载器并透传进度，不读整包进内存", async () => {
+    const events: ProgressEvt[] = [];
+    let descriptorCalled = false;
+    let bufferCalled = false;
+    const jira = {
+      listAttachments: async () => [{ id: "att1", filename: "big.zip" }],
+      attachmentDownloadDescriptor: async () => {
+        descriptorCalled = true;
+        return { url: "https://jira/att1", headers: { authorization: "Bearer x" } };
+      },
+      downloadAttachment: async () => {
+        bufferCalled = true;
+        return Buffer.from("");
+      },
+    } as unknown as JiraRestClient;
+    const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-"));
+    const aria2 = {
+      isAvailable: async () => true,
+      download: async (req: { onProgress?: (p: { percent: number }) => void; dir: string; filename: string }) => {
+        req.onProgress?.({ percent: 42 });
+        return { path: path.join(req.dir, req.filename) };
+      },
+    };
+    const h = createTicketHandlers({
+      tickets: attachDao,
+      jira,
+      aria2,
+      downloadRoot: dlDir,
+      onEvent: (_topic, payload) => events.push(payload as ProgressEvt),
+    });
+    const { jobId } = await h.attachmentDownload({ key: "MX-9", attachmentId: "att1" });
+    expect(jobId).toMatch(/^dl_/);
+    const terminal = await waitTerminal(events);
+    expect(terminal.phase).toBe("done");
+    expect(descriptorCalled).toBe(true);
+    expect(bufferCalled).toBe(false); // 不走内存回退
+    expect(events.some((e) => e.percent === 42)).toBe(true);
+    fs.rmSync(dlDir, { recursive: true, force: true });
+  });
+
+  it("aria2 不可用时回退整包内存下载", async () => {
+    const events: ProgressEvt[] = [];
+    let bufferCalled = false;
+    const jira = {
+      listAttachments: async () => [{ id: "att2", filename: "small.txt" }],
+      attachmentDownloadDescriptor: async () => {
+        throw new Error("不应调用");
+      },
+      downloadAttachment: async () => {
+        bufferCalled = true;
+        return Buffer.from("hello");
+      },
+    } as unknown as JiraRestClient;
+    const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-"));
+    const aria2 = { isAvailable: async () => false, download: async () => ({ path: "" }) };
+    const h = createTicketHandlers({
+      tickets: attachDao,
+      jira,
+      aria2,
+      downloadRoot: dlDir,
+      onEvent: (_topic, payload) => events.push(payload as ProgressEvt),
+    });
+    await h.attachmentDownload({ key: "MX-9", attachmentId: "att2" });
+    const terminal = await waitTerminal(events);
+    expect(terminal.phase).toBe("done");
+    expect(bufferCalled).toBe(true);
+    expect(fs.readFileSync(path.join(dlDir, "MX-9", "small.txt"), "utf8")).toBe("hello");
+    fs.rmSync(dlDir, { recursive: true, force: true });
+  });
+});
+
+describe("download.engineStatus 引擎状态", () => {
+  it("aria2 可用时报告 aria2 引擎", async () => {
+    const h = createDownloadHandlers({
+      aria2: { isAvailable: async () => true, download: async () => ({ path: "" }) },
+    });
+    const status = await h.engineStatus();
+    expect(status.engine).toBe("aria2");
+    expect(status.aria2Available).toBe(true);
+  });
+
+  it("aria2 不可用或未注入时回退内置引擎", async () => {
+    const unavailable = createDownloadHandlers({
+      aria2: { isAvailable: async () => false, download: async () => ({ path: "" }) },
+    });
+    expect((await unavailable.engineStatus()).engine).toBe("builtin");
+    const missing = createDownloadHandlers({});
+    const status = await missing.engineStatus();
+    expect(status.engine).toBe("builtin");
+    expect(status.aria2Available).toBe(false);
+  });
+
+  it("isAvailable 抛错时安全回退内置引擎", async () => {
+    const h = createDownloadHandlers({
+      aria2: {
+        isAvailable: async () => {
+          throw new Error("boom");
+        },
+        download: async () => ({ path: "" }),
+      },
+    });
+    expect((await h.engineStatus()).engine).toBe("builtin");
   });
 });
