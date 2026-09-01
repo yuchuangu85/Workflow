@@ -605,6 +605,41 @@ interface DownloadSourceView {
   size?: number;
 }
 
+type LogDownloadPhase = "queued" | "downloading" | "done" | "failed";
+
+interface LogDownloadState {
+  jobId?: string;
+  phase: LogDownloadPhase;
+  percent: number;
+  message: string;
+}
+
+interface TaskProgressEvent {
+  jobId?: unknown;
+  phase?: unknown;
+  percent?: unknown;
+  message?: unknown;
+}
+
+function isHttpUrl(rawUrl: string): boolean {
+  try {
+    const protocol = new URL(rawUrl).protocol;
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function filenameFromUrl(rawUrl: string): string {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    const filename = decodeURIComponent(pathname.split("/").at(-1) ?? "").trim();
+    return filename || "未命名文件";
+  } catch {
+    return "未命名文件";
+  }
+}
+
 function formatFileSize(bytes: number | undefined): string {
   if (!Number.isFinite(bytes) || bytes === undefined || bytes < 0) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -613,12 +648,73 @@ function formatFileSize(bytes: number | undefined): string {
 }
 
 function LogDownloadSources({
+  bridge,
   sources,
   attachmentScanWarning,
 }: {
+  bridge: IpcBridge;
   sources: DownloadSourceView[];
   attachmentScanWarning?: string;
 }): JSX.Element | null {
+  const [downloads, setDownloads] = useState<Record<string, LogDownloadState>>({});
+  const jobSourceKeys = useRef<Record<string, string>>({});
+  const pendingProgress = useRef<Record<string, TaskProgressEvent>>({});
+
+  const sourceKey = (source: DownloadSourceView, index: number): string =>
+    `${source.kind ?? "source"}-${source.attachmentId ?? source.url ?? source.name ?? index}`;
+
+  useEffect(() => {
+    const off = bridge.on("task.progress", (payload) => {
+      const event = payload as TaskProgressEvent;
+      if (typeof event.jobId !== "string") return;
+      const key = jobSourceKeys.current[event.jobId];
+      if (!key) {
+        pendingProgress.current[event.jobId] = event;
+        return;
+      }
+      setDownloads((previous) => ({ ...previous, [key]: progressState(event, previous[key]) }));
+    });
+    return off;
+  }, [bridge]);
+
+  const startDownload = async (source: DownloadSourceView, key: string): Promise<void> => {
+    if (!source.url || !isHttpUrl(source.url)) return;
+    setDownloads((previous) => ({
+      ...previous,
+      [key]: { phase: "queued", percent: 0, message: "等待下载" },
+    }));
+    try {
+      const result = await bridge.invoke("download.start", {
+        url: source.url,
+        filename: source.name?.trim() || filenameFromUrl(source.url),
+      });
+      if (!result.ok) {
+        throw new Error(result.error?.message ?? "下载启动失败");
+      }
+      const jobId = (result.data as { jobId?: unknown } | undefined)?.jobId;
+      if (typeof jobId !== "string" || !jobId) throw new Error("下载任务未返回 jobId");
+      jobSourceKeys.current[jobId] = key;
+      setDownloads((previous) => {
+        const state = previous[key] ?? { phase: "queued", percent: 0, message: "等待下载" };
+        const event = pendingProgress.current[jobId];
+        delete pendingProgress.current[jobId];
+        return {
+          ...previous,
+          [key]: event ? progressState(event, { ...state, jobId }) : { ...state, jobId },
+        };
+      });
+    } catch (err) {
+      setDownloads((previous) => ({
+        ...previous,
+        [key]: {
+          phase: "failed",
+          percent: 0,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    }
+  };
+
   if (sources.length === 0 && !attachmentScanWarning) return null;
   const sourceLabel = (source: DownloadSourceView): string => {
     if (source.kind === "cloud-share") return "云盘分享文件";
@@ -629,29 +725,82 @@ function LogDownloadSources({
     <div aria-label="待下载日志来源" style={{ marginTop: 12 }}>
       <strong>发现的待下载日志来源</strong>
       <p className="muted" style={{ margin: "4px 0" }}>
-        云盘和压缩包需要人工下载；压缩包解压出 .log、.txt 或 .gz 后，再回到此流程继续。
+        支持直接下载 http(s) 日志来源；压缩包下载完成后解压出 .log、.txt 或 .gz，再回到此流程继续。
       </p>
       {sources.length > 0 && (
         <ul style={{ margin: "6px 0", paddingLeft: 20 }}>
-          {sources.map((source, index) => (
-            <li key={`${source.kind ?? "source"}-${source.attachmentId ?? source.url ?? source.name ?? index}`}>
-              <strong>{sourceLabel(source)}</strong>：{source.name ?? "未命名文件"}
-              {source.size !== undefined && <span className="muted">（{formatFileSize(source.size)}）</span>}
-              {source.url && (
-                <>
-                  {" · "}
-                  <a href={source.url} target="_blank" rel="noreferrer">
-                    打开下载链接
-                  </a>
-                </>
-              )}
-            </li>
-          ))}
+          {sources.map((source, index) => {
+            const key = sourceKey(source, index);
+            const state = downloads[key];
+            const active = state?.phase === "queued" || state?.phase === "downloading";
+            return (
+              <li key={key}>
+                <strong>{sourceLabel(source)}</strong>：{source.name ?? (source.url ? filenameFromUrl(source.url) : "未命名文件")}
+                {source.size !== undefined && <span className="muted">（{formatFileSize(source.size)}）</span>}
+                {source.url && (
+                  <>
+                    {" · "}
+                    <a href={source.url} target="_blank" rel="noreferrer">
+                      打开下载链接
+                    </a>
+                    {isHttpUrl(source.url) && (
+                      <>
+                        {" · "}
+                        <button
+                          type="button"
+                          disabled={active}
+                          onClick={() => void startDownload(source, key)}
+                        >
+                          {active ? "下载中…" : state?.phase === "done" ? "再次下载" : "下载日志"}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+                {state && (
+                  <span style={{ display: "block", marginTop: 4 }}>
+                    {state.phase === "done" ? (
+                      <span className="success-message">下载完成：{state.message}</span>
+                    ) : state.phase === "failed" ? (
+                      <span className="error-message">下载失败：{state.message}</span>
+                    ) : (
+                      <span>
+                        {state.phase === "queued" ? "等待下载" : `下载中 ${state.percent}%`}
+                        {state.phase === "downloading" && state.message ? ` · ${state.message}` : ""}
+                        <progress
+                          aria-label={`下载进度：${source.name ?? filenameFromUrl(source.url ?? "")}`}
+                          max={100}
+                          value={state.percent}
+                          style={{ display: "block", width: 220, marginTop: 3 }}
+                        />
+                      </span>
+                    )}
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
       {attachmentScanWarning && <p className="error-message">{attachmentScanWarning}</p>}
     </div>
   );
+}
+
+function progressState(event: TaskProgressEvent, current: LogDownloadState | undefined): LogDownloadState {
+  const previous = current ?? { phase: "queued" as const, percent: 0, message: "等待下载" };
+  const phase = event.phase === "done" || event.phase === "failed" || event.phase === "downloading"
+    ? event.phase
+    : previous.phase;
+  const percent = typeof event.percent === "number" && Number.isFinite(event.percent)
+    ? Math.min(100, Math.max(0, event.percent))
+    : previous.percent;
+  return {
+    jobId: previous.jobId,
+    phase,
+    percent,
+    message: typeof event.message === "string" ? event.message : previous.message,
+  };
 }
 
 function FlowConfirmationCard(props: {
@@ -767,6 +916,7 @@ function FlowConfirmationCard(props: {
           <div>
             <p>{p.reason ?? "请确认当前问题是否需要下载并分析日志。"}</p>
             <LogDownloadSources
+              bridge={props.bridge}
               sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
               attachmentScanWarning={p.attachmentScanWarning}
             />
@@ -779,6 +929,7 @@ function FlowConfirmationCard(props: {
               <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
             )}
             <LogDownloadSources
+              bridge={props.bridge}
               sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
               attachmentScanWarning={p.attachmentScanWarning}
             />

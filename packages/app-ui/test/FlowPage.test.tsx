@@ -1,5 +1,5 @@
 // 流程可视化页组件测试（S17：管道渲染/审批弹窗/approve 调用）。
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { BridgeInvokeResult, IpcBridge, TaskView } from "../src/bridge";
 import { FlowPage } from "../src/pages/FlowPage";
@@ -265,6 +265,84 @@ describe("FlowPage（S17）", () => {
     expect(screen.getAllByRole("link", { name: "打开下载链接" })[0]?.getAttribute("href")).toBe(
       "https://pan.tcl.com/s/HvkmKrEYTq0",
     );
+  });
+
+  it("日志来源可调用通用下载接口并显示实时进度", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-log-url-download",
+        gate: "LOG_DOWNLOAD_DECISION",
+        payload: {
+          title: "下载日志",
+          downloadSources: [
+            {
+              kind: "description-archive",
+              url: "https://file-cloud-test-cms-tmp-o.api.leiniao.com/13/cloud-test-cms-tmp/017806949072700000988920199.zip",
+            },
+          ],
+        },
+      },
+    };
+    const calls: Array<{ channel: string; payload: unknown }> = [];
+    let progressHandler: ((payload: unknown) => void) | undefined;
+    const bridge: IpcBridge = {
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === "task.get") return { ok: true, data: view };
+        if (channel === "task.records") return { ok: true, data: [] };
+        if (channel === "download.start") return { ok: true, data: { jobId: "download-zip" } };
+        return { ok: true, data: {} };
+      },
+      on: (topic, handler) => {
+        if (topic === "task.progress") progressHandler = handler;
+        return () => undefined;
+      },
+    };
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const downloadButton = await screen.findByRole("button", { name: "下载日志" });
+    await act(async () => {
+      fireEvent.click(downloadButton);
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "download.start",
+        payload: {
+          url: "https://file-cloud-test-cms-tmp-o.api.leiniao.com/13/cloud-test-cms-tmp/017806949072700000988920199.zip",
+          filename: "017806949072700000988920199.zip",
+        },
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(screen.getByRole("button", { name: "下载中…" })).toBeTruthy();
+      expect(progressHandler).toBeTypeOf("function");
+    });
+
+    await act(async () => {
+      progressHandler?.({
+        jobId: "download-zip",
+        phase: "downloading",
+        percent: 55,
+        message: "正在分片下载",
+      });
+    });
+    expect(await screen.findByText(/下载中 55%/)).toBeTruthy();
+    expect(screen.getByLabelText("下载进度：017806949072700000988920199.zip")).toHaveProperty("value", 55);
+
+    await act(async () => {
+      progressHandler?.({
+        jobId: "download-zip",
+        phase: "done",
+        percent: 100,
+        message: "/Users/test/Downloads/017806949072700000988920199.zip",
+      });
+    });
+    expect(await screen.findByText(/下载完成：\/Users\/test\/Downloads\/017806949072700000988920199\.zip/)).toBeTruthy();
   });
 
   it("日志下载决策要求人工确认是否需要日志", async () => {

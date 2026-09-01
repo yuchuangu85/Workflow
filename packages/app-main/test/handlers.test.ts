@@ -548,3 +548,89 @@ describe("download.engineStatus 引擎状态", () => {
     expect((await h.engineStatus()).engine).toBe("builtin");
   });
 });
+
+describe("download.start 通用 URL 下载", () => {
+  interface ProgressEvt {
+    jobId: string;
+    phase: string;
+    percent: number;
+    message: string;
+  }
+
+  function waitTerminal(events: ProgressEvt[]): Promise<ProgressEvt> {
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + 2000;
+      const timer = setInterval(() => {
+        const terminal = events.find((e) => e.phase === "done" || e.phase === "failed");
+        if (terminal) {
+          clearInterval(timer);
+          resolve(terminal);
+        } else if (Date.now() > deadline) {
+          clearInterval(timer);
+          reject(new Error("超时未收到终态事件"));
+        }
+      }, 10);
+    });
+  }
+
+  it("传入 URL 走 aria2 分片下载并透传进度，落盘到 <root>/<从URL推断的文件名>", async () => {
+    const events: ProgressEvt[] = [];
+    const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-gdl-"));
+    let downloadedTo = "";
+    const aria2 = {
+      isAvailable: async () => true,
+      download: async (req: {
+        url: string;
+        dir: string;
+        filename: string;
+        onProgress?: (p: { percent: number }) => void;
+      }) => {
+        req.onProgress?.({ percent: 55 });
+        downloadedTo = path.join(req.dir, req.filename);
+        return { path: downloadedTo };
+      },
+    };
+    const h = createDownloadHandlers({
+      aria2,
+      downloadRootResolver: () => dlDir,
+      onEvent: (_t, payload) => events.push(payload as ProgressEvt),
+    });
+    const { jobId } = h.start({ url: "https://logs.example.com/app/server-2026.log" });
+    expect(jobId).toMatch(/^dl_/);
+    const terminal = await waitTerminal(events);
+    expect(terminal.phase).toBe("done");
+    expect(downloadedTo).toBe(path.join(dlDir, "server-2026.log"));
+    expect(terminal.message).toBe(downloadedTo);
+    expect(events.some((e) => e.percent === 55)).toBe(true);
+    fs.rmSync(dlDir, { recursive: true, force: true });
+  });
+
+  it("aria2 不可用时回退整包内存下载", async () => {
+    const events: ProgressEvt[] = [];
+    const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-gdl-"));
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("log-bytes", { status: 200 })) as typeof globalThis.fetch;
+    try {
+      const h = createDownloadHandlers({
+        aria2: { isAvailable: async () => false, download: async () => ({ path: "" }) },
+        downloadRootResolver: () => dlDir,
+        onEvent: (_t, payload) => events.push(payload as ProgressEvt),
+      });
+      h.start({ url: "https://logs.example.com/a/b/trace.log" });
+      const terminal = await waitTerminal(events);
+      expect(terminal.phase).toBe("done");
+      expect(fs.readFileSync(path.join(dlDir, "trace.log"), "utf8")).toBe("log-bytes");
+    } finally {
+      globalThis.fetch = realFetch;
+      fs.rmSync(dlDir, { recursive: true, force: true });
+    }
+  });
+
+  it("缺 URL / 非法 URL / 非 http 协议都抛校验错", () => {
+    const h = createDownloadHandlers({});
+    expect(() => h.start({})).toThrow(/URL/);
+    expect(() => h.start({ url: "not a url" })).toThrow(/URL/);
+    expect(() => h.start({ url: "file:///etc/passwd" })).toThrow(/http/);
+  });
+});

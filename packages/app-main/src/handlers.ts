@@ -292,7 +292,28 @@ export interface DownloadEngineStatus {
   description: string;
 }
 
-export function createDownloadHandlers(deps: { aria2?: AttachmentDownloader }) {
+export interface DownloadHandlersDeps {
+  aria2?: AttachmentDownloader;
+  /** 下载落盘根目录解析器（缺省 ~/Downloads）。 */
+  downloadRootResolver?: () => string;
+  /** 进度事件推送（task.progress）。 */
+  onEvent?: (topic: string, payload: unknown) => void;
+}
+
+/** URL 文件名推断：取路径末段并做 basename 防穿越；空则回退到时间戳名。 */
+function filenameFromUrl(rawUrl: string): string {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    const last = decodeURIComponent(pathname.split("/").filter(Boolean).pop() ?? "");
+    const safe = path.basename(last);
+    if (safe && safe !== "." && safe !== "..") return safe;
+  } catch {
+    // 非法 URL 在 start 里已拦截，这里只兜底文件名。
+  }
+  return "download-" + Date.now().toString(36);
+}
+
+export function createDownloadHandlers(deps: DownloadHandlersDeps) {
   return {
     async engineStatus(): Promise<DownloadEngineStatus> {
       const aria2Available = deps.aria2 ? await deps.aria2.isAvailable().catch(() => false) : false;
@@ -307,6 +328,75 @@ export function createDownloadHandlers(deps: { aria2?: AttachmentDownloader }) {
             aria2Available: false,
             description: "内置内存下载（aria2 二进制不可用，大文件将占用较多内存）",
           };
+    },
+    /**
+     * 通用下载：直接吃任意 http(s) URL（如解析出的 log 地址），返回 jobId。
+     * 进度经 task.progress 事件推送（phase: downloading/done/failed，percent 0~100，
+     * done 时 message 为落盘绝对路径）。aria2 可用走分片/续传，否则回退内存下载。
+     */
+    start(payload: unknown): { jobId: string } {
+      const p = (payload ?? {}) as {
+        url?: unknown;
+        filename?: unknown;
+        dir?: unknown;
+        headers?: unknown;
+      };
+      if (typeof p.url !== "string" || !p.url.trim()) {
+        throw new TypedError("E_VALIDATION", "缺少下载 URL");
+      }
+      const url = p.url.trim();
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw new TypedError("E_VALIDATION", "下载 URL 格式非法");
+      }
+      // 只允许 http(s)，挡掉 file:// 等本地路径注入。
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new TypedError("E_VALIDATION", "只支持 http/https 下载地址");
+      }
+      const filename =
+        typeof p.filename === "string" && p.filename.trim()
+          ? path.basename(p.filename.trim())
+          : filenameFromUrl(url);
+      const root =
+        typeof p.dir === "string" && p.dir.trim()
+          ? path.resolve(p.dir.trim())
+          : (deps.downloadRootResolver?.() ?? path.join(os.homedir(), "Downloads"));
+      const headers =
+        p.headers && typeof p.headers === "object" && !Array.isArray(p.headers)
+          ? (p.headers as Record<string, string>)
+          : undefined;
+      const aria2 = deps.aria2;
+      const jobId = "dl_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+      const emit = (phase: string, percent: number, message: string): void =>
+        deps.onEvent?.("task.progress", { jobId, phase, percent, message });
+
+      void (async () => {
+        try {
+          emit("downloading", 0, "下载中");
+          fs.mkdirSync(root, { recursive: true });
+          const saved = path.join(root, filename);
+          if (aria2 && (await aria2.isAvailable())) {
+            await aria2.download({
+              url,
+              headers,
+              dir: root,
+              filename,
+              onProgress: ({ percent }) => emit("downloading", percent, "下载中"),
+            });
+          } else {
+            // 回退：整包读入内存后落盘（大文件有内存压力，仅在 aria2 不可用时使用）。
+            const resp = await fetch(url, headers ? { headers } : undefined);
+            if (!resp.ok) throw new TypedError("E_SERVER", "下载失败 HTTP " + resp.status);
+            fs.writeFileSync(saved, Buffer.from(await resp.arrayBuffer()));
+          }
+          emit("done", 100, saved);
+        } catch (err) {
+          emit("failed", 0, err instanceof Error ? err.message : String(err));
+        }
+      })();
+      return { jobId };
     },
   };
 }
@@ -2617,8 +2707,13 @@ export function registerIpcHandlers(
   ipcMain.handle("repo.selectDirectory", () => repo.selectDirectory());
   ipcMain.handle("repo.add", (_e, payload: unknown) => repo.add(payload));
   ipcMain.handle("repo.remove", (_e, payload: unknown) => repo.remove(payload));
-  const download = createDownloadHandlers({ aria2 });
+  const download = createDownloadHandlers({
+    aria2,
+    downloadRootResolver,
+    onEvent: broadcast,
+  });
   ipcMain.handle("download.engineStatus", () => download.engineStatus());
+  ipcMain.handle("download.start", (_e, payload: unknown) => download.start(payload));
   ipcMain.handle("logDownload.getConfig", () => logDownload.getConfig());
   ipcMain.handle("logDownload.saveConfig", (_e, payload: unknown) => logDownload.saveConfig(payload));
   ipcMain.handle("logDownload.list", () => logDownload.list());
