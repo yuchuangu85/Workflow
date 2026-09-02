@@ -78,6 +78,51 @@ describe("Pipeline（S12）", () => {
     expect(fsm.state.nodeIndex).toBe(1);
   });
 
+  it("运行轮次失效后忽略异步节点结果", async () => {
+    const fsm = new TaskFSM(createTask("MX-STALE"));
+    let resolveNode!: (result: { nextPhase: string }) => void;
+    const nodeResult = new Promise<{ nextPhase: string }>((resolve) => {
+      resolveNode = resolve;
+    });
+    let current = true;
+    let finished = false;
+    const pipeline = new Pipeline(fsm, {
+      nodes: [{ name: "N1", run: async () => nodeResult }],
+      isCurrentRun: () => current,
+      events: { onNodeFinished: () => { finished = true; } },
+    });
+    const run = pipeline.run();
+    await Promise.resolve();
+    current = false;
+    resolveNode({ nextPhase: "FETCHED" });
+
+    const state = await run;
+    expect(state.phase).toBe("QUERYING");
+    expect(state.nodeIndex).toBe(0);
+    expect(finished).toBe(false);
+  });
+
+  it("运行轮次失效后忽略异步节点异常", async () => {
+    const fsm = new TaskFSM(createTask("MX-STALE-ERROR"));
+    let rejectNode!: (error: Error) => void;
+    const nodeResult = new Promise<never>((_resolve, reject) => {
+      rejectNode = reject;
+    });
+    let current = true;
+    const pipeline = new Pipeline(fsm, {
+      nodes: [{ name: "N1", run: async () => nodeResult }],
+      isCurrentRun: () => current,
+    });
+    const run = pipeline.run();
+    await Promise.resolve();
+    current = false;
+    rejectNode(new Error("旧请求失败"));
+
+    const state = await run;
+    expect(state.phase).toBe("QUERYING");
+    expect(state.nodeIndex).toBe(0);
+    expect(state.status).toBe("RUNNING");
+  });
   it("断点续跑：序列化重启后从剩余节点继续", async () => {
     const fsm = new TaskFSM(createTask("MX-1"));
     // 手动推进前 3 个节点后模拟重启。

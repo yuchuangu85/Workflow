@@ -2,7 +2,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
 import type { JiraRestClient } from "@mx/jira-client";
 import { GateManager } from "@mx/task-core";
@@ -85,6 +85,54 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
     if (Date.now() - start > timeoutMs) throw new Error("等待超时");
     await delay(20);
   }
+}
+
+function createBlockingN1Registry(ticketKey: string) {
+  let calls = 0;
+  let resolveFirst!: (ticket: JiraTicket) => void;
+  const first = new Promise<JiraTicket>((resolve) => {
+    resolveFirst = resolve;
+  });
+  const source = {
+    getIssue: vi.fn(async (key: string) => {
+      calls += 1;
+      return calls === 1 ? first : fakeTicket(key);
+    }),
+  };
+  tickets.upsert({
+    ...fakeTicket(ticketKey),
+    components: "[]",
+    labels: "[]",
+    fix_versions: "[]",
+    affects_versions: "[]",
+    description_md: "",
+    created_at: "2026-02-03T00:00:00.000Z",
+    updated_at: "2026-02-04T00:00:00.000Z",
+  });
+  const blockingRegistry = new TaskRegistry({
+    tickets,
+    tasks,
+    audit,
+    gate: new GateManager(),
+    jira: undefined,
+    ticketSource: source,
+    workflow,
+    downloadRoot: path.join(dir, `downloads-${ticketKey}`),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+    onEvent: () => undefined,
+    upsertTicket: (t) =>
+      tickets.upsert({
+        ...t,
+        components: JSON.stringify(t.components),
+        labels: JSON.stringify(t.labels),
+        fix_versions: JSON.stringify(t.fixVersions),
+        affects_versions: JSON.stringify(t.affectsVersions),
+        description_md: t.descriptionMd,
+        created_at: t.createdAt,
+        updated_at: t.updatedAt,
+      }),
+  }, { maxConcurrentTasks: 1 });
+  return { registry: blockingRegistry, calls: () => calls, resolveFirst };
 }
 
 async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = true): Promise<void> {
@@ -286,6 +334,48 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(runner.state.status).toBe("RUNNING");
   });
 
+  it("暂停 N1 后继续会立即启动新请求，不等待旧请求结束", async () => {
+    const race = createBlockingN1Registry("MX-PAUSE-RESUME");
+    const runner = await race.registry.create("MX-PAUSE-RESUME");
+    await waitFor(() => race.calls() === 1);
+
+    runner.pause();
+    await runner.resume();
+    try {
+      await waitFor(() => race.calls() === 2);
+      await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+      expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
+      expect(runner.queueState).toBe("RUNNING");
+    } finally {
+      race.resolveFirst(fakeTicket("MX-PAUSE-RESUME"));
+    }
+    await delay(20);
+    expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
+  });
+
+  it("中止 N1 后重试会立即启动新请求，不等待旧请求结束", async () => {
+    const race = createBlockingN1Registry("MX-ABORT-RETRY");
+    const runner = await race.registry.create("MX-ABORT-RETRY");
+    await waitFor(() => race.calls() === 1);
+
+    runner.abort("用户中止");
+    runner.retry();
+    expect(runner.state).toMatchObject({ phase: "QUERYING", nodeIndex: 0, status: "RUNNING" });
+    // 调度器同步领取刚入队的新代际，因此这里已进入 RUNNING，而非等待旧请求释放槽位。
+    expect(runner.queueState).toBe("RUNNING");
+
+    try {
+      await waitFor(() => race.calls() === 2);
+      await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+      expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
+      expect(runner.queueState).toBe("RUNNING");
+      expect(tasks.get(runner.state.id)).toMatchObject({ phase: "FETCHED", node_index: 1, queue_state: "RUNNING" });
+    } finally {
+      race.resolveFirst(fakeTicket("MX-ABORT-RETRY"));
+    }
+    await delay(20);
+    expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
+  });
   it("事件与审计可回溯", () => {
     const rows = audit.query({ taskId: registry.list()[0]?.state.id ?? "" });
     expect(rows.length).toBeGreaterThan(0);

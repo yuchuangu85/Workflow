@@ -253,7 +253,9 @@ export class TaskRunner {
   queueState: QueueState;
   private walkOrder: WalkOrderRequest | null = null;
   private readonly pipeline: Pipeline;
-  private running = false;
+  /** 正在占用调度槽位的当前执行代际；旧代际完成时不得阻塞或清空新代际。 */
+  private activeRunGeneration: number | null = null;
+  private runGeneration = 0;
   private lastPhase: string;
   private nodeStartPhase: string;
   private lastRecordedPhase: string;
@@ -508,10 +510,11 @@ export class TaskRunner {
       // N1 拉取工单（QUERYING → FETCHED）：REST 优先，未配置时退到 Jira MCP。
       {
         name: "N1 拉取工单",
-        run: async () => {
+        run: async (ctx) => {
           const source = this.deps.jira ?? this.deps.ticketSource;
           if (!source) throw new TypedError("E_AUTH", "未配置 Jira 实例或 Jira MCP");
           const t = await source.getIssue(key);
+          if (ctx.isCurrentRun && !ctx.isCurrentRun()) return;
           this.deps.upsertTicket(t);
           this.output.ticket = t;
           return { nextPhase: "FETCHED" };
@@ -881,21 +884,30 @@ export class TaskRunner {
   }
 
   async start(): Promise<TaskState> {
-    if (this.running) return this.state;
+    const generation = this.runGeneration;
+    if (this.activeRunGeneration === generation) return this.state;
     if (this.queueState !== "RUNNING") return this.state;
-    this.running = true;
+    this.activeRunGeneration = generation;
     try {
       const before = this.state.phase;
-      await this.pipeline.run();
-      if (this.state.phase !== before) this.persist();
+      await this.pipeline.run(() => this.runGeneration === generation);
+      if (this.runGeneration === generation && this.state.phase !== before) this.persist();
       return this.state;
     } finally {
-      this.running = false;
-      this.deps.onTaskRunSettled?.(this.state.id);
+      // 暂停/中止/重试会使旧代际失效；它的迟到结束不能释放新代际的槽位。
+      if (this.activeRunGeneration === generation) {
+        this.activeRunGeneration = null;
+        this.deps.onTaskRunSettled?.(this.state.id);
+      }
     }
   }
 
+  get isRunning(): boolean {
+    return this.activeRunGeneration === this.runGeneration;
+  }
+
   pause(): void {
+    this.runGeneration += 1;
     this.fsm.pause();
     this.queueState = "PAUSED_BY_USER";
     this.persist();
@@ -927,6 +939,7 @@ export class TaskRunner {
   }
 
   abort(reason: string): void {
+    this.runGeneration += 1;
     this.fsm.abort(reason);
     this.queueState = "PAUSED_BY_USER";
     this.persist();
@@ -935,15 +948,18 @@ export class TaskRunner {
 
   private async continuePipeline(): Promise<void> {
     this.fsm.state.status = "RUNNING";
-    if (this.queueState !== "RUNNING") {
-      if (this.queueState === "PAUSED_BY_USER") this.queueState = "QUEUED";
+    // 人工确认期间不占执行槽位；确认后必须重新经调度器领取槽位，
+    // 不能绕过并发上限直接续跑。
+    if (this.queueState !== "RUNNING" || !this.isRunning) {
+      this.queueState = "QUEUED";
       this.persist();
       this.deps.onQueueStateChanged?.(this.state.id);
       return;
     }
     this.persist();
+    const generation = this.runGeneration;
     try {
-      await this.pipeline.resume();
+      await this.pipeline.resume(() => this.runGeneration === generation);
     } finally {
       // 审批续跑可能直接走到 DONE/FAILED；此时 start() 不会再次包住这轮，
       // 必须通知调度器释放槽位并放行 FIFO 队首任务。
@@ -1287,6 +1303,7 @@ export class TaskRunner {
     }
     this.pending = null;
     this.walkOrder = null;
+    this.runGeneration += 1;
     // 写入新一轮分析分界；审计和流程记录流均保留此前轮次，方便完整追溯。
     this.deps.audit.append({
       actor: "human",
@@ -1313,7 +1330,7 @@ export class TaskRunner {
 export interface QueueCounts {
   queued: number;
   running: number;
-  /** 停在门禁等人工决定的任务数——顶栏角标显示的就是这个（UI §14 N1）。 */
+  /** 停在门禁等人工决定的任务数；不占执行并发槽位。 */
   waitingHuman: number;
   paused: number;
 }
@@ -1368,10 +1385,12 @@ export class TaskRegistry {
 
   private occupiesSlot(runner: TaskRunner): boolean {
     return (
-      runner.queueState === "RUNNING" &&
-      runner.state.status === "RUNNING" &&
-      runner.state.phase !== "DONE" &&
-      runner.state.phase !== "FAILED"
+      runner.isRunning ||
+      (runner.queueState === "RUNNING" &&
+        runner.state.status === "RUNNING" &&
+        runner.pending === null &&
+        runner.state.phase !== "DONE" &&
+        runner.state.phase !== "FAILED")
     );
   }
 
@@ -1412,6 +1431,10 @@ export class TaskRegistry {
         if (!taskId) break;
         const runner = this.runners.get(taskId);
         if (!runner || runner.queueState !== "QUEUED" || runner.state.status !== "RUNNING") continue;
+        if (runner.isRunning) {
+          this.queuedIds.push(taskId);
+          break;
+        }
         runner.queueState = "RUNNING";
         runner.persist();
         active += 1;

@@ -23,10 +23,19 @@ export interface JiraTicketSource {
 interface McpCaller {
   call(request: ToolCallRequest): Promise<ToolCallResult>;
   listTools(filter?: { serverId?: string; enabledOnly?: boolean }): ToolEntry[];
+  /** 可选：真实 McpManager 用于在启动建连期间等待工具注册；测试/旧调用方可省略。 */
+  listServers?(): Array<{ id: string; state: string }>;
   setToolEnabled?(qualifiedName: string, enabled: boolean): void;
 }
 
 const REQUIRED_MESSAGE = "必须先在设置 > Jira MCP 完成配置";
+const MCP_TOOL_READY_TIMEOUT_MS = 5_000;
+const MCP_TOOL_READY_POLL_MS = 50;
+const MCP_STARTUP_STATES = new Set(["IDLE", "SPAWNING", "CONNECTING", "INITIALIZING", "RECONNECTING"]);
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function requiredError(): TypedError {
   return new TypedError("E_VALIDATION", REQUIRED_MESSAGE);
@@ -504,19 +513,38 @@ export class JiraMcpTicketSource implements JiraTicketSource {
     return config;
   }
 
-  private tools(serverId: string): ToolEntry[] {
-    return this.caller.listTools({ serverId });
+  /**
+   * 恢复持久化任务会与 MCP 建连并发执行。仅在所选服务器明确处于启动/重连状态且
+   * 工具注册表为空时短暂等待，避免把启动窗口误判成“服务器未暴露 Jira 工具”。
+   */
+  private async tools(serverId: string): Promise<ToolEntry[]> {
+    let tools = this.caller.listTools({ serverId });
+    if (tools.length > 0) return tools;
+
+    const listServers = this.caller.listServers;
+    if (!listServers) return tools;
+    const state = () => listServers().find((server) => server.id === serverId)?.state;
+    if (!MCP_STARTUP_STATES.has(state() ?? "")) return tools;
+
+    const deadline = Date.now() + MCP_TOOL_READY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      await delay(MCP_TOOL_READY_POLL_MS);
+      tools = this.caller.listTools({ serverId });
+      if (tools.length > 0) return tools;
+      if (!MCP_STARTUP_STATES.has(state() ?? "")) return tools;
+    }
+    return tools;
   }
 
   private enableTool(tool: ToolEntry): void {
     if (!tool.enabled) this.caller.setToolEnabled?.(tool.qualifiedName, true);
   }
 
-  private resolveTool(
+  private async resolveTool(
     serverId: string,
     kind: JiraToolKind,
-  ): { tool: ToolEntry; tools: ToolEntry[] } {
-    const tools = this.tools(serverId);
+  ): Promise<{ tool: ToolEntry; tools: ToolEntry[] }> {
+    const tools = await this.tools(serverId);
     const tool = findTool(tools, kind);
     if (!tool) throw toolNotFound(kind, tools);
     return { tool, tools };
@@ -546,7 +574,7 @@ export class JiraMcpTicketSource implements JiraTicketSource {
     const projectKey = options.projectKey?.trim() || undefined;
     const maxResults = options.maxResults ?? 50;
     const config = this.config();
-    const tools = this.tools(config.serverId);
+    const tools = await this.tools(config.serverId);
     const tool = findTool(tools, "naturalLanguageSearch");
     if (!tool) {
       // 服务器只提供 JQL 搜索时降级为全文匹配，而不是直接失败或误用结构化工具。
@@ -573,7 +601,7 @@ export class JiraMcpTicketSource implements JiraTicketSource {
     const config = this.config();
     const startAt = options.startAt ?? 0;
     const maxResults = options.maxResults ?? 50;
-    const { tool } = this.resolveTool(config.serverId, "search");
+    const { tool } = await this.resolveTool(config.serverId, "search");
     this.enableTool(tool);
     const raw = await this.invoke(
       config.serverId,
@@ -596,7 +624,7 @@ export class JiraMcpTicketSource implements JiraTicketSource {
 
   async getIssue(key: string): Promise<JiraTicket> {
     const config = this.config();
-    const tools = this.tools(config.serverId);
+    const tools = await this.tools(config.serverId);
     const tool = findTool(tools, "get");
     if (!tool) {
       const page = await this.searchPage(`key = "${quoteJql(key)}"`, { startAt: 0, maxResults: 2 });

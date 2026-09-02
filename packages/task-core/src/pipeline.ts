@@ -9,6 +9,7 @@ const log = createLogger("task.pipeline");
 export interface PipelineContext {
   state: TaskState;
   output: Record<string, unknown>;
+  isCurrentRun?: () => boolean;
 }
 
 export interface PipelineNode {
@@ -30,6 +31,7 @@ export interface PipelineOptions {
   isPaused?: () => boolean;
   isAborted?: () => boolean;
   maxIterations?: number;
+  isCurrentRun?: () => boolean;
 }
 
 // 节点按目标相位注册：run 返回 nextPhase（TaskPhase 字符串）由 fsm 校验迁移。
@@ -40,14 +42,16 @@ export class Pipeline {
   ) {}
 
   // 从当前节点继续（断点续跑：序列化/反序列化后重新构造即从此相位续跑）。
-  async run(): Promise<TaskState> {
+  async run(isCurrentRun?: () => boolean): Promise<TaskState> {
     const { nodes, events } = this.options;
+    const current = isCurrentRun ?? this.options.isCurrentRun;
     let guard = 0;
     while (
       this.fsm.state.status === "RUNNING" &&
       this.fsm.state.phase !== "DONE" &&
       this.fsm.state.phase !== "FAILED"
     ) {
+      if (current && !current()) break;
       if (++guard > (this.options.maxIterations ?? 50)) {
         this.fsm.fail("迭代超限");
         break;
@@ -65,7 +69,11 @@ export class Pipeline {
         this.fsm.fail("缺少节点实现: index=" + this.fsm.state.nodeIndex);
         break;
       }
-      const ctx: PipelineContext = { state: this.fsm.state, output: {} };
+      const ctx: PipelineContext = {
+        state: this.fsm.state,
+        output: {},
+        isCurrentRun: current,
+      };
       events?.onNodeStarted?.(node.name, ctx);
       const start = Date.now();
       const retries = node.retries ?? 1;
@@ -74,6 +82,7 @@ export class Pipeline {
       for (let attempt = 0; attempt <= retries && !ok; attempt += 1) {
         try {
           const r = await node.run(ctx);
+          if (current && !current()) return this.fsm.state;
           ok = true;
           // 先应用相位迁移：等待人工的节点（如方案审批）相位也应推进到目标态。
           if (r?.nextPhase) {
@@ -84,6 +93,7 @@ export class Pipeline {
             return this.fsm.state; // 等待人工：挂起（审批走 Gate 后由外部驱动继续）
           }
         } catch (err) {
+          if (current && !current()) return this.fsm.state;
           lastErr = err instanceof Error ? err : new Error(String(err));
           log.warn({ node: node.name, attempt, err }, "节点失败，重试");
         }
@@ -101,9 +111,9 @@ export class Pipeline {
   }
 
   // 人工审批通过后继续执行（等待人工节点之后）。
-  async resume(): Promise<TaskState> {
+  async resume(isCurrentRun?: () => boolean): Promise<TaskState> {
     if (this.fsm.state.status === "PAUSED") this.fsm.resume();
-    return this.run();
+    return this.run(isCurrentRun);
   }
 }
 

@@ -450,6 +450,57 @@ describe("Jira MCP 独立必填配置", () => {
     await expect(source.searchNaturalLanguage("查询登录问题")).rejects.toThrow(/自然语言工单搜索/);
   });
 
+  it("MCP 建连期间等待工具注册后再拉取单条工单", async () => {
+    const { store } = setup();
+    store.save({ version: 1, serverId: "jira-prod" });
+    let toolsReady = false;
+    const call = vi.fn(async () => ({
+      ok: true,
+      data: { issue: { key: "MX-2", summary: "登录失败", status: "Open" } },
+      latencyMs: 1,
+      fallbackUsed: [],
+    }));
+    const listTools = vi.fn(() =>
+      toolsReady
+        ? [
+            {
+              serverId: "jira-prod",
+              tool: "jira_get_issue",
+              qualifiedName: "jira.jira_get_issue",
+              enabled: true,
+              source: "mcp" as const,
+              inputSchema: {
+                type: "object",
+                properties: { issue_key: { type: "string" } },
+              },
+            },
+          ]
+        : [],
+    );
+    const source = new JiraMcpTicketSource(store, {
+      call,
+      listTools,
+      listServers: () => {
+        if (!toolsReady) {
+          toolsReady = true;
+          return [{ id: "jira-prod", state: "CONNECTING" }];
+        }
+        return [{ id: "jira-prod", state: "READY" }];
+      },
+    });
+
+    await expect(source.getIssue("MX-2")).resolves.toMatchObject({
+      key: "MX-2",
+      title: "登录失败",
+    });
+    expect(listTools).toHaveBeenCalledTimes(2);
+    expect(call).toHaveBeenCalledWith({
+      serverId: "jira-prod",
+      tool: "jira_get_issue",
+      args: { issue_key: "MX-2" },
+    });
+  });
+
   it("自动发现单条工单工具并适配 issue_key 参数", async () => {
     const { store } = setup();
     store.save({ version: 1, serverId: "jira-prod" });

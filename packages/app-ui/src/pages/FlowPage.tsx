@@ -256,6 +256,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     );
   }
 
+  const isQueued = view.queueState === "QUEUED";
   const nodeState = (node: string): NodeState => {
     const idx = STAGES.flatMap((s) => s.nodes).indexOf(node);
     if (view.status === "ABORTED" && idx === view.nodeIndex) return "aborted";
@@ -263,18 +264,22 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     if (view.status === "PAUSED" && idx === view.nodeIndex) return "paused";
     if (view.pending && idx === view.nodeIndex) return "waiting";
     if (idx < view.nodeIndex || view.phase === "DONE") return "done";
+    // 队列尚未领取执行槽位时，当前节点不能误标为 running。
+    if (isQueued && idx === view.nodeIndex) return "pending";
     if (idx === view.nodeIndex) return "running";
     return "pending";
   };
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
-  const flowStatusLabel = view.status === "ABORTED" ? "中止" : view.phase;
+  const flowStatusLabel = view.status === "ABORTED" ? "中止" : isQueued ? t("排队中") : view.phase;
+  const flowStatusTone =
+    isQueued ? "purple" : view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue";
   const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
   const canContinue =
     view.live &&
     !taskFinished &&
     !view.pending &&
-    (view.status === "PAUSED" || view.queueState === "QUEUED");
+    (view.status === "PAUSED");
   const savedPendingTitle =
     view.pending &&
     typeof view.pending.payload === "object" &&
@@ -334,10 +339,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         <h2 style={{ margin: 0 }}>
           {view.ticketKey} {t("分析流程")}
         </h2>
-        <StatusBadge
-          text={flowStatusLabel}
-          tone={view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue"}
-        />
+        <StatusBadge text={flowStatusLabel} tone={flowStatusTone} />
         {view.lastError && view.status !== "ABORTED" && (
           <span className="error-message">{view.lastError}</span>
         )}

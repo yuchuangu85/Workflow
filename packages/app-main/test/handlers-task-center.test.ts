@@ -516,24 +516,19 @@ describe("task.get 任务详情", () => {
 });
 
 describe("并发槽与 FIFO 队列", () => {
-  it("最多运行一个时第 2 个进入队列，释放槽位后按 FIFO 补位", async () => {
+  it("等待人工的任务释放执行槽位，后续任务无需中止前序任务即可补位", async () => {
     const { registry, handlers } = makeHarness({ maxConcurrentTasks: 1 });
     const first = await registry.create("MX-QUEUE-1");
     await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
     expect(first.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
 
     const second = await registry.create("MX-QUEUE-2");
-    expect(second.queueState).toBe("QUEUED");
-    expect(handlers.queueCounts()).toMatchObject({ queued: 1, waitingHuman: 1, running: 0 });
-
-    first.abort("测试释放并发槽");
     await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
     expect(second.queueState).toBe("RUNNING");
-    expect(taskDao.get(first.state.id)?.queue_state).toBe("ABORTED");
-    expect(handlers.queueCounts()).toMatchObject({ queued: 0, paused: 0 });
+    expect(handlers.queueCounts()).toMatchObject({ queued: 0, waitingHuman: 2, running: 0 });
   });
 
-  it("任务终态结束后自动释放槽位并放行队首", async () => {
+  it("任务终态结束不阻塞其他等待人工的任务", async () => {
     const { registry, handlers } = makeHarness({ maxConcurrentTasks: 1 });
     const first = await registry.create("MX-QUEUE-3");
     await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
@@ -545,13 +540,13 @@ describe("并发槽与 FIFO 队列", () => {
     expect(first.pending?.gate).toBe("G1");
 
     const second = await registry.create("MX-QUEUE-4");
-    expect(second.queueState).toBe("QUEUED");
+    await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
+    expect(second.queueState).toBe("RUNNING");
 
     await first.decide(first.pending!.approvalId, "reject", undefined, "测试终止");
-    await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
     expect(first.state.phase).toBe("FAILED");
-    expect(second.queueState).toBe("RUNNING");
-    expect(handlers.queueCounts().queued).toBe(0);
+    expect(second.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
+    expect(handlers.queueCounts()).toMatchObject({ queued: 0, waitingHuman: 1, running: 0 });
   });
 });
 

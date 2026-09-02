@@ -694,6 +694,22 @@ describe("FlowPage（S17）", () => {
     });
   });
 
+  it("排队中的任务不显示继续执行按钮", async () => {
+    const view: TaskView = {
+      ...baseView,
+      pending: null,
+      phase: "QUERYING",
+      nodeIndex: 0,
+      queueState: "QUEUED",
+    };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("排队中")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /pending N1 拉取工单/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /继续执行/ })).toBeNull();
+  });
+
   it("用户终止后显示重试，保留记录流并按新一轮检查点显示节点状态", async () => {
     const abortedView: TaskView = {
       ...baseView,
