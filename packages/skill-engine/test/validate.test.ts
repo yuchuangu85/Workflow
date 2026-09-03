@@ -66,4 +66,13 @@ describe("semanticValidate（语义校验）", () => {
   it("assertValidManifest 抛带定位的错误", () => {
     expect(() => assertValidManifest({ ...BUILTIN_SKILLS[0], version: "1" })).toThrow(/version/);
   });
+
+  it("拒绝旧实验性 Application Skill 字段，并给出迁移错误", () => {
+    expect(() =>
+      assertValidManifest({
+        ...BUILTIN_SKILLS[0],
+        runtime: { python: "/usr/bin/python3" },
+      }),
+    ).toThrow(/Legacy Application Skill field "runtime".*configured Application Skill Root and declared Tool/);
+  });
 });

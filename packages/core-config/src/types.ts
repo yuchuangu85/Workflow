@@ -97,8 +97,16 @@ export interface SkillRootConfig {
   runtime: SkillRootRuntimeConfig;
 }
 
+export interface ApplicationSkillMcpCatalogProviderConfig {
+  /** Explicit read-only MCP server identity; no implicit default server exists. */
+  serverId: string;
+}
+
 export interface ApplicationSkillsConfig {
   roots?: SkillRootConfig[];
+  catalogProviders?: {
+    mcpSkillLoader?: ApplicationSkillMcpCatalogProviderConfig;
+  };
   limits?: {
     maxDiscoveryDepth?: number;
     maxCandidates?: number;

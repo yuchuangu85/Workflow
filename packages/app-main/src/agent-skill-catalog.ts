@@ -7,7 +7,6 @@ import {
   ApplicationSkillCatalog,
   type ApplicationSkillRootStoreReader,
 } from "./application-skill-catalog";
-import { findSkillDirectory, discoverPythonSkillAssets } from "./skill-python-assets";
 import { ApplicationSkillActivationService } from "./application-skill-activation";
 
 export interface SkillCatalogEntry {
@@ -108,10 +107,29 @@ export interface AgentSkillLoaderMcpProviderOptions {
 interface AgentSkillLoaderListItem {
   name?: unknown;
   description?: unknown;
-  source_root?: unknown;
 }
 
 const DEFAULT_MAX_SKILL_BYTES = 512 * 1024;
+const MCP_SKILL_LOADER_PREFIX = "mcp-skill-loader:";
+
+function mcpCatalogIdentity(serverId: string, skillName: string): string {
+  return `${MCP_SKILL_LOADER_PREFIX}${encodeURIComponent(serverId)}/${encodeURIComponent(skillName)}`;
+}
+
+function skillNameFromMcpCatalogIdentity(serverId: string, entry: SkillCatalogEntry): string {
+  const prefix = `${MCP_SKILL_LOADER_PREFIX}${encodeURIComponent(serverId)}/`;
+  if (!entry.id.startsWith(prefix) || entry.source !== entry.id) {
+    throw new Error(`MCP Skill 条目不属于已配置的只读 Catalog: ${entry.id}`);
+  }
+  const encoded = entry.id.slice(prefix.length);
+  try {
+    const skillName = decodeURIComponent(encoded);
+    if (!skillName.trim() || mcpCatalogIdentity(serverId, skillName) !== entry.id) throw new Error();
+    return skillName;
+  } catch {
+    throw new Error(`MCP Skill 条目无效: ${entry.id}`);
+  }
+}
 
 function textResult(result: ToolCallResult, tool: string): string {
   if (!result.ok) throw new Error(result.error?.message ?? `${tool} 调用失败`);
@@ -170,13 +188,15 @@ export class AgentSkillLoaderMcpProvider implements SkillCatalogProvider {
     const byId = new Map<string, SkillCatalogEntry>();
     for (const item of raw as AgentSkillLoaderListItem[]) {
       if (typeof item.name !== "string" || !item.name.trim()) continue;
-      const id = item.name.trim();
-      if (byId.has(id)) continue;
-      byId.set(id, {
-        id,
-        name: id,
+      const name = item.name.trim();
+      const identity = mcpCatalogIdentity(this.options.serverId, name);
+      if (byId.has(identity)) continue;
+      byId.set(identity, {
+        id: identity,
+        name,
         description: typeof item.description === "string" ? item.description.trim() : "",
-        source: typeof item.source_root === "string" ? item.source_root : "",
+        // MCP metadata never becomes a local path or a Script execution authority.
+        source: identity,
       });
     }
     return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -184,10 +204,11 @@ export class AgentSkillLoaderMcpProvider implements SkillCatalogProvider {
 
   async load(entry: SkillCatalogEntry): Promise<AgentSkillContext> {
     if (!this.available()) throw new Error(`Skill MCP 服务未就绪: ${this.options.serverId}`);
+    const skillName = skillNameFromMcpCatalogIdentity(this.options.serverId, entry);
     const result = await this.client.call({
       serverId: this.options.serverId,
       tool: "read_skill",
-      args: { skill_name: entry.id },
+      args: { skill_name: skillName },
     });
     const content = textResult(result, "read_skill");
     if (Buffer.byteLength(content, "utf8") > this.maxSkillBytes) {
@@ -195,8 +216,6 @@ export class AgentSkillLoaderMcpProvider implements SkillCatalogProvider {
     }
     const { metadata, body } = splitSkillDocument(content);
     if (!body) throw new Error(`Skill 正文为空: ${entry.id}`);
-    const skillDirectory = findSkillDirectory(entry.source, entry.id);
-    const scripts = skillDirectory ? discoverPythonSkillAssets(skillDirectory) : [];
     return {
       id: entry.id,
       name: metadata.get("name") || entry.name,
@@ -205,8 +224,58 @@ export class AgentSkillLoaderMcpProvider implements SkillCatalogProvider {
       source: entry.source,
       sha256: createHash("sha256").update(content).digest("hex"),
       instructions: body,
-      ...(scripts.length > 0 ? { scripts } : {}),
     };
+  }
+}
+
+/**
+ * Local Roots are required. Explicitly configured remote catalogs are optional
+ * read-only metadata providers: their outages are isolated and cannot alter
+ * local Root state or route Script execution to MCP content.
+ */
+export class LocalFirstSkillCatalogProvider implements SkillCatalogProvider {
+  private readonly entries = new Map<string, SkillCatalogProvider>();
+
+  constructor(
+    private readonly local: SkillCatalogProvider,
+    private readonly optional: readonly SkillCatalogProvider[] = [],
+  ) {}
+
+  private key(entry: SkillCatalogEntry): string {
+    return `${entry.id}\u0000${entry.source}`;
+  }
+
+  async list(): Promise<SkillCatalogEntry[]> {
+    const localEntries = await this.local.list();
+    const listed = new Map<string, SkillCatalogEntry>();
+    this.entries.clear();
+    for (const entry of localEntries) {
+      listed.set(this.key(entry), entry);
+      this.entries.set(this.key(entry), this.local);
+    }
+    for (const provider of this.optional) {
+      try {
+        for (const entry of await provider.list()) {
+          const key = this.key(entry);
+          if (listed.has(key)) continue;
+          listed.set(key, entry);
+          this.entries.set(key, provider);
+        }
+      } catch {
+        // Optional MCP catalog errors must not change local Root availability.
+      }
+    }
+    return [...listed.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async load(entry: SkillCatalogEntry, options?: SkillCatalogLoadOptions): Promise<AgentSkillContext> {
+    let provider = this.entries.get(this.key(entry));
+    if (!provider) {
+      await this.list();
+      provider = this.entries.get(this.key(entry));
+    }
+    if (!provider) throw new Error(`Application Skill 不在当前 Catalog 中: ${entry.id}`);
+    return provider.load(entry, options);
   }
 }
 

@@ -43,7 +43,7 @@ interface UserError {
 
 ---
 
-## 2. 错误码全表（16）
+## 2. 错误码全表（40）
 
 | code                | 触发域            | title 模板             | action 模板              |
 | ------------------- | ----------------- | ---------------------- | ------------------------ |
@@ -63,8 +63,32 @@ interface UserError {
 | E_INTERNAL          | 未预期            | 发生内部错误           | 复制错误 ID 并导出诊断包 |
 | E_SANDBOX_DENIED    | 沙箱              | 写入被安全策略拒绝     | 检查目标路径范围         |
 | E_DISK_FULL         | 磁盘              | 磁盘空间不足           | 清理工作区或调整预算     |
+| E_SKILL_SOURCE_CHANGED | Application Skill | Skill 源已变化 | 重新激活后重试 |
+| E_SKILL_UNSAFE_PATH | Application Skill | Skill 路径不安全 | 修正 Root/资源路径 |
+| E_SKILL_LIMIT | Application Skill | Skill 包超过限制 | 缩小包或调整受控限制 |
+| E_SKILL_ACTIVATION_NOT_FOUND | Application Skill | 激活快照不存在 | 重新加载 Skill |
+| E_SKILL_NOT_FOUND | Application Skill | Skill 不存在 | 刷新 Root 后重试 |
+| E_SKILL_RESOURCE_NOT_FOUND | Application Skill | Snapshot 资源不存在 | 检查资源路径 |
+| E_SKILL_GRANT_REQUIRED | Application Skill | Root 尚未获授权 | 审查并授权 Root |
+| E_SKILL_GRANT_INVALID | Application Skill | Root 授权无效 | 重新审查 Root |
+| E_SKILL_PYTHON_NOT_CONFIGURED | Application Skill | 未配置 Python | 配置受控解释器 |
+| E_SKILL_PYTHON_INVALID | Application Skill | Python 不可用 | 修正解释器配置 |
+| E_SKILL_RUNTIME_UNAVAILABLE | Application Skill | Runtime 不可用 | 检查 Runtime 配置 |
+| E_SKILL_ENVIRONMENT_BUSY | Application Skill | 环境正被占用 | 等待后重试 |
+| E_SKILL_ENVIRONMENT_FAILED | Application Skill | 环境准备失败 | 查看脱敏诊断并修复 |
+| E_SKILL_ENVIRONMENT_REQUIRED | Application Skill | 环境尚未准备 | 先准备环境 |
+| E_SKILL_TOOL_NOT_DECLARED | Application Skill Tool | Tool 未声明 | 使用已声明 Tool |
+| E_SKILL_TOOL_INPUT_INVALID | Application Skill Tool | Tool 输入无效 | 修正输入 |
+| E_SKILL_TOOL_OUTPUT_INVALID | Application Skill Tool | Tool 输出无效 | 修复 Tool 输出 |
+| E_SKILL_TOOL_PROTOCOL_INVALID | Application Skill Tool | Tool 协议无效 | 修复 Tool 协议 |
+| E_SKILL_TOOL_TIMEOUT | Application Skill Tool | Tool 调用超时 | 重试或缩小任务 |
+| E_SKILL_TOOL_CANCELLED | Application Skill Tool | Tool 调用已取消 | 重新确认后执行 |
+| E_SKILL_TOOL_OUTPUT_LIMIT | Application Skill Tool | Tool 输出超限 | 缩小输出 |
+| E_SKILL_TOOL_EXIT_NONZERO | Application Skill Tool | Tool 进程失败退出 | 查看脱敏错误并修复 |
+| E_SKILL_TOOL_ARTIFACT_INVALID | Application Skill Tool | Artifact 无效 | 修正 Artifact 输出 |
+| E_SKILL_TOOL_RUNTIME_UNAVAILABLE | Application Skill Tool | Tool Runtime 不可用 | 检查后端和环境 |
 
-上述 16 项均已纳入当前 IPC 类型与运行时校验数组，不再区分“补充码”。
+上述 40 项均已纳入当前 IPC 类型与运行时校验数组；Application Skill 失败码不会携带路径、脚本源码、Tool 输入、输出或 stderr。
 
 ---
 
@@ -100,7 +124,7 @@ flowchart LR
 
 ## 5. 验收标准
 
-- [x] 16 个错误码落入 IPC 类型与常量数组
+- [x] 40 个错误码落入 IPC 类型与常量数组
 - [ ] 每个错误实例生成 errId 且 UI/日志/诊断包三处可互查
 - [ ] 文案长度与脱敏规则校验通过（title/message/action）
 - [ ] 连锁错误展示 causeChain，根因链完整

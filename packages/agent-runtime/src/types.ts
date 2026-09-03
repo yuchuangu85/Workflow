@@ -72,12 +72,6 @@ export interface AgentSkillContext {
   source: string;
   sha256: string;
   instructions: string;
-  scripts?: Array<{
-    path: string;
-    content: string;
-    sha256: string;
-    size: number;
-  }>;
 }
 
 export interface AgentContext {

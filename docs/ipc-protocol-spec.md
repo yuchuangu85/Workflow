@@ -182,6 +182,11 @@ interface IpcError {
 | skill.import / export                | { content? / ids? }                                     | 结果 / json                                                          | 导入导出                                                           |
 | skill.setDefault                     | { node, id }                                            | { ok }                                                               | 每节点默认 skill                                                   |
 | skill.testRender                     | { id, sampleContext? }                                  | { output, ruleResults[] }                                            | 测试渲染                                                           |
+| skillRoot.list / save / delete / rescan / catalog | { root?/id? } | roots / { ok } / catalog | 显式 Application Skill Root 管理 |
+| applicationSkill.list / load / readResource | { skillId?/activationId?/path? } | skills / activation / resource | Snapshot 只读访问；不返回本地路径 |
+| applicationSkill.reviewTrust / grantTrust / revokeTrust | { rootId } | review / { ok } | Root 信任门禁 |
+| applicationSkill.checkPython / prepareEnvironment / testActivate / testTool | { rootId?/skillId?/tool? } | readiness / result | 受控 Runtime 与 Tool 验证 |
+| agent.setSkillBinding                | { agentId, binding }                                   | { ok }                                                               | Agent 与 Application Skill 逻辑 ID 绑定                           |
 | report.getConfig                     | {}                                                           | { root, configured }                                                  | 读取报告导出路径                                                   |
 | report.saveConfig                    | { root }                                                     | { root, configured }                                                  | 保存报告导出路径                                                   |
 | report.selectDirectory               | {}                                                           | string \| null                                                        | 调用系统目录选择器                                                 |
@@ -215,6 +220,9 @@ interface IpcError {
 | mcp.status_changed | { serverId, state }                                                                        | MCP 状态灯/管理页    |
 | logs.entry         | { entry }                                                                                  | 日志查看器实时流     |
 | filter.applied     | { conditions }                                                                             | 列表刷新             |
+| task.agent_skill_activation | { taskId, activation: { skillId?, activationId?, status, sha256?, errorCode? } } | 流程页 / Skill 运行摘要 |
+| task.agent_skill_tool_call | { taskId, toolCall: { runId, callId, phase, status, skillId?, toolName?, backend?, errorCode? } } | 流程页 / Skill 运行摘要 |
+| task.tool_loop | { taskId, snapshot: { runId, state, turns, toolCalls, stopReason? } } | 流程页恢复摘要 |
 
 ---
 
@@ -238,6 +246,30 @@ interface IpcError {
 | E_INTERNAL          | 未预期错误                | 写日志 + 生成诊断包入口    |
 | E_SANDBOX_DENIED    | 写入被沙箱策略拒绝        | 检查目标路径与授权范围     |
 | E_DISK_FULL         | 磁盘空间不足              | 清理工作区或降低资源占用   |
+| E_SKILL_SOURCE_CHANGED | Skill 源文件在激活期间变化 | 重新激活后重试 |
+| E_SKILL_UNSAFE_PATH | Skill 路径不安全或越界 | 修正 Root/资源路径 |
+| E_SKILL_LIMIT | Skill 包超过资源限制 | 缩小包或调整受控限制 |
+| E_SKILL_ACTIVATION_NOT_FOUND | Activation Snapshot 不存在 | 重新 load Skill |
+| E_SKILL_NOT_FOUND | Application Skill 不存在 | 刷新 Root 后重试 |
+| E_SKILL_RESOURCE_NOT_FOUND | Snapshot 资源不存在 | 检查声明资源路径 |
+| E_SKILL_GRANT_REQUIRED | Root 尚未获信任授权 | 在设置页审查并授权 |
+| E_SKILL_GRANT_INVALID | Root 授权无效 | 重新审查 Root |
+| E_SKILL_PYTHON_NOT_CONFIGURED | 未配置 Python 解释器 | 配置受控 Python |
+| E_SKILL_PYTHON_INVALID | Python 解释器不可用 | 修正解释器配置 |
+| E_SKILL_RUNTIME_UNAVAILABLE | Skill Runtime 不可用 | 检查 Runtime 配置 |
+| E_SKILL_ENVIRONMENT_BUSY | Skill 环境正被占用 | 等待后重试 |
+| E_SKILL_ENVIRONMENT_FAILED | Skill 环境准备失败 | 查看脱敏诊断并修复 |
+| E_SKILL_ENVIRONMENT_REQUIRED | Skill 环境尚未准备 | 先准备环境 |
+| E_SKILL_TOOL_NOT_DECLARED | Tool 未在 Skill 中声明 | 使用已声明 Tool |
+| E_SKILL_TOOL_INPUT_INVALID | Tool 输入不符合 Schema | 修正输入 |
+| E_SKILL_TOOL_OUTPUT_INVALID | Tool 输出不符合 Schema | 修复 Tool 输出 |
+| E_SKILL_TOOL_PROTOCOL_INVALID | Tool 协议返回无效 | 修复 Tool 协议实现 |
+| E_SKILL_TOOL_TIMEOUT | Tool 调用超时 | 重试或缩小任务 |
+| E_SKILL_TOOL_CANCELLED | Tool 调用已取消 | 重新确认后执行 |
+| E_SKILL_TOOL_OUTPUT_LIMIT | Tool 输出超过限制 | 缩小输出 |
+| E_SKILL_TOOL_EXIT_NONZERO | Tool 进程失败退出 | 查看脱敏错误并修复 |
+| E_SKILL_TOOL_ARTIFACT_INVALID | Tool Artifact 无效 | 修正 Artifact 输出 |
+| E_SKILL_TOOL_RUNTIME_UNAVAILABLE | Tool Runtime 不可用 | 检查后端和环境 |
 
 ---
 
@@ -292,10 +324,10 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.sync, vault.delete, vault.list, vault.set
-- 已注册但未进入 CHANNELS：dataBackup.export, dataBackup.import, logDownload.delete, logDownload.getConfig, logDownload.list, logDownload.saveConfig, repo.selectDirectory, ticket.duplicateConfirm
-- TOPICS 中尚无生产发送点：filter.applied, logs.entry, task.done
-- 已有生产发送点但未进入 TOPICS：无
+- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save, vault.delete, vault.list, vault.set
+- 已注册但未进入 CHANNELS：agent.setSkillBinding, dataBackup.export, dataBackup.import, download.engineStatus, download.start, logDownload.delete, logDownload.getConfig, logDownload.list, logDownload.saveConfig, repo.selectDirectory, ticket.duplicateConfirm
+- TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, logs.entry, task.done
+- 已有生产发送点但未进入 TOPICS：task.agent_skill_activation, task.agent_skill_tool_call, task.tool_loop
 
 按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.getConfig`、`report.saveConfig`、`report.selectDirectory`、`report.export` 已注册；
 `app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`

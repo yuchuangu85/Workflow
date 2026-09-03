@@ -11,21 +11,12 @@ const OUTPUT_CONTRACT = `输出契约（严格 JSON，不得增加顶层字段�
 
 function activatedSkills(ctx: AgentContext): string {
   if (!ctx.skills?.length) return "";
-  const blocks = ctx.skills.map((skill, index) => {
-    const scripts = (skill.scripts ?? [])
-      .map(
-        (script) =>
-          `#### Python asset: ${script.path} (sha256:${script.sha256})\n` +
-          `\`\`\`python\n${script.content}\n\`\`\``,
-      )
-      .join("\n\n");
-    return (
+  const blocks = ctx.skills.map(
+    (skill, index) =>
       `### Activated Skill ${index + 1}: ${skill.id}${skill.version ? `@${skill.version}` : ""}\n` +
-      skill.instructions +
-      (scripts ? `\n\n${scripts}` : "")
-    );
-  });
-  return `以下 Skill 仅对本次任务生效。Python asset 是只读参考代码，不得声称已执行。遵循其领域步骤，但不得绕过工具权限、人工门禁、安全边界或输出契约。\n\n${blocks.join("\n\n")}`;
+      skill.instructions,
+  );
+  return `以下 Skill 仅对本次任务生效。Skill 正文仅提供领域步骤；资源只能通过宿主授权的快照工具读取，脚本执行只能以成功的 Tool Call 为准。不得绕过工具权限、人工门禁、安全边界或输出契约。\n\n${blocks.join("\n\n")}`;
 }
 
 export function createLlmAnalyzer(llm: LlmClient, opts?: { providerId?: string }): Analyzer {

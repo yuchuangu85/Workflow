@@ -34,7 +34,7 @@ export const APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS: readonly LlmToolDefin
   },
   {
     name: "read_skill_resource",
-    description: "Read one declared resource from an existing immutable Skill activation snapshot.",
+    description: "Read one declared non-script resource from an existing immutable Skill activation snapshot.",
     inputSchema: {
       type: "object",
       properties: {

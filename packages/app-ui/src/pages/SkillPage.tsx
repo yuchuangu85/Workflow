@@ -589,11 +589,11 @@ function ApplicationSkillRunHistory({ rows }: { rows: TaskView[] }): JSX.Element
   const history = [...rows]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .flatMap((task) => {
-      const selection = object(task.output.agentSkillSelection);
+      const activation = object(task.output.agentSkillActivation);
       const runs = Array.isArray(task.output.agentSkillRuns) ? task.output.agentSkillRuns : [];
       return runs.flatMap((run) => {
         const item = object(run);
-        return item ? [{ task, selection, run: item }] : [];
+        return item ? [{ task, activation, run: item }] : [];
       });
     })
     .slice(0, 20);
@@ -601,9 +601,9 @@ function ApplicationSkillRunHistory({ rows }: { rows: TaskView[] }): JSX.Element
   return (
     <section aria-label="Application Skill 最近运行" className="panel" style={{ marginTop: 12 }}>
       <h3 style={{ marginTop: 0 }}>Application Skill 最近运行</h3>
-      <p className="muted">只显示 Agent Run 的选择依据、调用状态、停止原因和 Artifact handle；不会显示本地路径、命令或 stderr。</p>
+      <p className="muted">只显示 Skill Activation、Tool Call 状态、停止原因和 Artifact handle；不会显示本地路径、命令或 stderr。</p>
       <ul>
-        {history.map(({ task, selection, run }, index) => {
+        {history.map(({ task, activation, run }, index) => {
           const artifacts = Array.isArray(run.artifacts) ? run.artifacts.flatMap((artifact) => {
             const item = object(artifact);
             return item && typeof item.path === "string" && typeof item.bytes === "number" ? [`${item.path} (${item.bytes} B)`] : [];
@@ -613,7 +613,7 @@ function ApplicationSkillRunHistory({ rows }: { rows: TaskView[] }): JSX.Element
               <strong>{task.ticketKey}</strong> · {String(run.skillId ?? "Skill")} · {String(run.toolName ?? "script")}
               {typeof run.status === "string" ? ` · ${run.status}` : ""}
               {typeof run.stopReason === "string" ? ` · 停止：${run.stopReason}` : ""}
-              {selection && typeof selection.selectionReason === "string" ? ` · 选择：${selection.selectionReason}` : ""}
+              {activation && typeof activation.status === "string" ? ` · 激活：${activation.status}` : ""}
               {artifacts.length > 0 ? ` · Artifact：${artifacts.join("，")}` : ""}
             </li>
           );

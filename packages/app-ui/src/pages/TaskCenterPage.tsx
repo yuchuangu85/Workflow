@@ -186,10 +186,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 function AgentSkillRunSummary({ output }: { output: Record<string, unknown> }): JSX.Element | null {
-  const selection = record(output.agentSkillSelection);
+  const activation = record(output.agentSkillActivation);
   const run = record(output.agentSkillRun);
   const recovery = record(output.agentSkillRecovery);
-  if (!selection && !run && !recovery) return null;
+  if (!activation && !run && !recovery) return null;
   const artifacts = Array.isArray(run?.artifacts)
     ? run.artifacts.flatMap((artifact) => {
         const item = record(artifact);
@@ -200,13 +200,12 @@ function AgentSkillRunSummary({ output }: { output: Record<string, unknown> }): 
     : [];
   return (
     <div aria-label="Application Skill 运行摘要" style={{ marginTop: 5, fontSize: 12 }}>
-      {selection && (
+      {activation && (
         <div>
-          <strong>Skill：</strong>
-          {typeof selection.mode === "string" ? selection.mode : "—"}
-          {typeof selection.skillId === "string" ? ` · ${selection.skillId}` : ""}
-          {typeof selection.selectionReason === "string" ? ` · ${selection.selectionReason}` : ""}
-          {typeof selection.errorCode === "string" ? ` · 停止：${selection.errorCode}` : ""}
+          <strong>Skill Activation：</strong>
+          {typeof activation.status === "string" ? activation.status : "—"}
+          {typeof activation.skillId === "string" ? ` · ${activation.skillId}` : ""}
+          {typeof activation.errorCode === "string" ? ` · 停止：${activation.errorCode}` : ""}
         </div>
       )}
       {recovery && (

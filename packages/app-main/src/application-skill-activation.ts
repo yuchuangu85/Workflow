@@ -284,6 +284,12 @@ export class ApplicationSkillActivationService {
     if (!resourcePath) {
       throw new ApplicationSkillActivationError("E_SKILL_UNSAFE_PATH", "Skill 资源路径无效");
     }
+    if (resourcePath.startsWith("scripts/")) {
+      throw new ApplicationSkillActivationError(
+        "E_SKILL_UNSAFE_PATH",
+        "脚本源码只能由已授权的 Skill Tool 从快照 Entrypoint 读取",
+      );
+    }
     const resource = active.resources.get(resourcePath);
     if (!resource) {
       throw new ApplicationSkillActivationError("E_SKILL_RESOURCE_NOT_FOUND", "Skill 资源不存在");

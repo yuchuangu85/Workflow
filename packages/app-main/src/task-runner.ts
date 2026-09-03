@@ -31,7 +31,7 @@ import { AgentSkillBlockedError } from "./agent-service";
 import type {
   AgentExecutionInput,
   AgentExecutionService,
-  AgentSkillSelectionEvent,
+  AgentSkillActivationEvent,
 } from "./agent-service";
 import type { JiraTicketSource } from "./jira-mcp-source";
 
@@ -433,6 +433,9 @@ export class TaskRunner {
       this.output.agentSkillRuns = [...existingRuns.slice(-19), run];
       this.output.agentSkillRun = run;
     }
+    const activation = this.activationFromToolLoopEvent(event, privateEvent);
+    if (activation) this.appendSkillActivation(activation);
+    const toolCall = this.skillToolCallFromToolLoopEvent(event);
     // The Tool Loop awaits this callback. Therefore the checkpoint and audit
     // below are durable before it may request the next Provider Turn.
     this.persist();
@@ -442,39 +445,113 @@ export class TaskRunner {
       taskId: this.state.id,
       payload: event,
     });
+    if (activation) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "agent.skill_activation",
+        taskId: this.state.id,
+        payload: activation,
+      });
+      this.emit("task.agent_skill_activation", { taskId: this.state.id, activation });
+    }
+    if (toolCall) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "agent.skill_tool_call",
+        taskId: this.state.id,
+        payload: toolCall,
+      });
+      this.emit("task.agent_skill_tool_call", { taskId: this.state.id, toolCall });
+    }
     this.emit("task.tool_loop", { taskId: this.state.id, snapshot: event.snapshot });
   }
 
-  private recordSkillSelection(event: AgentSkillSelectionEvent): void {
-    const existing = Array.isArray(this.output.agentSkillSelections)
-      ? this.output.agentSkillSelections.filter((item): item is Record<string, unknown> =>
+  private activationFromToolLoopEvent(
+    event: ToolLoopEvent,
+    privateEvent?: ToolLoopPrivateEvent,
+  ): Record<string, unknown> | undefined {
+    if (event.type !== "tool-result" || event.toolName !== "load_skill") return undefined;
+    const output =
+      privateEvent?.type === "tool-result" && privateEvent.callId === event.callId
+        ? privateEvent.result.output
+        : undefined;
+    const payload = output && typeof output === "object" && !Array.isArray(output)
+      ? (output as Record<string, unknown>)
+      : undefined;
+    const text = (field: string): string | undefined =>
+      typeof payload?.[field] === "string" && payload[field].trim() ? payload[field].trim() : undefined;
+    return {
+      runId: event.runId,
+      callId: event.callId,
+      status: event.ok ? "activated" : "failed",
+      ...(text("skillId") ? { skillId: text("skillId") } : {}),
+      ...(text("activationId") ? { activationId: text("activationId") } : {}),
+      ...(text("bundleHash") ? { sha256: text("bundleHash") } : {}),
+      ...(text("snapshotStatus") ? { snapshotStatus: text("snapshotStatus") } : {}),
+      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+    };
+  }
+
+  private skillToolCallFromToolLoopEvent(event: ToolLoopEvent): Record<string, unknown> | undefined {
+    if (event.type !== "tool-call" && event.type !== "tool-result") return undefined;
+    if (!new Set(["list_skills", "load_skill", "read_skill_resource", "run_skill_script"]).has(event.toolName)) {
+      return undefined;
+    }
+    if (event.type === "tool-call") {
+      return {
+        runId: event.runId,
+        callId: event.callId,
+        toolName: event.toolName,
+        phase: "requested",
+        status: event.status,
+        ...(event.idempotent === undefined ? {} : { idempotent: event.idempotent }),
+      };
+    }
+    return {
+      runId: event.runId,
+      callId: event.callId,
+      toolName: event.toolName,
+      phase: "result",
+      status: event.ok ? "completed" : "failed",
+      ...(event.scriptRun?.skillId ? { skillId: event.scriptRun.skillId } : {}),
+      ...(event.scriptRun?.toolName ? { declaredToolName: event.scriptRun.toolName } : {}),
+      ...(event.scriptRun?.backend ? { backend: event.scriptRun.backend } : {}),
+      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+    };
+  }
+
+  private appendSkillActivation(activation: Record<string, unknown>): void {
+    const existing = Array.isArray(this.output.agentSkillActivations)
+      ? this.output.agentSkillActivations.filter((item): item is Record<string, unknown> =>
           Boolean(item && typeof item === "object" && !Array.isArray(item)),
         )
       : [];
-    const selection = {
+    this.output.agentSkillActivations = [...existing.slice(-19), activation];
+    this.output.agentSkillActivation = activation;
+  }
+
+  private recordSkillActivation(event: AgentSkillActivationEvent): void {
+    const activation: Record<string, unknown> = {
       taskId: event.taskId,
       agentId: event.agentId,
       status: event.status,
       mode: event.mode,
-      selectionReason: event.selectionReason,
-      ...(event.catalogSize === undefined ? {} : { catalogSize: event.catalogSize }),
-      ...(event.skillId ? { skillId: event.skillId } : {}),
-      ...(event.score === undefined ? {} : { score: event.score }),
-      ...(event.matchedTerms ? { matchedTerms: event.matchedTerms } : {}),
-      ...(event.candidates ? { candidates: event.candidates } : {}),
+      skillId: event.skillId,
+      ...(event.skillVersion ? { skillVersion: event.skillVersion } : {}),
+      ...(event.activationId ? { activationId: event.activationId } : {}),
+      ...(event.sha256 ? { sha256: event.sha256 } : {}),
       ...(event.repairAction ? { repairAction: event.repairAction } : {}),
       ...(event.errorCode ? { errorCode: event.errorCode } : {}),
     };
-    this.output.agentSkillSelections = [...existing.slice(-19), selection];
-    this.output.agentSkillSelection = selection;
+    this.appendSkillActivation(activation);
     this.persist();
     this.deps.audit.append({
       actor: "system",
-      action: "agent.skill_selection",
+      action: "agent.skill_activation",
       taskId: this.state.id,
-      payload: selection,
+      payload: activation,
     });
-    this.emit("task.agent_skill_selection", { taskId: this.state.id, selection });
+    this.emit("task.agent_skill_activation", { taskId: this.state.id, activation });
   }
 
   private agentInput(
@@ -501,7 +578,7 @@ export class TaskRunner {
       ...(latestRecoverableToolLoop(this.output)
         ? { toolLoopRecovery: latestRecoverableToolLoop(this.output) }
         : {}),
-      onSkillSelection: (event) => this.recordSkillSelection(event),
+      onSkillActivation: (event) => this.recordSkillActivation(event),
     };
   }
 

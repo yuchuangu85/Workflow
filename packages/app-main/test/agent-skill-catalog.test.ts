@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { SkillRootStore } from "@mx/core-config";
 import {
   AgentSkillLoaderMcpProvider,
+  LocalFirstSkillCatalogProvider,
   LocalSkillRootProvider,
   selectCatalogSkill,
   type SkillMcpClient,
@@ -59,25 +60,25 @@ describe("AgentSkillLoaderMcpProvider", () => {
     const catalog = await provider.list();
     expect(catalog).toEqual([
       {
-        id: "android-anr",
+        id: "mcp-skill-loader:agent-skill-loader/android-anr",
         name: "android-anr",
         description: "分析 Android ANR 和主线程阻塞。",
-        source: "/skills/android",
+        source: "mcp-skill-loader:agent-skill-loader/android-anr",
       },
       {
-        id: "checkout-recovery",
+        id: "mcp-skill-loader:agent-skill-loader/checkout-recovery",
         name: "checkout-recovery",
         description: "定位结算失败与订单状态问题。Use when checkout fails.",
-        source: "/skills/business",
+        source: "mcp-skill-loader:agent-skill-loader/checkout-recovery",
       },
     ]);
 
     const loaded = await provider.load(catalog[1]);
     expect(loaded).toMatchObject({
-      id: "checkout-recovery",
+      id: "mcp-skill-loader:agent-skill-loader/checkout-recovery",
       name: "checkout-recovery",
       version: "1.2.0",
-      source: "/skills/business",
+      source: "mcp-skill-loader:agent-skill-loader/checkout-recovery",
       instructions: "# Checkout\n\n按订单状态机检查结算失败。",
     });
     expect(loaded.sha256).toMatch(/^[a-f0-9]{64}$/);
@@ -100,32 +101,51 @@ describe("AgentSkillLoaderMcpProvider", () => {
     expect(mcp.call).not.toHaveBeenCalled();
   });
 
-  it("从 source_root 对应 Skill 目录加载随附 Python 文件但不执行", async () => {
+  it("忽略 MCP source_root，既不读取本地 Python 文件也不暴露路径", async () => {
     const source = fs.mkdtempSync(path.join(os.tmpdir(), "agent-skill-python-"));
     const skillDirectory = path.join(source, "nested", "checkout-recovery");
     fs.mkdirSync(path.join(skillDirectory, "scripts"), { recursive: true });
-    fs.writeFileSync(path.join(skillDirectory, "SKILL.md"), "# Checkout");
     fs.writeFileSync(path.join(skillDirectory, "scripts", "recover.py"), "print('recover')\n");
     const mcp = client();
     const provider = new AgentSkillLoaderMcpProvider(mcp, {
       serverId: "agent-skill-loader",
     });
 
-    const loaded = await provider.load({
-      id: "checkout-recovery",
-      name: "checkout-recovery",
-      description: "checkout",
-      source,
-    });
+    const entry = (await provider.list()).find((candidate) => candidate.name === "checkout-recovery")!;
+    const loaded = await provider.load(entry);
 
-    expect(loaded.scripts).toEqual([
-      expect.objectContaining({
-        path: "scripts/recover.py",
-        content: "print('recover')\n",
-        size: 17,
-        sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+    expect(loaded).not.toHaveProperty("scripts");
+    expect(JSON.stringify({ entry, loaded })).not.toContain("/skills/");
+    expect(JSON.stringify({ entry, loaded })).not.toContain(source);
+    expect(JSON.stringify({ entry, loaded })).not.toContain("print('recover')");
+  });
+});
+
+describe("LocalFirstSkillCatalogProvider", () => {
+  const localEntry = {
+    id: "workspace/log-diagnosis",
+    name: "log-diagnosis",
+    description: "Local Skill",
+    source: "application-skill:workspace/log-diagnosis",
+  };
+
+  it("可选 MCP catalog 失败时保留 Local Root catalog 和加载能力", async () => {
+    const local = {
+      list: async () => [localEntry],
+      load: async (entry: typeof localEntry) => ({
+        ...entry,
+        sha256: "a".repeat(64),
+        instructions: "Read local logs.",
       }),
-    ]);
+    };
+    const failingMcp = { list: async () => Promise.reject(new Error("MCP offline")), load: async () => { throw new Error("not reached"); } };
+    const provider = new LocalFirstSkillCatalogProvider(local, [failingMcp]);
+
+    await expect(provider.list()).resolves.toEqual([localEntry]);
+    await expect(provider.load(localEntry)).resolves.toMatchObject({
+      id: "workspace/log-diagnosis",
+      instructions: "Read local logs.",
+    });
   });
 });
 

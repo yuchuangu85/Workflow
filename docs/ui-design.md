@@ -283,6 +283,7 @@ sequenceDiagram
 | 归档任务 | 主进程重启后 registry 为空，行标 `live=false`：仍可点击「查看」进入分析流程页，仅流程页按归档能力限制操作                 |
 | 刷新     | 订阅 `task.state_changed` / `task.waiting_human` / `task.done` 实时重取，不轮询（§8.2 推送优先）；另留手动刷新按钮               |
 | 失败展示 | 行内显示 `lastError` 单行截断（悬停看全文）；任何操作失败在页头以错误条展示，不静默吞掉                                          |
+| Application Skill 摘要 | 若任务发生激活或脚本调用，在本地状态下显示 Activation 状态、逻辑 Skill ID、停止原因和 Artifact；不显示候选选择理由、本地路径、命令或 stderr |
 | 空态     | 引导去工单中心选单点「开始」                                                                                                     |
 
 ---
@@ -443,7 +444,9 @@ flowchart LR
 
 ## 10. Skill 管理页
 
-> 配套主设计 §12.4「Skill 动态配置机制」。本页是 Skill 的唯一可视化管理入口：列表 / 创建 / 导入导出 / 删除恢复 / 启用禁用 / 设为默认。
+> 配套主设计 §12.4「Skill 动态配置机制」。本页是 Node Skill 的唯一可视化管理入口：列表 / 创建 / 导入导出 / 删除恢复 / 启用禁用 / 设为默认。Application Skill Root 与 Tool 运行历史在同页的专用区域展示，但不与 Node Skill Manifest 混用。
+
+> Node Skill 编辑器不提供 Python 文件、Runtime、入口、Tool 或能力字段。遗留实验字段应显示迁移错误，并引导用户将可执行行为配置为显式启用的 Application Skill Root 与声明 Tool。
 
 ### 10.1 入口与列表
 

@@ -95,6 +95,9 @@ describe("ApplicationSkillActivationService", () => {
     expect(fixture.service.readSkillResource({ activationId: activation.activationId, path: "assets/example.bin" })).toEqual(
       expect.objectContaining({ kind: "artifact", handle: expect.stringContaining(activation.activationId) }),
     );
+    expect(() =>
+      fixture.service.readSkillResource({ activationId: activation.activationId, path: "scripts/analyze.py" }),
+    ).toThrow(expect.objectContaining({ code: "E_SKILL_UNSAFE_PATH" } as Partial<ApplicationSkillActivationError>));
 
     fs.writeFileSync(path.join(fixture.source, "references", "runbook.md"), "# Changed source\n");
     expect(fixture.service.readSkillResource({ activationId: activation.activationId, path: "references/runbook.md" })).toEqual(

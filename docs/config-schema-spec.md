@@ -33,11 +33,18 @@
 | ------------------------------------------- | -------------------------------------- |
 | `version`、`jira`                           | 已实现；均为必需字段                   |
 | `llm`、`repositories`、`projectRepoMapping` | 已实现                                 |
-| `logging`、`routing`、`gate`、`taskQueue`、`workspace` | 已实现                         |
+| `logging`、`routing`、`gate`、`taskQueue`、`workspace`、`skills` | 已实现                         |
 | `budgets`、`dataLifecycle`                  | **planned / 未实现**；不得写入当前配置 |
 
 当前根对象设置 `additionalProperties: false`。因此向 `config.json` 写入 `budgets`、
 `dataLifecycle` 或其他未声明根字段会校验失败，而不是被忽略或自动生效。
+
+### 2.1 Application Skill Root 与可选 MCP Catalog
+
+- `skills.roots[]` 是 Application Skill 的唯一可执行来源；Root 必须显式配置、启用，并在激活时复制为不可变 Snapshot。
+- `skills.catalogProviders.mcpSkillLoader.serverId` 是**可选**的只读 MCP Catalog 配置。未配置时应用只使用本地 Root；该 serverId 没有隐式默认值。
+- MCP Catalog 仅允许 `list_skills` 与 `read_skill`，并使用逻辑来源标识；不会读取 `source_root`、本地 `.py` 文件，也不会授予脚本执行权限。其失败不得改变本地 Root 的状态。
+- Node Skill `skillManifest` 与 Application Skill 是不同契约：前者只承载固定流水线模板、变量和规则；`runtime`、`scripts`、`entry`、`tools`、`capabilities` 等旧实验字段会给出迁移错误，必须迁移到 Application Skill Root 中声明的 Tool。
 
 ---
 

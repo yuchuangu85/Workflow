@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { AgentService, type AgentSkillSelectionEvent } from "../src/agent-service";
+import { AgentService, type AgentSkillActivationEvent } from "../src/agent-service";
 import type { AgentToolResult, ToolLoopEvent, ToolLoopProviderInput } from "@mx/agent-runtime";
 import type { SkillCatalogProvider } from "../src/agent-skill-catalog";
 
@@ -71,8 +71,8 @@ describe("AgentService", () => {
     expect(agents.list().find((entry) => entry.id === "folder-import")?.status).toBe("disabled");
   });
 
-  it("按 Agent 路由结果动态加载相关 Skill，并记录来源与哈希", async () => {
-    const events: AgentSkillSelectionEvent[] = [];
+  it("按 Agent 路由结果动态激活相关 Skill，并记录快照摘要", async () => {
+    const events: AgentSkillActivationEvent[] = [];
     const loads: Array<{ scopeId?: string }> = [];
     const catalog: SkillCatalogProvider = {
       list: async () => [
@@ -90,20 +90,12 @@ describe("AgentService", () => {
           version: "1.0.0",
           instructions: "按订单状态机检查结算失败。",
           sha256: "a".repeat(64),
-          scripts: [
-            {
-              path: "scripts/recover.py",
-              content: "print('recover')",
-              sha256: "b".repeat(64),
-              size: 16,
-            },
-          ],
         };
       },
     };
     const agents = service({
       skillCatalog: catalog,
-      onSkillSelection: (event) => events.push(event),
+      onSkillActivation: (event) => events.push(event),
     });
     agents.save(manifest);
 
@@ -123,17 +115,9 @@ describe("AgentService", () => {
       expect.objectContaining({
         taskId: "task-skill",
         agentId: manifest.id,
-        status: "selected",
+        status: "activated",
         skillId: "checkout-recovery",
-        source: "/skills/business",
         sha256: "a".repeat(64),
-        scripts: [
-          {
-            path: "scripts/recover.py",
-            sha256: "b".repeat(64),
-            size: 16,
-          },
-        ],
       }),
     ]);
     expect(JSON.stringify(events)).not.toContain("print('recover')");

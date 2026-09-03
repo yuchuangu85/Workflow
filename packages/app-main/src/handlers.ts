@@ -88,7 +88,11 @@ import {
   type JiraTicketSource,
 } from "./jira-mcp-source";
 import { AgentService } from "./agent-service";
-import { LocalSkillRootProvider } from "./agent-skill-catalog";
+import {
+  AgentSkillLoaderMcpProvider,
+  LocalFirstSkillCatalogProvider,
+  LocalSkillRootProvider,
+} from "./agent-skill-catalog";
 import { createConfiguredAgentToolLoopFromFile } from "./configured-agent-tool-loop";
 
 export interface SearchResult {
@@ -2510,6 +2514,21 @@ export interface IpcRegistrationOptions {
   jiraMcpSource?: JiraTicketSource;
 }
 
+function readConfiguredMcpSkillCatalogServerId(configFile: string): string | undefined {
+  try {
+    if (!fs.existsSync(configFile)) return undefined;
+    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
+      skills?: { catalogProviders?: { mcpSkillLoader?: { serverId?: unknown } } };
+    };
+    const serverId = config.skills?.catalogProviders?.mcpSkillLoader?.serverId;
+    return typeof serverId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(serverId)
+      ? serverId
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function readMaxConcurrentTasks(configFile: string): number {
   try {
     const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
@@ -2622,15 +2641,23 @@ export function registerIpcHandlers(
     mcpVault,
     paths.workspaces,
   );
+  const localSkillCatalog = new LocalSkillRootProvider(new SkillRootStore(configFile), {
+    snapshotsRoot: paths.workspaces,
+  });
+  const mcpSkillCatalogServerId = readConfiguredMcpSkillCatalogServerId(configFile);
+  const skillCatalog = new LocalFirstSkillCatalogProvider(
+    localSkillCatalog,
+    mcpSkillCatalogServerId
+      ? [new AgentSkillLoaderMcpProvider(mcpManager, { serverId: mcpSkillCatalogServerId })]
+      : [],
+  );
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
-    // Application Skills are discovered only from explicitly configured and enabled local Roots.
-    skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile), {
-      snapshotsRoot: paths.workspaces,
-    }),
-    onSkillSelection: (event) =>
+    // Local Roots always work independently; an MCP catalog is explicit and read-only.
+    skillCatalog,
+    onSkillActivation: (event) =>
       audit.append({
         actor: "system",
-        action: "skill.selection",
+        action: "skill.activation",
         taskId: event.taskId,
         payload: event,
       }),

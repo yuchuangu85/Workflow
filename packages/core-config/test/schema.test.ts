@@ -63,6 +63,27 @@ describe("config schema 校验（S1）", () => {
     ).toEqual([]);
   });
 
+  it("Application Skill MCP catalog provider 必须显式配置 serverId", () => {
+    expect(
+      validateConfig({
+        ...valid,
+        skills: { catalogProviders: { mcpSkillLoader: { serverId: "skills-readonly" } } },
+      }),
+    ).toEqual([]);
+
+    const missingServerId = validateConfig({
+      ...valid,
+      skills: { catalogProviders: { mcpSkillLoader: {} } },
+    });
+    expect(missingServerId.some((issue) => issue.path.includes("/skills/catalogProviders/mcpSkillLoader"))).toBe(true);
+
+    const unknownProviderField = validateConfig({
+      ...valid,
+      skills: { catalogProviders: { mcpSkillLoader: { serverId: "skills-readonly", execute: true } } },
+    });
+    expect(unknownProviderField.some((issue) => issue.path.includes("/skills/catalogProviders/mcpSkillLoader"))).toBe(true);
+  });
+
   it("Application Skill Root 拒绝相对路径和未知字段", () => {
     const relativePathIssues = validateConfig({
       ...valid,

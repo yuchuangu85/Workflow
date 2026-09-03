@@ -53,7 +53,7 @@ describe("LLM Analyzer（S11）", () => {
     expect(result.hypotheses[0].confidence).toBe(0.9);
   });
 
-  it("仅把本次已选择 Skill 的正文注入 system prompt", async () => {
+  it("只注入已激活 Skill 的说明，不注入遗留 Python 源码", async () => {
     let systemPrompt = "";
     const llm = {
       chat: async (messages: Array<{ role: string; content: string }>) => {
@@ -83,10 +83,11 @@ describe("LLM Analyzer（S11）", () => {
           id: "android-crash-triage",
           name: "android-crash-triage",
           description: "Android 崩溃分析",
-          source: "/skills/android",
+          source: "application-skill:activation-1",
           version: "1.0.0",
           sha256: "b".repeat(64),
           instructions: "先检查 tombstone 与崩溃线程。",
+          // Legacy input must be ignored even if an old caller bypasses TypeScript.
           scripts: [
             {
               path: "scripts/triage.py",
@@ -95,15 +96,15 @@ describe("LLM Analyzer（S11）", () => {
               size: 15,
             },
           ],
-        },
+        } as never,
       ],
     });
 
     expect(systemPrompt).toContain("android-crash-triage");
     expect(systemPrompt).toContain("先检查 tombstone 与崩溃线程。");
-    expect(systemPrompt).toContain("scripts/triage.py");
-    expect(systemPrompt).toContain("print('triage')");
-    expect(systemPrompt).toContain("不得声称已执行");
-    expect(systemPrompt).not.toContain("/skills/android");
+    expect(systemPrompt).toContain("资源只能通过宿主授权的快照工具读取");
+    expect(systemPrompt).not.toContain("scripts/triage.py");
+    expect(systemPrompt).not.toContain("print('triage')");
+    expect(systemPrompt).not.toContain("application-skill:activation-1");
   });
 });

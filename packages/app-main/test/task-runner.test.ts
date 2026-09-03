@@ -676,22 +676,45 @@ describe("TaskRunner Agent 分析集成", () => {
             sourceRepository: input.sourceRepository,
             history: input.history?.map(({ actor, note }) => ({ actor, note })),
           });
-          await input.onSkillSelection?.({
+          await input.onSkillActivation?.({
             taskId: input.taskId,
             agentId: "checkout-agent",
-            status: "selected",
+            status: "activated",
             mode: "automatic",
-            selectionReason: "Top deterministic metadata candidates matched the ticket.",
-            catalogSize: 1,
             skillId: "workspace/log-analysis",
-            candidates: [
-              {
-                id: "workspace/log-analysis",
-                name: "log-analysis",
-                description: "Analyze logs",
-                score: 42,
+            activationId: "activation-1",
+            sha256: "a".repeat(64),
+          });
+          await input.onToolLoopEvent?.({
+            type: "tool-result",
+            at: "2026-09-03T00:00:00.250Z",
+            runId: "tool-loop-checkpoint",
+            turn: 1,
+            callId: "activation-1",
+            toolName: "load_skill",
+            ok: true,
+            summary: "Application Skill activated",
+            attempts: 1,
+            snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 1, toolCalls: 1 },
+          }, {
+            type: "tool-result",
+            runId: "tool-loop-checkpoint",
+            turn: 1,
+            callId: "activation-1",
+            result: {
+              callId: "activation-1",
+              toolName: "load_skill",
+              ok: true,
+              summary: "Application Skill activated",
+              output: {
+                activationId: "activation-1",
+                skillId: "workspace/log-analysis",
+                bundleHash: "a".repeat(64),
+                snapshotStatus: "ready",
+                source: "/must-not-persist",
               },
-            ],
+              attempts: 1,
+            },
           });
           await input.onToolLoopEvent?.({
             type: "tool-result",
@@ -801,9 +824,10 @@ describe("TaskRunner Agent 分析集成", () => {
     });
     expect(JSON.parse(tasks.get(runner.state.id)!.output_json)).toMatchObject({
       agentToolLoop: { state: "partial", stopReason: "max_turns" },
-      agentSkillSelection: {
+      agentSkillActivation: {
         skillId: "workspace/log-analysis",
-        selectionReason: "Top deterministic metadata candidates matched the ticket.",
+        activationId: "activation-1",
+        snapshotStatus: "ready",
       },
       agentSkillRun: {
         skillId: "workspace/log-analysis",
@@ -813,7 +837,16 @@ describe("TaskRunner Agent 分析集成", () => {
     });
     expect(
       audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 }),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
+    const activations = audit.query({ taskId: runner.state.id, action: "agent.skill_activation", limit: 10 });
+    expect(activations).toHaveLength(2);
+    expect(JSON.stringify(activations)).not.toContain("/must-not-persist");
+    const toolCalls = audit.query({ taskId: runner.state.id, action: "agent.skill_tool_call", limit: 10 });
+    expect(toolCalls).toHaveLength(2);
+    expect(toolCalls.map((entry) => JSON.parse(entry.payload).toolName).sort()).toEqual([
+      "load_skill",
+      "run_skill_script",
+    ]);
     expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
     expect(runner.output.plan).toMatchObject({
       summary: "Agent 修复方案：补齐结算成功后的状态刷新。",

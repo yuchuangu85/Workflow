@@ -821,6 +821,8 @@ Closes MX-1234
 
 > 可视化管理（列表 / 创建 / 导入导出 / 删除恢复 / 设默认）见 UI 分册 **docs/ui-design.md §10**。
 
+**Node Skill 与 Application Skill 的边界：**Node Skill Manifest 只定义固定流水线节点的 Prompt 模板、变量、规则与模型参数，不承载 Python 资产、Runtime、入口、Tool 或能力授权。Application Skill 从显式启用的本地 Root 激活为不可变 Snapshot；非脚本资源只能由宿主授权的 `read_skill_resource` 从 Snapshot 读取；脚本 Entrypoint 只能由 `run_skill_script` 从 Snapshot 执行，完整源码不得自动注入 Agent Prompt。可选 MCP Skill Loader 只能提供显式配置的只读 Catalog，失败时不影响本地 Root。
+
 ---
 
 ## 13. Jira 状态同步与走单
@@ -907,7 +909,7 @@ sequenceDiagram
 
 > 客户端自身开发日志与全链路追踪方案（结构化日志、trace/span、跨进程关联、崩溃诊断包）见 **docs/client-logging-tracing-design.md**。与业务审计互补：审计回答「做了什么」，开发日志回答「哪里出错、为什么慢」，两者共享 traceId 可互跳。
 
-- 事件流：{ts, actor(human|ai:agentId|system), action, payload, result} 全量落 SQLite；工具调用记录入参与出参（脱敏版）。
+- 事件流：{ts, actor(human|ai:agentId|system), action, payload, result} 全量落 SQLite；Application Skill 使用一等 `agent.skill_activation` 与 `agent.skill_tool_call` 事件记录激活和调用生命周期。审计只保留逻辑 Skill/Activation ID、状态、后端、错误码和 Artifact handle，不记录本地路径、完整脚本源码、Tool 输入、输出或 stderr。
 - 支持按任务回放时间线；审计库只增不改，提供导出。
 
 ---

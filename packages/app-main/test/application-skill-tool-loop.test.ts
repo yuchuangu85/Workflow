@@ -103,6 +103,20 @@ describe("ApplicationSkillReadOnlyToolExecutor", () => {
       },
     });
     expect(resource.summary).not.toContain("Keep the original.");
+
+    const scriptSource = await executor.execute(
+      {
+        callId: "script-source",
+        name: "read_skill_resource",
+        input: { activationId, path: "scripts/analyze.py" },
+      },
+      context,
+    );
+    expect(scriptSource).toMatchObject({
+      kind: "read",
+      ok: false,
+      errorCode: "E_SKILL_UNSAFE_PATH",
+    });
   });
 
   it("returns input and unknown-tool failures as non-retryable results", async () => {

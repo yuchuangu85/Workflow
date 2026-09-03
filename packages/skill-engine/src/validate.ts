@@ -67,8 +67,36 @@ export interface ValidationIssue {
   message: string;
 }
 
+const LEGACY_APPLICATION_SKILL_FIELDS = new Set([
+  "scripts",
+  "python",
+  "runtime",
+  "tools",
+  "entry",
+  "entrypoint",
+  "capabilities",
+  "requirements",
+]);
+
+function legacyApplicationSkillIssues(data: unknown): ValidationIssue[] {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return [];
+  for (const field of LEGACY_APPLICATION_SKILL_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(data, field)) {
+      return [{
+        path: `/${field}`,
+        message:
+          `Legacy Application Skill field "${field}" is unsupported in Node Skill manifests; ` +
+          "migrate executable behavior to a configured Application Skill Root and declared Tool.",
+      }];
+    }
+  }
+  return [];
+}
+
 /** Schema 校验（additionalProperties 严格拒绝，逐字段定位）。 */
 export function validateManifest(data: unknown): ValidationIssue[] {
+  const legacyIssues = legacyApplicationSkillIssues(data);
+  if (legacyIssues.length > 0) return legacyIssues;
   if (validate(data)) return [];
   return (validate.errors ?? []).map((e) => {
     // 缺必填/多余字段的定位：把字段名映射进 path（契约 §6 逐字段定位）。
