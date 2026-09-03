@@ -47,7 +47,7 @@ describe("ApplicationSkillCatalog", () => {
       JSON.stringify({
         schemaVersion: 1,
         runtime: { kind: "python" },
-        tools: [{ name: "analyze-log", description: "Analyze a log.", entry: "scripts/analyze.py" }],
+        tools: [{ name: "analyze-log", description: "Analyze a log.", entry: "scripts/analyze.py", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
       }),
     );
 
@@ -117,7 +117,7 @@ describe("ApplicationSkillCatalog", () => {
     expect(catalog.entries.find((entry) => entry.skillId === "log-analysis")).toMatchObject({
       compatibility: "standard",
       status: "ready",
-      tools: [{ name: "analyze-log", entry: "scripts/analyze.py" }],
+      tools: [{ name: "analyze-log", entry: "scripts/analyze.py", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
       resources: { files: 5, scripts: 1, references: 1, assets: 1, toolEntrypoints: 1 },
     });
     expect(catalog.entries.find((entry) => entry.skillId === "Legacy_Name")).toMatchObject({
@@ -141,6 +141,42 @@ describe("ApplicationSkillCatalog", () => {
       compatibility: "invalid",
       status: "invalid",
       reasons: [expect.stringMatching(/符号链接/i)],
+    });
+  });
+
+
+  it("仅要求 Standard Tool 声明输入和输出 Schema，Legacy 声明始终只读", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-schema-"));
+    const rootDirectory = path.join(directory, "skills");
+    const missingSchema = path.join(rootDirectory, "missing-schema");
+    writeSkill(missingSchema, "missing-schema");
+    fs.mkdirSync(path.join(missingSchema, "scripts"));
+    fs.writeFileSync(path.join(missingSchema, "scripts", "run.py"), "print('ok')\n");
+    fs.writeFileSync(path.join(missingSchema, "skill.json"), JSON.stringify({
+      schemaVersion: 1,
+      tools: [{ name: "run", description: "Missing schemas.", entry: "scripts/run.py" }],
+    }));
+
+    const legacy = path.join(rootDirectory, "legacy");
+    writeSkill(legacy, "Legacy_Name");
+    fs.writeFileSync(path.join(legacy, "skill.json"), JSON.stringify({
+      schemaVersion: 1,
+      tools: [{ name: "ignored", description: "Ignored without schemas.", entry: "../unsafe.py" }],
+    }));
+
+    const store = writeConfig(path.join(directory, "config.json"), [root("workspace", rootDirectory, "workspace", 10)]);
+    const entries = new ApplicationSkillCatalog(store).scan().entries;
+
+    expect(entries.find((entry) => entry.skillId === "missing-schema")).toMatchObject({
+      compatibility: "invalid",
+      status: "invalid",
+      reasons: [expect.stringMatching(/inputSchema/i)],
+    });
+    expect(entries.find((entry) => entry.skillId === "Legacy_Name")).toMatchObject({
+      compatibility: "legacy",
+      status: "ready",
+      tools: [],
+      reasons: expect.arrayContaining([expect.stringMatching(/Legacy.*Tool/i)]),
     });
   });
 

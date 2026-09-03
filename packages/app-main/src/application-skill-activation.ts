@@ -249,6 +249,31 @@ export class ApplicationSkillActivationService {
     return this.loadSkill({ skillId, scopeId: `test-${randomUUID()}` });
   }
 
+  /** Main-process-only lookup for a declared script in an immutable activation snapshot. */
+  readSkillToolEntrypoint(input: { activationId: string; path: string }): string {
+    const active = this.activations.get(input.activationId);
+    if (!active) {
+      throw new ApplicationSkillActivationError("E_SKILL_ACTIVATION_NOT_FOUND", "Skill Activation 不存在或已失效");
+    }
+    const resourcePath = safeRelativePath(input.path);
+    if (!resourcePath || !resourcePath.startsWith("scripts/")) {
+      throw new ApplicationSkillActivationError("E_SKILL_UNSAFE_PATH", "Tool Entrypoint 必须位于 scripts/ 目录");
+    }
+    const resource = active.resources.get(resourcePath);
+    if (!resource) {
+      throw new ApplicationSkillActivationError("E_SKILL_RESOURCE_NOT_FOUND", "Skill Tool Entrypoint 不存在");
+    }
+    const target = path.resolve(active.root, ...resourcePath.split("/"));
+    if (!target.startsWith(`${path.resolve(active.root)}${path.sep}`)) {
+      throw new ApplicationSkillActivationError("E_SKILL_UNSAFE_PATH", "Tool Entrypoint 路径越过快照边界");
+    }
+    const stat = fs.lstatSync(target);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new ApplicationSkillActivationError("E_SKILL_UNSAFE_PATH", "Tool Entrypoint 不是普通快照文件");
+    }
+    return target;
+  }
+
   /** `read_skill_resource`: resolve only an in-memory published activation and its snapshot. */
   readSkillResource(input: { activationId: string; path: string }): ApplicationSkillResourceReadDto {
     const active = this.activations.get(input.activationId);

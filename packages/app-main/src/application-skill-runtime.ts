@@ -37,7 +37,8 @@ export type ApplicationSkillRuntimeErrorCode =
   | "E_SKILL_PYTHON_INVALID"
   | "E_SKILL_RUNTIME_UNAVAILABLE"
   | "E_SKILL_ENVIRONMENT_BUSY"
-  | "E_SKILL_ENVIRONMENT_FAILED";
+  | "E_SKILL_ENVIRONMENT_FAILED"
+  | "E_SKILL_ENVIRONMENT_REQUIRED";
 
 /** Stable, renderer-safe failures. Messages never interpolate root/interpreter paths or subprocess output. */
 export class ApplicationSkillRuntimeError extends Error {
@@ -111,6 +112,16 @@ interface PythonProbe {
   version?: string;
   venvSupported: boolean;
   errorCode?: "E_SKILL_PYTHON_NOT_CONFIGURED" | "E_SKILL_PYTHON_INVALID";
+}
+
+/** Main-process execution binding; absolute paths are deliberately not part of renderer IPC DTOs. */
+export interface ApplicationSkillPreparedExecution {
+  skillId: string;
+  rootId: string;
+  bundleHash: string;
+  backend: "trusted-local";
+  activation: ApplicationSkillActivationDto;
+  python: string;
 }
 
 function hash(parts: readonly string[]): string {
@@ -292,6 +303,50 @@ export class ApplicationSkillRuntimeService {
       skillId: binding.skillId,
       ...probe,
     };
+  }
+
+  /**
+   * Resolve a trusted, already-prepared environment for one explicit tool call.
+   * This never invokes venv/pip and therefore cannot turn an Agent Run into an installer.
+   */
+  preparedExecution(input: { skillId: string }): ApplicationSkillPreparedExecution {
+    const grant = this.findGrant(input.skillId);
+    if (!grant || grant.revokedAt) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_REQUIRED", "执行 Tool 前需要有效的 Trust Grant");
+    }
+    if (!grant.capabilities.includes("python")) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 未包含 Python 能力");
+    }
+    const binding = this.currentBinding(input.skillId, grant.capabilities, true);
+    if (this.invalidReasons(grant, binding).length > 0) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 已失效，需重新授权");
+    }
+    if (binding.root.trustLevel !== "trusted-local" || binding.root.runtime.backend !== "trusted-local") {
+      throw new ApplicationSkillRuntimeError(
+        "E_SKILL_RUNTIME_UNAVAILABLE",
+        "当前 Runtime 没有可用的本地 Python Tool 执行器",
+      );
+    }
+    const python = this.requirePython(binding.interpreter);
+    const requirements = this.requirements(binding.activation!);
+    const key = this.environmentKey(binding, python.version, requirements.hash);
+    const directory = path.join(this.environmentsRoot, key);
+    if (!this.cacheReady(directory, key, binding, python.version, requirements.hash)) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_REQUIRED", "请先显式准备当前 Skill 的 Python 环境");
+    }
+    return {
+      skillId: binding.skillId,
+      rootId: binding.root.id,
+      bundleHash: binding.bundleHash,
+      backend: "trusted-local",
+      activation: binding.activation!,
+      python: environmentPython(path.join(directory, "venv")),
+    };
+  }
+
+  /** Only the tool runner receives a private snapshot path after it has resolved a declared Tool. */
+  toolEntrypoint(activationId: string, entry: string): string {
+    return this.activations.readSkillToolEntrypoint({ activationId, path: entry });
   }
 
   prepareEnvironment(input: { skillId: string }): ApplicationSkillEnvironmentDto {

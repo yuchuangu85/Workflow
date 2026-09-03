@@ -6,6 +6,7 @@ import type {
   ApplicationSkillEnvironmentDto,
   ApplicationSkillPythonCheckDto,
   ApplicationSkillRootViewDto,
+  ApplicationSkillToolRunDto,
   ApplicationSkillTrustGrantDto,
   SaveApplicationSkillRootDto,
 } from "@mx/shared-ipc";
@@ -34,6 +35,19 @@ const CAPABILITY_OPTIONS: ApplicationSkillCapability[] = ["python", "network", "
 
 function resourceText(resources: ApplicationSkillCatalogDto["entries"][number]["resources"]): string {
   return `文件 ${resources.files} · ${resources.totalBytes} B · scripts ${resources.scripts} · references ${resources.references} · assets ${resources.assets}`;
+}
+
+function toolStateKey(skillId: string, toolName: string): string {
+  return `${skillId}\u0000${toolName}`;
+}
+
+function uiTestTaskId(skillId: string): string {
+  const normalized = skillId.replaceAll(/[^A-Za-z0-9._-]/g, "-").slice(0, 112) || "skill";
+  return `ui-test-${normalized}`;
+}
+
+function resultText(value: unknown): string {
+  return JSON.stringify(value, null, 2) ?? "null";
 }
 
 function editableRoot(root: ApplicationSkillRootViewDto): SaveApplicationSkillRootDto {
@@ -65,6 +79,9 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
   const [pythonChecks, setPythonChecks] = useState<Record<string, ApplicationSkillPythonCheckDto>>({});
   const [environments, setEnvironments] = useState<Record<string, ApplicationSkillEnvironmentDto>>({});
   const [runtimeBusy, setRuntimeBusy] = useState<string | null>(null);
+  const [toolInputs, setToolInputs] = useState<Record<string, string>>({});
+  const [toolRuns, setToolRuns] = useState<Record<string, ApplicationSkillToolRunDto>>({});
+  const [toolBusy, setToolBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -191,6 +208,29 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
       setError(runtimeError instanceof Error ? runtimeError.message : String(runtimeError));
     } finally {
       setRuntimeBusy(null);
+    }
+  };
+
+  const testTool = async (skillId: string, toolName: string): Promise<void> => {
+    const key = toolStateKey(skillId, toolName);
+    let input: unknown;
+    try {
+      input = JSON.parse(toolInputs[key] ?? "{}");
+    } catch {
+      setError("Tool 输入必须是 JSON");
+      return;
+    }
+    setToolBusy(key);
+    try {
+      const run = await runtimeApi.testTool({ taskId: uiTestTaskId(skillId), skillId, toolName, input });
+      setToolRuns((previous) => ({ ...previous, [key]: run }));
+      setError("");
+    } catch (runtimeError) {
+      const message = runtimeError instanceof Error ? runtimeError.message : String(runtimeError);
+      const code = (runtimeError as { code?: unknown }).code;
+      setError(typeof code === "string" ? `${code}: ${message}` : message);
+    } finally {
+      setToolBusy(null);
     }
   };
 
@@ -362,13 +402,51 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                       </td>
                       <td>{resourceText(entry.resources)}</td>
                       <td>
-                        {entry.tools.length === 0
+                        {entry.compatibility !== "standard" || entry.tools.length === 0
                           ? "—"
-                          : entry.tools.map((tool) => (
-                              <code key={`${entry.id}:${tool.name}`} style={{ display: "block" }}>
-                                {tool.name}: {tool.entry}
-                              </code>
-                            ))}
+                          : entry.tools.map((tool) => {
+                              const key = toolStateKey(entry.id, tool.name);
+                              const run = toolRuns[key];
+                              return (
+                                <div key={`${entry.id}:${tool.name}`} style={{ marginBottom: 10 }}>
+                                  <code style={{ display: "block" }}>
+                                    {tool.name}: {tool.entry}
+                                  </code>
+                                  {tool.description && <small className="muted">{tool.description}</small>}
+                                  <label style={{ display: "block", marginTop: 4 }}>
+                                    <span className="muted">JSON 输入</span>
+                                    <textarea
+                                      aria-label={`Tool 输入 ${tool.name} ${entry.id}`}
+                                      rows={3}
+                                      value={toolInputs[key] ?? "{}"}
+                                      onChange={(event) => setToolInputs((previous) => ({ ...previous, [key]: event.target.value }))}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    disabled={toolBusy !== null || entry.status !== "ready"}
+                                    onClick={() => void testTool(entry.id, tool.name)}
+                                  >
+                                    {toolBusy === key ? "测试中…" : "测试 Tool"}
+                                  </button>
+                                  {run && (
+                                    <div style={{ marginTop: 6 }}>
+                                      <small className="muted">Backend: {run.backend} · 耗时 {run.durationMs} ms</small>
+                                      <pre aria-label={`Tool 结果 ${tool.name} ${entry.id}`} style={{ whiteSpace: "pre-wrap", margin: "4px 0" }}>
+                                        {resultText(run.result)}
+                                      </pre>
+                                      {run.artifacts.map((artifact) => (
+                                        <code key={artifact.handle} style={{ display: "block" }}>
+                                          Artifact: {artifact.handle} · {artifact.bytes} B
+                                        </code>
+                                      ))}
+                                      {run.stderr && <pre style={{ whiteSpace: "pre-wrap", margin: "4px 0" }}>{run.stderr}</pre>}
+                                      {run.stderrTruncated && <small className="muted">stderr 已截断</small>}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                       </td>
                       <td>
                         {entry.status !== "ready" ? (

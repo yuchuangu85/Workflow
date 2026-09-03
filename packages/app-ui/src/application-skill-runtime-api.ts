@@ -3,7 +3,9 @@ import {
   type ApplicationSkillCapability,
   type ApplicationSkillEnvironmentDto,
   type ApplicationSkillPythonCheckDto,
+  type ApplicationSkillToolRunDto,
   type ApplicationSkillTrustGrantDto,
+  type TestApplicationSkillToolDto,
 } from "@mx/shared-ipc";
 import type { IpcBridge } from "./bridge";
 
@@ -24,6 +26,7 @@ export interface ApplicationSkillRuntimeApi {
   revokeTrust(skillId: string): Promise<ApplicationSkillTrustGrantDto>;
   checkPython(skillId: string): Promise<ApplicationSkillPythonCheckDto>;
   prepareEnvironment(skillId: string): Promise<ApplicationSkillEnvironmentDto>;
+  testTool(payload: TestApplicationSkillToolDto): Promise<ApplicationSkillToolRunDto>;
 }
 
 export function applicationSkillRuntimeApi(bridge: IpcBridge): ApplicationSkillRuntimeApi {
@@ -35,5 +38,6 @@ export function applicationSkillRuntimeApi(bridge: IpcBridge): ApplicationSkillR
     revokeTrust: (skillId) => invoke(bridge, APPLICATION_SKILL_CHANNELS.revokeTrust, { skillId }),
     checkPython: (skillId) => invoke(bridge, APPLICATION_SKILL_CHANNELS.checkPython, { skillId }),
     prepareEnvironment: (skillId) => invoke(bridge, APPLICATION_SKILL_CHANNELS.prepareEnvironment, { skillId }),
+    testTool: (payload) => invoke(bridge, APPLICATION_SKILL_CHANNELS.testTool, payload),
   };
 }

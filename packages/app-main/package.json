@@ -32,7 +32,8 @@
     "@mx/shared-telemetry": "workspace:*",
     "@mx/skill-engine": "workspace:*",
     "@mx/task-core": "workspace:*",
-    "@naria2/node": "^0.1.2"
+    "@naria2/node": "^0.1.2",
+    "ajv": "^8.20.0"
   },
   "devDependencies": {
     "electron": "^37.0.0",

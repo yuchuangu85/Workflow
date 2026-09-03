@@ -21,7 +21,7 @@ function writeSkill(directory: string): void {
     path.join(directory, "skill.json"),
     JSON.stringify({
       schemaVersion: 1,
-      tools: [{ name: "analyze-log", description: "Analyze a log.", entry: "scripts/analyze.py" }],
+      tools: [{ name: "analyze-log", description: "Analyze a log.", entry: "scripts/analyze.py", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
     }),
   );
 }
@@ -75,7 +75,7 @@ describe("ApplicationSkillActivationService", () => {
       skillId: "workspace/log-analysis",
       snapshotStatus: "ready",
       attempts: 1,
-      tools: [{ name: "analyze-log", entry: "scripts/analyze.py" }],
+      tools: [{ name: "analyze-log", entry: "scripts/analyze.py", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
     });
     expect(activation.bundleHash).toMatch(/^[a-f0-9]{64}$/);
     expect(activation.instructions).toContain("Read the runbook first.");

@@ -107,6 +107,7 @@ export const CHANNELS = {
     revokeTrust: "applicationSkill.revokeTrust",
     checkPython: "applicationSkill.checkPython",
     prepareEnvironment: "applicationSkill.prepareEnvironment",
+    testTool: "applicationSkill.testTool",
   },
   agent: {
     list: "agent.list",

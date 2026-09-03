@@ -6,9 +6,11 @@ import type {
   ApplicationSkillCatalogEntryDto,
   ApplicationSkillCatalogRootDto,
   ApplicationSkillCompatibility,
+  ApplicationSkillJsonSchema,
   ApplicationSkillResourceSummaryDto,
   ApplicationSkillToolDto,
 } from "@mx/shared-ipc";
+import { applicationSkillSchemaError } from "./application-skill-tool-schema";
 
 /** Explicit Root configuration is the only local discovery authority. */
 export interface ApplicationSkillRootStoreReader {
@@ -256,48 +258,62 @@ function collectResources(
 function parseManifest(
   skillDirectory: string,
   files: Set<string>,
-): { tools: ApplicationSkillToolDto[]; error?: string } {
-  if (!files.has("skill.json")) return { tools: [] };
+  requireExecutableSchemas: boolean,
+): { tools: ApplicationSkillToolDto[]; legacyToolDeclarations: boolean; error?: string } {
+  if (!files.has("skill.json")) return { tools: [], legacyToolDeclarations: false };
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(path.join(skillDirectory, "skill.json"), "utf8")) as unknown;
   } catch {
-    return { tools: [], error: "skill.json 不是合法 JSON" };
+    return { tools: [], legacyToolDeclarations: false, error: "skill.json 不是合法 JSON" };
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { tools: [], error: "skill.json 必须是对象" };
+    return { tools: [], legacyToolDeclarations: false, error: "skill.json 必须是对象" };
   }
   const manifest = raw as Record<string, unknown>;
-  if (manifest.schemaVersion !== 1) return { tools: [], error: "skill.json schemaVersion 必须为 1" };
-  if (manifest.tools === undefined) return { tools: [] };
-  if (!Array.isArray(manifest.tools)) return { tools: [], error: "skill.json tools 必须是数组" };
+  if (manifest.schemaVersion !== 1) return { tools: [], legacyToolDeclarations: false, error: "skill.json schemaVersion 必须为 1" };
+  if (manifest.tools === undefined) return { tools: [], legacyToolDeclarations: false };
+  if (!Array.isArray(manifest.tools)) return { tools: [], legacyToolDeclarations: false, error: "skill.json tools 必须是数组" };
+  if (!requireExecutableSchemas) {
+    return { tools: [], legacyToolDeclarations: manifest.tools.length > 0 };
+  }
 
   const names = new Set<string>();
   const tools: ApplicationSkillToolDto[] = [];
   for (const rawTool of manifest.tools) {
     if (!rawTool || typeof rawTool !== "object" || Array.isArray(rawTool)) {
-      return { tools: [], error: "skill.json Tool 必须是对象" };
+      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool 必须是对象" };
     }
     const tool = rawTool as Record<string, unknown>;
     if (typeof tool.name !== "string" || !TOOL_NAME.test(tool.name)) {
-      return { tools: [], error: "skill.json Tool name 不合法" };
+      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool name 不合法" };
     }
     if (typeof tool.description !== "string" || !tool.description.trim()) {
-      return { tools: [], error: "skill.json Tool description 必须为非空字符串" };
+      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool description 必须为非空字符串" };
     }
-    if (typeof tool.entry !== "string") return { tools: [], error: "skill.json Tool entry 必须是字符串" };
+    if (typeof tool.entry !== "string") return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool entry 必须是字符串" };
     const entry = safeRelativePath(tool.entry);
     if (!entry || !entry.startsWith("scripts/")) {
-      return { tools: [], error: "skill.json Tool entry 必须是 scripts/ 下的相对路径" };
+      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool entry 必须是 scripts/ 下的相对路径" };
     }
     if (!files.has(entry)) {
-      return { tools: [], error: `skill.json Tool entry 不存在、不是普通文件或大小写不匹配: ${entry}` };
+      return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool entry 不存在、不是普通文件或大小写不匹配: ${entry}` };
     }
-    if (names.has(tool.name)) return { tools: [], error: `skill.json Tool name 重复: ${tool.name}` };
+    const inputSchemaError = applicationSkillSchemaError(tool.inputSchema);
+    if (inputSchemaError) return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool inputSchema 无效: ${inputSchemaError}` };
+    const outputSchemaError = applicationSkillSchemaError(tool.outputSchema);
+    if (outputSchemaError) return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool outputSchema 无效: ${outputSchemaError}` };
+    if (names.has(tool.name)) return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool name 重复: ${tool.name}` };
     names.add(tool.name);
-    tools.push({ name: tool.name, entry });
+    tools.push({
+      name: tool.name,
+      description: tool.description.trim(),
+      entry,
+      inputSchema: tool.inputSchema as ApplicationSkillJsonSchema,
+      outputSchema: tool.outputSchema as ApplicationSkillJsonSchema,
+    });
   }
-  return { tools };
+  return { tools, legacyToolDeclarations: false };
 }
 
 function rootUnavailableReason(root: SkillRootView): string {
@@ -482,7 +498,6 @@ export class ApplicationSkillCatalog {
 
     const document = parseSkillDocument(content);
     const resources = collectResources(source, this.options);
-    const manifest = parseManifest(source, resources.files);
     const fallbackId = path.basename(source);
     const standard =
       !document.error &&
@@ -490,6 +505,7 @@ export class ApplicationSkillCatalog {
       document.name === fallbackId &&
       document.description.length > 0 &&
       document.description.length <= 1024;
+    const manifest = parseManifest(source, resources.files, standard);
     const reasons = [...resources.errors];
     if (document.error) reasons.push(document.error);
     if (manifest.error) reasons.push(manifest.error);
@@ -497,7 +513,7 @@ export class ApplicationSkillCatalog {
     let compatibility: ApplicationSkillCompatibility = standard ? "standard" : "legacy";
     let tools: ApplicationSkillToolDto[] = [];
     if (standard && !manifest.error) tools = manifest.tools;
-    if (!standard && manifest.tools.length > 0 && !manifest.error) {
+    if (!standard && manifest.legacyToolDeclarations) {
       reasons.push("Legacy Skill 只读；已忽略 executable Tool Entrypoint");
     }
     if (document.error || resources.errors.length > 0 || manifest.error) compatibility = "invalid";

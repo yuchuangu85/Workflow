@@ -90,6 +90,9 @@ importers:
       '@naria2/node':
         specifier: ^0.1.2
         version: 0.1.2(supports-color@7.2.0)
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
     devDependencies:
       electron:
         specifier: ^37.0.0

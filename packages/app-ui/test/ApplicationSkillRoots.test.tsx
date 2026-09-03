@@ -375,4 +375,79 @@ describe("ApplicationSkillRoots Runtime", () => {
     expect(calls).toContainEqual({ channel: "applicationSkill.checkPython", payload: { skillId: entry.id } });
     expect(calls).toContainEqual({ channel: "applicationSkill.prepareEnvironment", payload: { skillId: entry.id } });
   });
+
+  it("对声明 Tool 发起 JSON 测试调用并展示结果、Artifact Handle 和稳定错误码", async () => {
+    const entry: ApplicationSkillCatalogEntryDto = {
+      id: "workspace-skills/log-analysis",
+      rootId: "workspace-skills",
+      rootScope: "workspace",
+      rootPriority: 100,
+      skillId: "log-analysis",
+      relativePath: "log-analysis",
+      name: "log-analysis",
+      description: "Analyze logs when a task fails.",
+      compatibility: "standard",
+      status: "ready",
+      reasons: [],
+      resources: { files: 2, totalBytes: 200, skillBytes: 100, scripts: 1, references: 0, assets: 0, toolEntrypoints: 1 },
+      tools: [{
+        name: "analyze-log",
+        description: "Analyze a log payload.",
+        entry: "scripts/analyze.py",
+        inputSchema: { type: "object" },
+        outputSchema: { type: "object" },
+      }],
+    };
+    const calls: Array<{ channel: string; payload: unknown }> = [];
+    const bridge: IpcBridge = {
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === "skillRoot.list") return { ok: true, data: [configuredRoot] };
+        if (channel === "skillRoot.catalog") return { ok: true, data: { roots: [], entries: [entry] } };
+        if (channel === "applicationSkill.testTool") {
+          if ((payload as { input?: { query?: string } }).input?.query === "fail") {
+            return { ok: false, error: { code: "E_SKILL_ENVIRONMENT_REQUIRED", message: "请先准备环境" } };
+          }
+          return {
+            ok: true,
+            data: {
+              runId: "run-1",
+              skillId: entry.id,
+              toolName: "analyze-log",
+              ok: true,
+              result: { summary: "done" },
+              artifacts: [{ handle: "application-skill-artifact://run-1/report.json", path: "report.json", bytes: 3 }],
+              stderr: "diagnostic",
+              stderrTruncated: false,
+              durationMs: 12,
+              backend: "trusted-local",
+            },
+          };
+        }
+        return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+      },
+      on: () => () => undefined,
+    };
+    render(<ApplicationSkillRoots bridge={bridge} />);
+
+    const input = await screen.findByLabelText(`Tool 输入 analyze-log ${entry.id}`);
+    fireEvent.change(input, { target: { value: '{"query":"ANR"}' } });
+    fireEvent.click(screen.getByRole("button", { name: "测试 Tool" }));
+
+    expect((await screen.findByLabelText(`Tool 结果 analyze-log ${entry.id}`)).textContent).toContain('"summary": "done"');
+    expect(screen.getByText(/application-skill-artifact:\/\/run-1\/report\.json/)).toBeTruthy();
+    expect(calls).toContainEqual({
+      channel: "applicationSkill.testTool",
+      payload: {
+        taskId: "ui-test-workspace-skills-log-analysis",
+        skillId: entry.id,
+        toolName: "analyze-log",
+        input: { query: "ANR" },
+      },
+    });
+
+    fireEvent.change(input, { target: { value: '{"query":"fail"}' } });
+    fireEvent.click(screen.getByRole("button", { name: "测试 Tool" }));
+    expect(await screen.findByText("E_SKILL_ENVIRONMENT_REQUIRED: 请先准备环境")).toBeTruthy();
+  });
 });

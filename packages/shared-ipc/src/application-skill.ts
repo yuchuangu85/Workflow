@@ -24,9 +24,15 @@ export interface ApplicationSkillResourceSummaryDto {
   toolEntrypoints: number;
 }
 
+export type ApplicationSkillJsonSchema = boolean | Record<string, unknown>;
+
+/** An executable Tool is explicit and schema-bound; scripts outside this declaration remain read-only resources. */
 export interface ApplicationSkillToolDto {
   name: string;
   entry: string;
+  description?: string;
+  inputSchema?: ApplicationSkillJsonSchema;
+  outputSchema?: ApplicationSkillJsonSchema;
 }
 
 /** Discovery output is metadata only: it never exposes SKILL.md or resource contents. */
@@ -192,4 +198,31 @@ export interface CheckApplicationSkillPythonDto {
 
 export interface PrepareApplicationSkillEnvironmentDto {
   skillId: string;
+}
+
+
+export interface TestApplicationSkillToolDto {
+  taskId: string;
+  skillId: string;
+  toolName: string;
+  input: unknown;
+}
+
+export interface ApplicationSkillArtifactHandleDto {
+  handle: string;
+  path: string;
+  bytes: number;
+}
+
+export interface ApplicationSkillToolRunDto {
+  runId: string;
+  skillId: string;
+  toolName: string;
+  ok: true;
+  result: unknown;
+  artifacts: ApplicationSkillArtifactHandleDto[];
+  stderr: string;
+  stderrTruncated: boolean;
+  durationMs: number;
+  backend: ApplicationSkillRuntimeBackend;
 }
