@@ -2591,7 +2591,7 @@ export function registerIpcHandlers(
   });
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
     // Application Skills are discovered only from explicitly configured and enabled local Roots.
-    skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile)),
+    skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile), { snapshotsRoot: paths.workspaces }),
     onSkillSelection: (event) =>
       audit.append({
         actor: "system",

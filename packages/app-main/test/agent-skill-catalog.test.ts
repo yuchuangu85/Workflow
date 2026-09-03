@@ -244,23 +244,23 @@ describe("LocalSkillRootProvider", () => {
     const store = new SkillRootStore(configFile);
     const provider = new LocalSkillRootProvider(store);
     const entries = await provider.list();
-    const canonicalDiscoveredDirectory = fs.realpathSync(discoveredDirectory);
-
     expect(entries).toEqual([
       {
         id: "workspace/platform/log-diagnosis",
         name: "log-diagnosis",
         description: "Analyze platform logs.",
-        source: canonicalDiscoveredDirectory,
+        source: "application-skill:workspace/platform/log-diagnosis",
       },
     ]);
-    await expect(provider.load(entries[0]!)).resolves.toMatchObject({
+    const loaded = await provider.load(entries[0]!);
+    expect(loaded).toMatchObject({
       id: "workspace/platform/log-diagnosis",
-      source: canonicalDiscoveredDirectory,
+      source: expect.stringMatching(/^application-skill:/),
       version: "1.0.0",
       instructions: "# Log diagnosis\n\nInspect log evidence first.",
-      scripts: [expect.objectContaining({ path: "scripts/parse.py", content: "print('parse')\n" })],
     });
+    expect(loaded.source).not.toContain(discoveredDirectory);
+    expect(loaded.scripts).toBeUndefined();
 
     store.save({
       id: "workspace",

@@ -46,6 +46,44 @@ export interface ApplicationSkillCatalogEntryDto {
   tools: ApplicationSkillToolDto[];
 }
 
+export type ApplicationSkillSnapshotStatus = "ready" | "failed";
+export type ApplicationSkillResourceKind = "text" | "artifact";
+
+/** A resource manifest returned by `load_skill`; contents require a separate snapshot read. */
+export interface ApplicationSkillResourceDto {
+  path: string;
+  bytes: number;
+  kind: ApplicationSkillResourceKind;
+}
+
+export interface ApplicationSkillActivationDto {
+  activationId: string;
+  skillId: string;
+  name: string;
+  description: string;
+  version?: string;
+  bundleHash: string;
+  snapshotStatus: "ready";
+  attempts: number;
+  instructions: string;
+  resources: ApplicationSkillResourceDto[];
+  tools: ApplicationSkillToolDto[];
+}
+
+export type ApplicationSkillResourceReadDto =
+  | (ApplicationSkillResourceDto & { kind: "text"; content: string })
+  | (ApplicationSkillResourceDto & { kind: "artifact"; handle: string });
+
+export interface LoadApplicationSkillDto {
+  skillId: string;
+  scopeId: string;
+}
+
+export interface ReadApplicationSkillResourceDto {
+  activationId: string;
+  path: string;
+}
+
 export interface ApplicationSkillCatalogRootDto {
   rootId: string;
   status: ApplicationSkillCatalogRootStatus;
@@ -79,6 +117,7 @@ export interface ApplicationSkillRootViewDto extends ApplicationSkillRootDto {
 }
 
 export const SKILL_ROOT_CHANNELS = CHANNELS.skillRoot;
+export const APPLICATION_SKILL_CHANNELS = CHANNELS.applicationSkill;
 
 export const APPLICATION_SKILL_TOPICS = {
   catalogChanged: TOPICS.applicationSkillCatalogChanged,

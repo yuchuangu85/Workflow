@@ -399,7 +399,7 @@ export class AgentService implements AgentExecutionService {
         });
         return undefined;
       }
-      const skill = await catalog.load(selection.entry);
+      const skill = await catalog.load(selection.entry, { scopeId: input.taskId });
       this.options.onSkillSelection?.({
         taskId: input.taskId,
         agentId: agent.descriptor.id,

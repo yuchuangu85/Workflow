@@ -17,7 +17,13 @@ export type IpcErrorCode =
   | "E_ABORTED"
   | "E_INTERNAL"
   | "E_SANDBOX_DENIED"
-  | "E_DISK_FULL";
+  | "E_DISK_FULL"
+  | "E_SKILL_SOURCE_CHANGED"
+  | "E_SKILL_UNSAFE_PATH"
+  | "E_SKILL_LIMIT"
+  | "E_SKILL_ACTIVATION_NOT_FOUND"
+  | "E_SKILL_NOT_FOUND"
+  | "E_SKILL_RESOURCE_NOT_FOUND";
 
 export interface IpcMeta {
   taskId?: string;
@@ -55,6 +61,12 @@ export const IPC_ERROR_CODES: readonly IpcErrorCode[] = [
   "E_INTERNAL",
   "E_SANDBOX_DENIED",
   "E_DISK_FULL",
+  "E_SKILL_SOURCE_CHANGED",
+  "E_SKILL_UNSAFE_PATH",
+  "E_SKILL_LIMIT",
+  "E_SKILL_ACTIVATION_NOT_FOUND",
+  "E_SKILL_NOT_FOUND",
+  "E_SKILL_RESOURCE_NOT_FOUND",
 ] as const;
 
 export function isIpcErrorCode(v: unknown): v is IpcErrorCode {

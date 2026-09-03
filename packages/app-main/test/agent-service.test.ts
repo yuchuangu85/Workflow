@@ -72,6 +72,7 @@ describe("AgentService", () => {
 
   it("按 Agent 路由结果动态加载相关 Skill，并记录来源与哈希", async () => {
     const events: AgentSkillSelectionEvent[] = [];
+    const loads: Array<{ scopeId?: string }> = [];
     const catalog: SkillCatalogProvider = {
       list: async () => [
         {
@@ -81,8 +82,10 @@ describe("AgentService", () => {
           source: "/skills/business",
         },
       ],
-      load: async (entry) => ({
-        ...entry,
+      load: async (entry, options) => {
+        loads.push({ ...options });
+        return {
+          ...entry,
         version: "1.0.0",
         instructions: "按订单状态机检查结算失败。",
         sha256: "a".repeat(64),
@@ -94,7 +97,8 @@ describe("AgentService", () => {
             size: 16,
           },
         ],
-      }),
+        };
+      },
     };
     const agents = service({
       skillCatalog: catalog,
@@ -111,6 +115,7 @@ describe("AgentService", () => {
       [manifest.id],
     );
 
+    expect(loads).toEqual([{ scopeId: "task-skill" }]);
     expect(results[0].evidenceRefs).toContain(`skill:checkout-recovery@${"a".repeat(12)}`);
     expect(results[0].planDraft?.summary).toContain("checkout-recovery");
     expect(events).toEqual([

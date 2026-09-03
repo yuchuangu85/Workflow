@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  ApplicationSkillActivationDto,
   ApplicationSkillCatalogDto,
   ApplicationSkillRootViewDto,
   SaveApplicationSkillRootDto,
 } from "@mx/shared-ipc";
 import type { IpcBridge } from "../bridge";
 import { applicationSkillRootApi } from "../application-skill-root-api";
+import { applicationSkillActivationApi } from "../application-skill-activation-api";
 import { StatusBadge } from "./StatusBadge";
 
 interface Props {
@@ -42,12 +44,15 @@ function editableRoot(root: ApplicationSkillRootViewDto): SaveApplicationSkillRo
 
 export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
   const api = useMemo(() => applicationSkillRootApi(bridge), [bridge]);
+  const activationApi = useMemo(() => applicationSkillActivationApi(bridge), [bridge]);
   const [roots, setRoots] = useState<ApplicationSkillRootViewDto[]>([]);
   const [catalog, setCatalog] = useState<ApplicationSkillCatalogDto>(EMPTY_CATALOG);
   const [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState<SaveApplicationSkillRootDto | null>(null);
   const [editingExisting, setEditingExisting] = useState(false);
   const [error, setError] = useState("");
+  const [activatingSkillId, setActivatingSkillId] = useState<string | null>(null);
+  const [activations, setActivations] = useState<Record<string, ApplicationSkillActivationDto>>({});
 
   const load = useCallback(async () => {
     try {
@@ -84,6 +89,19 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
     if (!(await mutate(() => api.save(draft)))) return;
     setDraft(null);
     setEditingExisting(false);
+  };
+
+  const testActivate = async (skillId: string): Promise<void> => {
+    setActivatingSkillId(skillId);
+    try {
+      const activation = await activationApi.testActivate(skillId);
+      setActivations((previous) => ({ ...previous, [skillId]: activation }));
+      setError("");
+    } catch (activationError) {
+      setError(activationError instanceof Error ? activationError.message : String(activationError));
+    } finally {
+      setActivatingSkillId(null);
+    }
   };
 
   return (
@@ -225,6 +243,7 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                     <th>状态与原因</th>
                     <th>资源摘要</th>
                     <th>Tool Entrypoint</th>
+                    <th>Activation</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -262,6 +281,33 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                                 {tool.name}: {tool.entry}
                               </code>
                             ))}
+                      </td>
+                      <td>
+                        {entry.status !== "ready" ? (
+                          "—"
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={`测试激活 ${entry.id}`}
+                              disabled={activatingSkillId === entry.id}
+                              onClick={() => void testActivate(entry.id)}
+                            >
+                              {activatingSkillId === entry.id ? "激活中…" : "测试激活"}
+                            </button>
+                            {activations[entry.id] && (
+                              <div style={{ marginTop: 6 }}>
+                                <StatusBadge text={activations[entry.id]!.snapshotStatus} tone="green" />
+                                <small className="muted" style={{ display: "block", marginTop: 4 }}>
+                                  尝试 {activations[entry.id]!.attempts} 次
+                                </small>
+                                <code style={{ display: "block", marginTop: 4 }}>
+                                  Bundle Hash: {activations[entry.id]!.bundleHash}
+                                </code>
+                              </div>
+                            )}
+                          </>
+                        )}
                       </td>
                     </tr>
                   ))}

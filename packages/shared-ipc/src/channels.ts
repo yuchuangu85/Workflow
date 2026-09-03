@@ -97,6 +97,12 @@ export const CHANNELS = {
     rescan: "skillRoot.rescan",
     catalog: "skillRoot.catalog",
   },
+  applicationSkill: {
+    list: "applicationSkill.list",
+    load: "applicationSkill.load",
+    readResource: "applicationSkill.readResource",
+    testActivate: "applicationSkill.testActivate",
+  },
   agent: {
     list: "agent.list",
     save: "agent.save",

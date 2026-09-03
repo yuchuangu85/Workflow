@@ -55,6 +55,24 @@ function makeBridge(
         roots = roots.filter((item) => item.id !== (payload as { id: string }).id);
         return { ok: true, data: { ok: true } };
       }
+      if (channel === "applicationSkill.testActivate") {
+        const skillId = (payload as { skillId: string }).skillId;
+        return {
+          ok: true,
+          data: {
+            activationId: "ui-test-activation",
+            skillId,
+            name: "log-analysis",
+            description: "Analyze logs when a task fails.",
+            bundleHash: "a".repeat(64),
+            snapshotStatus: "ready",
+            attempts: 1,
+            instructions: "not rendered",
+            resources: [],
+            tools: [],
+          },
+        };
+      }
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     },
     on: () => () => undefined,
@@ -110,6 +128,74 @@ describe("ApplicationSkillRoots", () => {
     expect(screen.getByText("analyze-log: scripts/analyze.py")).toBeTruthy();
     expect(screen.getByText(/重复 Standard Skill identity/)).toBeTruthy();
     expect(screen.getByText("Root 路径不可读取")).toBeTruthy();
+  });
+
+  it("可测试激活 ready Skill，并仅展示 Bundle Hash、快照状态与尝试次数", async () => {
+    const entry: ApplicationSkillCatalogEntryDto = {
+      id: "workspace-skills/log-analysis",
+      rootId: "workspace-skills",
+      rootScope: "workspace",
+      rootPriority: 100,
+      skillId: "log-analysis",
+      relativePath: "log-analysis",
+      name: "log-analysis",
+      description: "Analyze logs when a task fails.",
+      compatibility: "standard",
+      status: "ready",
+      reasons: [],
+      resources: { files: 1, totalBytes: 100, skillBytes: 100, scripts: 0, references: 0, assets: 0, toolEntrypoints: 0 },
+      tools: [],
+    };
+    const { bridge, calls } = makeBridge([configuredRoot], [entry]);
+    render(<ApplicationSkillRoots bridge={bridge} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "测试激活 workspace-skills/log-analysis" }));
+
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "applicationSkill.testActivate",
+        payload: { skillId: "workspace-skills/log-analysis" },
+      });
+    });
+    expect(await screen.findByText(/Bundle Hash: a{64}/)).toBeTruthy();
+    expect(screen.getByText("尝试 1 次")).toBeTruthy();
+    expect(screen.queryByText("not rendered")).toBeNull();
+  });
+
+  it("测试激活失败时展示稳定错误信息", async () => {
+    const entry: ApplicationSkillCatalogEntryDto = {
+      id: "workspace-skills/log-analysis",
+      rootId: "workspace-skills",
+      rootScope: "workspace",
+      rootPriority: 100,
+      skillId: "log-analysis",
+      relativePath: "log-analysis",
+      name: "log-analysis",
+      description: "Analyze logs when a task fails.",
+      compatibility: "standard",
+      status: "ready",
+      reasons: [],
+      resources: { files: 1, totalBytes: 100, skillBytes: 100, scripts: 0, references: 0, assets: 0, toolEntrypoints: 0 },
+      tools: [],
+    };
+    const bridge: IpcBridge = {
+      invoke: async (channel) => {
+        if (channel === "skillRoot.list") return { ok: true, data: [configuredRoot] };
+        if (channel === "skillRoot.catalog") {
+          return { ok: true, data: { roots: [{ rootId: configuredRoot.id, status: "unavailable" }], entries: [entry] } };
+        }
+        if (channel === "applicationSkill.testActivate") {
+          return { ok: false, error: { code: "E_SKILL_SOURCE_CHANGED", message: "Skill 源目录在激活期间持续变化" } };
+        }
+        return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+      },
+      on: () => () => undefined,
+    };
+    render(<ApplicationSkillRoots bridge={bridge} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "测试激活 workspace-skills/log-analysis" }));
+
+    expect(await screen.findByText("Skill 源目录在激活期间持续变化")).toBeTruthy();
   });
 
   it("可新增 Root，并通过 skillRoot.save 保存作用域、优先级、Trust 和 Runtime", async () => {

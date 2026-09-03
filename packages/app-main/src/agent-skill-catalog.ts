@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import type { AgentSkillContext, EvidenceBundle } from "@mx/agent-runtime";
 import type { ToolCallRequest, ToolCallResult } from "@mx/mcp-client";
@@ -7,7 +7,8 @@ import {
   ApplicationSkillCatalog,
   type ApplicationSkillRootStoreReader,
 } from "./application-skill-catalog";
-import { discoverPythonSkillAssets, findSkillDirectory } from "./skill-python-assets";
+import { findSkillDirectory, discoverPythonSkillAssets } from "./skill-python-assets";
+import { ApplicationSkillActivationService } from "./application-skill-activation";
 
 export interface SkillCatalogEntry {
   id: string;
@@ -16,20 +17,18 @@ export interface SkillCatalogEntry {
   source: string;
 }
 
+export interface SkillCatalogLoadOptions {
+  /** Task/run identity scopes an immutable local Application Skill snapshot. */
+  scopeId?: string;
+}
+
 export interface SkillCatalogProvider {
   list(): Promise<SkillCatalogEntry[]>;
-  load(entry: SkillCatalogEntry): Promise<AgentSkillContext>;
+  load(entry: SkillCatalogEntry, options?: SkillCatalogLoadOptions): Promise<AgentSkillContext>;
 }
 
 /** @deprecated Use ApplicationSkillRootStoreReader for the catalog boundary. */
 export type SkillRootStoreReader = ApplicationSkillRootStoreReader;
-
-interface LocalSkillCandidate {
-  entry: SkillCatalogEntry;
-  content: string;
-  metadata: Map<string, string>;
-  body: string;
-}
 
 export interface SkillMcpToolEntry {
   serverId: string;
@@ -43,78 +42,59 @@ export interface SkillMcpClient {
   call(request: ToolCallRequest): Promise<ToolCallResult>;
 }
 
-function readLocalSkillFile(directory: string, maxSkillBytes: number): string {
-  const skillFile = path.join(directory, "SKILL.md");
-  const stat = fs.lstatSync(skillFile);
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new Error(`SKILL.md 必须是普通文件: ${directory}`);
-  }
-  if (stat.size > maxSkillBytes) {
-    throw new Error(`Skill 超过 ${maxSkillBytes} 字节限制: ${directory}`);
-  }
-  return fs.readFileSync(skillFile, "utf8");
-}
-
 /**
  * Read-only Agent provider backed by the explicit-root catalog. The catalog
  * re-scans before every list/load operation, so an entry cannot survive a
  * disabled Root, a conflict, a path escape, or a changed package on disk.
  */
 export class LocalSkillRootProvider implements SkillCatalogProvider {
-  private readonly maxSkillBytes: number;
   private readonly catalog: ApplicationSkillCatalog;
+  private readonly activation: ApplicationSkillActivationService;
 
   constructor(
     roots: SkillRootStoreReader,
-    options: { maxSkillBytes?: number } = {},
+    options: { maxSkillBytes?: number; snapshotsRoot?: string } = {},
   ) {
-    this.maxSkillBytes = options.maxSkillBytes ?? DEFAULT_MAX_SKILL_BYTES;
-    this.catalog = new ApplicationSkillCatalog(roots, { maxSkillBytes: this.maxSkillBytes });
+    this.catalog = new ApplicationSkillCatalog(roots, { maxSkillBytes: options.maxSkillBytes ?? DEFAULT_MAX_SKILL_BYTES });
+    this.activation = new ApplicationSkillActivationService(
+      roots,
+      options.snapshotsRoot ?? path.join(os.tmpdir(), "mx-application-skill-activations"),
+    );
   }
 
-  private candidates(): LocalSkillCandidate[] {
-    return this.catalog.loadable().flatMap((catalogEntry) => {
-      try {
-        const content = readLocalSkillFile(catalogEntry.source, this.maxSkillBytes);
-        const { metadata, body } = splitSkillDocument(content);
-        return [{
-          entry: {
-            id: catalogEntry.id,
-            name: catalogEntry.name,
-            description: catalogEntry.description,
-            source: catalogEntry.source,
-          },
-          content,
-          metadata,
-          body,
-        }];
-      } catch {
-        return [];
-      }
-    });
+  private candidates(): SkillCatalogEntry[] {
+    return this.catalog.loadable().map((catalogEntry) => ({
+      id: catalogEntry.id,
+      name: catalogEntry.name,
+      description: catalogEntry.description,
+      // Catalog callers never receive a user filesystem path; the actual source
+      // is resolved again by the activation service immediately before copying.
+      source: `application-skill:${catalogEntry.id}`,
+    }));
   }
 
   async list(): Promise<SkillCatalogEntry[]> {
-    return this.candidates().map((candidate) => candidate.entry);
+    return this.candidates();
   }
 
-  async load(entry: SkillCatalogEntry): Promise<AgentSkillContext> {
+  async load(entry: SkillCatalogEntry, options: SkillCatalogLoadOptions = {}): Promise<AgentSkillContext> {
     const candidate = this.candidates().find(
-      (item) => item.entry.id === entry.id && item.entry.source === entry.source,
+      (item) => item.id === entry.id && item.source === entry.source,
     );
     if (!candidate) {
       throw new Error(`Application Skill 不再来自显式启用且可用的 Root: ${entry.id}`);
     }
-    const scripts = discoverPythonSkillAssets(candidate.entry.source);
+    const snapshot = this.activation.loadSkill({ skillId: candidate.id, scopeId: options.scopeId ?? "agent-runtime" });
     return {
-      id: candidate.entry.id,
-      name: candidate.metadata.get("name") || candidate.entry.name,
-      description: candidate.metadata.get("description") || candidate.entry.description,
-      version: candidate.metadata.get("version"),
-      source: candidate.entry.source,
-      sha256: createHash("sha256").update(candidate.content).digest("hex"),
-      instructions: candidate.body,
-      ...(scripts.length > 0 ? { scripts } : {}),
+      id: snapshot.skillId,
+      name: snapshot.name,
+      description: snapshot.description,
+      ...(snapshot.version ? { version: snapshot.version } : {}),
+      // The selected-skill audit receives this logical ID, never an absolute source path.
+      source: `application-skill:${snapshot.activationId}`,
+      sha256: snapshot.bundleHash,
+      instructions: snapshot.instructions,
+      // Script source remains a snapshot resource and is never injected by default.
     };
   }
 }
