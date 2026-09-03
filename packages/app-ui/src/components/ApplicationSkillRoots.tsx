@@ -306,6 +306,11 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                   <td>{root.trustLevel}</td>
                   <td>
                     {root.runtime.backend}
+                    {root.runtime.backend === "container" && root.runtime.container && (
+                      <small className="muted" style={{ display: "block", marginTop: 4 }}>
+                        {root.runtime.container.engine} · {root.runtime.container.network} · immutable image configured
+                      </small>
+                    )}
                     {root.runtime.python && <small className="muted" style={{ display: "block", marginTop: 4 }}>已配置 Python Interpreter</small>}
                   </td>
                   <td>
@@ -619,36 +624,114 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
               <select
                 aria-label="默认 Runtime"
                 value={draft.runtime.backend}
-                onChange={(event) =>
+                onChange={(event) => {
+                  const backend = event.target.value as typeof draft.runtime.backend;
                   setDraft({
                     ...draft,
-                    runtime: {
-                      ...draft.runtime,
-                      backend: event.target.value as typeof draft.runtime.backend,
-                    },
-                  })
-                }
+                    runtime:
+                      backend === "container"
+                        ? {
+                            backend,
+                            container: draft.runtime.container ?? {
+                              engine: "docker",
+                              image: "",
+                              network: "none",
+                            },
+                          }
+                        : { backend, ...(draft.runtime.python ? { python: draft.runtime.python } : {}) },
+                  });
+                }}
               >
                 <option value="trusted-local">trusted-local</option>
                 <option value="container">container</option>
               </select>
             </label>
-            <label>
-              Python Interpreter（可选）
-              <input
-                aria-label="Python Interpreter"
-                value={draft.runtime.python ?? ""}
-                onChange={(event) => {
-                  const python = event.target.value;
-                  const runtime = { ...draft.runtime };
-                  delete runtime.python;
-                  setDraft({
-                    ...draft,
-                    runtime: { ...runtime, ...(python ? { python } : {}) },
-                  });
-                }}
-              />
-            </label>
+            {draft.runtime.backend === "trusted-local" ? (
+              <label>
+                Python Interpreter（可选）
+                <input
+                  aria-label="Python Interpreter"
+                  value={draft.runtime.python ?? ""}
+                  onChange={(event) => {
+                    const python = event.target.value;
+                    setDraft({
+                      ...draft,
+                      runtime: { backend: "trusted-local", ...(python ? { python } : {}) },
+                    });
+                  }}
+                />
+              </label>
+            ) : (
+              <>
+                <label>
+                  Container Engine
+                  <select
+                    aria-label="Container Engine"
+                    value={draft.runtime.container?.engine ?? "docker"}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        runtime: {
+                          backend: "container",
+                          container: {
+                            engine: event.target.value as "docker" | "podman",
+                            image: draft.runtime.container?.image ?? "",
+                            network: draft.runtime.container?.network ?? "none",
+                          },
+                        },
+                      })
+                    }
+                  >
+                    <option value="docker">Docker</option>
+                    <option value="podman">Podman</option>
+                  </select>
+                </label>
+                <label>
+                  不可变 Container Image
+                  <input
+                    aria-label="Container Image"
+                    placeholder="registry.example/skill@sha256:..."
+                    value={draft.runtime.container?.image ?? ""}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        runtime: {
+                          backend: "container",
+                          container: {
+                            engine: draft.runtime.container?.engine ?? "docker",
+                            image: event.target.value,
+                            network: draft.runtime.container?.network ?? "none",
+                          },
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  Container Network
+                  <select
+                    aria-label="Container Network"
+                    value={draft.runtime.container?.network ?? "none"}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        runtime: {
+                          backend: "container",
+                          container: {
+                            engine: draft.runtime.container?.engine ?? "docker",
+                            image: draft.runtime.container?.image ?? "",
+                            network: event.target.value as "none" | "bridge",
+                          },
+                        },
+                      })
+                    }
+                  >
+                    <option value="none">none（默认拒绝网络）</option>
+                    <option value="bridge">bridge（仍需 Agent、Trust 和任务 Gate 全部授权 network）</option>
+                  </select>
+                </label>
+              </>
+            )}
             <label style={{ alignSelf: "end" }}>
               <input
                 type="checkbox"

@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import type { SkillRootView } from "@mx/core-config";
 import type {
+  ApplicationSkillCapability,
   ApplicationSkillCatalogDto,
   ApplicationSkillCatalogEntryDto,
   ApplicationSkillCatalogRootDto,
@@ -39,6 +40,12 @@ const SKIPPED_DIRECTORIES = new Set([
 ]);
 const STANDARD_SKILL_NAME = /^(?!-)(?!.*--)[a-z0-9-]{1,64}(?<!-)$/;
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const TOOL_CAPABILITIES: readonly ApplicationSkillCapability[] = [
+  "python",
+  "network",
+  "secrets",
+  "externalProcess",
+];
 const DEFAULT_OPTIONS: Required<ApplicationSkillCatalogOptions> = {
   maxDepth: 4,
   maxDirectories: 2048,
@@ -349,6 +356,30 @@ function parseManifest(
         error: "skill.json Tool idempotent 必须是布尔值",
       };
     }
+    const capabilities =
+      tool.capabilities === undefined ? ["python"] : tool.capabilities;
+    if (
+      !Array.isArray(capabilities) ||
+      capabilities.some(
+        (capability) =>
+          typeof capability !== "string" ||
+          !TOOL_CAPABILITIES.includes(capability as ApplicationSkillCapability),
+      )
+    ) {
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: "skill.json Tool capabilities 必须是受支持 Capability 的字符串数组",
+      };
+    }
+    const normalizedCapabilities = [...new Set(capabilities)].sort() as ApplicationSkillCapability[];
+    if (!normalizedCapabilities.includes("python")) {
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: "skill.json Tool capabilities 必须显式包含 python",
+      };
+    }
     if (names.has(tool.name))
       return {
         tools: [],
@@ -363,6 +394,7 @@ function parseManifest(
       inputSchema: tool.inputSchema as ApplicationSkillJsonSchema,
       outputSchema: tool.outputSchema as ApplicationSkillJsonSchema,
       ...(tool.idempotent === true ? { idempotent: true } : {}),
+      capabilities: normalizedCapabilities,
     });
   }
   return { tools, legacyToolDeclarations: false };

@@ -212,6 +212,11 @@ describe("ApplicationSkillRoots", () => {
       target: { value: "sandboxed" },
     });
     fireEvent.change(screen.getByLabelText("默认 Runtime"), { target: { value: "container" } });
+    fireEvent.change(screen.getByLabelText("Container Engine"), { target: { value: "podman" } });
+    fireEvent.change(screen.getByLabelText("Container Image"), {
+      target: { value: "registry.example/team-skill@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    });
+    fireEvent.change(screen.getByLabelText("Container Network"), { target: { value: "bridge" } });
     fireEvent.click(screen.getByRole("button", { name: "保存 Root" }));
 
     await vi.waitFor(() => {
@@ -225,7 +230,14 @@ describe("ApplicationSkillRoots", () => {
             enabled: true,
             priority: 80,
             trustLevel: "sandboxed",
-            runtime: { backend: "container" },
+            runtime: {
+              backend: "container",
+              container: {
+                engine: "podman",
+                image: "registry.example/team-skill@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                network: "bridge",
+              },
+            },
           },
         },
       });

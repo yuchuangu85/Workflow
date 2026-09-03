@@ -274,6 +274,43 @@ describe("ApplicationSkillCatalog", () => {
     ]);
   });
 
+  it("defaults executable Tools to Python-only and rejects undeclared capabilities", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-capabilities-"));
+    const rootDirectory = path.join(directory, "skills");
+    const valid = path.join(rootDirectory, "valid");
+    writeSkill(valid, "valid");
+    fs.mkdirSync(path.join(valid, "scripts"));
+    fs.writeFileSync(path.join(valid, "scripts", "run.py"), "print('ok')\n");
+    fs.writeFileSync(
+      path.join(valid, "skill.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tools: [{ name: "run", description: "Run", entry: "scripts/run.py", inputSchema: {}, outputSchema: {} }],
+      }),
+    );
+    const invalid = path.join(rootDirectory, "invalid");
+    writeSkill(invalid, "invalid");
+    fs.mkdirSync(path.join(invalid, "scripts"));
+    fs.writeFileSync(path.join(invalid, "scripts", "run.py"), "print('ok')\n");
+    fs.writeFileSync(
+      path.join(invalid, "skill.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tools: [{ name: "run", description: "Run", entry: "scripts/run.py", inputSchema: {}, outputSchema: {}, capabilities: ["python", "root"] }],
+      }),
+    );
+    const entries = new ApplicationSkillCatalog(
+      writeConfig(path.join(directory, "config.json"), [root("workspace", rootDirectory, "workspace", 1)]),
+    ).scan().entries;
+    expect(entries.find((entry) => entry.skillId === "valid")?.tools).toEqual([
+      expect.objectContaining({ capabilities: ["python"] }),
+    ]);
+    expect(entries.find((entry) => entry.skillId === "invalid")).toMatchObject({
+      status: "invalid",
+      reasons: [expect.stringContaining("capabilities")],
+    });
+  });
+
   it("accepts only an explicit boolean idempotent declaration and otherwise fails closed", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-idempotent-"));
     const rootDirectory = path.join(directory, "skills");

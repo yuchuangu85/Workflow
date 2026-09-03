@@ -122,7 +122,14 @@ describe("SkillRootStore", () => {
       enabled: false,
       priority: 20,
       trustLevel: "sandboxed",
-      runtime: { backend: "container" },
+      runtime: {
+        backend: "container",
+        container: {
+          engine: "podman",
+          image: "registry.example/skill@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          network: "none",
+        },
+      },
     });
     expect(store.list()[0]).toMatchObject({
       id: "user-skills",
@@ -142,6 +149,20 @@ describe("SkillRootStore", () => {
         runtime: { backend: "trusted-local" },
       }),
     ).toThrow(/absolute|\u7edd对/);
+    expect(() =>
+      store.save({
+        id: "mutable-container",
+        path: rootPath,
+        scope: "user",
+        enabled: true,
+        priority: 0,
+        trustLevel: "sandboxed",
+        runtime: {
+          backend: "container",
+          container: { engine: "docker", image: "python:3.12", network: "none" },
+        },
+      }),
+    ).toThrow(/sha256 digest/);
     expect(() => store.delete("unknown")).toThrow(/不存在/);
     expect(store.delete("user-skills")).toEqual({ ok: true });
     expect(store.list()).toEqual([]);

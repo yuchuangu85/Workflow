@@ -9,6 +9,8 @@ import { CHANNELS, TOPICS } from "./channels";
 export type ApplicationSkillRootScope = "user" | "workspace";
 export type ApplicationSkillTrustLevel = "read-only" | "trusted-local" | "sandboxed";
 export type ApplicationSkillRuntimeBackend = "trusted-local" | "container";
+export type ApplicationSkillContainerEngine = "docker" | "podman";
+export type ApplicationSkillContainerNetworkPolicy = "none" | "bridge";
 export type ApplicationSkillRootStatus = "available" | "unavailable";
 export type ApplicationSkillCompatibility = "standard" | "legacy" | "invalid";
 export type ApplicationSkillCatalogEntryStatus = "ready" | "conflict" | "invalid";
@@ -36,6 +38,8 @@ export interface ApplicationSkillToolDto {
   outputSchema?: ApplicationSkillJsonSchema;
   /** Automatic recovery retries are allowed only when explicitly true. */
   idempotent?: boolean;
+  /** Absent declarations fail closed to the minimum Python-only capability set. */
+  capabilities?: ApplicationSkillCapability[];
 }
 
 /** Discovery output is metadata only: it never exposes SKILL.md or resource contents. */
@@ -104,9 +108,18 @@ export interface ApplicationSkillCatalogDto {
   entries: ApplicationSkillCatalogEntryDto[];
 }
 
+export interface ApplicationSkillContainerRuntimeDto {
+  engine: ApplicationSkillContainerEngine;
+  /** Immutable OCI image reference; mutable tags are rejected by main-process validation. */
+  image: string;
+  /** Bridge networking is available only when every execution authority grants `network`. */
+  network: ApplicationSkillContainerNetworkPolicy;
+}
+
 export interface ApplicationSkillRuntimeDto {
   backend: ApplicationSkillRuntimeBackend;
   python?: string;
+  container?: ApplicationSkillContainerRuntimeDto;
 }
 
 export interface ApplicationSkillRootDto {
@@ -141,6 +154,7 @@ export type ApplicationSkillTrustInvalidReason =
   | "bundle_changed"
   | "capabilities_changed"
   | "runtime_backend_changed"
+  | "runtime_config_changed"
   | "interpreter_changed"
   | "trust_level_changed"
   | "revoked";

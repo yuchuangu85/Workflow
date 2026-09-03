@@ -83,6 +83,7 @@ interface StoredTrustGrant {
   capabilitiesHash: string;
   trustLevel: SkillRootView["trustLevel"];
   runtimeBackend: SkillRootView["runtime"]["backend"];
+  runtimeConfigHash: string;
   interpreter?: string;
   interpreterHash: string;
   grantedAt: string;
@@ -101,6 +102,7 @@ interface SkillBinding {
   bundleHash: string;
   capabilities: ApplicationSkillCapability[];
   capabilitiesHash: string;
+  runtimeConfigHash: string;
   interpreter?: string;
   interpreterHash: string;
   activation?: ApplicationSkillActivationDto;
@@ -115,14 +117,25 @@ interface PythonProbe {
 }
 
 /** Main-process execution binding; absolute paths are deliberately not part of renderer IPC DTOs. */
-export interface ApplicationSkillPreparedExecution {
-  skillId: string;
-  rootId: string;
-  bundleHash: string;
-  backend: "trusted-local";
-  activation: ApplicationSkillActivationDto;
-  python: string;
-}
+export type ApplicationSkillPreparedExecution =
+  | {
+      skillId: string;
+      rootId: string;
+      bundleHash: string;
+      backend: "trusted-local";
+      activation: ApplicationSkillActivationDto;
+      grantedCapabilities: ApplicationSkillCapability[];
+      python: string;
+    }
+  | {
+      skillId: string;
+      rootId: string;
+      bundleHash: string;
+      backend: "container";
+      activation: ApplicationSkillActivationDto;
+      grantedCapabilities: ApplicationSkillCapability[];
+      container: NonNullable<SkillRootView["runtime"]["container"]>;
+    };
 
 function hash(parts: readonly string[]): string {
   const digest = createHash("sha256");
@@ -154,6 +167,17 @@ function capabilitiesHash(capabilities: readonly ApplicationSkillCapability[]): 
 
 function interpreterHash(interpreter: string | undefined): string {
   return hash(["application-skill-interpreter-v1", interpreter ?? ""]);
+}
+
+function runtimeConfigHash(runtime: SkillRootView["runtime"]): string {
+  return hash([
+    "application-skill-runtime-config-v1",
+    runtime.backend,
+    runtime.python ?? "",
+    runtime.container?.engine ?? "",
+    runtime.container?.image ?? "",
+    runtime.container?.network ?? "",
+  ]);
 }
 
 function restrictedEnvironment(): NodeJS.ProcessEnv {
@@ -215,6 +239,7 @@ function stableGrant(value: unknown): value is StoredTrustGrant {
     typeof value.capabilitiesHash === "string" &&
     (value.trustLevel === "read-only" || value.trustLevel === "trusted-local" || value.trustLevel === "sandboxed") &&
     (value.runtimeBackend === "trusted-local" || value.runtimeBackend === "container") &&
+    typeof value.runtimeConfigHash === "string" &&
     (value.interpreter === undefined || typeof value.interpreter === "string") &&
     typeof value.interpreterHash === "string" &&
     typeof value.grantedAt === "string" &&
@@ -275,6 +300,7 @@ export class ApplicationSkillRuntimeService {
       capabilitiesHash: binding.capabilitiesHash,
       trustLevel: binding.root.trustLevel,
       runtimeBackend: binding.root.runtime.backend,
+      runtimeConfigHash: binding.runtimeConfigHash,
       ...(binding.interpreter ? { interpreter: binding.interpreter } : {}),
       interpreterHash: binding.interpreterHash,
       grantedAt: new Date().toISOString(),
@@ -306,8 +332,8 @@ export class ApplicationSkillRuntimeService {
   }
 
   /**
-   * Resolve a trusted, already-prepared environment for one explicit tool call.
-   * This never invokes venv/pip and therefore cannot turn an Agent Run into an installer.
+   * Resolve one explicit Tool execution binding. It never invokes venv/pip or
+   * pulls an image, so an Agent Run cannot silently install or downgrade a Runtime.
    */
   preparedExecution(input: { skillId: string }): ApplicationSkillPreparedExecution {
     const grant = this.findGrant(input.skillId);
@@ -321,7 +347,30 @@ export class ApplicationSkillRuntimeService {
     if (this.invalidReasons(grant, binding).length > 0) {
       throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 已失效，需重新授权");
     }
-    if (binding.root.trustLevel !== "trusted-local" || binding.root.runtime.backend !== "trusted-local") {
+    if (binding.root.runtime.backend === "container") {
+      if (process.platform === "win32") {
+        throw new ApplicationSkillRuntimeError(
+          "E_SKILL_RUNTIME_UNAVAILABLE",
+          "Windows v1 不支持 sandboxed Container Runtime",
+        );
+      }
+      if (binding.root.trustLevel !== "sandboxed" || !binding.root.runtime.container) {
+        throw new ApplicationSkillRuntimeError(
+          "E_SKILL_RUNTIME_UNAVAILABLE",
+          "当前 Runtime 没有可证明的 sandboxed Container 执行器",
+        );
+      }
+      return {
+        skillId: binding.skillId,
+        rootId: binding.root.id,
+        bundleHash: binding.bundleHash,
+        backend: "container",
+        activation: binding.activation!,
+        grantedCapabilities: [...grant.capabilities],
+        container: { ...binding.root.runtime.container },
+      };
+    }
+    if (binding.root.trustLevel !== "trusted-local") {
       throw new ApplicationSkillRuntimeError(
         "E_SKILL_RUNTIME_UNAVAILABLE",
         "当前 Runtime 没有可用的本地 Python Tool 执行器",
@@ -340,6 +389,7 @@ export class ApplicationSkillRuntimeService {
       bundleHash: binding.bundleHash,
       backend: "trusted-local",
       activation: binding.activation!,
+      grantedCapabilities: [...grant.capabilities],
       python: environmentPython(path.join(directory, "venv")),
     };
   }
@@ -480,6 +530,7 @@ export class ApplicationSkillRuntimeService {
       bundleHash: activation?.bundleHash ?? "",
       capabilities,
       capabilitiesHash: capabilitiesHash(capabilities),
+      runtimeConfigHash: runtimeConfigHash(root.runtime),
       ...(root.runtime.python ? { interpreter: root.runtime.python } : {}),
       interpreterHash: interpreterHash(root.runtime.python),
       ...(activation ? { activation } : {}),
@@ -492,6 +543,7 @@ export class ApplicationSkillRuntimeService {
     if (grant.bundleHash !== binding.bundleHash) reasons.push("bundle_changed");
     if (grant.capabilitiesHash !== binding.capabilitiesHash) reasons.push("capabilities_changed");
     if (grant.runtimeBackend !== binding.root.runtime.backend) reasons.push("runtime_backend_changed");
+    if (grant.runtimeConfigHash !== binding.runtimeConfigHash) reasons.push("runtime_config_changed");
     if (grant.interpreterHash !== binding.interpreterHash || grant.interpreter !== binding.interpreter) reasons.push("interpreter_changed");
     if (grant.trustLevel !== binding.root.trustLevel) reasons.push("trust_level_changed");
     return reasons;

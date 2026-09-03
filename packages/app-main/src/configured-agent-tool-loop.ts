@@ -123,6 +123,7 @@ export function createConfiguredAgentToolLoop(
       executorFactory: (scope) =>
         new ApplicationSkillScopedToolExecutor(activation, runner, {
           allowedSkillIds: scope.allowedSkillIds,
+          capabilityAuthority: scope.capabilityAuthority,
           advertisedSkills: scope.candidates,
           restoredActivations: recoveredActivations(scope),
         }),

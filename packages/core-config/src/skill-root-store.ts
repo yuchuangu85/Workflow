@@ -17,7 +17,9 @@ export interface SkillRootView extends SkillRootConfig {
 }
 
 const ROOT_KEYS = new Set(["id", "path", "scope", "enabled", "priority", "trustLevel", "runtime"]);
-const RUNTIME_KEYS = new Set(["backend", "python"]);
+const RUNTIME_KEYS = new Set(["backend", "python", "container"]);
+const CONTAINER_KEYS = new Set(["engine", "image", "network"]);
+const CONTAINER_IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}$/;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function objectRecord(value: unknown, label: string): Record<string, unknown> {
@@ -51,6 +53,22 @@ function absolutePath(value: unknown, label: string): string {
   return selected;
 }
 
+function parseContainerRuntime(value: unknown): NonNullable<SkillRootRuntimeConfig["container"]> {
+  const container = objectRecord(value, "Container Runtime");
+  rejectUnknownKeys(container, CONTAINER_KEYS, "Container Runtime");
+  if (container.engine !== "docker" && container.engine !== "podman") {
+    throw new TypedError("E_VALIDATION", "Container engine 必须是 docker 或 podman");
+  }
+  const image = requiredString(container.image, "Container image");
+  if (!CONTAINER_IMAGE_PATTERN.test(image)) {
+    throw new TypedError("E_VALIDATION", "Container image 必须是带 sha256 digest 的不可变 OCI 引用");
+  }
+  if (container.network !== "none" && container.network !== "bridge") {
+    throw new TypedError("E_VALIDATION", "Container network 必须是 none 或 bridge");
+  }
+  return { engine: container.engine, image, network: container.network };
+}
+
 function parseRuntime(value: unknown): SkillRootRuntimeConfig {
   const runtime = objectRecord(value, "Runtime");
   rejectUnknownKeys(runtime, RUNTIME_KEYS, "Runtime");
@@ -58,12 +76,21 @@ function parseRuntime(value: unknown): SkillRootRuntimeConfig {
     throw new TypedError("E_VALIDATION", "Runtime backend 必须是 trusted-local 或 container");
   }
   const backend = runtime.backend as SkillRuntimeBackend;
-  return {
-    backend,
-    ...(runtime.python === undefined
-      ? {}
-      : { python: absolutePath(runtime.python, "Python 路径") }),
-  };
+  if (backend === "trusted-local") {
+    if (runtime.container !== undefined) {
+      throw new TypedError("E_VALIDATION", "trusted-local Runtime 不允许 Container 配置");
+    }
+    return {
+      backend,
+      ...(runtime.python === undefined
+        ? {}
+        : { python: absolutePath(runtime.python, "Python 路径") }),
+    };
+  }
+  if (runtime.python !== undefined) {
+    throw new TypedError("E_VALIDATION", "container Runtime 不允许配置主机 Python 路径");
+  }
+  return { backend, container: parseContainerRuntime(runtime.container) };
 }
 
 export function parseSkillRootConfig(value: unknown): SkillRootConfig {

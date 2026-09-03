@@ -1,10 +1,13 @@
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import type { Readable, Writable } from "stream";
 import type {
   ApplicationSkillArtifactHandleDto,
+  ApplicationSkillCapability,
+  ApplicationSkillContainerEngine,
+  ApplicationSkillContainerNetworkPolicy,
   ApplicationSkillJsonSchema,
   ApplicationSkillToolRunDto,
   TestApplicationSkillToolDto,
@@ -27,7 +30,8 @@ export type ApplicationSkillToolRunErrorCode =
   | "E_SKILL_TOOL_OUTPUT_LIMIT"
   | "E_SKILL_TOOL_EXIT_NONZERO"
   | "E_SKILL_TOOL_ARTIFACT_INVALID"
-  | "E_SKILL_TOOL_RUNTIME_UNAVAILABLE";
+  | "E_SKILL_TOOL_RUNTIME_UNAVAILABLE"
+  | "E_SKILL_TOOL_CONTAINER_UNAVAILABLE";
 
 /** Stable, displayable Tool execution failures without process arguments, paths, or stderr. */
 export class ApplicationSkillToolRunError extends Error {
@@ -73,9 +77,25 @@ export type ApplicationSkillToolSpawn = (
   options: ApplicationSkillToolSpawnOptions,
 ) => ApplicationSkillToolProcess;
 
+export interface ApplicationSkillContainerProbeInput {
+  engine: ApplicationSkillContainerEngine;
+  image: string;
+}
+
+/** A synchronous proof that the selected Engine can access the exact immutable image. */
+export type ApplicationSkillContainerProbe = (input: ApplicationSkillContainerProbeInput) => void;
+
+/** Host-private constraints: no unlisted capability is ever added from Skill text or Tool input. */
+export interface ApplicationSkillToolExecutionAuthority {
+  agentAllowList?: readonly ApplicationSkillCapability[];
+  taskGate?: readonly ApplicationSkillCapability[];
+}
+
 export interface ApplicationSkillToolRunnerOptions {
   spawn?: ApplicationSkillToolSpawn;
   processTree?: ApplicationSkillProcessTreeTerminator;
+  containerProbe?: ApplicationSkillContainerProbe;
+  platform?: NodeJS.Platform;
   timeoutMs?: number;
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
@@ -96,6 +116,14 @@ export interface ApplicationSkillToolOwnership {
   token: string;
 }
 
+const TOOL_CAPABILITIES: readonly ApplicationSkillCapability[] = [
+  "python",
+  "network",
+  "secrets",
+  "externalProcess",
+];
+const DEFAULT_CAPABILITY_AUTHORITY: readonly ApplicationSkillCapability[] = ["python"];
+
 interface ParsedEnvelope {
   ok: true;
   result: unknown;
@@ -108,6 +136,112 @@ function defaultSpawn(
   options: ApplicationSkillToolSpawnOptions,
 ): ApplicationSkillToolProcess {
   return spawn(command, args, options);
+}
+
+function defaultContainerProbe(input: ApplicationSkillContainerProbeInput): void {
+  if (process.platform === "win32") {
+    throw new ApplicationSkillToolRunError(
+      "E_SKILL_TOOL_CONTAINER_UNAVAILABLE",
+      "Windows v1 不支持 sandboxed Container Runtime",
+    );
+  }
+  try {
+    const inspected = spawnSync(
+      input.engine,
+      ["image", "inspect", "--format", "{{json .RepoDigests}}", input.image],
+      {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        shell: false,
+        timeout: 5_000,
+      },
+    );
+    if (inspected.error || inspected.status !== 0) {
+      throw new Error("container unavailable");
+    }
+    const digests: unknown = JSON.parse(inspected.stdout || "[]");
+    if (!Array.isArray(digests) || !digests.includes(input.image)) {
+      throw new Error("image digest mismatch");
+    }
+  } catch {
+    throw new ApplicationSkillToolRunError(
+      "E_SKILL_TOOL_CONTAINER_UNAVAILABLE",
+      "选定的 Container Engine 或不可变镜像不可用",
+    );
+  }
+}
+
+function normalizedCapabilities(
+  value: readonly ApplicationSkillCapability[] | undefined,
+): ApplicationSkillCapability[] {
+  const selected = value ?? DEFAULT_CAPABILITY_AUTHORITY;
+  return [...new Set(selected.filter((capability) => TOOL_CAPABILITIES.includes(capability)))].sort();
+}
+
+function effectiveCapabilities(
+  requested: readonly ApplicationSkillCapability[],
+  granted: readonly ApplicationSkillCapability[],
+  authority: ApplicationSkillToolExecutionAuthority | undefined,
+): ApplicationSkillCapability[] {
+  const agentAllowList = new Set(normalizedCapabilities(authority?.agentAllowList));
+  const taskGate = new Set(normalizedCapabilities(authority?.taskGate));
+  const grant = new Set(normalizedCapabilities(granted));
+  return [...new Set(requested)]
+    .filter(
+      (capability) =>
+        grant.has(capability) && agentAllowList.has(capability) && taskGate.has(capability),
+    )
+    .sort();
+}
+
+function containerUser(): string | undefined {
+  if (typeof process.getuid !== "function" || typeof process.getgid !== "function") return undefined;
+  const uid = process.getuid();
+  const gid = process.getgid();
+  return Number.isInteger(uid) && Number.isInteger(gid) ? `${uid}:${gid}` : undefined;
+}
+
+function containerLaunch(
+  engine: ApplicationSkillContainerEngine,
+  image: string,
+  network: ApplicationSkillContainerNetworkPolicy,
+  snapshotRoot: string,
+  callDirectory: string,
+  entry: string,
+): { command: string; args: string[] } {
+  const user = containerUser();
+  return {
+    command: engine,
+    args: [
+      "run",
+      "--rm",
+      "--pull=never",
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--pids-limit=128",
+      "--memory=512m",
+      "--cpus=1",
+      ...(user ? ["--user", user] : []),
+      "--network",
+      network,
+      "--mount",
+      `type=bind,src=${snapshotRoot},dst=/skill,readonly`,
+      "--mount",
+      `type=bind,src=${callDirectory},dst=/task`,
+      "--tmpfs",
+      "/tmp:rw,noexec,nosuid,nodev,size=32m",
+      "--workdir=/task",
+      "--env",
+      "LANG=C.UTF-8",
+      "--env",
+      "PYTHONNOUSERSITE=1",
+      image,
+      "python",
+      "-I",
+      `/skill/${entry}`,
+    ],
+  };
 }
 
 const defaultProcessTreeTerminator: ApplicationSkillProcessTreeTerminator = {
@@ -162,6 +296,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class ApplicationSkillToolRunner {
   private readonly spawn: ApplicationSkillToolSpawn;
   private readonly processTree: ApplicationSkillProcessTreeTerminator;
+  private readonly containerProbe: ApplicationSkillContainerProbe;
+  private readonly platform: NodeJS.Platform;
   private readonly timeoutMs: number;
   private readonly maxStdoutBytes: number;
   private readonly maxStderrBytes: number;
@@ -175,6 +311,8 @@ export class ApplicationSkillToolRunner {
   ) {
     this.spawn = options.spawn ?? defaultSpawn;
     this.processTree = options.processTree ?? defaultProcessTreeTerminator;
+    this.containerProbe = options.containerProbe ?? defaultContainerProbe;
+    this.platform = options.platform ?? process.platform;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxStdoutBytes = options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES;
     this.maxStderrBytes = options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
@@ -210,6 +348,7 @@ export class ApplicationSkillToolRunner {
   start(
     input: TestApplicationSkillToolDto,
     ownership?: ApplicationSkillToolOwnership,
+    authority?: ApplicationSkillToolExecutionAuthority,
   ): ApplicationSkillToolExecution {
     if (!TASK_ID_PATTERN.test(input.taskId)) {
       throw new ApplicationSkillToolRunError(
@@ -226,6 +365,17 @@ export class ApplicationSkillToolRunner {
       );
     }
     const { inputSchema, outputSchema } = tool;
+    const capabilities = effectiveCapabilities(
+      tool.capabilities ?? ["python"],
+      prepared.grantedCapabilities,
+      authority,
+    );
+    if (!capabilities.includes("python")) {
+      throw new ApplicationSkillToolRunError(
+        "E_SKILL_TOOL_RUNTIME_UNAVAILABLE",
+        "Tool 的 Python 能力未同时获得 Agent、Trust Grant 和 Task Gate 授权",
+      );
+    }
     if (inputSchema === undefined || outputSchema === undefined) {
       throw new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_NOT_DECLARED",
@@ -244,6 +394,32 @@ export class ApplicationSkillToolRunner {
     const artifactDirectory = path.join(callDirectory, "artifacts");
     fs.mkdirSync(artifactDirectory, { recursive: true });
     const entry = this.runtime.toolEntrypoint(prepared.activation.activationId, tool.entry);
+    const snapshotRoot = path.resolve(entry, ...tool.entry.split("/").map(() => ".."));
+    const expectedEntry = path.resolve(snapshotRoot, ...tool.entry.split("/"));
+    if (expectedEntry !== entry) {
+      throw new ApplicationSkillToolRunError(
+        "E_SKILL_TOOL_RUNTIME_UNAVAILABLE",
+        "Tool Snapshot 边界无法证明",
+      );
+    }
+    const network: ApplicationSkillContainerNetworkPolicy =
+      prepared.backend === "container" &&
+      prepared.container.network === "bridge" &&
+      capabilities.includes("network")
+        ? "bridge"
+        : "none";
+    if (prepared.backend === "container") {
+      if (this.platform === "win32") {
+        throw new ApplicationSkillToolRunError(
+          "E_SKILL_TOOL_CONTAINER_UNAVAILABLE",
+          "Windows v1 不支持 sandboxed Container Runtime",
+        );
+      }
+      this.containerProbe({
+        engine: prepared.container.engine,
+        image: prepared.container.image,
+      });
+    }
     const envelope = JSON.stringify({
       tool: tool.name,
       input: input.input,
@@ -256,6 +432,7 @@ export class ApplicationSkillToolRunner {
       rootId: prepared.rootId,
       toolName: tool.name,
       backend: prepared.backend,
+      capabilities,
     });
 
     const ownershipKey = ownership ? this.ownershipKey(ownership) : undefined;
@@ -308,6 +485,7 @@ export class ApplicationSkillToolRunner {
             rootId: prepared.rootId,
             toolName: tool.name,
             backend: prepared.backend,
+            capabilities,
             durationMs,
             errorCode: error.code,
           });
@@ -321,6 +499,7 @@ export class ApplicationSkillToolRunner {
           rootId: prepared.rootId,
           toolName: tool.name,
           backend: prepared.backend,
+          capabilities,
           durationMs,
           artifacts: value?.artifacts.map((artifact) => artifact.handle) ?? [],
         });
@@ -328,11 +507,25 @@ export class ApplicationSkillToolRunner {
       };
 
       try {
-        child = this.spawn(prepared.python, ["-I", entry], {
+        const launch =
+          prepared.backend === "trusted-local"
+            ? { command: prepared.python, args: ["-I", entry] }
+            : containerLaunch(
+                prepared.container.engine,
+                prepared.container.image,
+                network,
+                snapshotRoot,
+                callDirectory,
+                tool.entry,
+              );
+        child = this.spawn(launch.command, launch.args, {
           cwd: callDirectory,
-          env: {},
+          env:
+            prepared.backend === "container"
+              ? { PATH: process.env.PATH ?? "/usr/bin:/bin" }
+              : {},
           shell: false,
-          detached: process.platform !== "win32",
+          detached: this.platform !== "win32",
           stdio: ["pipe", "pipe", "pipe"],
         });
         if (!child.stdin || !child.stdout || !child.stderr) {
@@ -578,7 +771,8 @@ export class ApplicationSkillToolRunner {
     skillId: string;
     rootId: string;
     toolName: string;
-    backend: "trusted-local";
+    backend: "trusted-local" | "container";
+    capabilities?: ApplicationSkillCapability[];
     durationMs?: number;
     errorCode?: ApplicationSkillToolRunErrorCode;
     artifacts?: string[];

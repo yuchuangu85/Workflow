@@ -18,6 +18,8 @@ export interface ToolPolicy {
   allow?: string[];
   deny?: string[];
   requiresApproval?: string[];
+  /** Explicit Application Skill capability allow-list; absent defaults to Python only. */
+  capabilities?: string[];
 }
 
 export interface AgentDescriptor {

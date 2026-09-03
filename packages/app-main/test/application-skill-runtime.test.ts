@@ -140,12 +140,19 @@ describe("ApplicationSkillRuntimeService", () => {
       scope: "workspace",
       enabled: true,
       priority: 10,
-      trustLevel: "trusted-local",
-      runtime: { backend: "container", python: fakePython(setup.directory, "other-python") },
+      trustLevel: "sandboxed",
+      runtime: {
+        backend: "container",
+        container: {
+          engine: "podman",
+          image: "registry.example/skill@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          network: "none",
+        },
+      },
     });
     expect(setup.service.review({ skillId, capabilities })).toMatchObject({
       trustStatus: "invalid",
-      invalidReasons: expect.arrayContaining(["root_path_changed", "runtime_backend_changed", "interpreter_changed"]),
+      invalidReasons: expect.arrayContaining(["root_path_changed", "runtime_backend_changed", "runtime_config_changed", "interpreter_changed"]),
     });
 
     expect(setup.service.revoke({ skillId })).toMatchObject({ trustStatus: "revoked" });

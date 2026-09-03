@@ -11,6 +11,7 @@ import type { ApplicationSkillActivationService } from "./application-skill-acti
 import { ApplicationSkillRuntimeError } from "./application-skill-runtime";
 import { ApplicationSkillToolRunError } from "./application-skill-tool-runner";
 import type {
+  ApplicationSkillToolExecutionAuthority,
   ApplicationSkillToolOwnership,
   ApplicationSkillToolRunner,
 } from "./application-skill-tool-runner";
@@ -210,6 +211,7 @@ export interface ApplicationSkillScopedToolExecutorOptions {
   /** Logical activation ids recovered from private durable Tool results. */
   restoredActivations?: readonly { activationId: string; skillId: string }[];
   /** Metadata was already advertised in the system prompt; list_skills returns the same bounded view. */
+  capabilityAuthority?: ApplicationSkillToolExecutionAuthority;
   advertisedSkills?: readonly {
     id: string;
     name: string;
@@ -432,7 +434,7 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
         };
         run =
           typeof runner.start === "function"
-            ? await runner.start(toolInput, ownership).result
+            ? await runner.start(toolInput, ownership, this.options.capabilityAuthority).result
             : await this.runner.run(toolInput);
       } finally {
         this.forget(context, ownership);

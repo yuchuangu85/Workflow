@@ -225,6 +225,52 @@ it("通过受控 Provider 运行持久化 Tool Loop，并在下一 Turn 回填 H
   ]);
 });
 
+it("将 Agent allow-list 与任务 Gate 作为独立能力约束传给每次 Tool Loop", async () => {
+  let authority: { agentAllowList: string[]; taskGate: string[] } | undefined;
+  const agents = service({
+    toolLoop: {
+      provider: {
+        nextTurn: async () => ({
+          assistantText: JSON.stringify({
+            agentId: "sandboxed-review",
+            hypotheses: [],
+            suspects: [],
+            confidence: 0.5,
+            evidenceRefs: [],
+          }),
+          toolCalls: [],
+          finishReason: "stop" as const,
+        }),
+      },
+      executorFactory: (scope) => {
+        authority = scope.capabilityAuthority;
+        return {
+          execute: async () => {
+            throw new Error("provider must not request a Tool");
+          },
+        };
+      },
+    },
+  });
+  agents.save({
+    ...manifest,
+    id: "sandboxed-review",
+    tools: { capabilities: ["python", "network", "not-a-capability"] },
+  });
+
+  await agents.analyze(
+    {
+      taskId: "task-capability-gate",
+      ticket: { key: "MX-CAP", title: "结算失败" },
+      evidence: { summary: "结算失败" },
+      applicationSkillTaskCapabilities: ["python", "network", "secrets"],
+    },
+    ["sandboxed-review"],
+  );
+
+  expect(authority).toEqual({ agentAllowList: ["network", "python"], taskGate: ["network", "python", "secrets"] });
+});
+
 describe("AgentService Tool Loop fallback boundaries", () => {
   it("marks deterministic analysis when no real Tool Loop is configured", async () => {
     const agents = service();

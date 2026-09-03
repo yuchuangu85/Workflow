@@ -72,10 +72,19 @@ export interface WorkspaceConfig {
 export type SkillRootScope = "user" | "workspace";
 export type SkillTrustLevel = "read-only" | "trusted-local" | "sandboxed";
 export type SkillRuntimeBackend = "trusted-local" | "container";
+export type SkillContainerEngine = "docker" | "podman";
+export type SkillContainerNetworkPolicy = "none" | "bridge";
+
+export interface SkillContainerRuntimeConfig {
+  engine: SkillContainerEngine;
+  image: string;
+  network: SkillContainerNetworkPolicy;
+}
 
 export interface SkillRootRuntimeConfig {
   backend: SkillRuntimeBackend;
   python?: string;
+  container?: SkillContainerRuntimeConfig;
 }
 
 export interface SkillRootConfig {

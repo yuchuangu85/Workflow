@@ -127,7 +127,17 @@
           "additionalProperties": false,
           "properties": {
             "backend": { "enum": ["trusted-local", "container"] },
-            "python": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" }
+            "python": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" },
+            "container": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "engine": { "enum": ["docker", "podman"] },
+                "image": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}$" },
+                "network": { "enum": ["none", "bridge"] }
+              },
+              "required": ["engine", "image", "network"]
+            }
           },
           "required": ["backend"]
         }

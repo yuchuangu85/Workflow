@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import { randomUUID } from "crypto";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError, type ApplicationSkillCapability } from "@mx/shared-ipc";
 import { createLogger } from "@mx/shared-telemetry";
 import {
   AgentRegistry,
@@ -92,6 +92,8 @@ export interface AgentExecutionInput {
   evidence: EvidenceBundle;
   sourceRepository?: { id: string; path: string };
   history?: Array<{ at: string; actor: "human" | "ai"; note: string }>;
+  /** Host-only task gate. Missing means Python-only; elevated capability requires an explicit gate. */
+  applicationSkillTaskCapabilities?: readonly ApplicationSkillCapability[];
   /** The TaskRunner persists each loop event before the Provider can receive a later Turn. */
   onToolLoopEvent?: (
     event: ToolLoopEvent,
@@ -147,6 +149,10 @@ export interface AgentToolLoopScope extends AgentSkillSelectionPlan {
   taskId: string;
   runId: string;
   agentId: string;
+  capabilityAuthority: {
+    agentAllowList: ApplicationSkillCapability[];
+    taskGate: ApplicationSkillCapability[];
+  };
   /** Host-private complete history and pending call policy for a resumed run. */
   recovery?: ToolLoopRecoveryPlan;
 }
@@ -883,6 +889,22 @@ export class AgentService implements AgentExecutionService {
     }
   }
 
+  private applicationSkillCapabilityAuthority(
+    agent: Agent,
+    input: AgentExecutionInput,
+  ): { agentAllowList: ApplicationSkillCapability[]; taskGate: ApplicationSkillCapability[] } {
+    const known = new Set<ApplicationSkillCapability>(["python", "network", "secrets", "externalProcess"]);
+    const declared = agent.descriptor.tools?.capabilities;
+    const agentAllowList = (declared ?? ["python"])
+      .filter((capability): capability is ApplicationSkillCapability => known.has(capability as ApplicationSkillCapability));
+    const taskGate = (input.applicationSkillTaskCapabilities ?? ["python"])
+      .filter((capability): capability is ApplicationSkillCapability => known.has(capability));
+    return {
+      agentAllowList: [...new Set(agentAllowList)].sort(),
+      taskGate: [...new Set(taskGate)].sort(),
+    };
+  }
+
   private async analyzeWithToolLoop(
     agent: Agent,
     context: AgentContext,
@@ -899,6 +921,7 @@ export class AgentService implements AgentExecutionService {
       taskId: input.taskId,
       runId,
       agentId: agent.descriptor.id,
+      capabilityAuthority: this.applicationSkillCapabilityAuthority(agent, input),
       ...(input.toolLoopRecovery?.resumable ? { recovery: input.toolLoopRecovery } : {}),
     };
     if (selection.mode === "pinned" && toolLoop.preflightPinnedSkill) {

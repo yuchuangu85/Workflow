@@ -10,14 +10,14 @@ import {
   type ApplicationSkillCommandRunner,
 } from "../src/application-skill-runtime";
 import {
+  ApplicationSkillToolRunError,
   ApplicationSkillToolRunner,
   type ApplicationSkillToolSpawn,
-  type ApplicationSkillToolRunError,
 } from "../src/application-skill-tool-runner";
 
 const skillId = "workspace/log-analysis";
 
-function writeSkill(directory: string): void {
+function writeSkill(directory: string, capabilities?: string[]): void {
   fs.mkdirSync(path.join(directory, "scripts"), { recursive: true });
   fs.writeFileSync(
     path.join(directory, "SKILL.md"),
@@ -46,6 +46,7 @@ function writeSkill(directory: string): void {
             properties: { summary: { type: "string" } },
             required: ["summary"],
           },
+          ...(capabilities ? { capabilities } : {}),
         },
       ],
     }),
@@ -63,10 +64,19 @@ function fakePython(directory: string): string {
   return interpreter;
 }
 
-function runtimeFixture(options: { grant?: boolean; prepareEnvironment?: boolean } = {}) {
+function runtimeFixture(
+  options: {
+    grant?: boolean;
+    prepareEnvironment?: boolean;
+    backend?: "trusted-local" | "container";
+    capabilities?: string[];
+    toolCapabilities?: string[];
+  } = {},
+) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-tool-runner-"));
   const root = path.join(directory, "root");
-  writeSkill(path.join(root, "log-analysis"));
+  const backend = options.backend ?? "trusted-local";
+  writeSkill(path.join(root, "log-analysis"), options.toolCapabilities);
   const interpreter = fakePython(directory);
   const configFile = path.join(directory, "config.json");
   fs.writeFileSync(
@@ -81,8 +91,18 @@ function runtimeFixture(options: { grant?: boolean; prepareEnvironment?: boolean
             scope: "workspace",
             enabled: true,
             priority: 10,
-            trustLevel: "trusted-local",
-            runtime: { backend: "trusted-local", python: interpreter },
+            trustLevel: backend === "container" ? "sandboxed" : "trusted-local",
+            runtime:
+              backend === "container"
+                ? {
+                    backend,
+                    container: {
+                      engine: "docker",
+                      image: "registry.example/skill-python@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      network: "bridge",
+                    },
+                  }
+                : { backend, python: interpreter },
           },
         ],
       },
@@ -112,8 +132,9 @@ function runtimeFixture(options: { grant?: boolean; prepareEnvironment?: boolean
     environments,
     { runCommand: commandRunner },
   );
-  if (options.grant !== false) runtime.grant({ skillId, capabilities: ["python"] });
-  if (options.grant !== false && options.prepareEnvironment !== false)
+  if (options.grant !== false)
+    runtime.grant({ skillId, capabilities: (options.capabilities ?? ["python"]) as ["python"] });
+  if (backend === "trusted-local" && options.grant !== false && options.prepareEnvironment !== false)
     runtime.prepareEnvironment({ skillId });
   return { directory, runtime, artifacts: path.join(directory, "task-artifacts") };
 }
@@ -359,6 +380,139 @@ describe("ApplicationSkillToolRunner", () => {
     ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_OUTPUT_INVALID",
     } satisfies Partial<ApplicationSkillToolRunError>);
+  });
+});
+
+describe("ApplicationSkillToolRunner sandboxed Container backend", () => {
+  it("通过 Docker/Podman 的只读 Snapshot、最小任务挂载和能力交集运行同一 JSON Envelope", async () => {
+    const setup = runtimeFixture({
+      backend: "container",
+      capabilities: ["python", "network", "secrets"],
+      toolCapabilities: ["python", "network", "secrets"],
+    });
+    let received = "";
+    const probes: Array<{ engine: string; image: string }> = [];
+    const runner = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      containerProbe: (input) => probes.push(input),
+      spawn: spawnWith((child, command, args, options) => {
+        expect(command).toBe("docker");
+        expect(args).toEqual(expect.arrayContaining([
+          "run",
+          "--rm",
+          "--pull=never",
+          "--read-only",
+          "--cap-drop=ALL",
+          "--security-opt=no-new-privileges",
+          "--user",
+          "--network",
+          "none",
+          "--tmpfs",
+          "/tmp:rw,noexec,nosuid,nodev,size=32m",
+          "--workdir=/task",
+          "LANG=C.UTF-8",
+          "PYTHONNOUSERSITE=1",
+        ]));
+        expect(args.filter((item) => item.startsWith("type=bind,"))).toEqual([
+          expect.stringContaining("dst=/skill,readonly"),
+          expect.stringContaining("dst=/task"),
+        ]);
+        expect(args.join(" ")).not.toContain("HOME=");
+        expect(args.join(" ")).not.toContain("SECRET");
+        expect(options.env).toEqual({ PATH: expect.any(String) });
+        expect(options.env).not.toHaveProperty("HOME");
+        expect(options.env).not.toHaveProperty("SECRET");
+        child.stdin.on("data", (chunk) => {
+          received += chunk.toString();
+        });
+        child.stdin.on("end", () => {
+          fs.writeFileSync(path.join(options.cwd!, "artifacts", "report.json"), "{}\n");
+          child.stdout.end(JSON.stringify({ ok: true, result: { summary: "done" }, artifacts: ["report.json"] }));
+          child.emit("close", 0, null);
+        });
+      }),
+    });
+
+    const result = await runner.run({ taskId: "task-container", skillId, toolName: "analyze-log", input: { query: "x" } });
+    expect(JSON.parse(received)).toMatchObject({ tool: "analyze-log", input: { query: "x" } });
+    expect(result.backend).toBe("container");
+    expect(probes).toEqual([{ engine: "docker", image: "registry.example/skill-python@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]);
+    const audit = fs.readFileSync(path.join(setup.artifacts, "application-skill-tool-audit.jsonl"), "utf8");
+    expect(audit).toContain('"backend":"container"');
+    expect(audit).toContain('"capabilities":["python"]');
+    expect(audit).not.toContain(setup.directory);
+  });
+
+  it("只有 Agent、Skill、Trust Grant 和 Task Gate 全部授权 network 时才选择 bridge", async () => {
+    const setup = runtimeFixture({
+      backend: "container",
+      capabilities: ["python", "network"],
+      toolCapabilities: ["python", "network"],
+    });
+    const runner = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      containerProbe: () => undefined,
+      spawn: spawnWith((child, _command, args, options) => {
+        const networkIndex = args.indexOf("--network");
+        expect(args[networkIndex + 1]).toBe("bridge");
+        child.stdin.on("end", () => {
+          fs.writeFileSync(path.join(options.cwd!, "artifacts", "report.json"), "{}\n");
+          child.stdout.end(JSON.stringify({ ok: true, result: { summary: "done" }, artifacts: ["report.json"] }));
+          child.emit("close", 0, null);
+        });
+      }),
+    });
+    await expect(
+      runner.start(
+        { taskId: "task-network", skillId, toolName: "analyze-log", input: { query: "x" } },
+        undefined,
+        { agentAllowList: ["python", "network"], taskGate: ["python", "network"] },
+      ).result,
+    ).resolves.toMatchObject({ backend: "container" });
+  });
+
+  it("在 Engine/Image 不可证明、Windows v1、超时或取消时 fail closed，绝不回退本机 Python", async () => {
+    const setup = runtimeFixture({ backend: "container" });
+    let spawned = false;
+    const unavailable = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      containerProbe: () => {
+        throw new ApplicationSkillToolRunError("E_SKILL_TOOL_CONTAINER_UNAVAILABLE", "unavailable");
+      },
+      spawn: spawnWith(() => {
+        spawned = true;
+      }),
+    });
+    await expect(unavailable.run({ taskId: "task-unavailable", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({ code: "E_SKILL_TOOL_CONTAINER_UNAVAILABLE" });
+    expect(spawned).toBe(false);
+
+    const windows = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      platform: "win32",
+      containerProbe: () => {
+        throw new Error("must not probe on Windows");
+      },
+    });
+    await expect(windows.run({ taskId: "task-windows", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({ code: "E_SKILL_TOOL_CONTAINER_UNAVAILABLE" });
+
+    const timedOut = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      timeoutMs: 5,
+      containerProbe: () => undefined,
+      spawn: spawnWith(() => undefined),
+    });
+    await expect(timedOut.run({ taskId: "task-timeout", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({ code: "E_SKILL_TOOL_TIMEOUT" });
+
+    let terminated = false;
+    const cancellable = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      containerProbe: () => undefined,
+      spawn: spawnWith(() => undefined),
+      processTree: {
+        terminate: (child) => {
+          terminated = true;
+          child.kill("SIGTERM");
+        },
+      },
+    });
+    const execution = cancellable.start({ taskId: "task-cancel", skillId, toolName: "analyze-log", input: { query: "x" } });
+    execution.cancel();
+    await expect(execution.result).rejects.toMatchObject({ code: "E_SKILL_TOOL_CANCELLED" });
+    expect(terminated).toBe(true);
   });
 });
 
