@@ -83,6 +83,7 @@ import {
 } from "./jira-mcp-source";
 import { AgentService } from "./agent-service";
 import { LocalSkillRootProvider } from "./agent-skill-catalog";
+import { createConfiguredAgentToolLoopFromFile } from "./configured-agent-tool-loop";
 
 export interface SearchResult {
   key: string;
@@ -2589,6 +2590,11 @@ export function registerIpcHandlers(
     store: skillStore,
     selectDirectory: options.selectSkillDirectory,
   });
+  const configuredToolLoop = createConfiguredAgentToolLoopFromFile(
+    configFile,
+    mcpVault,
+    paths.workspaces,
+  );
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
     // Application Skills are discovered only from explicitly configured and enabled local Roots.
     skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile), { snapshotsRoot: paths.workspaces }),
@@ -2599,6 +2605,7 @@ export function registerIpcHandlers(
         taskId: event.taskId,
         payload: event,
       }),
+    ...(configuredToolLoop ? { toolLoop: configuredToolLoop } : {}),
   });
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。

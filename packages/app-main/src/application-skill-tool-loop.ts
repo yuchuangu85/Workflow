@@ -1,3 +1,4 @@
+import type { LlmToolDefinition } from "@mx/llm-client";
 import type {
   AgentToolCall,
   AgentToolExecution,
@@ -7,11 +8,40 @@ import type {
 import { ApplicationSkillActivationError } from "./application-skill-activation";
 import type { ApplicationSkillActivationService } from "./application-skill-activation";
 
-const READ_ONLY_APPLICATION_SKILL_TOOLS = new Set([
-  "list_skills",
-  "load_skill",
-  "read_skill_resource",
-]);
+export const APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS: readonly LlmToolDefinition[] = [
+  {
+    name: "list_skills",
+    description: "List configured Application Skill metadata. This never reveals local root paths.",
+    inputSchema: { type: "object", additionalProperties: false },
+  },
+  {
+    name: "load_skill",
+    description: "Create an immutable activation snapshot for one Application Skill.",
+    inputSchema: {
+      type: "object",
+      properties: { skillId: { type: "string", minLength: 1 } },
+      required: ["skillId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_skill_resource",
+    description: "Read one declared resource from an existing immutable Skill activation snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        activationId: { type: "string", minLength: 1 },
+        path: { type: "string", minLength: 1 },
+      },
+      required: ["activationId", "path"],
+      additionalProperties: false,
+    },
+  },
+];
+
+const READ_ONLY_APPLICATION_SKILL_TOOLS = new Set(
+  APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS.map((tool) => tool.name),
+);
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)

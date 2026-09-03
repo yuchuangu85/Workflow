@@ -33,7 +33,8 @@
     "@mx/skill-engine": "workspace:*",
     "@mx/task-core": "workspace:*",
     "@naria2/node": "^0.1.2",
-    "ajv": "^8.20.0"
+    "ajv": "^8.20.0",
+    "@mx/llm-client": "workspace:*"
   },
   "devDependencies": {
     "electron": "^37.0.0",

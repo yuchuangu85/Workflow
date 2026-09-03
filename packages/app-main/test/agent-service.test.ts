@@ -206,5 +206,57 @@ it("通过受控 Provider 运行持久化 Tool Loop，并在下一 Turn 回填 H
     },
   ]);
   expect(events.map((event) => event.type)).toEqual(["started", "turn", "tool-result", "turn", "stopped"]);
-  expect(results).toEqual([expect.objectContaining({ agentId: manifest.id, confidence: 0.8, evidenceRefs: ["catalog"] })]);
+  expect(results).toEqual([
+    expect.objectContaining({
+      agentId: manifest.id,
+      confidence: 0.8,
+      evidenceRefs: ["catalog", expect.stringMatching(/^tool-loop:agent-task-tool-loop-/)],
+    }),
+  ]);
+});
+
+describe("AgentService Tool Loop fallback boundaries", () => {
+  it("marks deterministic analysis when no real Tool Loop is configured", async () => {
+    const agents = service();
+    agents.save(manifest);
+    const [result] = await agents.analyze(
+      {
+        taskId: "task-no-tool-loop",
+        ticket: { key: "MX-NO-LLM", title: "结算失败" },
+        evidence: { summary: "结算失败", keywords: ["结算失败"] },
+      },
+      [manifest.id],
+    );
+    expect(result!.evidenceRefs).toContain("tool-loop:not-configured");
+  });
+
+  it("does not hide a configured Provider failure behind the deterministic analyzer", async () => {
+    const agents = service({
+      toolLoop: {
+        provider: { nextTurn: async () => Promise.reject(new Error("provider offline")) },
+        executor: {
+          execute: async () => {
+            throw new Error("executor must not run after provider failure");
+          },
+        },
+      },
+    });
+    agents.save(manifest);
+    const [result] = await agents.analyze(
+      {
+        taskId: "task-provider-failure",
+        ticket: { key: "MX-OFFLINE", title: "结算失败" },
+        evidence: { summary: "结算失败", keywords: ["结算失败"] },
+      },
+      [manifest.id],
+    );
+    expect(result).toMatchObject({
+      agentId: manifest.id,
+      hypotheses: [],
+      suspects: [],
+      confidence: 0,
+      evidenceRefs: [expect.stringMatching(/^tool-loop:agent-task-provider-failure-/), "tool-loop:provider_error"],
+    });
+    expect(result!.evidenceRefs).not.toContain("tool-loop:not-configured");
+  });
 });

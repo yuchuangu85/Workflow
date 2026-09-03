@@ -52,6 +52,8 @@ export interface ToolLoopMessage {
   role: "system" | "user" | "assistant" | "tool";
   content?: string;
   turn?: number;
+  /** Complete assistant requests are retained so provider protocol histories stay lossless. */
+  toolCalls?: AgentToolCall[];
   toolCall?: AgentToolCall;
   toolResult?: AgentToolResult;
 }
@@ -340,7 +342,12 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
 
     turns += 1;
     lastAssistantText = turn.assistantText;
-    messages.push({ role: "assistant", turn: turns, content: turn.assistantText });
+    messages.push({
+      role: "assistant",
+      turn: turns,
+      content: turn.assistantText,
+      ...(turn.toolCalls.length ? { toolCalls: turn.toolCalls.map((call) => ({ ...call })) } : {}),
+    });
     await append({
       type: "turn",
       at: now(),

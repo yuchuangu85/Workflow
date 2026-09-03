@@ -478,17 +478,33 @@ export class AgentService implements AgentExecutionService {
         },
       ],
     });
+    if (result.status === "failed") {
+      log.warn(
+        { agentId: agent.descriptor.id, runId: result.runId, stopReason: result.stopReason },
+        "配置的 Tool Loop Provider 不可用，不以本地 Analyzer 掩盖失败",
+      );
+      return {
+        agentId: agent.descriptor.id,
+        hypotheses: [],
+        suspects: [],
+        confidence: 0,
+        evidenceRefs: [`tool-loop:${result.runId}`, `tool-loop:${result.stopReason}`],
+      };
+    }
     try {
-      return parseResult(agent.descriptor.id, result.lastAssistantText);
+      const parsed = parseResult(agent.descriptor.id, result.lastAssistantText);
+      return { ...parsed, evidenceRefs: [...parsed.evidenceRefs, `tool-loop:${result.runId}`] };
     } catch (error) {
       log.warn(
         { agentId: agent.descriptor.id, runId: result.runId, stopReason: result.stopReason, error },
-        "Tool Loop 未返回可解析的 AgentResult，回退为确定性只读结果",
+        "Tool Loop 未返回可解析的 AgentResult，不以本地 Analyzer 掩盖 Provider 输出错误",
       );
-      const fallback = resultFor(agent, context);
       return {
-        ...fallback,
-        evidenceRefs: [...fallback.evidenceRefs, `tool-loop:${result.runId}`],
+        agentId: agent.descriptor.id,
+        hypotheses: [],
+        suspects: [],
+        confidence: 0,
+        evidenceRefs: [`tool-loop:${result.runId}`, "tool-loop:invalid-agent-result"],
       };
     }
   }
@@ -500,7 +516,8 @@ export class AgentService implements AgentExecutionService {
       agents.map(async (agent) => {
         if (this.options.toolLoop) return this.analyzeWithToolLoop(agent, context, input);
         const skill = await this.skillFor(agent, input);
-        return agent.analyze(skill ? { ...context, skills: [skill] } : context);
+        const local = await agent.analyze(skill ? { ...context, skills: [skill] } : context);
+        return { ...local, evidenceRefs: [...local.evidenceRefs, "tool-loop:not-configured"] };
       }),
     );
   }
