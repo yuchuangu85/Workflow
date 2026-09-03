@@ -3,7 +3,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { agentHome, ensureWorkspace, FileVault, workspacePaths } from "@mx/core-config";
+import { agentHome, ensureWorkspace, FileVault, SkillRootStore, workspacePaths } from "@mx/core-config";
 import type { RepositoryConfig } from "@mx/core-config";
 import {
   AuditWriter,
@@ -82,6 +82,7 @@ import {
   type JiraTicketSource,
 } from "./jira-mcp-source";
 import { AgentService } from "./agent-service";
+import { LocalSkillRootProvider } from "./agent-skill-catalog";
 
 export interface SearchResult {
   key: string;
@@ -2588,7 +2589,17 @@ export function registerIpcHandlers(
     store: skillStore,
     selectDirectory: options.selectSkillDirectory,
   });
-  const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"));
+  const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
+    // Application Skills are discovered only from explicitly configured and enabled local Roots.
+    skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile)),
+    onSkillSelection: (event) =>
+      audit.append({
+        actor: "system",
+        action: "skill.selection",
+        taskId: event.taskId,
+        payload: event,
+      }),
+  });
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);

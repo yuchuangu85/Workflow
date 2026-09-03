@@ -69,9 +69,38 @@ export interface WorkspaceConfig {
   reports?: { root?: string };
 }
 
+export type SkillRootScope = "user" | "workspace";
+export type SkillTrustLevel = "read-only" | "trusted-local" | "sandboxed";
+export type SkillRuntimeBackend = "trusted-local" | "container";
+
+export interface SkillRootRuntimeConfig {
+  backend: SkillRuntimeBackend;
+  python?: string;
+}
+
+export interface SkillRootConfig {
+  id: string;
+  path: string;
+  scope: SkillRootScope;
+  enabled: boolean;
+  priority: number;
+  trustLevel: SkillTrustLevel;
+  runtime: SkillRootRuntimeConfig;
+}
+
+export interface ApplicationSkillsConfig {
+  roots?: SkillRootConfig[];
+  limits?: {
+    maxDiscoveryDepth?: number;
+    maxCandidates?: number;
+    maxAgentTurns?: number;
+    maxToolCallsPerTool?: number;
+  };
+}
+
 export interface AppConfig {
   version: 1;
-  jira: JiraConfig;
+  jira?: JiraConfig;
   llm?: LlmConfig;
   repositories?: RepositoryConfig[];
   projectRepoMapping?: Record<string, string[]>;
@@ -80,4 +109,5 @@ export interface AppConfig {
   gate?: GateConfig;
   taskQueue?: { maxConcurrentTasks?: number };
   workspace?: WorkspaceConfig;
+  skills?: ApplicationSkillsConfig;
 }

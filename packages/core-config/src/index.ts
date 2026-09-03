@@ -3,3 +3,4 @@ export * from "./schema";
 export * from "./paths";
 export * from "./vault";
 export * from "./store";
+export * from "./skill-root-store";

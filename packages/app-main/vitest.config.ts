@@ -1,6 +1,17 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
+// Main-process tests must exercise the workspace sources under test, not ignored/stale package dist output.
+const workspaceSource = (packageName: string) =>
+  fileURLToPath(new URL(`../${packageName}/src/index.ts`, import.meta.url));
+
 export default defineConfig({
+  resolve: {
+    alias: {
+      "@mx/core-config": workspaceSource("core-config"),
+      "@mx/shared-ipc": workspaceSource("shared-ipc"),
+    },
+  },
   test: {
     environment: "node",
     coverage: {

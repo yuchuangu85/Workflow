@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { TypedError } from "@mx/shared-ipc";
+import { createLogger } from "@mx/shared-telemetry";
 import {
   AgentRegistry,
   Router,
@@ -18,6 +19,12 @@ import type {
   RouteDecision,
 } from "@mx/agent-runtime";
 import type { DeclarativeManifest } from "@mx/agent-runtime";
+import {
+  selectCatalogSkill,
+  type SkillCatalogProvider,
+} from "./agent-skill-catalog";
+
+const log = createLogger("app.agent-service");
 
 export interface AgentEntryView {
   id: string;
@@ -52,6 +59,26 @@ export interface AgentExecutionInput {
 export interface AgentExecutionService {
   route(input: AgentExecutionInput): Promise<RouteDecision>;
   analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]>;
+}
+
+export interface AgentSkillSelectionEvent {
+  taskId: string;
+  agentId: string;
+  status: "selected" | "none" | "error";
+  catalogSize?: number;
+  skillId?: string;
+  skillVersion?: string;
+  source?: string;
+  sha256?: string;
+  score?: number;
+  matchedTerms?: string[];
+  scripts?: Array<{ path: string; sha256: string; size: number }>;
+  error?: string;
+}
+
+export interface AgentServiceOptions {
+  skillCatalog?: SkillCatalogProvider;
+  onSkillSelection?: (event: AgentSkillSelectionEvent) => void;
 }
 
 const DEFAULT_STATE: AgentState = { version: 1, entries: {} };
@@ -121,7 +148,13 @@ function resultFor(agent: Agent, ctx: AgentContext): AgentResult {
       };
     })
     .filter((suspect): suspect is NonNullable<typeof suspect> => suspect !== null);
-  const evidenceRefs = ["summary", `ticket:${ctx.ticket.key}`];
+  const skillRefs = (ctx.skills ?? []).map(
+    (skill) => `skill:${skill.id}@${skill.sha256.slice(0, 12)}`,
+  );
+  const evidenceRefs = ["summary", `ticket:${ctx.ticket.key}`, ...skillRefs];
+  const skillSummary = ctx.skills?.length
+    ? `，已动态加载 Skill：${ctx.skills.map((skill) => skill.id).join("、")}`
+    : "";
   return {
     agentId: agent.descriptor.id,
     hypotheses: [
@@ -136,7 +169,7 @@ function resultFor(agent: Agent, ctx: AgentContext): AgentResult {
     suspects,
     planDraft: {
       strategy: `${agent.descriptor.name}只读分析`,
-      summary: `${agent.descriptor.name}已根据工单证据和已选源码目录完成分析。`,
+      summary: `${agent.descriptor.name}已根据工单证据和已选源码目录完成分析${skillSummary}。`,
       rootCause: summary,
       files: suspects.map((suspect) => suspect.file),
       risk: "当前为本地确定性 Agent 执行结果；请在 G1 人工确认前复核。",
@@ -160,6 +193,7 @@ export class AgentService implements AgentExecutionService {
   constructor(
     private readonly agentsDir: string,
     private readonly stateFile: string,
+    private readonly options: AgentServiceOptions = {},
   ) {
     this.state = this.loadState();
     this.reload();
@@ -345,9 +379,62 @@ export class AgentService implements AgentExecutionService {
     return this.router.route(this.registry, context);
   }
 
+  private async skillFor(agent: Agent, input: AgentExecutionInput) {
+    const catalog = this.options.skillCatalog;
+    if (!catalog) return undefined;
+    try {
+      const entries = await catalog.list();
+      const selection = selectCatalogSkill(entries, {
+        agent: agent.descriptor,
+        ticket: input.ticket,
+        evidence: input.evidence,
+        history: input.history,
+      });
+      if (!selection) {
+        this.options.onSkillSelection?.({
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "none",
+          catalogSize: entries.length,
+        });
+        return undefined;
+      }
+      const skill = await catalog.load(selection.entry);
+      this.options.onSkillSelection?.({
+        taskId: input.taskId,
+        agentId: agent.descriptor.id,
+        status: "selected",
+        catalogSize: entries.length,
+        skillId: skill.id,
+        skillVersion: skill.version,
+        source: skill.source,
+        sha256: skill.sha256,
+        score: selection.score,
+        matchedTerms: selection.matchedTerms,
+        scripts: skill.scripts?.map(({ path, sha256, size }) => ({ path, sha256, size })),
+      });
+      return skill;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.warn({ agentId: agent.descriptor.id, error: message }, "动态 Skill 加载失败，降级为无 Skill 分析");
+      this.options.onSkillSelection?.({
+        taskId: input.taskId,
+        agentId: agent.descriptor.id,
+        status: "error",
+        error: message,
+      });
+      return undefined;
+    }
+  }
+
   async analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]> {
     const context = buildContext({ ...input, tools: { sourceRepository: input.sourceRepository } }).ctx;
     const agents = this.registry.resolve(agentIds);
-    return Promise.all(agents.map((agent) => agent.analyze(context)));
+    return Promise.all(
+      agents.map(async (agent) => {
+        const skill = await this.skillFor(agent, input);
+        return agent.analyze(skill ? { ...context, skills: [skill] } : context);
+      }),
+    );
   }
 }

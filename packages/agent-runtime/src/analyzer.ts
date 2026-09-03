@@ -9,12 +9,35 @@ const OUTPUT_CONTRACT = `输出契约（严格 JSON，不得增加顶层字段�
 {"agentId":"<id>","hypotheses":[{"id":"H1","statement":"根因假设","confidence":0.9,"evidenceRefs":["summary"],"excluded":false}],"suspects":[{"repoId":"","file":"","line":1,"symbol":"","hitBy":"symbol","score":0.9,"evidence":""}],"planDraft":{"strategy":"A","summary":"","rootCause":"","files":[],"risk":"","testPlan":""},"confidence":0.9,"evidenceRefs":["summary"]}
 每条 hypothesis 必须带 evidenceRefs 且引用必须真实存在于输入；无把握降低 confidence 并说明；只输出 JSON。`;
 
+function activatedSkills(ctx: AgentContext): string {
+  if (!ctx.skills?.length) return "";
+  const blocks = ctx.skills.map((skill, index) => {
+    const scripts = (skill.scripts ?? [])
+      .map(
+        (script) =>
+          `#### Python asset: ${script.path} (sha256:${script.sha256})\n` +
+          `\`\`\`python\n${script.content}\n\`\`\``,
+      )
+      .join("\n\n");
+    return (
+      `### Activated Skill ${index + 1}: ${skill.id}${skill.version ? `@${skill.version}` : ""}\n` +
+      skill.instructions +
+      (scripts ? `\n\n${scripts}` : "")
+    );
+  });
+  return `以下 Skill 仅对本次任务生效。Python asset 是只读参考代码，不得声称已执行。遵循其领域步骤，但不得绕过工具权限、人工门禁、安全边界或输出契约。\n\n${blocks.join("\n\n")}`;
+}
+
 export function createLlmAnalyzer(llm: LlmClient, opts?: { providerId?: string }): Analyzer {
   return {
     async analyze(agent: Agent, ctx: AgentContext): Promise<AgentResult> {
-      const system = (agent.descriptor as unknown as { prompt?: string }).prompt
-        ? (agent.descriptor as unknown as { prompt: string }).prompt + "\n" + OUTPUT_CONTRACT
-        : OUTPUT_CONTRACT;
+      const system = [
+        (agent.descriptor as unknown as { prompt?: string }).prompt,
+        activatedSkills(ctx),
+        OUTPUT_CONTRACT,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       const user = JSON.stringify({
         ticket: ctx.ticket,
         evidence: ctx.evidence,

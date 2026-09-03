@@ -111,6 +111,8 @@ describe("SkillPage（S18）", () => {
     render(<SkillPage bridge={bridge} />);
     expect(await screen.findByText("默认提交规范")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n3.log-analysis（日志分析）" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Application Skill Roots" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Node Skills" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n8.code-fix（代码修复）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n12.commit（提交）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n16.transition（走单）" })).toBeTruthy();

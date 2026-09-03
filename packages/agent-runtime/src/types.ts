@@ -61,6 +61,23 @@ export interface TokenBudget {
   remaining: number;
 }
 
+/** 本次 Agent 调度按需激活的只读 Skill；正文不进入审计，只记录来源与摘要。 */
+export interface AgentSkillContext {
+  id: string;
+  name: string;
+  description: string;
+  version?: string;
+  source: string;
+  sha256: string;
+  instructions: string;
+  scripts?: Array<{
+    path: string;
+    content: string;
+    sha256: string;
+    size: number;
+  }>;
+}
+
 export interface AgentContext {
   taskId: string;
   ticket: TicketBrief;
@@ -68,6 +85,7 @@ export interface AgentContext {
   history?: ReviewNote[];
   budget?: TokenBudget;
   tools?: unknown;
+  skills?: AgentSkillContext[];
 }
 
 export interface Hypothesis {

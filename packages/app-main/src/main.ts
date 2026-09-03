@@ -3,6 +3,8 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import * as path from "path";
 import { registerIpcHandlers } from "./handlers";
+import { agentHome, workspacePaths } from "@mx/core-config";
+import { registerSkillRootIpcHandlers } from "./skill-root-ipc";
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -108,6 +110,7 @@ void app.whenReady().then(() => {
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
   });
+  registerSkillRootIpcHandlers(ipcMain, workspacePaths(agentHome()).userConfigFile, broadcast);
   ipcMain.handle("app.openPath", async (_event, payload: unknown) => {
     const requested = (payload ?? {}) as { path?: unknown; reveal?: unknown };
     if (typeof requested.path !== "string" || !requested.path.trim()) {

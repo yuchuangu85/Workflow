@@ -90,6 +90,12 @@ export const CHANNELS = {
     setEnabled: "skill.setEnabled",
     testRender: "skill.testRender",
   },
+  skillRoot: {
+    list: "skillRoot.list",
+    save: "skillRoot.save",
+    delete: "skillRoot.delete",
+    rescan: "skillRoot.rescan",
+  },
   agent: {
     list: "agent.list",
     save: "agent.save",
@@ -140,6 +146,7 @@ export const TOPICS = {
   mcpStatusChanged: "mcp.status_changed",
   logsEntry: "logs.entry",
   filterApplied: "filter.applied",
+  applicationSkillCatalogChanged: "applicationSkill.catalogChanged",
 } as const;
 
 export const CHANNEL_NAME_PATTERN = /^[a-z][a-zA-Z0-9_]*\.[a-zA-Z0-9_.]+$/;

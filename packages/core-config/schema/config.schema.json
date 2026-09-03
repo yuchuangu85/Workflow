@@ -87,10 +87,53 @@
           }
         }
       }
-    }
+    },
+    "skills": { "$ref": "#/$defs/applicationSkills" }
   },
-  "required": ["version", "jira"],
+  "required": ["version"],
   "$defs": {
+    "applicationSkills": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillRoot" }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxDiscoveryDepth": { "type": "integer", "minimum": 1 },
+            "maxCandidates": { "type": "integer", "minimum": 1 },
+            "maxAgentTurns": { "type": "integer", "minimum": 1 },
+            "maxToolCallsPerTool": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    "skillRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "path": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" },
+        "scope": { "enum": ["user", "workspace"] },
+        "enabled": { "type": "boolean" },
+        "priority": { "type": "integer" },
+        "trustLevel": { "enum": ["read-only", "trusted-local", "sandboxed"] },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "backend": { "enum": ["trusted-local", "container"] },
+            "python": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" }
+          },
+          "required": ["backend"]
+        }
+      },
+      "required": ["id", "path", "scope", "enabled", "priority", "trustLevel", "runtime"]
+    },
     "llm": {
       "type": "object",
       "additionalProperties": false,

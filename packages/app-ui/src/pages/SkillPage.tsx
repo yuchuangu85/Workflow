@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { skillApi } from "../bridge";
 import type { SkillBindTo, SkillEntryView, TestRenderResult } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import { ApplicationSkillRoots } from "../components/ApplicationSkillRoots";
 
 interface Props {
   bridge: IpcBridge;
@@ -116,6 +117,10 @@ export function SkillPage({ bridge }: Props): JSX.Element {
         <button onClick={() => void load()}>{t("刷新")}</button>
       </div>
       {error && <p className="error-message">{error}</p>}
+
+      <ApplicationSkillRoots bridge={bridge} />
+
+      <h2>Node Skills</h2>
 
       {BIND_TO.map((b) => (
         <div key={b.value} style={{ marginBottom: 16 }}>

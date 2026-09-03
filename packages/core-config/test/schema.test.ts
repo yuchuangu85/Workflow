@@ -39,4 +39,69 @@ describe("config schema 校验（S1）", () => {
     delete (bad.repositories[0] as Record<string, unknown>).path;
     expect(validateConfig(bad).length).toBeGreaterThan(0);
   });
+
+  it("保持旧版 version: 1 配置可用，并接受独立 Application Skill Root 配置", () => {
+    expect(validateConfig(valid)).toEqual([]);
+    expect(validateConfig({ version: 1 })).toEqual([]);
+    expect(
+      validateConfig({
+        ...valid,
+        skills: {
+          roots: [
+            {
+              id: "workspace-skills",
+              path: "/workspace/skills",
+              scope: "workspace",
+              enabled: true,
+              priority: 100,
+              trustLevel: "read-only",
+              runtime: { backend: "trusted-local", python: "/usr/bin/python3" },
+            },
+          ],
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it("Application Skill Root 拒绝相对路径和未知字段", () => {
+    const relativePathIssues = validateConfig({
+      ...valid,
+      skills: {
+        roots: [
+          {
+            id: "user-skills",
+            path: "relative/skills",
+            scope: "user",
+            enabled: true,
+            priority: 0,
+            trustLevel: "read-only",
+            runtime: { backend: "trusted-local" },
+          },
+        ],
+      },
+    });
+    expect(relativePathIssues.some((issue) => issue.path.includes("/skills/roots/0/path"))).toBe(
+      true,
+    );
+
+    const unknownFieldIssues = validateConfig({
+      ...valid,
+      skills: {
+        roots: [
+          {
+            id: "user-skills",
+            path: "/user/skills",
+            scope: "user",
+            enabled: true,
+            priority: 0,
+            trustLevel: "read-only",
+            runtime: { backend: "trusted-local", command: "python" },
+          },
+        ],
+      },
+    });
+    expect(unknownFieldIssues.some((issue) => issue.path.includes("/skills/roots/0/runtime"))).toBe(
+      true,
+    );
+  });
 });
