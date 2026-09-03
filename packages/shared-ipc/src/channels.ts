@@ -102,6 +102,11 @@ export const CHANNELS = {
     load: "applicationSkill.load",
     readResource: "applicationSkill.readResource",
     testActivate: "applicationSkill.testActivate",
+    reviewTrust: "applicationSkill.reviewTrust",
+    grantTrust: "applicationSkill.grantTrust",
+    revokeTrust: "applicationSkill.revokeTrust",
+    checkPython: "applicationSkill.checkPython",
+    prepareEnvironment: "applicationSkill.prepareEnvironment",
   },
   agent: {
     list: "agent.list",

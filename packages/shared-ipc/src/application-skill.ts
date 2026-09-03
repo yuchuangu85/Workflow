@@ -122,3 +122,74 @@ export const APPLICATION_SKILL_CHANNELS = CHANNELS.applicationSkill;
 export const APPLICATION_SKILL_TOPICS = {
   catalogChanged: TOPICS.applicationSkillCatalogChanged,
 } as const;
+
+/** Capability names remain intentionally small. A Trust Grant never bypasses task-level gates. */
+export type ApplicationSkillCapability = "python" | "network" | "secrets" | "externalProcess";
+export type ApplicationSkillTrustStatus = "missing" | "active" | "invalid" | "revoked";
+export type ApplicationSkillTrustInvalidReason =
+  | "skill_unavailable"
+  | "root_path_changed"
+  | "bundle_changed"
+  | "capabilities_changed"
+  | "runtime_backend_changed"
+  | "interpreter_changed"
+  | "trust_level_changed"
+  | "revoked";
+
+/** Renderer-safe projection: absolute root and interpreter paths deliberately stay in main-process storage. */
+export interface ApplicationSkillTrustGrantDto {
+  skillId: string;
+  rootId: string;
+  trustLevel: ApplicationSkillTrustLevel;
+  trustStatus: ApplicationSkillTrustStatus;
+  bundleHash: string;
+  capabilities: ApplicationSkillCapability[];
+  capabilitiesHash: string;
+  runtimeBackend: ApplicationSkillRuntimeBackend;
+  invalidReasons: ApplicationSkillTrustInvalidReason[];
+}
+
+export type ApplicationSkillTrustReviewDto = ApplicationSkillTrustGrantDto;
+
+export interface ApplicationSkillPythonCheckDto {
+  skillId: string;
+  configured: boolean;
+  executable: boolean;
+  version?: string;
+  venvSupported: boolean;
+  errorCode?: "E_SKILL_PYTHON_NOT_CONFIGURED" | "E_SKILL_PYTHON_INVALID";
+}
+
+export type ApplicationSkillEnvironmentState = "ready" | "failed";
+export type ApplicationSkillEnvironmentProgress =
+  | "checking_python"
+  | "creating_venv"
+  | "installing_offline"
+  | "ready";
+
+export interface ApplicationSkillEnvironmentDto {
+  skillId: string;
+  key: string;
+  state: ApplicationSkillEnvironmentState;
+  cached: boolean;
+  progress: ApplicationSkillEnvironmentProgress[];
+}
+
+export interface ReviewApplicationSkillTrustDto {
+  skillId: string;
+  capabilities: ApplicationSkillCapability[];
+}
+
+export type GrantApplicationSkillTrustDto = ReviewApplicationSkillTrustDto;
+
+export interface RevokeApplicationSkillTrustDto {
+  skillId: string;
+}
+
+export interface CheckApplicationSkillPythonDto {
+  skillId: string;
+}
+
+export interface PrepareApplicationSkillEnvironmentDto {
+  skillId: string;
+}

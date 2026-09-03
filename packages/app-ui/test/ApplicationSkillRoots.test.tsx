@@ -294,3 +294,85 @@ describe("ApplicationSkillRoots", () => {
     expect(screen.getByDisplayValue("relative/path")).toBeTruthy();
   });
 });
+
+describe("ApplicationSkillRoots Runtime", () => {
+  it("清楚说明 Trust Level 边界，并展示 Grant、Python 检查和离线环境进度", async () => {
+    const entry: ApplicationSkillCatalogEntryDto = {
+      id: "workspace-skills/log-analysis",
+      rootId: "workspace-skills",
+      rootScope: "workspace",
+      rootPriority: 100,
+      skillId: "log-analysis",
+      relativePath: "log-analysis",
+      name: "log-analysis",
+      description: "Analyze logs when a task fails.",
+      compatibility: "standard",
+      status: "ready",
+      reasons: [],
+      resources: { files: 1, totalBytes: 100, skillBytes: 100, scripts: 0, references: 0, assets: 0, toolEntrypoints: 0 },
+      tools: [],
+    };
+    const calls: Array<{ channel: string; payload: unknown }> = [];
+    const bridge: IpcBridge = {
+      invoke: async (channel, payload) => {
+        calls.push({ channel, payload });
+        if (channel === "skillRoot.list") return { ok: true, data: [configuredRoot] };
+        if (channel === "skillRoot.catalog") return { ok: true, data: { roots: [], entries: [entry] } };
+        if (channel === "applicationSkill.grantTrust") {
+          return {
+            ok: true,
+            data: {
+              skillId: entry.id,
+              rootId: entry.rootId,
+              trustLevel: "trusted-local",
+              trustStatus: "active",
+              bundleHash: "b".repeat(64),
+              capabilities: ["python"],
+              capabilitiesHash: "c".repeat(64),
+              runtimeBackend: "trusted-local",
+              invalidReasons: [],
+            },
+          };
+        }
+        if (channel === "applicationSkill.checkPython") {
+          return {
+            ok: true,
+            data: { skillId: entry.id, configured: true, executable: true, version: "3.12.4", venvSupported: true },
+          };
+        }
+        if (channel === "applicationSkill.prepareEnvironment") {
+          return {
+            ok: true,
+            data: {
+              skillId: entry.id,
+              key: "d".repeat(64),
+              state: "ready",
+              cached: false,
+              progress: ["checking_python", "creating_venv", "installing_offline", "ready"],
+            },
+          };
+        }
+        return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+      },
+      on: () => () => undefined,
+    };
+    render(<ApplicationSkillRoots bridge={bridge} />);
+
+    expect(await screen.findByText(/不是强安全沙箱/)).toBeTruthy();
+    expect(screen.getByText(/不会绕过任务级网络、Secret 或外部子进程门禁/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "授权" }));
+    expect(await screen.findByText("grant: active")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "检查 Python" }));
+    expect(await screen.findByText(/Python: 已配置.*3\.12\.4/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "离线准备环境" }));
+    expect(await screen.findByText(/环境: ready.*checking_python.*ready/)).toBeTruthy();
+
+    expect(calls).toContainEqual({
+      channel: "applicationSkill.grantTrust",
+      payload: { skillId: entry.id, capabilities: ["python"] },
+    });
+    expect(calls).toContainEqual({ channel: "applicationSkill.checkPython", payload: { skillId: entry.id } });
+    expect(calls).toContainEqual({ channel: "applicationSkill.prepareEnvironment", payload: { skillId: entry.id } });
+  });
+});

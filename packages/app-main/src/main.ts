@@ -6,6 +6,7 @@ import { registerIpcHandlers } from "./handlers";
 import { agentHome, workspacePaths } from "@mx/core-config";
 import { registerSkillRootIpcHandlers } from "./skill-root-ipc";
 import { registerApplicationSkillActivationIpcHandlers } from "./application-skill-activation-ipc";
+import { registerApplicationSkillRuntimeIpcHandlers } from "./application-skill-runtime-ipc";
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -114,6 +115,13 @@ void app.whenReady().then(() => {
   const appPaths = workspacePaths(agentHome());
   registerSkillRootIpcHandlers(ipcMain, appPaths.userConfigFile, broadcast);
   registerApplicationSkillActivationIpcHandlers(ipcMain, appPaths.userConfigFile, appPaths.workspaces);
+  registerApplicationSkillRuntimeIpcHandlers(
+    ipcMain,
+    appPaths.userConfigFile,
+    appPaths.workspaces,
+    path.join(appPaths.root, "application-skill-trust-grants.json"),
+    path.join(appPaths.root, "application-skill-environments"),
+  );
   ipcMain.handle("app.openPath", async (_event, payload: unknown) => {
     const requested = (payload ?? {}) as { path?: unknown; reveal?: unknown };
     if (typeof requested.path !== "string" || !requested.path.trim()) {

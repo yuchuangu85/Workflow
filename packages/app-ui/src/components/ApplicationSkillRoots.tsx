@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ApplicationSkillActivationDto,
+  ApplicationSkillCapability,
   ApplicationSkillCatalogDto,
+  ApplicationSkillEnvironmentDto,
+  ApplicationSkillPythonCheckDto,
   ApplicationSkillRootViewDto,
+  ApplicationSkillTrustGrantDto,
   SaveApplicationSkillRootDto,
 } from "@mx/shared-ipc";
 import type { IpcBridge } from "../bridge";
 import { applicationSkillRootApi } from "../application-skill-root-api";
 import { applicationSkillActivationApi } from "../application-skill-activation-api";
+import { applicationSkillRuntimeApi } from "../application-skill-runtime-api";
 import { StatusBadge } from "./StatusBadge";
 
 interface Props {
@@ -25,6 +30,7 @@ const EMPTY_ROOT: SaveApplicationSkillRootDto = {
 };
 
 const EMPTY_CATALOG: ApplicationSkillCatalogDto = { roots: [], entries: [] };
+const CAPABILITY_OPTIONS: ApplicationSkillCapability[] = ["python", "network", "secrets", "externalProcess"];
 
 function resourceText(resources: ApplicationSkillCatalogDto["entries"][number]["resources"]): string {
   return `文件 ${resources.files} · ${resources.totalBytes} B · scripts ${resources.scripts} · references ${resources.references} · assets ${resources.assets}`;
@@ -45,6 +51,7 @@ function editableRoot(root: ApplicationSkillRootViewDto): SaveApplicationSkillRo
 export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
   const api = useMemo(() => applicationSkillRootApi(bridge), [bridge]);
   const activationApi = useMemo(() => applicationSkillActivationApi(bridge), [bridge]);
+  const runtimeApi = useMemo(() => applicationSkillRuntimeApi(bridge), [bridge]);
   const [roots, setRoots] = useState<ApplicationSkillRootViewDto[]>([]);
   const [catalog, setCatalog] = useState<ApplicationSkillCatalogDto>(EMPTY_CATALOG);
   const [loaded, setLoaded] = useState(false);
@@ -53,6 +60,11 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
   const [error, setError] = useState("");
   const [activatingSkillId, setActivatingSkillId] = useState<string | null>(null);
   const [activations, setActivations] = useState<Record<string, ApplicationSkillActivationDto>>({});
+  const [capabilitySelection, setCapabilitySelection] = useState<Record<string, ApplicationSkillCapability[]>>({});
+  const [trustReviews, setTrustReviews] = useState<Record<string, ApplicationSkillTrustGrantDto>>({});
+  const [pythonChecks, setPythonChecks] = useState<Record<string, ApplicationSkillPythonCheckDto>>({});
+  const [environments, setEnvironments] = useState<Record<string, ApplicationSkillEnvironmentDto>>({});
+  const [runtimeBusy, setRuntimeBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -104,6 +116,84 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
     }
   };
 
+  const selectedCapabilities = (skillId: string): ApplicationSkillCapability[] =>
+    capabilitySelection[skillId] ?? ["python"];
+
+  const toggleCapability = (skillId: string, capability: ApplicationSkillCapability): void => {
+    setCapabilitySelection((previous) => {
+      const selected = previous[skillId] ?? ["python"];
+      const next = selected.includes(capability)
+        ? selected.filter((item) => item !== capability)
+        : [...selected, capability].sort();
+      return { ...previous, [skillId]: next };
+    });
+  };
+
+  const reviewTrust = async (skillId: string): Promise<void> => {
+    setRuntimeBusy(`${skillId}:review`);
+    try {
+      const review = await runtimeApi.reviewTrust(skillId, selectedCapabilities(skillId));
+      setTrustReviews((previous) => ({ ...previous, [skillId]: review }));
+      setError("");
+    } catch (runtimeError) {
+      setError(runtimeError instanceof Error ? runtimeError.message : String(runtimeError));
+    } finally {
+      setRuntimeBusy(null);
+    }
+  };
+
+  const grantTrust = async (skillId: string): Promise<void> => {
+    setRuntimeBusy(`${skillId}:grant`);
+    try {
+      const grant = await runtimeApi.grantTrust(skillId, selectedCapabilities(skillId));
+      setTrustReviews((previous) => ({ ...previous, [skillId]: grant }));
+      setError("");
+    } catch (runtimeError) {
+      setError(runtimeError instanceof Error ? runtimeError.message : String(runtimeError));
+    } finally {
+      setRuntimeBusy(null);
+    }
+  };
+
+  const revokeTrust = async (skillId: string): Promise<void> => {
+    setRuntimeBusy(`${skillId}:revoke`);
+    try {
+      const grant = await runtimeApi.revokeTrust(skillId);
+      setTrustReviews((previous) => ({ ...previous, [skillId]: grant }));
+      setError("");
+    } catch (runtimeError) {
+      setError(runtimeError instanceof Error ? runtimeError.message : String(runtimeError));
+    } finally {
+      setRuntimeBusy(null);
+    }
+  };
+
+  const checkPython = async (skillId: string): Promise<void> => {
+    setRuntimeBusy(`${skillId}:python`);
+    try {
+      const check = await runtimeApi.checkPython(skillId);
+      setPythonChecks((previous) => ({ ...previous, [skillId]: check }));
+      setError("");
+    } catch (runtimeError) {
+      setError(runtimeError instanceof Error ? runtimeError.message : String(runtimeError));
+    } finally {
+      setRuntimeBusy(null);
+    }
+  };
+
+  const prepareEnvironment = async (skillId: string): Promise<void> => {
+    setRuntimeBusy(`${skillId}:environment`);
+    try {
+      const environment = await runtimeApi.prepareEnvironment(skillId);
+      setEnvironments((previous) => ({ ...previous, [skillId]: environment }));
+      setError("");
+    } catch (runtimeError) {
+      setError(runtimeError instanceof Error ? runtimeError.message : String(runtimeError));
+    } finally {
+      setRuntimeBusy(null);
+    }
+  };
+
   return (
     <section aria-labelledby="application-skill-roots-heading" style={{ marginBottom: 24 }}>
       <div className="page-toolbar">
@@ -113,6 +203,9 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
           </h2>
           <p className="muted" style={{ margin: "4px 0 0" }}>
             仅使用你显式配置并启用的目录；不会扫描 Codex、Claude 或插件目录。
+          </p>
+          <p className="muted" style={{ margin: "4px 0 0" }}>
+            read-only 仅允许读取资源，不允许本地执行；trusted-local 使用本机进程权限，<strong>不是强安全沙箱</strong>；sandboxed 需要实际的 sandbox/container backend。
           </p>
         </div>
         <button
@@ -140,7 +233,7 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
           <table style={{ width: "100%", minWidth: 960 }}>
             <thead>
               <tr>
-                <th>Root / 路径</th>
+                <th>Root</th>
                 <th>作用域</th>
                 <th>优先级</th>
                 <th>状态</th>
@@ -155,8 +248,7 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                 <tr key={root.id}>
                   <td>
                     <strong>{root.id}</strong>
-                    <br />
-                    <code>{root.path}</code>
+                    <small className="muted" style={{ display: "block", marginTop: 4 }}>路径仅在编辑时显示</small>
                   </td>
                   <td>{root.scope}</td>
                   <td>{root.priority}</td>
@@ -174,12 +266,7 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                   <td>{root.trustLevel}</td>
                   <td>
                     {root.runtime.backend}
-                    {root.runtime.python && (
-                      <>
-                        <br />
-                        <code>{root.runtime.python}</code>
-                      </>
-                    )}
+                    {root.runtime.python && <small className="muted" style={{ display: "block", marginTop: 4 }}>已配置 Python Interpreter</small>}
                   </td>
                   <td>
                     <StatusBadge
@@ -230,12 +317,12 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
             已发现的 Application Skills
           </h3>
           <p className="muted" style={{ marginTop: 0 }}>
-            目录仅展示 metadata、资源摘要与可解释状态；不会展示或执行 Skill 正文、脚本或资产。
+            目录仅展示 metadata、资源摘要与可解释状态；不会展示或执行 Skill 正文、脚本或资产。Trust Grant 不会绕过任务级网络、Secret 或外部子进程门禁；环境准备只允许离线、带 hash 的依赖安装，Agent Run 不会自动安装依赖。
           </p>
           {catalog.entries.length === 0 && <p className="muted">没有可显示的 Application Skill</p>}
           {catalog.entries.length > 0 && (
             <div style={{ overflowX: "auto" }}>
-              <table style={{ width: "100%", minWidth: 1080 }}>
+              <table style={{ width: "100%", minWidth: 1420 }}>
                 <thead>
                   <tr>
                     <th>身份 / Root</th>
@@ -244,6 +331,7 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                     <th>资源摘要</th>
                     <th>Tool Entrypoint</th>
                     <th>Activation</th>
+                    <th>Trust Grant / Python 环境</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -305,6 +393,68 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                                   Bundle Hash: {activations[entry.id]!.bundleHash}
                                 </code>
                               </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td>
+                        {entry.status !== "ready" ? (
+                          "—"
+                        ) : (
+                          <>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                              {CAPABILITY_OPTIONS.map((capability) => (
+                                <label key={`${entry.id}:${capability}`} style={{ fontSize: 12 }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Capability ${capability} ${entry.id}`}
+                                    checked={selectedCapabilities(entry.id).includes(capability)}
+                                    onChange={() => toggleCapability(entry.id, capability)}
+                                  />
+                                  {capability}
+                                </label>
+                              ))}
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                              <button type="button" disabled={runtimeBusy !== null} onClick={() => void reviewTrust(entry.id)}>
+                                {runtimeBusy === `${entry.id}:review` ? "检查中…" : "检查授权"}
+                              </button>
+                              <button type="button" className="primary" disabled={runtimeBusy !== null} onClick={() => void grantTrust(entry.id)}>
+                                {runtimeBusy === `${entry.id}:grant` ? "授权中…" : "授权"}
+                              </button>
+                              <button type="button" disabled={runtimeBusy !== null} onClick={() => void revokeTrust(entry.id)}>
+                                {runtimeBusy === `${entry.id}:revoke` ? "撤销中…" : "撤销"}
+                              </button>
+                              <button type="button" disabled={runtimeBusy !== null} onClick={() => void checkPython(entry.id)}>
+                                {runtimeBusy === `${entry.id}:python` ? "检查中…" : "检查 Python"}
+                              </button>
+                              <button type="button" disabled={runtimeBusy !== null} onClick={() => void prepareEnvironment(entry.id)}>
+                                {runtimeBusy === `${entry.id}:environment` ? "准备中…" : "离线准备环境"}
+                              </button>
+                            </div>
+                            {trustReviews[entry.id] && (
+                              <div style={{ marginTop: 6 }}>
+                                <StatusBadge
+                                  text={`grant: ${trustReviews[entry.id]!.trustStatus}`}
+                                  tone={trustReviews[entry.id]!.trustStatus === "active" ? "green" : trustReviews[entry.id]!.trustStatus === "missing" ? "gray" : "red"}
+                                />
+                                {trustReviews[entry.id]!.invalidReasons.map((reason) => (
+                                  <small key={`${entry.id}:invalid:${reason}`} className="muted" style={{ display: "block", marginTop: 3 }}>
+                                    失效原因: {reason}
+                                  </small>
+                                ))}
+                              </div>
+                            )}
+                            {pythonChecks[entry.id] && (
+                              <small className="muted" style={{ display: "block", marginTop: 6 }}>
+                                Python: {pythonChecks[entry.id]!.configured ? "已配置" : "未配置"} · 可执行: {pythonChecks[entry.id]!.executable ? "是" : "否"} · venv: {pythonChecks[entry.id]!.venvSupported ? "支持" : "不支持"}
+                                {pythonChecks[entry.id]!.version ? ` · ${pythonChecks[entry.id]!.version}` : ""}
+                              </small>
+                            )}
+                            {environments[entry.id] && (
+                              <small className="muted" style={{ display: "block", marginTop: 6 }}>
+                                环境: {environments[entry.id]!.state} {environments[entry.id]!.cached ? "(cache hit)" : ""} · {environments[entry.id]!.progress.join(" → ")}
+                              </small>
                             )}
                           </>
                         )}

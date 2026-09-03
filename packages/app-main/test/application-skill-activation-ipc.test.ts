@@ -67,7 +67,12 @@ describe("Application Skill activation IPC", () => {
 
     registerApplicationSkillActivationIpcHandlers(ipcMain, configFile, snapshots);
 
-    expect([...registered.keys()]).toEqual(Object.values(APPLICATION_SKILL_CHANNELS));
+    expect([...registered.keys()]).toEqual([
+      APPLICATION_SKILL_CHANNELS.list,
+      APPLICATION_SKILL_CHANNELS.load,
+      APPLICATION_SKILL_CHANNELS.readResource,
+      APPLICATION_SKILL_CHANNELS.testActivate,
+    ]);
     expect(registered.get(APPLICATION_SKILL_CHANNELS.testActivate)?.({}, { skillId: "workspace/log-analysis" })).toMatchObject({
       snapshotStatus: "ready",
       bundleHash: expect.stringMatching(/^[a-f0-9]{64}$/),
