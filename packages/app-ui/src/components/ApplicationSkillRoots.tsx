@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ApplicationSkillRootViewDto, SaveApplicationSkillRootDto } from "@mx/shared-ipc";
+import type {
+  ApplicationSkillCatalogDto,
+  ApplicationSkillRootViewDto,
+  SaveApplicationSkillRootDto,
+} from "@mx/shared-ipc";
 import type { IpcBridge } from "../bridge";
 import { applicationSkillRootApi } from "../application-skill-root-api";
 import { StatusBadge } from "./StatusBadge";
@@ -18,6 +22,12 @@ const EMPTY_ROOT: SaveApplicationSkillRootDto = {
   runtime: { backend: "trusted-local" },
 };
 
+const EMPTY_CATALOG: ApplicationSkillCatalogDto = { roots: [], entries: [] };
+
+function resourceText(resources: ApplicationSkillCatalogDto["entries"][number]["resources"]): string {
+  return `文件 ${resources.files} · ${resources.totalBytes} B · scripts ${resources.scripts} · references ${resources.references} · assets ${resources.assets}`;
+}
+
 function editableRoot(root: ApplicationSkillRootViewDto): SaveApplicationSkillRootDto {
   return {
     id: root.id,
@@ -33,6 +43,7 @@ function editableRoot(root: ApplicationSkillRootViewDto): SaveApplicationSkillRo
 export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
   const api = useMemo(() => applicationSkillRootApi(bridge), [bridge]);
   const [roots, setRoots] = useState<ApplicationSkillRootViewDto[]>([]);
+  const [catalog, setCatalog] = useState<ApplicationSkillCatalogDto>(EMPTY_CATALOG);
   const [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState<SaveApplicationSkillRootDto | null>(null);
   const [editingExisting, setEditingExisting] = useState(false);
@@ -40,7 +51,9 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
 
   const load = useCallback(async () => {
     try {
-      setRoots(await api.list());
+      const [nextRoots, nextCatalog] = await Promise.all([api.list(), api.catalog()]);
+      setRoots(nextRoots);
+      setCatalog(nextCatalog);
       setLoaded(true);
       setError("");
     } catch (loadError) {
@@ -96,11 +109,7 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
         </button>
         <button
           type="button"
-          onClick={() =>
-            void mutate(async () => {
-              setRoots(await api.rescan());
-            })
-          }
+          onClick={() => void mutate(() => api.rescan())}
         >
           重新检查状态
         </button>
@@ -135,9 +144,14 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                   <td>{root.priority}</td>
                   <td>
                     <StatusBadge
-                      text={root.status}
+                      text={catalog.roots.find((item) => item.rootId === root.id)?.status ?? root.status}
                       tone={root.status === "available" ? "green" : "red"}
                     />
+                    {catalog.roots.find((item) => item.rootId === root.id)?.reason && (
+                      <small className="muted" style={{ display: "block", marginTop: 4 }}>
+                        {catalog.roots.find((item) => item.rootId === root.id)?.reason}
+                      </small>
+                    )}
                   </td>
                   <td>{root.trustLevel}</td>
                   <td>
@@ -190,6 +204,72 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
             </tbody>
           </table>
         </div>
+      )}
+
+      {loaded && roots.length > 0 && (
+        <section aria-labelledby="application-skill-catalog-heading" className="panel" style={{ marginTop: 12 }}>
+          <h3 id="application-skill-catalog-heading" style={{ marginTop: 0 }}>
+            已发现的 Application Skills
+          </h3>
+          <p className="muted" style={{ marginTop: 0 }}>
+            目录仅展示 metadata、资源摘要与可解释状态；不会展示或执行 Skill 正文、脚本或资产。
+          </p>
+          {catalog.entries.length === 0 && <p className="muted">没有可显示的 Application Skill</p>}
+          {catalog.entries.length > 0 && (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", minWidth: 1080 }}>
+                <thead>
+                  <tr>
+                    <th>身份 / Root</th>
+                    <th>兼容等级</th>
+                    <th>状态与原因</th>
+                    <th>资源摘要</th>
+                    <th>Tool Entrypoint</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {catalog.entries.map((entry) => (
+                    <tr key={entry.id}>
+                      <td>
+                        <strong>{entry.skillId}</strong>
+                        <br />
+                        <code>{entry.rootId}/{entry.relativePath}</code>
+                        {entry.description && <p style={{ margin: "4px 0 0" }}>{entry.description}</p>}
+                      </td>
+                      <td>
+                        <StatusBadge
+                          text={entry.compatibility}
+                          tone={entry.compatibility === "standard" ? "green" : entry.compatibility === "legacy" ? "gray" : "red"}
+                        />
+                      </td>
+                      <td>
+                        <StatusBadge
+                          text={entry.status}
+                          tone={entry.status === "ready" ? "green" : "red"}
+                        />
+                        {entry.reasons.map((reason) => (
+                          <small key={`${entry.id}:${reason}`} className="muted" style={{ display: "block", marginTop: 4 }}>
+                            {reason}
+                          </small>
+                        ))}
+                      </td>
+                      <td>{resourceText(entry.resources)}</td>
+                      <td>
+                        {entry.tools.length === 0
+                          ? "—"
+                          : entry.tools.map((tool) => (
+                              <code key={`${entry.id}:${tool.name}`} style={{ display: "block" }}>
+                                {tool.name}: {tool.entry}
+                              </code>
+                            ))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       )}
 
       {draft && (

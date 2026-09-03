@@ -10,6 +10,52 @@ export type ApplicationSkillRootScope = "user" | "workspace";
 export type ApplicationSkillTrustLevel = "read-only" | "trusted-local" | "sandboxed";
 export type ApplicationSkillRuntimeBackend = "trusted-local" | "container";
 export type ApplicationSkillRootStatus = "available" | "unavailable";
+export type ApplicationSkillCompatibility = "standard" | "legacy" | "invalid";
+export type ApplicationSkillCatalogEntryStatus = "ready" | "conflict" | "invalid";
+export type ApplicationSkillCatalogRootStatus = "available" | "unavailable" | "disabled" | "limited";
+
+export interface ApplicationSkillResourceSummaryDto {
+  files: number;
+  totalBytes: number;
+  skillBytes: number;
+  scripts: number;
+  references: number;
+  assets: number;
+  toolEntrypoints: number;
+}
+
+export interface ApplicationSkillToolDto {
+  name: string;
+  entry: string;
+}
+
+/** Discovery output is metadata only: it never exposes SKILL.md or resource contents. */
+export interface ApplicationSkillCatalogEntryDto {
+  id: string;
+  rootId: string;
+  rootScope: ApplicationSkillRootScope;
+  rootPriority: number;
+  skillId: string;
+  relativePath: string;
+  name: string;
+  description: string;
+  compatibility: ApplicationSkillCompatibility;
+  status: ApplicationSkillCatalogEntryStatus;
+  reasons: string[];
+  resources: ApplicationSkillResourceSummaryDto;
+  tools: ApplicationSkillToolDto[];
+}
+
+export interface ApplicationSkillCatalogRootDto {
+  rootId: string;
+  status: ApplicationSkillCatalogRootStatus;
+  reason?: string;
+}
+
+export interface ApplicationSkillCatalogDto {
+  roots: ApplicationSkillCatalogRootDto[];
+  entries: ApplicationSkillCatalogEntryDto[];
+}
 
 export interface ApplicationSkillRuntimeDto {
   backend: ApplicationSkillRuntimeBackend;

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { ApplicationSkillRootViewDto } from "@mx/shared-ipc";
+import type { ApplicationSkillCatalogEntryDto, ApplicationSkillRootViewDto } from "@mx/shared-ipc";
 import type { IpcBridge } from "../src/bridge";
 import { ApplicationSkillRoots } from "../src/components/ApplicationSkillRoots";
 
@@ -15,7 +15,10 @@ const configuredRoot: ApplicationSkillRootViewDto = {
   status: "unavailable",
 };
 
-function makeBridge(initial: ApplicationSkillRootViewDto[] = [configuredRoot]): {
+function makeBridge(
+  initial: ApplicationSkillRootViewDto[] = [configuredRoot],
+  entries: ApplicationSkillCatalogEntryDto[] = [],
+): {
   bridge: IpcBridge;
   calls: Array<{ channel: string; payload: unknown }>;
 } {
@@ -26,6 +29,19 @@ function makeBridge(initial: ApplicationSkillRootViewDto[] = [configuredRoot]): 
       calls.push({ channel, payload });
       if (channel === "skillRoot.list" || channel === "skillRoot.rescan") {
         return { ok: true, data: roots };
+      }
+      if (channel === "skillRoot.catalog") {
+        return {
+          ok: true,
+          data: {
+            roots: roots.map((root) => ({
+              rootId: root.id,
+              status: root.enabled ? root.status : "disabled",
+              ...(root.status === "unavailable" ? { reason: "Root 路径不可读取" } : {}),
+            })),
+            entries,
+          },
+        };
       }
       if (channel === "skillRoot.save") {
         const root = (payload as { root: ApplicationSkillRootViewDto }).root;
@@ -56,6 +72,44 @@ describe("ApplicationSkillRoots", () => {
     expect(screen.getByText("workspace")).toBeTruthy();
     expect(screen.getByText("read-only")).toBeTruthy();
     expect(screen.getByText("trusted-local")).toBeTruthy();
+  });
+
+
+  it("展示 Skill 身份、兼容等级、资源摘要、冲突和不可用原因", async () => {
+    const entry: ApplicationSkillCatalogEntryDto = {
+      id: "workspace-skills/log-analysis",
+      rootId: "workspace-skills",
+      rootScope: "workspace",
+      rootPriority: 100,
+      skillId: "log-analysis",
+      relativePath: "log-analysis",
+      name: "log-analysis",
+      description: "Analyze logs when a task fails.",
+      compatibility: "standard",
+      status: "conflict",
+      reasons: ["同一 scope 和 priority 下存在重复 Standard Skill identity；不会自动选择"],
+      resources: {
+        files: 5,
+        totalBytes: 1024,
+        skillBytes: 200,
+        scripts: 1,
+        references: 1,
+        assets: 1,
+        toolEntrypoints: 1,
+      },
+      tools: [{ name: "analyze-log", entry: "scripts/analyze.py" }],
+    };
+    const { bridge } = makeBridge([configuredRoot], [entry]);
+    render(<ApplicationSkillRoots bridge={bridge} />);
+
+    expect(await screen.findByRole("heading", { name: "已发现的 Application Skills" })).toBeTruthy();
+    expect(screen.getByText("log-analysis")).toBeTruthy();
+    expect(screen.getByText("standard")).toBeTruthy();
+    expect(screen.getByText("conflict")).toBeTruthy();
+    expect(screen.getByText(/文件 5.*scripts 1.*references 1.*assets 1/)).toBeTruthy();
+    expect(screen.getByText("analyze-log: scripts/analyze.py")).toBeTruthy();
+    expect(screen.getByText(/重复 Standard Skill identity/)).toBeTruthy();
+    expect(screen.getByText("Root 路径不可读取")).toBeTruthy();
   });
 
   it("可新增 Root，并通过 skillRoot.save 保存作用域、优先级、Trust 和 Runtime", async () => {
@@ -137,7 +191,9 @@ describe("ApplicationSkillRoots", () => {
       invoke: async (channel) =>
         channel === "skillRoot.list"
           ? { ok: true, data: [] }
-          : { ok: false, error: { code: "E_VALIDATION", message: "Root 路径必须是绝对路径" } },
+          : channel === "skillRoot.catalog"
+            ? { ok: true, data: { roots: [], entries: [] } }
+            : { ok: false, error: { code: "E_VALIDATION", message: "Root 路径必须是绝对路径" } },
       on: () => () => undefined,
     };
     render(<ApplicationSkillRoots bridge={bridge} />);

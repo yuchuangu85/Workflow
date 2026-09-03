@@ -6,6 +6,7 @@ import {
   type SaveApplicationSkillRootDto,
 } from "@mx/shared-ipc";
 import { TypedError } from "@mx/shared-ipc";
+import { ApplicationSkillCatalog } from "./application-skill-catalog";
 
 export interface SkillRootIpcMain {
   handle(
@@ -22,6 +23,7 @@ function payloadObject(payload: unknown): Record<string, unknown> {
 }
 
 export function createSkillRootHandlers(store: SkillRootStore) {
+  const catalog = new ApplicationSkillCatalog(store);
   return {
     list(): SkillRootView[] {
       return store.list();
@@ -35,7 +37,11 @@ export function createSkillRootHandlers(store: SkillRootStore) {
       return store.delete(payloadObject(payload).id);
     },
     rescan(): SkillRootView[] {
+      catalog.scan();
       return store.list();
+    },
+    catalog() {
+      return catalog.scan();
     },
   };
 }
@@ -63,4 +69,5 @@ export function registerSkillRootIpcHandlers(
     broadcast(APPLICATION_SKILL_TOPICS.catalogChanged, { reason: "rescan" });
     return roots;
   });
+  ipcMain.handle(SKILL_ROOT_CHANNELS.catalog, () => handlers.catalog());
 }

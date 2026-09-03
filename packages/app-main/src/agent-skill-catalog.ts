@@ -1,14 +1,13 @@
 import { createHash } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import type { SkillRootView } from "@mx/core-config";
 import type { AgentSkillContext, EvidenceBundle } from "@mx/agent-runtime";
 import type { ToolCallRequest, ToolCallResult } from "@mx/mcp-client";
 import {
-  discoverPythonSkillAssets,
-  discoverSkillDirectories,
-  findSkillDirectory,
-} from "./skill-python-assets";
+  ApplicationSkillCatalog,
+  type ApplicationSkillRootStoreReader,
+} from "./application-skill-catalog";
+import { discoverPythonSkillAssets, findSkillDirectory } from "./skill-python-assets";
 
 export interface SkillCatalogEntry {
   id: string;
@@ -22,14 +21,11 @@ export interface SkillCatalogProvider {
   load(entry: SkillCatalogEntry): Promise<AgentSkillContext>;
 }
 
-/** Explicit Root configuration is the only local discovery authority. */
-export interface SkillRootStoreReader {
-  list(): SkillRootView[];
-}
+/** @deprecated Use ApplicationSkillRootStoreReader for the catalog boundary. */
+export type SkillRootStoreReader = ApplicationSkillRootStoreReader;
 
 interface LocalSkillCandidate {
   entry: SkillCatalogEntry;
-  root: SkillRootView;
   content: string;
   metadata: Map<string, string>;
   body: string;
@@ -47,14 +43,6 @@ export interface SkillMcpClient {
   call(request: ToolCallRequest): Promise<ToolCallResult>;
 }
 
-function localNameKey(name: string): string {
-  return name.trim().toLocaleLowerCase();
-}
-
-function sameRootRank(a: SkillRootView, b: SkillRootView): boolean {
-  return a.scope === b.scope && a.priority === b.priority;
-}
-
 function readLocalSkillFile(directory: string, maxSkillBytes: number): string {
   const skillFile = path.join(directory, "SKILL.md");
   const stat = fs.lstatSync(skillFile);
@@ -68,74 +56,42 @@ function readLocalSkillFile(directory: string, maxSkillBytes: number): string {
 }
 
 /**
- * Native read-only Application Skill catalog. It scans only persisted, enabled,
- * available Root paths; Codex, Claude, plugin caches and PATH are never inputs.
+ * Read-only Agent provider backed by the explicit-root catalog. The catalog
+ * re-scans before every list/load operation, so an entry cannot survive a
+ * disabled Root, a conflict, a path escape, or a changed package on disk.
  */
 export class LocalSkillRootProvider implements SkillCatalogProvider {
   private readonly maxSkillBytes: number;
+  private readonly catalog: ApplicationSkillCatalog;
 
   constructor(
-    private readonly roots: SkillRootStoreReader,
+    roots: SkillRootStoreReader,
     options: { maxSkillBytes?: number } = {},
   ) {
     this.maxSkillBytes = options.maxSkillBytes ?? DEFAULT_MAX_SKILL_BYTES;
+    this.catalog = new ApplicationSkillCatalog(roots, { maxSkillBytes: this.maxSkillBytes });
   }
 
   private candidates(): LocalSkillCandidate[] {
-    const winners = new Map<string, LocalSkillCandidate>();
-    const conflicts = new Set<string>();
-
-    for (const root of this.roots.list()) {
-      if (!root.enabled || root.status !== "available") continue;
-      let rootPath: string;
+    return this.catalog.loadable().flatMap((catalogEntry) => {
       try {
-        rootPath = fs.realpathSync(root.path);
+        const content = readLocalSkillFile(catalogEntry.source, this.maxSkillBytes);
+        const { metadata, body } = splitSkillDocument(content);
+        return [{
+          entry: {
+            id: catalogEntry.id,
+            name: catalogEntry.name,
+            description: catalogEntry.description,
+            source: catalogEntry.source,
+          },
+          content,
+          metadata,
+          body,
+        }];
       } catch {
-        continue;
+        return [];
       }
-
-      let directories: string[];
-      try {
-        directories = discoverSkillDirectories(rootPath, { maxDepth: 4 });
-      } catch {
-        continue;
-      }
-      for (const directory of directories) {
-        try {
-          const content = readLocalSkillFile(directory, this.maxSkillBytes);
-          const { metadata, body } = splitSkillDocument(content);
-          if (!body) continue;
-          const name = metadata.get("name") || path.basename(directory);
-          const description = metadata.get("description") || "";
-          const relative = path.relative(rootPath, directory).split(path.sep).join("/") || ".";
-          const candidate: LocalSkillCandidate = {
-            entry: {
-              id: `${root.id}/${relative}`,
-              name,
-              description,
-              source: directory,
-            },
-            root,
-            content,
-            metadata,
-            body,
-          };
-          const key = localNameKey(name);
-          if (conflicts.has(key)) continue;
-          const current = winners.get(key);
-          if (!current) {
-            winners.set(key, candidate);
-          } else if (sameRootRank(current.root, root)) {
-            winners.delete(key);
-            conflicts.add(key);
-          }
-        } catch {
-          // Invalid/unreadable packages are not catalog candidates.
-        }
-      }
-    }
-
-    return [...winners.values()];
+    });
   }
 
   async list(): Promise<SkillCatalogEntry[]> {

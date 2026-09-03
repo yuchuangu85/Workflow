@@ -95,6 +95,7 @@ export const CHANNELS = {
     save: "skillRoot.save",
     delete: "skillRoot.delete",
     rescan: "skillRoot.rescan",
+    catalog: "skillRoot.catalog",
   },
   agent: {
     list: "agent.list",

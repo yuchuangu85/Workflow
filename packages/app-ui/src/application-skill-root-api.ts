@@ -1,6 +1,7 @@
 import {
   APPLICATION_SKILL_TOPICS,
   SKILL_ROOT_CHANNELS,
+  type ApplicationSkillCatalogDto,
   type ApplicationSkillRootViewDto,
   type SaveApplicationSkillRootDto,
 } from "@mx/shared-ipc";
@@ -21,6 +22,7 @@ export interface ApplicationSkillRootApi {
   save(root: SaveApplicationSkillRootDto): Promise<ApplicationSkillRootViewDto>;
   delete(id: string): Promise<{ ok: true }>;
   rescan(): Promise<ApplicationSkillRootViewDto[]>;
+  catalog(): Promise<ApplicationSkillCatalogDto>;
   onCatalogChanged(handler: () => void): () => void;
 }
 
@@ -30,6 +32,7 @@ export function applicationSkillRootApi(bridge: IpcBridge): ApplicationSkillRoot
     save: (root) => invoke(bridge, SKILL_ROOT_CHANNELS.save, { root }),
     delete: (id) => invoke(bridge, SKILL_ROOT_CHANNELS.delete, { id }),
     rescan: () => invoke(bridge, SKILL_ROOT_CHANNELS.rescan, {}),
+    catalog: () => invoke(bridge, SKILL_ROOT_CHANNELS.catalog, {}),
     onCatalogChanged: (handler) =>
       bridge.on(APPLICATION_SKILL_TOPICS.catalogChanged, () => handler()),
   };
