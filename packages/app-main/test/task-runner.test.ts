@@ -847,6 +847,16 @@ describe("TaskRunner Agent 分析集成", () => {
       "load_skill",
       "run_skill_script",
     ]);
+    const scriptToolAudit = toolCalls
+      .map((entry) => JSON.parse(entry.payload) as Record<string, unknown>)
+      .find((entry) => entry.toolName === "run_skill_script" && entry.phase === "result");
+    expect(scriptToolAudit).toMatchObject({
+      skillId: "workspace/log-analysis",
+      declaredToolName: "analyze-log",
+      artifactCount: 1,
+      artifacts: [{ handle: "application-skill-artifact://skill-run-1/report.json", bytes: 8 }],
+    });
+    expect(JSON.stringify(scriptToolAudit)).not.toContain("/must-not-persist");
     expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
     expect(runner.output.plan).toMatchObject({
       summary: "Agent 修复方案：补齐结算成功后的状态刷新。",

@@ -1,0 +1,93 @@
+name: Application Skill Runtime Acceptance
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/application-skill-runtime-acceptance.yml"
+      - "packages/app-main/src/application-skill-*.ts"
+      - "packages/app-main/src/task-runner.ts"
+      - "packages/app-main/test/application-skill-*.test.ts"
+      - "packages/app-main/test/task-runner.test.ts"
+      - "packages/agent-runtime/src/tool-loop.ts"
+      - "packages/shared-ipc/src/application-skill.ts"
+      - "pnpm-lock.yaml"
+      - "package.json"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/application-skill-runtime-acceptance.yml"
+      - "packages/app-main/src/application-skill-*.ts"
+      - "packages/app-main/src/task-runner.ts"
+      - "packages/app-main/test/application-skill-*.test.ts"
+      - "packages/app-main/test/task-runner.test.ts"
+      - "packages/agent-runtime/src/tool-loop.ts"
+      - "packages/shared-ipc/src/application-skill.ts"
+      - "pnpm-lock.yaml"
+      - "package.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trusted-local:
+    name: Trusted-local Python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Enable Corepack
+        shell: bash
+        run: corepack enable
+      - name: Install workspace dependencies
+        shell: bash
+        run: corepack pnpm install --frozen-lockfile
+      - name: Build workspace packages used by main-process integration tests
+        shell: bash
+        run: corepack pnpm -r --workspace-concurrency=1 build
+      - name: Validate real trusted-local Tool Call and Windows fail-closed policy
+        shell: bash
+        run: >-
+          corepack pnpm --filter @mx/app-main exec vitest run
+          test/application-skill-runtime-e2e.test.ts
+          test/application-skill-runtime.test.ts
+          test/application-skill-tool-runner.test.ts
+          test/task-runner.test.ts
+
+  container-linux:
+    name: Immutable Docker Tool Call (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Install workspace dependencies
+        run: corepack pnpm install --frozen-lockfile
+      - name: Build workspace packages used by main-process integration tests
+        run: corepack pnpm -r --workspace-concurrency=1 build
+      - name: Resolve an immutable Python image already available to Docker
+        shell: bash
+        run: |
+          docker version
+          docker pull python:3.12-alpine
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-alpine)"
+          test -n "$image"
+          printf 'APPLICATION_SKILL_CONTAINER_ENGINE=docker\n' >> "$GITHUB_ENV"
+          printf 'APPLICATION_SKILL_CONTAINER_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Validate real immutable Docker Tool Call
+        shell: bash
+        run: >-
+          corepack pnpm --filter @mx/app-main exec vitest run
+          test/application-skill-runtime-e2e.test.ts

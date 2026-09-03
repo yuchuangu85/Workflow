@@ -516,6 +516,10 @@ export class TaskRunner {
       ...(event.scriptRun?.skillId ? { skillId: event.scriptRun.skillId } : {}),
       ...(event.scriptRun?.toolName ? { declaredToolName: event.scriptRun.toolName } : {}),
       ...(event.scriptRun?.backend ? { backend: event.scriptRun.backend } : {}),
+      ...(event.scriptRun?.artifacts ? {
+        artifactCount: event.scriptRun.artifacts.length,
+        artifacts: event.scriptRun.artifacts.map(({ handle, bytes }) => ({ handle, bytes })),
+      } : {}),
       ...(event.errorCode ? { errorCode: event.errorCode } : {}),
     };
   }

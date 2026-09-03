@@ -45,6 +45,7 @@
 - `skills.catalogProviders.mcpSkillLoader.serverId` 是**可选**的只读 MCP Catalog 配置。未配置时应用只使用本地 Root；该 serverId 没有隐式默认值。
 - MCP Catalog 仅允许 `list_skills` 与 `read_skill`，并使用逻辑来源标识；不会读取 `source_root`、本地 `.py` 文件，也不会授予脚本执行权限。其失败不得改变本地 Root 的状态。
 - Node Skill `skillManifest` 与 Application Skill 是不同契约：前者只承载固定流水线模板、变量和规则；`runtime`、`scripts`、`entry`、`tools`、`capabilities` 等旧实验字段会给出迁移错误，必须迁移到 Application Skill Root 中声明的 Tool。
+- Runtime v1 的跨平台验证不增加新的产品配置字段：真实 Container Provider 仅在验收环境显式提供不可变 image digest 时运行。支持范围、真实/Mock 证据和发布门禁见 [`application-skill-runtime-validation.md`](./application-skill-runtime-validation.md)。
 
 ---
 

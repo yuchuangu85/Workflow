@@ -297,6 +297,17 @@
 
 **关联：** `rest-api-endpoints.md`
 
+### TODO-P3-06 完成 Application Skill Runtime v1 跨平台发布门禁
+
+- [x] 真实 trusted-local Python Tool 通过 Electron 主进程 IPC 覆盖 Root 发现、Activation、Trust、环境准备、Artifact、授权失效、取消与重新调用。
+- [x] CI 定义 macOS、Windows、Linux 的真实 trusted-local Provider 矩阵，并在 Linux 解析 Docker RepoDigest 后验证真实 Container Tool。
+- [x] Tool Call 审计关联 Task / Agent Run / Activation / Tool / Artifact，且仅持久化 opaque Artifact handle 与字节数。
+- [x] 对 Root 变更、环境 Secret 不继承、输出/Artifact 约束、Container 不回退和进程取消维持回归覆盖。
+- [ ] 发布前在有 Engine 的 macOS 环境保留 Docker 或 Podman 真实 Provider 成功记录；未提供该记录时不得宣称 macOS Container 已验收。
+- [ ] 建立 renderer UI 自动化 harness；现有用例是 Electron 主进程 IPC 集成，不得误标为完整 GUI E2E。
+
+**关联：** `application-skill-runtime-validation.md`、`threat-model.md`、`config-schema-spec.md`、`ipc-protocol-spec.md`
+
 ---
 
 ## 6. 推荐执行顺序

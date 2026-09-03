@@ -73,6 +73,20 @@
 
 ---
 
+## Application Skill Runtime v1 安全边界（持续验收）
+
+| 威胁 | 已实现缓解 | 仍需发布证据 |
+| --- | --- | --- |
+| Root / Snapshot 路径逃逸与 TOCTOU | Activation 复制不可变 Snapshot、拒绝符号链接与不安全相对路径；Grant 绑定 Bundle Hash，源文件变化后 Tool Call 失败关闭 | 三平台真实 trusted-local job；关联测试 `application-skill-runtime-e2e.test.ts` |
+| 未授权脚本、能力或本机回退 | 仅声明的 `scripts/*` Tool 可执行；输入/输出 Schema、Trust、Agent 和 Task Gate 取交集；Container 不可用时禁止回退本机 Python | Windows Container 的预期失败关闭测试；macOS/Linux 真实 Engine 记录 |
+| Secret / 路径 / Tool 正文泄漏 | 子进程只继承受限 `PATH`；Artifact 必须位于任务目录；Task 审计只记录 handle、字节数、状态和稳定 ID | 验收 job 必须检查 audit 不含绝对目录、Secret、输入/输出正文或 stderr |
+| 资源耗尽与孤儿进程 | stdout/stderr、超时、PID/内存/CPU 限制；取消仅作用于当前 task/run/call ownership | 真实 Provider 取消后重新调用的回归测试 |
+| Container 提权 / 网络外发 | 只读 Snapshot mount、`cap-drop=ALL`、`no-new-privileges`、默认网络 `none`；bridge 需逐层显式授权 | Docker/Podman 真实 Provider 使用不可变 RepoDigest，不能以可变 tag 替代 |
+
+完整矩阵、真实与 Mock 证据的区分以及发布措辞见 [`application-skill-runtime-validation.md`](./application-skill-runtime-validation.md)。当前未提供 macOS Docker/Podman 成功记录或 renderer GUI E2E 时，均不得标记为已完成。
+
+---
+
 ## 7. 风险汇总与优先级
 
 | 优先级 | 项                                             | 处理                             |

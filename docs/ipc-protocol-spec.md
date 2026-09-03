@@ -183,9 +183,9 @@ interface IpcError {
 | skill.setDefault                     | { node, id }                                            | { ok }                                                               | 每节点默认 skill                                                   |
 | skill.testRender                     | { id, sampleContext? }                                  | { output, ruleResults[] }                                            | 测试渲染                                                           |
 | skillRoot.list / save / delete / rescan / catalog | { root?/id? } | roots / { ok } / catalog | 显式 Application Skill Root 管理 |
-| applicationSkill.list / load / readResource | { skillId?/activationId?/path? } | skills / activation / resource | Snapshot 只读访问；不返回本地路径 |
-| applicationSkill.reviewTrust / grantTrust / revokeTrust | { rootId } | review / { ok } | Root 信任门禁 |
-| applicationSkill.checkPython / prepareEnvironment / testActivate / testTool | { rootId?/skillId?/tool? } | readiness / result | 受控 Runtime 与 Tool 验证 |
+| applicationSkill.list / load / readResource | { skillId?/activationId?/path? } | skills / activation / resource | Snapshot 只读访问；不返回本地路径，也不允许读取 `scripts/*` |
+| applicationSkill.reviewTrust / grantTrust / revokeTrust | { skillId } | trust grant | Root、Bundle Hash、能力和 Runtime 绑定的信任门禁 |
+| applicationSkill.checkPython / prepareEnvironment / testActivate / testTool | { skillId?/tool? } | readiness / Tool result | 受控 Runtime 与 Tool 验证；Tool Artifact 只返回 opaque handle、相对名和字节数 |
 | agent.setSkillBinding                | { agentId, binding }                                   | { ok }                                                               | Agent 与 Application Skill 逻辑 ID 绑定                           |
 | report.getConfig                     | {}                                                           | { root, configured }                                                  | 读取报告导出路径                                                   |
 | report.saveConfig                    | { root }                                                     | { root, configured }                                                  | 保存报告导出路径                                                   |
