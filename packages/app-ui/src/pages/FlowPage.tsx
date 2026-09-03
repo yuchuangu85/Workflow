@@ -832,6 +832,12 @@ function FlowConfirmationCard(props: {
     sourceRepository?: { id?: string; name?: string; path?: string };
     suspects?: Array<{ repoId?: string; file?: string; line?: number; symbol?: string; evidence?: string }>;
     agentResult?: { hypotheses?: Array<{ statement?: string; confidence?: number }> } | null;
+    skillId?: string;
+    reasonCode?: string;
+    repairAction?: string;
+    mode?: string;
+    selectionReason?: string;
+    candidates?: Array<{ id?: string; name?: string; description?: string; score?: number }>;
     [k: string]: unknown;
   };
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
@@ -941,6 +947,22 @@ function FlowConfirmationCard(props: {
             <p style={{ color: "#666", fontSize: 12 }}>
               系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
             </p>
+          </div>
+        ) : props.pending.gate === "AGENT_SKILL_REPAIR" ? (
+          <div aria-label="Pinned Application Skill 修复">
+            <p>{p.reason ?? "Pinned Application Skill 尚未满足执行条件。"}</p>
+            <p><strong>Skill：</strong>{p.skillId ?? "—"}</p>
+            <p><strong>停止原因：</strong>{p.reasonCode ?? "—"}</p>
+            <p><strong>修复动作：</strong>{p.repairAction ?? "rescan_or_fix_root"}</p>
+            {p.selectionReason && <p className="muted">选择依据：{p.selectionReason}</p>}
+            {Array.isArray(p.candidates) && p.candidates.length > 0 && (
+              <ul aria-label="已广告 Skill 候选">
+                {p.candidates.map((candidate, index) => (
+                  <li key={candidate.id ?? index}>{candidate.name ?? candidate.id ?? "Skill"}（{candidate.id ?? "—"}）</li>
+                ))}
+              </ul>
+            )}
+            <p className="muted">请在 Skill 管理页完成 Root、Trust、Python 或环境修复，再返回此处重新检测。</p>
           </div>
         ) : props.pending.gate === "SOURCE_CONFIG" ? (
           <div>
@@ -1124,6 +1146,15 @@ function FlowConfirmationCard(props: {
                 不分析日志，直接源码定位
               </button>
             </>
+          ) : props.pending.gate === "AGENT_SKILL_REPAIR" ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => void decide("approve", { mode: "retry" })}
+            >
+              已完成修复，重新检测
+            </button>
           ) : props.pending.gate === "SOURCE_CONFIG" ? (
             <>
               <button type="button" disabled={busy} onClick={props.onConfigureSources}>

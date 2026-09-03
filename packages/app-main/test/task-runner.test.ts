@@ -9,6 +9,7 @@ import { GateManager } from "@mx/task-core";
 import type { JiraWorkflowService } from "@mx/task-core";
 import type { JiraTicket } from "@mx/jira-client";
 import { findLogDownloadSources, TaskRegistry, type TaskRunner } from "../src/task-runner";
+import { AgentSkillBlockedError } from "../src/agent-service";
 
 function fakeTicket(key: string): JiraTicket {
   return {
@@ -655,6 +656,36 @@ describe("TaskRunner Agent 分析集成", () => {
             sourceRepository: input.sourceRepository,
             history: input.history?.map(({ actor, note }) => ({ actor, note })),
           });
+          await input.onSkillSelection?.({
+            taskId: input.taskId,
+            agentId: "checkout-agent",
+            status: "selected",
+            mode: "automatic",
+            selectionReason: "Top deterministic metadata candidates matched the ticket.",
+            catalogSize: 1,
+            skillId: "workspace/log-analysis",
+            candidates: [{ id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs", score: 42 }],
+          });
+          await input.onToolLoopEvent?.({
+            type: "tool-result",
+            at: "2026-09-03T00:00:00.500Z",
+            runId: "tool-loop-checkpoint",
+            turn: 1,
+            callId: "script-1",
+            toolName: "run_skill_script",
+            ok: true,
+            summary: "Application Skill script analyze-log completed with 1 artifact",
+            attempts: 1,
+            scriptRun: {
+              runId: "skill-run-1",
+              skillId: "workspace/log-analysis",
+              toolName: "analyze-log",
+              durationMs: 4,
+              backend: "trusted-local",
+              artifacts: [{ handle: "application-skill-artifact://skill-run-1/report.json", path: "report.json", bytes: 8 }],
+            },
+            snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 1, toolCalls: 1 },
+          });
           await input.onToolLoopEvent?.({
             type: "started",
             at: "2026-09-03T00:00:00.000Z",
@@ -737,8 +768,17 @@ describe("TaskRunner Agent 分析集成", () => {
     });
     expect(JSON.parse(tasks.get(runner.state.id)!.output_json)).toMatchObject({
       agentToolLoop: { state: "partial", stopReason: "max_turns" },
+      agentSkillSelection: {
+        skillId: "workspace/log-analysis",
+        selectionReason: "Top deterministic metadata candidates matched the ticket.",
+      },
+      agentSkillRun: {
+        skillId: "workspace/log-analysis",
+        toolName: "analyze-log",
+        artifacts: [{ path: "report.json", bytes: 8 }],
+      },
     });
-    expect(audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 })).toHaveLength(2);
+    expect(audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 })).toHaveLength(3);
     expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
     expect(runner.output.plan).toMatchObject({
       summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
@@ -771,4 +811,65 @@ describe("TaskRunner Agent 分析集成", () => {
       ]),
     );
   });
+});
+
+
+it("pauses N5 with actionable repair data when a pinned Application Skill is blocked", async () => {
+  const blockedRegistry = new TaskRegistry({
+    tickets,
+    tasks,
+    audit,
+    gate: new GateManager(),
+    jira: fakeJira,
+    workflow,
+    downloadRoot: path.join(dir, "downloads-agent-blocked"),
+    sourceRepositories: () => [{ id: "source-blocked", name: "源码", path: dir }],
+    agentExecution: {
+      async route() {
+        return { primary: ["blocked-agent"], confidence: 1, reason: "test", source: "l1", evidenceRefs: [] };
+      },
+      async analyze() {
+        throw new AgentSkillBlockedError({
+          agentId: "blocked-agent",
+          skillId: "workspace/log-analysis",
+          reasonCode: "E_SKILL_ENVIRONMENT_REQUIRED",
+          repairAction: "prepare_environment",
+          selection: {
+            mode: "pinned",
+            selectionReason: "Pinned by test.",
+            catalogSize: 1,
+            candidates: [{ id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs" }],
+            allowedSkillIds: ["workspace/log-analysis"],
+            pinnedSkillId: "workspace/log-analysis",
+          },
+        });
+      },
+    },
+    onEvent: () => undefined,
+    upsertTicket: (t) => tickets.upsert({
+      ...t,
+      components: JSON.stringify(t.components),
+      labels: JSON.stringify(t.labels),
+      fix_versions: JSON.stringify(t.fixVersions),
+      affects_versions: JSON.stringify(t.affectsVersions),
+      description_md: t.descriptionMd,
+      created_at: t.createdAt,
+      updated_at: t.updatedAt,
+    }),
+  });
+
+  const runner = await blockedRegistry.create("MX-AGENT-SKILL-BLOCKED");
+  await skipLogsForSourceLocation(runner, false);
+  await waitFor(() => runner.pending?.gate === "AGENT_SKILL_REPAIR");
+  expect(runner.output.agentSkillBlock).toMatchObject({
+    skillId: "workspace/log-analysis",
+    reasonCode: "E_SKILL_ENVIRONMENT_REQUIRED",
+    repairAction: "prepare_environment",
+  });
+  expect(runner.pending?.payload).toMatchObject({
+    repairAction: "prepare_environment",
+    candidates: [{ id: "workspace/log-analysis" }],
+  });
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
+  await waitFor(() => runner.pending?.gate === "AGENT_SKILL_REPAIR");
 });

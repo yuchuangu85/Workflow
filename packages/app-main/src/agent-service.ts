@@ -26,11 +26,29 @@ import type {
 } from "@mx/agent-runtime";
 import type { DeclarativeManifest } from "@mx/agent-runtime";
 import {
+  rankCatalogSkills,
   selectCatalogSkill,
+  type SkillCatalogEntry,
   type SkillCatalogProvider,
 } from "./agent-skill-catalog";
 
 const log = createLogger("app.agent-service");
+
+export type AgentSkillMode = "pinned" | "automatic" | "none";
+
+export interface AgentSkillBinding {
+  mode: AgentSkillMode;
+  /** A pinned binding is a logical Application Skill id, never a filesystem path. */
+  pinnedSkillId?: string;
+}
+
+export interface AgentSkillCandidateMetadata {
+  id: string;
+  name: string;
+  description: string;
+  score?: number;
+  matchedTerms?: string[];
+}
 
 export interface AgentEntryView {
   id: string;
@@ -40,12 +58,24 @@ export interface AgentEntryView {
   description: string;
   level: "builtin" | "user";
   status: "enabled" | "disabled" | "trashed";
+  binding: AgentSkillBinding;
   manifest: DeclarativeManifest;
 }
 
-interface AgentState {
+interface AgentStateEntry {
+  enabled: boolean;
+  deleted: boolean;
+  binding?: AgentSkillBinding;
+}
+
+interface AgentStateV1 {
   version: 1;
   entries: Record<string, { enabled: boolean; deleted: boolean }>;
+}
+
+interface AgentState {
+  version: 2;
+  entries: Record<string, AgentStateEntry>;
 }
 
 export interface AgentExecutionInput {
@@ -62,6 +92,8 @@ export interface AgentExecutionInput {
   history?: Array<{ at: string; actor: "human" | "ai"; note: string }>;
   /** The TaskRunner persists each loop event before the Provider can receive a later Turn. */
   onToolLoopEvent?: (event: ToolLoopEvent) => void | Promise<void>;
+  /** Persisted by TaskRunner alongside the Tool Loop snapshots. */
+  onSkillSelection?: (event: AgentSkillSelectionEvent) => void | Promise<void>;
 }
 
 export interface AgentExecutionService {
@@ -72,7 +104,9 @@ export interface AgentExecutionService {
 export interface AgentSkillSelectionEvent {
   taskId: string;
   agentId: string;
-  status: "selected" | "none" | "error";
+  status: "selected" | "none" | "blocked" | "error";
+  mode: AgentSkillMode;
+  selectionReason: string;
   catalogSize?: number;
   skillId?: string;
   skillVersion?: string;
@@ -80,15 +114,60 @@ export interface AgentSkillSelectionEvent {
   sha256?: string;
   score?: number;
   matchedTerms?: string[];
+  candidates?: AgentSkillCandidateMetadata[];
+  repairAction?: AgentSkillRepairAction;
+  errorCode?: string;
   scripts?: Array<{ path: string; sha256: string; size: number }>;
   error?: string;
+}
+
+export type AgentSkillRepairAction =
+  | "grant_trust"
+  | "prepare_environment"
+  | "configure_python"
+  | "rescan_or_fix_root";
+
+export interface AgentSkillSelectionPlan {
+  mode: AgentSkillMode;
+  selectionReason: string;
+  catalogSize: number;
+  candidates: AgentSkillCandidateMetadata[];
+  /** The selected logical ids are the only ids that executor may activate. */
+  allowedSkillIds: string[];
+  pinnedSkillId?: string;
+}
+
+export interface AgentToolLoopScope extends AgentSkillSelectionPlan {
+  taskId: string;
+  runId: string;
+  agentId: string;
+}
+
+/** A pinned Skill is an explicit dependency, so host readiness failure pauses the task. */
+export class AgentSkillBlockedError extends Error {
+  constructor(
+    public readonly details: {
+      agentId: string;
+      skillId: string;
+      reasonCode: string;
+      repairAction: AgentSkillRepairAction;
+      selection: AgentSkillSelectionPlan;
+    },
+  ) {
+    super("Pinned Application Skill is not ready");
+    this.name = "AgentSkillBlockedError";
+  }
 }
 
 export interface AgentToolLoopOptions {
   /** Provider requests Turns only; it never receives the local executor. */
   provider: ToolLoopProvider;
-  /** Host-owned executor; Issue #6 wires this to read-only Application Skill operations. */
-  executor: ToolLoopExecutor;
+  /** Legacy static host-owned executor, retained for isolated tests and compatibility. */
+  executor?: ToolLoopExecutor;
+  /** Creates a host-owned executor bound to this run's advertised Skill ids. */
+  executorFactory?: (scope: AgentToolLoopScope) => ToolLoopExecutor | Promise<ToolLoopExecutor>;
+  /** Runs before the first Provider turn for pinned Skills only; it must never prepare/install. */
+  preflightPinnedSkill?: (scope: AgentToolLoopScope) => void | Promise<void>;
   maxTurns?: number;
   maxCallsPerTool?: number;
 }
@@ -99,7 +178,8 @@ export interface AgentServiceOptions {
   toolLoop?: AgentToolLoopOptions;
 }
 
-const DEFAULT_STATE: AgentState = { version: 1, entries: {} };
+const DEFAULT_STATE: AgentState = { version: 2, entries: {} };
+const DEFAULT_BINDING: AgentSkillBinding = { mode: "automatic" };
 
 function descriptorManifest(descriptor: AgentDescriptor): DeclarativeManifest {
   return {
@@ -219,8 +299,18 @@ export class AgentService implements AgentExecutionService {
 
   private loadState(): AgentState {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as AgentState;
-      if (parsed.version === 1 && parsed.entries) return parsed;
+      const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as AgentState | AgentStateV1;
+      if (parsed.version === 2 && parsed.entries && typeof parsed.entries === "object") {
+        return parsed;
+      }
+      if (parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
+        return {
+          version: 2,
+          entries: Object.fromEntries(
+            Object.entries(parsed.entries).map(([id, entry]) => [id, { ...entry, binding: { ...DEFAULT_BINDING } }]),
+          ),
+        };
+      }
     } catch {
       // 首次使用按默认状态创建。
     }
@@ -232,8 +322,15 @@ export class AgentService implements AgentExecutionService {
     fs.writeFileSync(this.stateFile, JSON.stringify(this.state, null, 2));
   }
 
-  private stateOf(id: string): { enabled: boolean; deleted: boolean } {
-    return this.state.entries[id] ?? { enabled: true, deleted: false };
+  private stateOf(id: string): AgentStateEntry {
+    const entry = this.state.entries[id];
+    return entry
+      ? { ...entry, binding: entry.binding ?? { ...DEFAULT_BINDING } }
+      : { enabled: true, deleted: false, binding: { ...DEFAULT_BINDING } };
+  }
+
+  private bindingFor(id: string): AgentSkillBinding {
+    return this.stateOf(id).binding ?? { ...DEFAULT_BINDING };
   }
 
   private userManifests(): DeclarativeManifest[] {
@@ -277,6 +374,7 @@ export class AgentService implements AgentExecutionService {
         return {
           ...entry,
           status: state.deleted ? "trashed" : state.enabled ? "enabled" : "disabled",
+          binding: state.binding ?? { ...DEFAULT_BINDING },
         };
       });
   }
@@ -295,6 +393,29 @@ export class AgentService implements AgentExecutionService {
 
   list(): AgentEntryView[] {
     return this.allEntries();
+  }
+
+  setSkillBinding(id: string, binding: AgentSkillBinding): { ok: true } {
+    if (!this.allEntries().some((entry) => entry.id === id)) {
+      throw new TypedError("E_NOT_FOUND", "Agent 不存在");
+    }
+    if (binding.mode !== "pinned" && binding.mode !== "automatic" && binding.mode !== "none") {
+      throw new TypedError("E_VALIDATION", "Skill 绑定模式无效");
+    }
+    const pinnedSkillId = binding.pinnedSkillId?.trim();
+    if (binding.mode === "pinned" && !pinnedSkillId) {
+      throw new TypedError("E_VALIDATION", "Pinned Skill 必须选择一个 Application Skill");
+    }
+    if (binding.mode !== "pinned" && pinnedSkillId) {
+      throw new TypedError("E_VALIDATION", "只有 Pinned 模式可以保存 Skill id");
+    }
+    const previous = this.stateOf(id);
+    this.state.entries[id] = {
+      ...previous,
+      binding: binding.mode === "pinned" ? { mode: "pinned", pinnedSkillId } : { mode: binding.mode },
+    };
+    this.persist();
+    return { ok: true };
   }
 
   save(manifest: unknown): { id: string } {
@@ -397,48 +518,321 @@ export class AgentService implements AgentExecutionService {
     return this.router.route(this.registry, context);
   }
 
-  private async skillFor(agent: Agent, input: AgentExecutionInput) {
+  private async emitSkillSelection(
+    input: AgentExecutionInput,
+    event: AgentSkillSelectionEvent,
+  ): Promise<void> {
+    await this.options.onSkillSelection?.(event);
+    await input.onSkillSelection?.(event);
+  }
+
+  private selectionInput(agent: Agent, input: AgentExecutionInput) {
+    return {
+      agent: agent.descriptor,
+      ticket: input.ticket,
+      evidence: input.evidence,
+      history: input.history,
+    };
+  }
+
+  private blocked(
+    agent: Agent,
+    skillId: string,
+    reasonCode: string,
+    selection: AgentSkillSelectionPlan,
+  ): AgentSkillBlockedError {
+    const repairAction: AgentSkillRepairAction =
+      reasonCode === "E_SKILL_GRANT_REQUIRED" || reasonCode === "E_SKILL_GRANT_INVALID"
+        ? "grant_trust"
+        : reasonCode === "E_SKILL_ENVIRONMENT_REQUIRED"
+          ? "prepare_environment"
+          : reasonCode === "E_SKILL_PYTHON_NOT_CONFIGURED" || reasonCode === "E_SKILL_PYTHON_INVALID"
+            ? "configure_python"
+            : "rescan_or_fix_root";
+    return new AgentSkillBlockedError({
+      agentId: agent.descriptor.id,
+      skillId,
+      reasonCode,
+      repairAction,
+      selection,
+    });
+  }
+
+  private async toolLoopSelection(
+    agent: Agent,
+    input: AgentExecutionInput,
+  ): Promise<AgentSkillSelectionPlan> {
+    const binding = this.bindingFor(agent.descriptor.id);
+    if (binding.mode === "none") {
+      const plan: AgentSkillSelectionPlan = {
+        mode: "none",
+        selectionReason: "Agent is configured for no Application Skill.",
+        catalogSize: 0,
+        candidates: [],
+        allowedSkillIds: [],
+      };
+      await this.emitSkillSelection(input, {
+        taskId: input.taskId,
+        agentId: agent.descriptor.id,
+        status: "none",
+        mode: plan.mode,
+        selectionReason: plan.selectionReason,
+        catalogSize: 0,
+      });
+      return plan;
+    }
+
     const catalog = this.options.skillCatalog;
-    if (!catalog) return undefined;
+    if (!catalog) {
+      const plan: AgentSkillSelectionPlan = {
+        mode: binding.mode,
+        selectionReason: "No Application Skill catalog is configured.",
+        catalogSize: 0,
+        candidates: [],
+        allowedSkillIds: [],
+        ...(binding.mode === "pinned" ? { pinnedSkillId: binding.pinnedSkillId } : {}),
+      };
+      if (binding.mode === "pinned" && binding.pinnedSkillId) {
+        const blocked = this.blocked(agent, binding.pinnedSkillId, "E_SKILL_NOT_FOUND", plan);
+        await this.emitSkillSelection(input, {
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "blocked",
+          mode: plan.mode,
+          selectionReason: plan.selectionReason,
+          skillId: binding.pinnedSkillId,
+          errorCode: blocked.details.reasonCode,
+          repairAction: blocked.details.repairAction,
+        });
+        throw blocked;
+      }
+      await this.emitSkillSelection(input, {
+        taskId: input.taskId,
+        agentId: agent.descriptor.id,
+        status: "none",
+        mode: plan.mode,
+        selectionReason: plan.selectionReason,
+      });
+      return plan;
+    }
+
+    let entries: SkillCatalogEntry[];
+    try {
+      entries = await catalog.list();
+    } catch (error) {
+      if (binding.mode === "pinned" && binding.pinnedSkillId) {
+        const plan: AgentSkillSelectionPlan = {
+          mode: "pinned",
+          selectionReason: "Pinned Application Skill catalog could not be read.",
+          catalogSize: 0,
+          candidates: [],
+          allowedSkillIds: [],
+          pinnedSkillId: binding.pinnedSkillId,
+        };
+        const blocked = this.blocked(agent, binding.pinnedSkillId, "E_SKILL_NOT_FOUND", plan);
+        await this.emitSkillSelection(input, {
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "blocked",
+          mode: plan.mode,
+          selectionReason: plan.selectionReason,
+          skillId: binding.pinnedSkillId,
+          errorCode: blocked.details.reasonCode,
+          repairAction: blocked.details.repairAction,
+        });
+        throw blocked;
+      }
+      const plan: AgentSkillSelectionPlan = {
+        mode: "automatic",
+        selectionReason: "Application Skill catalog is unavailable; continue without a Skill.",
+        catalogSize: 0,
+        candidates: [],
+        allowedSkillIds: [],
+      };
+      await this.emitSkillSelection(input, {
+        taskId: input.taskId,
+        agentId: agent.descriptor.id,
+        status: "error",
+        mode: plan.mode,
+        selectionReason: plan.selectionReason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return plan;
+    }
+
+    if (binding.mode === "pinned") {
+      const skillId = binding.pinnedSkillId!;
+      const entry = entries.find((candidate) => candidate.id === skillId);
+      if (!entry) {
+        const plan: AgentSkillSelectionPlan = {
+          mode: "pinned",
+          selectionReason: "Pinned Application Skill is no longer available from a ready Root.",
+          catalogSize: entries.length,
+          candidates: [],
+          allowedSkillIds: [],
+          pinnedSkillId: skillId,
+        };
+        const blocked = this.blocked(agent, skillId, "E_SKILL_NOT_FOUND", plan);
+        await this.emitSkillSelection(input, {
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "blocked",
+          mode: plan.mode,
+          selectionReason: plan.selectionReason,
+          catalogSize: entries.length,
+          skillId,
+          errorCode: blocked.details.reasonCode,
+          repairAction: blocked.details.repairAction,
+        });
+        throw blocked;
+      }
+      const plan: AgentSkillSelectionPlan = {
+        mode: "pinned",
+        selectionReason: "Pinned by the Agent configuration; no alternate Skill is advertised.",
+        catalogSize: entries.length,
+        candidates: [{ id: entry.id, name: entry.name, description: entry.description }],
+        allowedSkillIds: [entry.id],
+        pinnedSkillId: entry.id,
+      };
+      await this.emitSkillSelection(input, {
+        taskId: input.taskId,
+        agentId: agent.descriptor.id,
+        status: "selected",
+        mode: plan.mode,
+        selectionReason: plan.selectionReason,
+        catalogSize: entries.length,
+        skillId: entry.id,
+        candidates: plan.candidates,
+      });
+      return plan;
+    }
+
+    const ranked = rankCatalogSkills(entries, this.selectionInput(agent, input), 20);
+    const plan: AgentSkillSelectionPlan = {
+      mode: "automatic",
+      selectionReason: ranked.length
+        ? "Top deterministic metadata candidates matched Agent, ticket, evidence, and recent history."
+        : "No relevant Application Skill candidate matched the available Agent and ticket evidence.",
+      catalogSize: entries.length,
+      candidates: ranked.map((candidate) => ({
+        id: candidate.entry.id,
+        name: candidate.entry.name,
+        description: candidate.entry.description,
+        score: candidate.score,
+        matchedTerms: candidate.matchedTerms,
+      })),
+      allowedSkillIds: ranked.map((candidate) => candidate.entry.id),
+    };
+    await this.emitSkillSelection(input, {
+      taskId: input.taskId,
+      agentId: agent.descriptor.id,
+      status: ranked.length ? "selected" : "none",
+      mode: plan.mode,
+      selectionReason: plan.selectionReason,
+      catalogSize: plan.catalogSize,
+      candidates: plan.candidates,
+      ...(ranked[0]
+        ? { skillId: ranked[0].entry.id, score: ranked[0].score, matchedTerms: ranked[0].matchedTerms }
+        : {}),
+    });
+    return plan;
+  }
+
+  private async skillFor(agent: Agent, input: AgentExecutionInput) {
+    const binding = this.bindingFor(agent.descriptor.id);
+    const catalog = this.options.skillCatalog;
+    if (!catalog || binding.mode === "none") return undefined;
     try {
       const entries = await catalog.list();
-      const selection = selectCatalogSkill(entries, {
-        agent: agent.descriptor,
-        ticket: input.ticket,
-        evidence: input.evidence,
-        history: input.history,
-      });
+      const selection = binding.mode === "pinned"
+        ? entries.find((entry) => entry.id === binding.pinnedSkillId)
+          ? { entry: entries.find((entry) => entry.id === binding.pinnedSkillId)!, score: undefined, matchedTerms: ["pinned"] }
+          : undefined
+        : selectCatalogSkill(entries, this.selectionInput(agent, input));
       if (!selection) {
-        this.options.onSkillSelection?.({
+        if (binding.mode === "pinned" && binding.pinnedSkillId) {
+          const plan: AgentSkillSelectionPlan = {
+            mode: "pinned",
+            selectionReason: "Pinned Application Skill is no longer available from a ready Root.",
+            catalogSize: entries.length,
+            candidates: [],
+            allowedSkillIds: [],
+            pinnedSkillId: binding.pinnedSkillId,
+          };
+          throw this.blocked(agent, binding.pinnedSkillId, "E_SKILL_NOT_FOUND", plan);
+        }
+        await this.emitSkillSelection(input, {
           taskId: input.taskId,
           agentId: agent.descriptor.id,
           status: "none",
+          mode: binding.mode,
+          selectionReason: "No unambiguous automatic Application Skill matched this deterministic analysis.",
           catalogSize: entries.length,
         });
         return undefined;
       }
       const skill = await catalog.load(selection.entry, { scopeId: input.taskId });
-      this.options.onSkillSelection?.({
+      await this.emitSkillSelection(input, {
         taskId: input.taskId,
         agentId: agent.descriptor.id,
         status: "selected",
+        mode: binding.mode,
+        selectionReason: binding.mode === "pinned" ? "Pinned by the Agent configuration." : "Unique deterministic candidate selected.",
         catalogSize: entries.length,
         skillId: skill.id,
         skillVersion: skill.version,
         source: skill.source,
         sha256: skill.sha256,
-        score: selection.score,
+        ...(selection.score === undefined ? {} : { score: selection.score }),
         matchedTerms: selection.matchedTerms,
         scripts: skill.scripts?.map(({ path, sha256, size }) => ({ path, sha256, size })),
       });
       return skill;
     } catch (error) {
+      if (error instanceof AgentSkillBlockedError) {
+        await this.emitSkillSelection(input, {
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "blocked",
+          mode: error.details.selection.mode,
+          selectionReason: error.details.selection.selectionReason,
+          skillId: error.details.skillId,
+          errorCode: error.details.reasonCode,
+          repairAction: error.details.repairAction,
+        });
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
+      if (binding.mode === "pinned" && binding.pinnedSkillId) {
+        const plan: AgentSkillSelectionPlan = {
+          mode: "pinned",
+          selectionReason: "Pinned Application Skill could not be loaded from its Root.",
+          catalogSize: 0,
+          candidates: [],
+          allowedSkillIds: [],
+          pinnedSkillId: binding.pinnedSkillId,
+        };
+        const blocked = this.blocked(agent, binding.pinnedSkillId, "E_SKILL_NOT_FOUND", plan);
+        await this.emitSkillSelection(input, {
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "blocked",
+          mode: plan.mode,
+          selectionReason: plan.selectionReason,
+          skillId: binding.pinnedSkillId,
+          errorCode: blocked.details.reasonCode,
+          repairAction: blocked.details.repairAction,
+          error: message,
+        });
+        throw blocked;
+      }
       log.warn({ agentId: agent.descriptor.id, error: message }, "动态 Skill 加载失败，降级为无 Skill 分析");
-      this.options.onSkillSelection?.({
+      await this.emitSkillSelection(input, {
         taskId: input.taskId,
         agentId: agent.descriptor.id,
         status: "error",
+        mode: binding.mode,
+        selectionReason: "Automatic Application Skill load failed; continue without a Skill.",
         error: message,
       });
       return undefined;
@@ -452,12 +846,39 @@ export class AgentService implements AgentExecutionService {
   ): Promise<AgentResult> {
     const toolLoop = this.options.toolLoop;
     if (!toolLoop) return agent.analyze(context);
+    const runId = `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
+    const selection = await this.toolLoopSelection(agent, input);
+    const scope: AgentToolLoopScope = { ...selection, taskId: input.taskId, runId, agentId: agent.descriptor.id };
+    if (selection.mode === "pinned" && toolLoop.preflightPinnedSkill) {
+      try {
+        await toolLoop.preflightPinnedSkill(scope);
+      } catch (error) {
+        const blocked = error instanceof AgentSkillBlockedError
+          ? error
+          : this.blocked(agent, selection.pinnedSkillId!, "E_SKILL_RUNTIME_UNAVAILABLE", selection);
+        await this.emitSkillSelection(input, {
+          taskId: input.taskId,
+          agentId: agent.descriptor.id,
+          status: "blocked",
+          mode: selection.mode,
+          selectionReason: "Pinned Application Skill failed preflight before Provider execution.",
+          skillId: blocked.details.skillId,
+          errorCode: blocked.details.reasonCode,
+          repairAction: blocked.details.repairAction,
+        });
+        throw blocked;
+      }
+    }
+    const executor = toolLoop.executorFactory
+      ? await toolLoop.executorFactory(scope)
+      : toolLoop.executor;
+    if (!executor) throw new TypedError("E_INTERNAL", "Agent Tool Loop 缺少 Host Tool Executor");
     const prompt = (agent.descriptor as unknown as { prompt?: string }).prompt ?? "";
     const result = await runToolLoop({
-      runId: `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`,
+      runId,
       taskId: input.taskId,
       provider: toolLoop.provider,
-      executor: toolLoop.executor,
+      executor,
       ...(toolLoop.maxTurns === undefined ? {} : { maxTurns: toolLoop.maxTurns }),
       ...(toolLoop.maxCallsPerTool === undefined ? {} : { maxCallsPerTool: toolLoop.maxCallsPerTool }),
       persistence: { append: async (event) => input.onToolLoopEvent?.(event) },
@@ -466,7 +887,11 @@ export class AgentService implements AgentExecutionService {
           role: "system",
           content: [
             prompt,
-            "Only request list_skills, load_skill, or read_skill_resource when needed. The host executes requests; do not claim local execution.",
+            `Advertised Application Skill metadata (maximum 20): ${JSON.stringify(selection.candidates)}`,
+            "Only request list_skills, load_skill, read_skill_resource, or run_skill_script when needed. The host executes requests; do not claim activation or local execution until a successful Tool Result confirms it.",
+            selection.mode === "automatic"
+              ? "If a candidate load or script fails, you may choose another advertised candidate, continue read-only, or finish with no Skill. Never use an unadvertised Skill."
+              : "The pinned Skill is the only advertised Skill. A failed Tool Result is not a successful activation; continue read-only only when the result permits it.",
             "Finish with the existing AgentResult JSON contract.",
           ]
             .filter(Boolean)
@@ -521,4 +946,5 @@ export class AgentService implements AgentExecutionService {
       }),
     );
   }
+
 }

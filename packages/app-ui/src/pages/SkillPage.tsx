@@ -1,9 +1,9 @@
 // Skill 管理页（UI 分册 §10）：列表/编辑（含测试渲染）/导入导出/删除二次确认/回收站恢复/设默认。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import { useTranslation } from "react-i18next";
-import { skillApi } from "../bridge";
-import type { SkillBindTo, SkillEntryView, TestRenderResult } from "../bridge";
+import { skillApi, taskApi } from "../bridge";
+import type { SkillBindTo, SkillEntryView, TaskView, TestRenderResult } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
 import { ApplicationSkillRoots } from "../components/ApplicationSkillRoots";
 
@@ -33,8 +33,10 @@ const EMPTY_MANIFEST = {
 
 export function SkillPage({ bridge }: Props): JSX.Element {
   const { t } = useTranslation();
-  const skills = skillApi(bridge);
+  const skills = useMemo(() => skillApi(bridge), [bridge]);
+  const tasks = useMemo(() => taskApi(bridge), [bridge]);
   const [entries, setEntries] = useState<SkillEntryView[]>([]);
+  const [taskRows, setTaskRows] = useState<TaskView[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>({ ...EMPTY_MANIFEST });
   const [confirmDelete, setConfirmDelete] = useState<SkillEntryView | null>(null);
@@ -45,12 +47,14 @@ export function SkillPage({ bridge }: Props): JSX.Element {
 
   const load = useCallback(async () => {
     try {
-      setEntries(await skills.list());
+      const [nextEntries, recentTasks] = await Promise.all([skills.list(), tasks.list()]);
+      setEntries(nextEntries);
+      setTaskRows(Array.isArray(recentTasks) ? recentTasks : []);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [skills]);
+  }, [skills, tasks]);
 
   useEffect(() => {
     void load();
@@ -119,6 +123,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
       {error && <p className="error-message">{error}</p>}
 
       <ApplicationSkillRoots bridge={bridge} />
+      <ApplicationSkillRunHistory rows={taskRows} />
 
       <h2>Node Skills</h2>
 
@@ -572,5 +577,48 @@ function SkillEditor(props: {
         )}
       </div>
     </div>
+  );
+}
+
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function ApplicationSkillRunHistory({ rows }: { rows: TaskView[] }): JSX.Element | null {
+  const history = [...rows]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .flatMap((task) => {
+      const selection = object(task.output.agentSkillSelection);
+      const runs = Array.isArray(task.output.agentSkillRuns) ? task.output.agentSkillRuns : [];
+      return runs.flatMap((run) => {
+        const item = object(run);
+        return item ? [{ task, selection, run: item }] : [];
+      });
+    })
+    .slice(0, 20);
+  if (history.length === 0) return null;
+  return (
+    <section aria-label="Application Skill 最近运行" className="panel" style={{ marginTop: 12 }}>
+      <h3 style={{ marginTop: 0 }}>Application Skill 最近运行</h3>
+      <p className="muted">只显示 Agent Run 的选择依据、调用状态、停止原因和 Artifact handle；不会显示本地路径、命令或 stderr。</p>
+      <ul>
+        {history.map(({ task, selection, run }, index) => {
+          const artifacts = Array.isArray(run.artifacts) ? run.artifacts.flatMap((artifact) => {
+            const item = object(artifact);
+            return item && typeof item.path === "string" && typeof item.bytes === "number" ? [`${item.path} (${item.bytes} B)`] : [];
+          }) : [];
+          return (
+            <li key={`${task.taskId}-${String(run.runId ?? index)}`}>
+              <strong>{task.ticketKey}</strong> · {String(run.skillId ?? "Skill")} · {String(run.toolName ?? "script")}
+              {typeof run.status === "string" ? ` · ${run.status}` : ""}
+              {typeof run.stopReason === "string" ? ` · 停止：${run.stopReason}` : ""}
+              {selection && typeof selection.selectionReason === "string" ? ` · 选择：${selection.selectionReason}` : ""}
+              {artifacts.length > 0 ? ` · Artifact：${artifacts.join("，")}` : ""}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { agentApi } from "../bridge";
+import { applicationSkillActivationApi } from "../application-skill-activation-api";
 import type { AgentEntryView, IpcBridge } from "../bridge";
 
 interface Props {
@@ -20,8 +21,10 @@ const EMPTY_MANIFEST = {
 };
 
 export function AgentPage({ bridge }: Props): JSX.Element {
-  const agents = agentApi(bridge);
+  const agents = useMemo(() => agentApi(bridge), [bridge]);
+  const applicationSkills = useMemo(() => applicationSkillActivationApi(bridge), [bridge]);
   const [entries, setEntries] = useState<AgentEntryView[]>([]);
+  const [skillOptions, setSkillOptions] = useState<Array<{ id: string; name: string; description: string }>>([]);
   const [draft, setDraft] = useState<Record<string, unknown> | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<AgentEntryView | null>(null);
   const [importText, setImportText] = useState("");
@@ -29,11 +32,18 @@ export function AgentPage({ bridge }: Props): JSX.Element {
 
   const load = useCallback(async () => {
     try {
-      setEntries(await agents.list());
+      const [nextEntries, catalog] = await Promise.all([agents.list(), applicationSkills.list()]);
+      setEntries(nextEntries);
+      setSkillOptions(
+        (Array.isArray(catalog) ? catalog : [])
+          .filter((entry) => entry.status === "ready")
+          .map((entry) => ({ id: entry.id, name: entry.name, description: entry.description }))
+          .sort((a, b) => a.id.localeCompare(b.id)),
+      );
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     }
-  }, [agents]);
+  }, [agents, applicationSkills]);
 
   useEffect(() => {
     void load();
@@ -87,6 +97,7 @@ export function AgentPage({ bridge }: Props): JSX.Element {
             <th>分类</th>
             <th>来源</th>
             <th>状态</th>
+            <th>Application Skill</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -101,6 +112,56 @@ export function AgentPage({ bridge }: Props): JSX.Element {
               <td>{entry.category.join("、")}</td>
               <td>{entry.level === "builtin" ? "内置" : "用户"}</td>
               <td>{entry.status === "enabled" ? "启用" : "禁用"}</td>
+              <td>
+                {(() => {
+                  const binding = entry.binding ?? { mode: "automatic" as const };
+                  return (
+                    <div style={{ display: "grid", gap: 4, minWidth: 190 }}>
+                      <label>
+                        <span className="sr-only">{`${entry.name} Application Skill 模式`}</span>
+                        <select
+                          aria-label={`${entry.name} Application Skill 模式`}
+                          value={binding.mode}
+                          onChange={(event) =>
+                            run(() =>
+                              agents.setSkillBinding(entry.id, {
+                                mode: event.target.value as "pinned" | "automatic" | "none",
+                                ...(event.target.value === "pinned" && skillOptions[0]
+                                  ? { pinnedSkillId: skillOptions[0].id }
+                                  : {}),
+                              }),
+                            )
+                          }
+                        >
+                          <option value="automatic">自动候选（Top 20）</option>
+                          <option value="pinned">Pinned Skill</option>
+                          <option value="none">不使用 Skill</option>
+                        </select>
+                      </label>
+                      {binding.mode === "pinned" && (
+                        <label>
+                          <span className="sr-only">{`${entry.name} Pinned Skill`}</span>
+                          <select
+                            aria-label={`${entry.name} Pinned Skill`}
+                            value={binding.pinnedSkillId ?? ""}
+                            onChange={(event) =>
+                              run(() => agents.setSkillBinding(entry.id, { mode: "pinned", pinnedSkillId: event.target.value }))
+                            }
+                          >
+                            <option value="" disabled>选择 Application Skill</option>
+                            {skillOptions.map((skill) => (
+                              <option key={skill.id} value={skill.id}>{skill.name}（{skill.id}）</option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      <small className="muted">
+                        Bundle、Trust 和环境状态在 Skill 管理页的 Application Skill 根目录中查看与修复。
+                      </small>
+                    </div>
+                  );
+                })()}
+              </td>
               <td>
                 {entry.level === "user" && (
                   <button
@@ -131,7 +192,7 @@ export function AgentPage({ bridge }: Props): JSX.Element {
           ))}
           {active.length === 0 && (
             <tr>
-              <td colSpan={5} className="muted">
+              <td colSpan={6} className="muted">
                 暂无可用 Agent
               </td>
             </tr>

@@ -2759,6 +2759,13 @@ export function registerIpcHandlers(
     const p = payload as { id?: string; enabled?: boolean };
     return agents.setEnabled(p?.id ?? "", p?.enabled ?? false);
   });
+  ipcMain.handle("agent.setSkillBinding", (_e, payload: unknown) => {
+    const p = payload as { id?: string; binding?: { mode?: unknown; pinnedSkillId?: unknown } };
+    return agents.setSkillBinding(p?.id ?? "", {
+      mode: p?.binding?.mode as "pinned" | "automatic" | "none",
+      ...(typeof p?.binding?.pinnedSkillId === "string" ? { pinnedSkillId: p.binding.pinnedSkillId } : {}),
+    });
+  });
   ipcMain.handle("agent.import", (_e, payload: unknown) => agents.import((payload as { content?: string })?.content ?? ""));
   ipcMain.handle("agent.importDirectory", () => {
     if (!options.selectAgentDirectory) {

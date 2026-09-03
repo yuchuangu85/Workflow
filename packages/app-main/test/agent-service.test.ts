@@ -260,3 +260,28 @@ describe("AgentService Tool Loop fallback boundaries", () => {
     expect(result!.evidenceRefs).not.toContain("tool-loop:not-configured");
   });
 });
+
+describe("Agent Application Skill bindings", () => {
+  it("persists pinned, automatic, and no-Skill bindings without changing the Agent manifest", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-agent-binding-"));
+    const agentsDir = path.join(root, "agents");
+    const stateFile = path.join(root, "agents-state.json");
+    const agents = new AgentService(agentsDir, stateFile);
+    agents.save(manifest);
+
+    expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({ mode: "automatic" });
+    agents.setSkillBinding(manifest.id, { mode: "pinned", pinnedSkillId: "workspace/log-analysis" });
+    expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
+      mode: "pinned",
+      pinnedSkillId: "workspace/log-analysis",
+    });
+
+    const reloaded = new AgentService(agentsDir, stateFile);
+    expect(reloaded.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
+      mode: "pinned",
+      pinnedSkillId: "workspace/log-analysis",
+    });
+    reloaded.setSkillBinding(manifest.id, { mode: "none" });
+    expect(reloaded.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({ mode: "none" });
+  });
+});

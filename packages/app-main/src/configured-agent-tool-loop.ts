@@ -1,14 +1,22 @@
 /** Production assembly for the LLM-backed, host-owned Application Skill Tool Loop. */
 import * as fs from "fs";
+import * as path from "path";
 import { FileVault, isVaultRef, SkillRootStore } from "@mx/core-config";
 import type { AppConfig, Vault } from "@mx/core-config";
 import { createLlmToolLoopProvider } from "@mx/agent-runtime";
 import { LlmClient } from "@mx/llm-client";
-import type { AgentToolLoopOptions } from "./agent-service";
-import { ApplicationSkillActivationService } from "./application-skill-activation";
 import {
-  ApplicationSkillReadOnlyToolExecutor,
-  APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS,
+  AgentSkillBlockedError,
+  type AgentSkillRepairAction,
+  type AgentToolLoopOptions,
+  type AgentToolLoopScope,
+} from "./agent-service";
+import { ApplicationSkillActivationService } from "./application-skill-activation";
+import { ApplicationSkillRuntimeError, ApplicationSkillRuntimeService } from "./application-skill-runtime";
+import { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
+import {
+  ApplicationSkillScopedToolExecutor,
+  APPLICATION_SKILL_TOOL_DEFINITIONS,
 } from "./application-skill-tool-loop";
 
 function configuredLlm(config: AppConfig): NonNullable<AppConfig["llm"]> | undefined {
@@ -24,10 +32,28 @@ function resolveVault(vault: Vault, ref: string): Promise<string> {
   return vault.get(ref.slice("vault://".length));
 }
 
+function repairAction(code: string): AgentSkillRepairAction {
+  if (code === "E_SKILL_GRANT_REQUIRED" || code === "E_SKILL_GRANT_INVALID") return "grant_trust";
+  if (code === "E_SKILL_ENVIRONMENT_REQUIRED") return "prepare_environment";
+  if (code === "E_SKILL_PYTHON_NOT_CONFIGURED" || code === "E_SKILL_PYTHON_INVALID") return "configure_python";
+  return "rescan_or_fix_root";
+}
+
+function blocked(scope: AgentToolLoopScope, error: ApplicationSkillRuntimeError): AgentSkillBlockedError {
+  return new AgentSkillBlockedError({
+    agentId: scope.agentId,
+    skillId: scope.pinnedSkillId!,
+    reasonCode: error.code,
+    repairAction: repairAction(error.code),
+    selection: scope,
+  });
+}
+
 /**
- * Builds only the two host-owned Tool Loop ports: a Provider adapter and the
- * read-only Application Skill executor. No provider gains runtime, trust, or
- * task-gate capability through this composition.
+ * Builds only the Provider and per-run host executors. The Provider receives
+ * Tool definitions and normalized results, never runtime, trust, paths, or
+ * task-gate capability. Script execution is enabled only after an AgentService
+ * selection plan scopes the executor to advertised logical Skill IDs.
  */
 export function createConfiguredAgentToolLoop(
   config: AppConfig,
@@ -44,17 +70,34 @@ export function createConfiguredAgentToolLoop(
       allowExternalApi: llm.allowExternalApi,
       resolveVault: (ref) => resolveVault(vault, ref),
     });
-    const activation = new ApplicationSkillActivationService(
-      new SkillRootStore(configFile),
+    const root = path.dirname(configFile);
+    const roots = new SkillRootStore(configFile);
+    const activation = new ApplicationSkillActivationService(roots, snapshotsRoot);
+    const runtime = new ApplicationSkillRuntimeService(
+      roots,
       snapshotsRoot,
+      path.join(root, "application-skill-trust-grants.json"),
+      path.join(root, "application-skill-environments"),
     );
+    const runner = new ApplicationSkillToolRunner(runtime, path.join(root, "task-artifacts"));
     return {
       provider: createLlmToolLoopProvider({
         client,
-        tools: APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS,
+        tools: APPLICATION_SKILL_TOOL_DEFINITIONS,
         providerId: llm.default,
       }),
-      executor: new ApplicationSkillReadOnlyToolExecutor(activation),
+      executorFactory: (scope) => new ApplicationSkillScopedToolExecutor(activation, runner, {
+        allowedSkillIds: scope.allowedSkillIds,
+        advertisedSkills: scope.candidates,
+      }),
+      preflightPinnedSkill: (scope) => {
+        try {
+          runtime.preparedExecution({ skillId: scope.pinnedSkillId! });
+        } catch (error) {
+          if (error instanceof ApplicationSkillRuntimeError) throw blocked(scope, error);
+          throw error;
+        }
+      },
       ...(config.skills?.limits?.maxAgentTurns === undefined
         ? {}
         : { maxTurns: config.skills.limits.maxAgentTurns }),

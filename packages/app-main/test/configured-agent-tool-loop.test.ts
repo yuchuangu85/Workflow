@@ -4,9 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FileVault } from "@mx/core-config";
+import { FileVault, SkillRootStore } from "@mx/core-config";
 import { AgentService } from "../src/agent-service";
 import { createConfiguredAgentToolLoop } from "../src/configured-agent-tool-loop";
+import { LocalSkillRootProvider } from "../src/agent-skill-catalog";
 
 const manifest = {
   agentManifest: 1 as const,
@@ -85,7 +86,7 @@ beforeAll(async () => {
 afterAll(() => server.close());
 
 describe("configured Agent Tool Loop", () => {
-  it("injects a real LlmClient provider and only exposes the read-only Application Skill runtime", async () => {
+  it("injects a real LlmClient provider and exposes a selection-scoped Application Skill script Tool", async () => {
     received.length = 0;
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configured-agent-tool-loop-"));
     const root = path.join(directory, "skills");
@@ -94,7 +95,7 @@ describe("configured Agent Tool Loop", () => {
     fs.mkdirSync(skill, { recursive: true });
     fs.writeFileSync(
       path.join(skill, "SKILL.md"),
-      "---\nname: log-analysis\ndescription: Analyze logs safely.\n---\n\nRead only.\n",
+      "---\nname: log-analysis\ndescription: Analyze tool loop logs safely.\n---\n\nRead only.\n",
     );
     fs.writeFileSync(
       configFile,
@@ -137,6 +138,7 @@ describe("configured Agent Tool Loop", () => {
     expect(toolLoop).toBeDefined();
     const agents = new AgentService(path.join(directory, "agents"), path.join(directory, "state.json"), {
       toolLoop,
+      skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile), { snapshotsRoot: path.join(directory, "snapshots") }),
     });
     agents.save(manifest);
 
@@ -162,6 +164,7 @@ describe("configured Agent Tool Loop", () => {
         expect.objectContaining({ function: expect.objectContaining({ name: "list_skills" }) }),
         expect.objectContaining({ function: expect.objectContaining({ name: "load_skill" }) }),
         expect.objectContaining({ function: expect.objectContaining({ name: "read_skill_resource" }) }),
+        expect.objectContaining({ function: expect.objectContaining({ name: "run_skill_script" }) }),
       ],
     });
     const history = received[1]!.messages as Array<Record<string, unknown>>;
@@ -169,7 +172,7 @@ describe("configured Agent Tool Loop", () => {
     expect(toolResult).toMatchObject({ role: "tool", tool_call_id: "catalog-1" });
     expect(JSON.stringify(toolResult)).toContain("workspace/log-analysis");
     expect(JSON.stringify(toolResult)).not.toContain(root);
-    expect(JSON.stringify(received)).not.toContain("run_python");
+    expect(JSON.stringify(received)).not.toContain("stderr");
   });
 
   it("does not create a Tool Loop when no usable LLM is configured", () => {

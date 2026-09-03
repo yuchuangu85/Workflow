@@ -2,7 +2,7 @@
 import { TypedError } from "@mx/shared-ipc";
 
 export type GateKind =
-  "LOG_DOWNLOAD_DECISION" | "LOG_DOWNLOAD" | "LOG_ANALYSIS" | "SOURCE_CONFIG" | "SOURCE_SELECT" | "SOURCE_LOCATE_CONFIRM" | "G1" | "G2" | "G3" | "G4";
+  "LOG_DOWNLOAD_DECISION" | "LOG_DOWNLOAD" | "LOG_ANALYSIS" | "SOURCE_CONFIG" | "SOURCE_SELECT" | "SOURCE_LOCATE_CONFIRM" | "AGENT_SKILL_REPAIR" | "G1" | "G2" | "G3" | "G4";
 
 export interface ApprovalRecord {
   approvalId: string;

@@ -290,13 +290,20 @@ function weightedTerms(input: SkillSelectionInput): Map<string, number> {
   return weights;
 }
 
-/** 保守的确定性选择：无正相关或最高分并列时不注入 Skill。 */
-export function selectCatalogSkill(
-  entries: SkillCatalogEntry[],
+/**
+ * Deterministic metadata-only candidate ranking. Scores are intentionally local
+ * and reproducible: the model receives the pre-ranked entries, never a root or
+ * SKILL.md contents. Stable id ordering makes ties auditable and testable.
+ */
+export function rankCatalogSkills(
+  entries: readonly SkillCatalogEntry[],
   input: SkillSelectionInput,
-): CatalogSkillSelection | null {
+  maxCandidates = 20,
+): CatalogSkillSelection[] {
   const terms = weightedTerms(input);
-  const scored = entries
+  const cap = Math.max(0, Math.min(20, Math.trunc(maxCandidates)));
+  if (cap === 0) return [];
+  return entries
     .map((entry) => {
       const name = normalized(entry.name);
       const description = normalized(entry.description);
@@ -320,8 +327,21 @@ export function selectCatalogSkill(
       return { entry, score, matchedTerms };
     })
     .filter((selection) => selection.score >= 8)
-    .sort((a, b) => b.score - a.score || a.entry.id.localeCompare(b.entry.id));
-  if (scored.length === 0) return null;
-  if (scored[1]?.score === scored[0].score) return null;
-  return scored[0];
+    .sort((a, b) => b.score - a.score || a.entry.id.localeCompare(b.entry.id))
+    .slice(0, cap);
+}
+
+/**
+ * Conservative deterministic local-analysis selection: ambiguity remains a
+ * no-Skill result. Tool Loop callers use rankCatalogSkills instead so that the
+ * Provider may choose among the bounded advertised alternatives.
+ */
+export function selectCatalogSkill(
+  entries: SkillCatalogEntry[],
+  input: SkillSelectionInput,
+): CatalogSkillSelection | null {
+  const ranked = rankCatalogSkills(entries, input, 20);
+  if (ranked.length === 0) return null;
+  if (ranked[1]?.score === ranked[0].score) return null;
+  return ranked[0];
 }

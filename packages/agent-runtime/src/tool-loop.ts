@@ -98,6 +98,16 @@ export interface PersistedToolCall {
   inputSummary: string;
 }
 
+/** Renderer-safe record of a successful Script Tool invocation; no stderr, args, or local paths. */
+export interface PersistedScriptToolRun {
+  runId: string;
+  skillId: string;
+  toolName: string;
+  durationMs: number;
+  backend: string;
+  artifacts: Array<{ handle: string; path: string; bytes: number }>;
+}
+
 export type ToolLoopEvent =
   | { type: "started"; at: string; runId: string; snapshot: ToolLoopSnapshot }
   | {
@@ -121,6 +131,7 @@ export type ToolLoopEvent =
       summary: string;
       errorCode?: string;
       attempts: number;
+      scriptRun?: PersistedScriptToolRun;
       snapshot: ToolLoopSnapshot;
     }
   | {
@@ -232,6 +243,39 @@ function toResult(execution: AgentToolExecution, attempts: number): AgentToolRes
   };
 }
 
+function persistedScriptRun(result: AgentToolResult): PersistedScriptToolRun | undefined {
+  if (!result.ok || result.toolName !== "run_skill_script") return undefined;
+  const output = result.output;
+  if (!output || typeof output !== "object" || Array.isArray(output)) return undefined;
+  const value = output as Record<string, unknown>;
+  if (
+    typeof value.runId !== "string" ||
+    typeof value.skillId !== "string" ||
+    typeof value.toolName !== "string" ||
+    typeof value.durationMs !== "number" ||
+    !Number.isFinite(value.durationMs) ||
+    typeof value.backend !== "string" ||
+    !Array.isArray(value.artifacts)
+  ) {
+    return undefined;
+  }
+  const artifacts = value.artifacts.flatMap((artifact) => {
+    if (!artifact || typeof artifact !== "object" || Array.isArray(artifact)) return [];
+    const item = artifact as Record<string, unknown>;
+    return typeof item.handle === "string" && typeof item.path === "string" && typeof item.bytes === "number" && Number.isFinite(item.bytes)
+      ? [{ handle: item.handle, path: item.path, bytes: item.bytes }]
+      : [];
+  }).slice(0, 20);
+  return {
+    runId: value.runId,
+    skillId: value.skillId,
+    toolName: value.toolName,
+    durationMs: Math.max(0, Math.trunc(value.durationMs)),
+    backend: value.backend,
+    artifacts,
+  };
+}
+
 function limitResult(
   call: AgentToolCall,
   errorCode: "E_TOOL_CALL_LIMIT" | "E_TOOL_LOOP_STOPPED",
@@ -291,6 +335,7 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
       summary: result.summary,
       ...(result.errorCode ? { errorCode: result.errorCode } : {}),
       attempts: result.attempts,
+      ...(persistedScriptRun(result) ? { scriptRun: persistedScriptRun(result) } : {}),
       snapshot: snapshot("running"),
     });
   };

@@ -20,7 +20,8 @@ import type {
 import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
 import type { RenderContext, SkillStore } from "@mx/skill-engine";
 import type { AgentResult, EvidenceBundle, ToolLoopEvent } from "@mx/agent-runtime";
-import type { AgentExecutionInput, AgentExecutionService } from "./agent-service";
+import { AgentSkillBlockedError } from "./agent-service";
+import type { AgentExecutionInput, AgentExecutionService, AgentSkillSelectionEvent } from "./agent-service";
 import type { JiraTicketSource } from "./jira-mcp-source";
 
 const log = createLogger("app.task");
@@ -161,6 +162,7 @@ const RESTORABLE_GATES = new Set<GateKind | "VERIFY">([
   "SOURCE_CONFIG",
   "SOURCE_SELECT",
   "SOURCE_LOCATE_CONFIRM",
+  "AGENT_SKILL_REPAIR",
   "G1",
   "G2",
   "G3",
@@ -297,6 +299,27 @@ export class TaskRunner {
     loops[event.runId] = event.snapshot;
     this.output.agentToolLoops = loops;
     this.output.agentToolLoop = event.snapshot;
+    if (event.type === "tool-result" && event.toolName === "run_skill_script") {
+      const existingRuns = Array.isArray(this.output.agentSkillRuns)
+        ? this.output.agentSkillRuns.filter((item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === "object" && !Array.isArray(item)),
+          )
+        : [];
+      const run = {
+        runId: event.scriptRun?.runId ?? `${event.runId}:${event.callId}`,
+        ...(event.scriptRun?.skillId ? { skillId: event.scriptRun.skillId } : {}),
+        toolName: event.scriptRun?.toolName ?? "run_skill_script",
+        status: event.ok ? "completed" : "failed",
+        ...(event.errorCode ? { stopReason: event.errorCode } : {}),
+        ...(event.scriptRun ? {
+          durationMs: event.scriptRun.durationMs,
+          backend: event.scriptRun.backend,
+          artifacts: event.scriptRun.artifacts,
+        } : {}),
+      };
+      this.output.agentSkillRuns = [...existingRuns.slice(-19), run];
+      this.output.agentSkillRun = run;
+    }
     // The Tool Loop awaits this callback. Therefore the checkpoint and audit
     // below are durable before it may request the next Provider Turn.
     this.persist();
@@ -307,6 +330,38 @@ export class TaskRunner {
       payload: event,
     });
     this.emit("task.tool_loop", { taskId: this.state.id, snapshot: event.snapshot });
+  }
+
+  private recordSkillSelection(event: AgentSkillSelectionEvent): void {
+    const existing = Array.isArray(this.output.agentSkillSelections)
+      ? this.output.agentSkillSelections.filter((item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === "object" && !Array.isArray(item)),
+        )
+      : [];
+    const selection = {
+      taskId: event.taskId,
+      agentId: event.agentId,
+      status: event.status,
+      mode: event.mode,
+      selectionReason: event.selectionReason,
+      ...(event.catalogSize === undefined ? {} : { catalogSize: event.catalogSize }),
+      ...(event.skillId ? { skillId: event.skillId } : {}),
+      ...(event.score === undefined ? {} : { score: event.score }),
+      ...(event.matchedTerms ? { matchedTerms: event.matchedTerms } : {}),
+      ...(event.candidates ? { candidates: event.candidates } : {}),
+      ...(event.repairAction ? { repairAction: event.repairAction } : {}),
+      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+    };
+    this.output.agentSkillSelections = [...existing.slice(-19), selection];
+    this.output.agentSkillSelection = selection;
+    this.persist();
+    this.deps.audit.append({
+      actor: "system",
+      action: "agent.skill_selection",
+      taskId: this.state.id,
+      payload: selection,
+    });
+    this.emit("task.agent_skill_selection", { taskId: this.state.id, selection });
   }
 
   private agentInput(
@@ -330,6 +385,7 @@ export class TaskRunner {
       sourceRepository,
       history,
       onToolLoopEvent: (event) => this.recordToolLoopEvent(event),
+      onSkillSelection: (event) => this.recordSkillSelection(event),
     };
   }
 
@@ -703,10 +759,34 @@ export class TaskRunner {
           if (this.deps.agentExecution) {
             const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
             const agentIds = [...(route?.agents ?? ["general"]), ...(route?.parallel ?? [])];
-            const results = await this.deps.agentExecution.analyze(
-              this.agentInput(sourceRepository),
-              [...new Set(agentIds)],
-            );
+            let results: AgentResult[];
+            try {
+              results = await this.deps.agentExecution.analyze(
+                this.agentInput(sourceRepository),
+                [...new Set(agentIds)],
+              );
+            } catch (error) {
+              if (error instanceof AgentSkillBlockedError) {
+                const blocked = error.details;
+                const repair = {
+                  agentId: blocked.agentId,
+                  skillId: blocked.skillId,
+                  reasonCode: blocked.reasonCode,
+                  repairAction: blocked.repairAction,
+                  mode: blocked.selection.mode,
+                  selectionReason: blocked.selection.selectionReason,
+                  candidates: blocked.selection.candidates,
+                };
+                this.output.agentSkillBlock = repair;
+                this.gateRequest("AGENT_SKILL_REPAIR", {
+                  title: "修复 Pinned Application Skill",
+                  reason: "Pinned Application Skill 尚未满足运行条件；完成下方修复动作后重试源码定位。",
+                  ...repair,
+                });
+                return { waitingHuman: true };
+              }
+              throw error;
+            }
             if (results.length === 0) throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
             const winner = [...results].sort((a, b) => b.confidence - a.confidence)[0]!;
             this.output.agentResults = results;
@@ -1014,6 +1094,21 @@ export class TaskRunner {
       this.pending = null;
       // N5 已完成，推进到 N6；不重跑源码定位。
       this.fsm.state.nodeIndex += 1;
+      await this.continuePipeline();
+      return;
+    }
+    if (pending.gate === "AGENT_SKILL_REPAIR") {
+      if (decision !== "approve" || (payload as { mode?: unknown } | undefined)?.mode !== "retry") {
+        throw new TypedError("E_VALIDATION", "请在 Skill 管理页完成修复后选择“重新检测”");
+      }
+      this.deps.gate.approve(approvalId, note);
+      this.deps.audit.append({
+        actor: "human",
+        action: "agent.skill_repair.retry",
+        taskId: this.state.id,
+        payload: { approvalId },
+      });
+      this.pending = null;
       await this.continuePipeline();
       return;
     }

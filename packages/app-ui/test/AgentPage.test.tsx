@@ -68,3 +68,35 @@ describe("AgentPage", () => {
     });
   });
 });
+
+it("allows pinning an advertised Application Skill for an Agent", async () => {
+  const calls: Array<{ channel: string; payload: unknown }> = [];
+  const ipc: IpcBridge = {
+    invoke: async (channel, payload) => {
+      calls.push({ channel, payload });
+      if (channel === "agent.list") return { ok: true, data: [{ ...entries[0], binding: { mode: "automatic" } }] };
+      if (channel === "applicationSkill.list") {
+        return {
+          ok: true,
+          data: [{
+            id: "workspace/log-analysis",
+            name: "log-analysis",
+            description: "Analyze logs",
+            status: "ready",
+          }],
+        };
+      }
+      if (channel === "agent.setSkillBinding") return { ok: true, data: { ok: true } };
+      return { ok: true, data: {} };
+    },
+    on: () => () => undefined,
+  };
+  render(<AgentPage bridge={ipc} />);
+  await screen.findByText("通用兜底 Agent");
+
+  fireEvent.change(screen.getByLabelText("通用兜底 Agent Application Skill 模式"), { target: { value: "pinned" } });
+  await vi.waitFor(() => expect(calls).toContainEqual({
+    channel: "agent.setSkillBinding",
+    payload: { id: "general", binding: { mode: "pinned", pinnedSkillId: "workspace/log-analysis" } },
+  }));
+});

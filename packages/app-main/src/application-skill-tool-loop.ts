@@ -7,16 +7,19 @@ import type {
 } from "@mx/agent-runtime";
 import { ApplicationSkillActivationError } from "./application-skill-activation";
 import type { ApplicationSkillActivationService } from "./application-skill-activation";
+import { ApplicationSkillRuntimeError } from "./application-skill-runtime";
+import { ApplicationSkillToolRunError } from "./application-skill-tool-runner";
+import type { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
 
 export const APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS: readonly LlmToolDefinition[] = [
   {
     name: "list_skills",
-    description: "List configured Application Skill metadata. This never reveals local root paths.",
+    description: "List advertised Application Skill metadata. This never reveals local root paths.",
     inputSchema: { type: "object", additionalProperties: false },
   },
   {
     name: "load_skill",
-    description: "Create an immutable activation snapshot for one Application Skill.",
+    description: "Create an immutable activation snapshot for one advertised Application Skill.",
     inputSchema: {
       type: "object",
       properties: { skillId: { type: "string", minLength: 1 } },
@@ -39,9 +42,29 @@ export const APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS: readonly LlmToolDefin
   },
 ];
 
+/** The only write-like capability in the Agent Tool Loop; the host still owns process execution. */
+export const APPLICATION_SKILL_TOOL_DEFINITIONS: readonly LlmToolDefinition[] = [
+  ...APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS,
+  {
+    name: "run_skill_script",
+    description: "Run one declared Python Tool from a previously loaded advertised Skill activation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        activationId: { type: "string", minLength: 1 },
+        toolName: { type: "string", minLength: 1 },
+        input: {},
+      },
+      required: ["activationId", "toolName", "input"],
+      additionalProperties: false,
+    },
+  },
+];
+
 const READ_ONLY_APPLICATION_SKILL_TOOLS = new Set(
   APPLICATION_SKILL_READ_ONLY_TOOL_DEFINITIONS.map((tool) => tool.name),
 );
+const APPLICATION_SKILL_TOOLS = new Set(APPLICATION_SKILL_TOOL_DEFINITIONS.map((tool) => tool.name));
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -49,53 +72,59 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function requiredString(
-  value: Record<string, unknown> | undefined,
-  field: string,
-): string | undefined {
+function requiredString(value: Record<string, unknown> | undefined, field: string): string | undefined {
   const candidate = value?.[field];
   return typeof candidate === "string" && candidate.trim() ? candidate.trim() : undefined;
 }
 
-function failed(call: AgentToolCall, errorCode: string, summary: string): AgentToolExecution {
+function kindFor(call: AgentToolCall): "read" | "script" {
+  return call.name === "run_skill_script" ? "script" : "read";
+}
+
+function failed(
+  call: AgentToolCall,
+  errorCode: string,
+  summary: string,
+  output?: unknown,
+): AgentToolExecution {
   return {
-    kind: "read",
+    kind: kindFor(call),
     callId: call.callId,
     toolName: call.name,
     ok: false,
     summary,
     errorCode,
     retryable: false,
+    ...(output === undefined ? {} : { output }),
   };
 }
 
 function executionError(call: AgentToolCall, error: unknown): AgentToolExecution {
-  if (error instanceof ApplicationSkillActivationError) {
-    return failed(call, error.code, "Application Skill read failed");
+  if (
+    error instanceof ApplicationSkillActivationError ||
+    error instanceof ApplicationSkillRuntimeError ||
+    error instanceof ApplicationSkillToolRunError
+  ) {
+    return failed(call, error.code, kindFor(call) === "script" ? "Application Skill script did not run" : "Application Skill read failed");
   }
-  return failed(call, "E_TOOL_EXECUTION", "Application Skill read failed");
+  return failed(call, "E_TOOL_EXECUTION", kindFor(call) === "script" ? "Application Skill script did not run" : "Application Skill read failed");
 }
 
 /**
- * Host-only adapter for the Tool Loop's progressive Application Skill reads.
- * It deliberately contains no Script Tool runner: a Provider can request only
- * catalog metadata, immutable activation data, and declared snapshot resources.
+ * Compatibility executor for Issue #7 configuration. It has no Script runner
+ * and therefore remains appropriate for read-only-only callers.
  */
 export class ApplicationSkillReadOnlyToolExecutor implements ToolLoopExecutor {
   constructor(private readonly activation: ApplicationSkillActivationService) {}
 
-  async execute(
-    call: AgentToolCall,
-    context: ToolLoopExecutionContext,
-  ): Promise<AgentToolExecution> {
+  async execute(call: AgentToolCall, context: ToolLoopExecutionContext): Promise<AgentToolExecution> {
     if (!READ_ONLY_APPLICATION_SKILL_TOOLS.has(call.name)) {
       return failed(call, "E_UNKNOWN_TOOL", "Unknown Application Skill tool");
     }
     const input = record(call.input);
     try {
       if (call.name === "list_skills") {
-        if (!input)
-          return failed(call, "E_TOOL_INPUT_INVALID", "list_skills input must be an object");
+        if (!input) return failed(call, "E_TOOL_INPUT_INVALID", "list_skills input must be an object");
         const skills = this.activation.listSkills();
         return {
           kind: "read",
@@ -125,11 +154,7 @@ export class ApplicationSkillReadOnlyToolExecutor implements ToolLoopExecutor {
       const activationId = requiredString(input, "activationId");
       const resourcePath = requiredString(input, "path");
       if (!activationId || !resourcePath) {
-        return failed(
-          call,
-          "E_TOOL_INPUT_INVALID",
-          "read_skill_resource requires activationId and path",
-        );
+        return failed(call, "E_TOOL_INPUT_INVALID", "read_skill_resource requires activationId and path");
       }
       const resource = this.activation.readSkillResource({ activationId, path: resourcePath });
       return {
@@ -145,6 +170,152 @@ export class ApplicationSkillReadOnlyToolExecutor implements ToolLoopExecutor {
       };
     } catch (error) {
       return executionError(call, error);
+    }
+  }
+}
+
+export interface ApplicationSkillScopedToolExecutorOptions {
+  /** Logical IDs selected before Provider execution. Nothing else can be activated. */
+  allowedSkillIds: readonly string[];
+  /** Metadata was already advertised in the system prompt; list_skills returns the same bounded view. */
+  advertisedSkills?: readonly { id: string; name: string; description: string; score?: number; matchedTerms?: string[] }[];
+}
+
+/**
+ * Per-run executor that enforces the selection plan. It binds `run_skill_script`
+ * to a successful `load_skill` activation and deliberately strips stderr and
+ * filesystem data from the result sent to the Provider.
+ */
+export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
+  private readonly allowed: Set<string>;
+  private readonly activations = new Map<string, string>();
+
+  constructor(
+    private readonly activation: ApplicationSkillActivationService,
+    private readonly runner: ApplicationSkillToolRunner,
+    private readonly options: ApplicationSkillScopedToolExecutorOptions,
+  ) {
+    this.allowed = new Set(options.allowedSkillIds);
+  }
+
+  private alternatives(): Array<{ id: string; name: string; description: string; score?: number; matchedTerms?: string[] }> {
+    return [...(this.options.advertisedSkills ?? [])];
+  }
+
+  private unavailable(call: AgentToolCall, code: string, summary: string): AgentToolExecution {
+    return failed(call, code, summary, {
+      alternatives: this.alternatives(),
+      fallback: "read_only_or_no_skill",
+    });
+  }
+
+  async execute(call: AgentToolCall, context: ToolLoopExecutionContext): Promise<AgentToolExecution> {
+    if (!APPLICATION_SKILL_TOOLS.has(call.name)) {
+      return this.unavailable(call, "E_UNKNOWN_TOOL", "Unknown Application Skill tool");
+    }
+    const input = record(call.input);
+    if (!input) return this.unavailable(call, "E_TOOL_INPUT_INVALID", `${call.name} input must be an object`);
+
+    try {
+      if (call.name === "list_skills") {
+        const listed = this.activation.listSkills()
+          .filter((skill) => this.allowed.has(skill.id))
+          .map((skill) => {
+            const advertised = this.options.advertisedSkills?.find((candidate) => candidate.id === skill.id);
+            return {
+              id: skill.id,
+              name: skill.name,
+              description: skill.description,
+              ...(advertised?.score === undefined ? {} : { score: advertised.score }),
+              ...(advertised?.matchedTerms === undefined ? {} : { matchedTerms: advertised.matchedTerms }),
+            };
+          });
+        return {
+          kind: "read",
+          callId: call.callId,
+          toolName: call.name,
+          ok: true,
+          output: listed,
+          summary: `${listed.length} advertised Application Skill${listed.length === 1 ? "" : "s"} listed`,
+        };
+      }
+
+      if (call.name === "load_skill") {
+        const skillId = requiredString(input, "skillId");
+        if (!skillId) return this.unavailable(call, "E_TOOL_INPUT_INVALID", "load_skill requires skillId");
+        if (!this.allowed.has(skillId)) {
+          return this.unavailable(call, "E_SKILL_NOT_ADVERTISED", "Requested Application Skill was not advertised for this run");
+        }
+        const activation = this.activation.loadSkill({ skillId, scopeId: context.taskId ?? context.runId });
+        this.activations.set(activation.activationId, activation.skillId);
+        return {
+          kind: "read",
+          callId: call.callId,
+          toolName: call.name,
+          ok: true,
+          output: activation,
+          summary: `Application Skill ${activation.skillId} activated with ${activation.resources.length} resources`,
+        };
+      }
+
+      const activationId = requiredString(input, "activationId");
+      if (!activationId || !this.activations.has(activationId)) {
+        return this.unavailable(call, "E_SKILL_ACTIVATION_REQUIRED", "A successful load_skill activation is required for this run");
+      }
+
+      if (call.name === "read_skill_resource") {
+        const resourcePath = requiredString(input, "path");
+        if (!resourcePath) return this.unavailable(call, "E_TOOL_INPUT_INVALID", "read_skill_resource requires path");
+        const resource = this.activation.readSkillResource({ activationId, path: resourcePath });
+        return {
+          kind: "read",
+          callId: call.callId,
+          toolName: call.name,
+          ok: true,
+          output: resource,
+          summary: resource.kind === "text"
+            ? `Read text resource ${resource.path} (${resource.bytes} bytes)`
+            : `Read artifact resource ${resource.path} (${resource.bytes} bytes)`,
+        };
+      }
+
+      const toolName = requiredString(input, "toolName");
+      if (!toolName || !("input" in input)) {
+        return this.unavailable(call, "E_TOOL_INPUT_INVALID", "run_skill_script requires activationId, toolName, and input");
+      }
+      const skillId = this.activations.get(activationId)!;
+      const run = await this.runner.run({
+        taskId: context.taskId ?? context.runId,
+        skillId,
+        toolName,
+        input: input.input,
+      });
+      return {
+        kind: "script",
+        callId: call.callId,
+        toolName: call.name,
+        ok: true,
+        output: {
+          runId: run.runId,
+          skillId: run.skillId,
+          toolName: run.toolName,
+          ok: true,
+          result: run.result,
+          artifacts: run.artifacts,
+          durationMs: run.durationMs,
+          backend: run.backend,
+        },
+        summary: `Application Skill script ${run.toolName} completed with ${run.artifacts.length} artifact${run.artifacts.length === 1 ? "" : "s"}`,
+      };
+    } catch (error) {
+      const result = executionError(call, error);
+      return result.ok ? result : {
+        ...result,
+        output: {
+          alternatives: this.alternatives(),
+          fallback: "read_only_or_no_skill",
+        },
+      };
     }
   }
 }

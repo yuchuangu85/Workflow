@@ -275,3 +275,32 @@ describe("LocalSkillRootProvider", () => {
     await expect(provider.load(entries[0]!)).rejects.toThrow(/显式启用/);
   });
 });
+
+describe("rankCatalogSkills", () => {
+  it("deterministically exposes at most twenty relevant metadata candidates", async () => {
+    const { rankCatalogSkills } = await import("../src/agent-skill-catalog");
+    const entries = Array.from({ length: 24 }, (_, index) => ({
+      id: `checkout-${String(24 - index).padStart(2, "0")}`,
+      name: `checkout-${index}`,
+      description: "Checkout failure recovery and payment diagnosis.",
+      source: `application-skill:checkout-${index}`,
+    }));
+
+    const ranked = rankCatalogSkills(entries, {
+      agent: {
+        id: "checkout-agent",
+        name: "Checkout Agent",
+        description: "Diagnose checkout failures",
+        category: ["payments"],
+      },
+      ticket: { title: "Checkout failure" },
+      evidence: { keywords: ["checkout"] },
+    });
+
+    expect(ranked).toHaveLength(20);
+    expect(ranked.map((candidate) => candidate.entry.id)).toEqual(
+      [...ranked.map((candidate) => candidate.entry.id)].sort(),
+    );
+    expect(ranked.every((candidate) => candidate.score >= 8)).toBe(true);
+  });
+});

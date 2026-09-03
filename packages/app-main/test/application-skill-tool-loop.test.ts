@@ -4,7 +4,10 @@ import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { SkillRootStore } from "@mx/core-config";
 import { ApplicationSkillActivationService } from "../src/application-skill-activation";
-import { ApplicationSkillReadOnlyToolExecutor } from "../src/application-skill-tool-loop";
+import {
+  ApplicationSkillReadOnlyToolExecutor,
+  ApplicationSkillScopedToolExecutor,
+} from "../src/application-skill-tool-loop";
 
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-tool-loop-"));
@@ -121,5 +124,75 @@ describe("ApplicationSkillReadOnlyToolExecutor", () => {
       errorCode: "E_UNKNOWN_TOOL",
       retryable: false,
     });
+  });
+});
+
+
+describe("ApplicationSkillScopedToolExecutor", () => {
+  it("requires an advertised loaded activation before returning a Script Tool result and artifacts", async () => {
+    const setup = fixture();
+    const runner = {
+      run: async () => ({
+        runId: "run-script-1",
+        skillId: "workspace/log-analysis",
+        toolName: "analyze-log",
+        ok: true as const,
+        result: { summary: "parsed" },
+        artifacts: [{ handle: "application-skill-artifact://run-script-1/report.json", path: "report.json", bytes: 12 }],
+        stderr: "",
+        stderrTruncated: false,
+        durationMs: 3,
+        backend: "trusted-local" as const,
+      }),
+    };
+    const executor = new ApplicationSkillScopedToolExecutor(
+      setup.activation,
+      runner as never,
+      {
+        allowedSkillIds: ["workspace/log-analysis"],
+        advertisedSkills: [{ id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs safely.", score: 42 }],
+      },
+    );
+    const context = { runId: "run-3", taskId: "task-3" };
+
+    await expect(executor.execute({
+      callId: "before-load",
+      name: "run_skill_script",
+      input: { activationId: "forged", toolName: "analyze-log", input: { query: "x" } },
+    }, context)).resolves.toMatchObject({
+      ok: false,
+      errorCode: "E_SKILL_ACTIVATION_REQUIRED",
+      output: { fallback: "read_only_or_no_skill" },
+    });
+
+    await expect(executor.execute({
+      callId: "unadvertised",
+      name: "load_skill",
+      input: { skillId: "workspace/other" },
+    }, context)).resolves.toMatchObject({ ok: false, errorCode: "E_SKILL_NOT_ADVERTISED" });
+
+    const loaded = await executor.execute({
+      callId: "load",
+      name: "load_skill",
+      input: { skillId: "workspace/log-analysis" },
+    }, context);
+    const activationId = (loaded.output as { activationId: string }).activationId;
+    const result = await executor.execute({
+      callId: "script",
+      name: "run_skill_script",
+      input: { activationId, toolName: "analyze-log", input: { query: "checkout" } },
+    }, context);
+
+    expect(result).toMatchObject({
+      kind: "script",
+      ok: true,
+      output: {
+        runId: "run-script-1",
+        result: { summary: "parsed" },
+        artifacts: [{ path: "report.json", bytes: 12 }],
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain(setup.root);
+    expect(JSON.stringify(result)).not.toContain("stderr");
   });
 });

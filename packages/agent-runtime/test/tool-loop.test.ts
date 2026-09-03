@@ -262,3 +262,45 @@ describe("provider-neutral Tool Loop", () => {
     });
   });
 });
+
+it("persists only renderer-safe script run and artifact metadata", async () => {
+  const events: ToolLoopEvent[] = [];
+  await runToolLoop({
+    runId: "run-script-artifact",
+    provider: provider([
+      { assistantText: "run", toolCalls: [call("script", "run_skill_script")], finishReason: "tool_calls" },
+    ]),
+    executor: executor(async (toolCall) => ({
+      kind: "script",
+      callId: toolCall.callId,
+      toolName: toolCall.name,
+      ok: true,
+      output: {
+        runId: "script-run-1",
+        skillId: "workspace/log-analysis",
+        toolName: "analyze-log",
+        result: { summary: "private output is only returned to the Provider" },
+        artifacts: [{ handle: "application-skill-artifact://script-run-1/report.json", path: "report.json", bytes: 8 }],
+        durationMs: 12,
+        backend: "trusted-local",
+        stderr: "secret stderr",
+      },
+      summary: "script complete",
+    })),
+    persistence: { append: async (event) => void events.push(event) },
+  });
+
+  expect(events).toContainEqual(expect.objectContaining({
+    type: "tool-result",
+    scriptRun: {
+      runId: "script-run-1",
+      skillId: "workspace/log-analysis",
+      toolName: "analyze-log",
+      durationMs: 12,
+      backend: "trusted-local",
+      artifacts: [{ handle: "application-skill-artifact://script-run-1/report.json", path: "report.json", bytes: 8 }],
+    },
+  }));
+  expect(JSON.stringify(events)).not.toContain("secret stderr");
+  expect(JSON.stringify(events)).not.toContain("private output");
+});

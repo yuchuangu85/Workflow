@@ -278,6 +278,11 @@ export function skillApi(bridge: IpcBridge): SkillApi {
   };
 }
 
+export interface AgentSkillBinding {
+  mode: "pinned" | "automatic" | "none";
+  pinnedSkillId?: string;
+}
+
 export interface AgentEntryView {
   id: string;
   name: string;
@@ -286,6 +291,7 @@ export interface AgentEntryView {
   description: string;
   level: "builtin" | "user";
   status: "enabled" | "disabled" | "trashed";
+  binding: AgentSkillBinding;
   manifest: Record<string, unknown>;
 }
 
@@ -296,6 +302,7 @@ export interface AgentApi {
   restore(id: string): Promise<{ ok: true }>;
   purge(id: string): Promise<{ ok: true }>;
   setEnabled(id: string, enabled: boolean): Promise<{ ok: true }>;
+  setSkillBinding(id: string, binding: AgentSkillBinding): Promise<{ ok: true }>;
   export(id: string): Promise<string>;
   import(content: string): Promise<{ imported: number; conflicts: Array<{ id: string }> }>;
   importDirectory(): Promise<{
@@ -315,6 +322,7 @@ export function agentApi(bridge: IpcBridge): AgentApi {
     restore: (id) => unwrap(bridge.invoke("agent.restore", { id })),
     purge: (id) => unwrap(bridge.invoke("agent.purge", { id })),
     setEnabled: (id, enabled) => unwrap(bridge.invoke("agent.setEnabled", { id, enabled })),
+    setSkillBinding: (id, binding) => unwrap(bridge.invoke("agent.setSkillBinding", { id, binding })),
     export: (id) => unwrap(bridge.invoke("agent.export", { id })),
     import: (content) => unwrap(bridge.invoke("agent.import", { content })),
     importDirectory: () => unwrap(bridge.invoke("agent.importDirectory", {})),
