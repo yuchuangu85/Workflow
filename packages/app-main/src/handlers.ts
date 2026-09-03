@@ -3,7 +3,13 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { agentHome, ensureWorkspace, FileVault, SkillRootStore, workspacePaths } from "@mx/core-config";
+import {
+  agentHome,
+  ensureWorkspace,
+  FileVault,
+  SkillRootStore,
+  workspacePaths,
+} from "@mx/core-config";
 import type { RepositoryConfig } from "@mx/core-config";
 import {
   AuditWriter,
@@ -869,6 +875,12 @@ function taskRecords(audit: AuditWriter, taskId: string): TaskRecordView[] {
     .map((row) => ({ id: row.id, ts: row.ts, actor: row.actor, text: auditRecordText(row) }));
 }
 
+function publicTaskOutput(output: Record<string, unknown>): Record<string, unknown> {
+  const publicOutput = { ...output };
+  delete publicOutput._agentToolLoopRecovery;
+  return publicOutput;
+}
+
 function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
   const ticket = tickets?.get(r.state.ticketKey);
   return {
@@ -880,7 +892,7 @@ function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
     nodeIndex: r.state.nodeIndex,
     updatedAt: r.state.updatedAt,
     lastError: r.state.lastError,
-    output: r.output,
+    output: publicTaskOutput(r.output),
     pending: r.pending
       ? { approvalId: r.pending.approvalId, gate: r.pending.gate, payload: r.pending.payload }
       : null,
@@ -927,7 +939,12 @@ function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
       : row.queue_state === "PAUSED" || row.queue_state === "PAUSED_BY_USER"
         ? "PAUSED_BY_USER"
         : "RUNNING";
-  const status = row.queue_state === "ABORTED" ? "ABORTED" : queueState === "PAUSED_BY_USER" ? "PAUSED" : "RUNNING";
+  const status =
+    row.queue_state === "ABORTED"
+      ? "ABORTED"
+      : queueState === "PAUSED_BY_USER"
+        ? "PAUSED"
+        : "RUNNING";
   return {
     taskId: row.id,
     ticketKey: row.ticket_key,
@@ -940,7 +957,7 @@ function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
         : phaseIndexOf(row.phase),
     updatedAt: row.updated_at,
     lastError: row.last_error ?? undefined,
-    output: decodeCheckpointObject(row.output_json),
+    output: publicTaskOutput(decodeCheckpointObject(row.output_json)),
     pending,
     group: taskGroupOf(row.phase, status, pending !== null),
     live: false,
@@ -1243,7 +1260,11 @@ function folderSkillId(directory: string): string {
   return `folder.${normalized || "imported-skill"}`;
 }
 
-function markdownSkillManifest(content: string, directory: string, bindTo: SkillBindTo): SkillManifest {
+function markdownSkillManifest(
+  content: string,
+  directory: string,
+  bindTo: SkillBindTo,
+): SkillManifest {
   const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
   const metadata = new Map<string, string>();
   if (frontmatter) {
@@ -1299,7 +1320,10 @@ function readSkillDirectoryManifest(directory: string, fallbackBindTo: SkillBind
 
   const skillMarkdown = path.join(directory, "SKILL.md");
   if (!fs.existsSync(skillMarkdown)) {
-    throw new TypedError("E_NOT_FOUND", "Skill 文件夹必须包含 SKILL.md、skill.json 或 skill-manifest.json");
+    throw new TypedError(
+      "E_NOT_FOUND",
+      "Skill 文件夹必须包含 SKILL.md、skill.json 或 skill-manifest.json",
+    );
   }
   return markdownSkillManifest(readSmallTextFile(skillMarkdown), directory, fallbackBindTo);
 }
@@ -1674,7 +1698,9 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
       const config = readReportConfig(deps.configFile);
       const existingWorkspace = config.workspace;
       const workspace =
-        existingWorkspace && typeof existingWorkspace === "object" && !Array.isArray(existingWorkspace)
+        existingWorkspace &&
+        typeof existingWorkspace === "object" &&
+        !Array.isArray(existingWorkspace)
           ? { ...(existingWorkspace as Record<string, unknown>) }
           : {};
       const existingReports = workspace.reports;
@@ -2490,7 +2516,8 @@ function readMaxConcurrentTasks(configFile: string): number {
       taskQueue?: { maxConcurrentTasks?: unknown };
     };
     const value = cfg.taskQueue?.maxConcurrentTasks;
-    if (typeof value === "number" && Number.isFinite(value)) return Math.min(5, Math.max(1, Math.trunc(value)));
+    if (typeof value === "number" && Number.isFinite(value))
+      return Math.min(5, Math.max(1, Math.trunc(value)));
   } catch {
     // 配置缺失或损坏时使用设计默认值。
   }
@@ -2597,7 +2624,9 @@ export function registerIpcHandlers(
   );
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
     // Application Skills are discovered only from explicitly configured and enabled local Roots.
-    skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile), { snapshotsRoot: paths.workspaces }),
+    skillCatalog: new LocalSkillRootProvider(new SkillRootStore(configFile), {
+      snapshotsRoot: paths.workspaces,
+    }),
     onSkillSelection: (event) =>
       audit.append({
         actor: "system",
@@ -2610,23 +2639,26 @@ export function registerIpcHandlers(
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
-  const registry = new TaskRegistry({
-    tickets: deps.tickets,
-    tasks: taskDao,
-    audit,
-    gate,
-    jira,
-    // 未配置 REST 实例时用 Jira MCP 取单兜底（工单中心的列表也来自这个源）。
-    ticketSource: jiraMcpSource,
-    workflow,
-    downloadRoot: defaultDownloadRoot,
-    downloadRootResolver,
-    sourceRepositories: () => readConfiguredSourceRepositories(configFile),
-    agentExecution: agents,
-    onEvent: broadcast,
-    upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
-    skillStore,
-  }, { maxConcurrentTasks: readMaxConcurrentTasks(configFile) });
+  const registry = new TaskRegistry(
+    {
+      tickets: deps.tickets,
+      tasks: taskDao,
+      audit,
+      gate,
+      jira,
+      // 未配置 REST 实例时用 Jira MCP 取单兜底（工单中心的列表也来自这个源）。
+      ticketSource: jiraMcpSource,
+      workflow,
+      downloadRoot: defaultDownloadRoot,
+      downloadRootResolver,
+      sourceRepositories: () => readConfiguredSourceRepositories(configFile),
+      agentExecution: agents,
+      onEvent: broadcast,
+      upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
+      skillStore,
+    },
+    { maxConcurrentTasks: readMaxConcurrentTasks(configFile) },
+  );
   // 主进程重启后恢复未结束检查点：人工审批仍停在原节点，无 pending 的 RUNNING 任务转为暂停，等待流程页点击继续执行。
   registry.restorePersisted();
   const task = createTaskHandlers({
@@ -2733,7 +2765,9 @@ export function registerIpcHandlers(
   ipcMain.handle("download.engineStatus", () => download.engineStatus());
   ipcMain.handle("download.start", (_e, payload: unknown) => download.start(payload));
   ipcMain.handle("logDownload.getConfig", () => logDownload.getConfig());
-  ipcMain.handle("logDownload.saveConfig", (_e, payload: unknown) => logDownload.saveConfig(payload));
+  ipcMain.handle("logDownload.saveConfig", (_e, payload: unknown) =>
+    logDownload.saveConfig(payload),
+  );
   ipcMain.handle("logDownload.list", () => logDownload.list());
   ipcMain.handle("logDownload.delete", (_e, payload: unknown) => logDownload.delete(payload));
   ipcMain.handle("dataBackup.export", () => dataBackup.export());
@@ -2751,10 +2785,18 @@ export function registerIpcHandlers(
   ipcMain.handle("skill.export", (_e, payload: unknown) => skill.export(payload));
   ipcMain.handle("skill.testRender", (_e, payload: unknown) => skill.testRender(payload));
   ipcMain.handle("agent.list", () => agents.list());
-  ipcMain.handle("agent.save", (_e, payload: unknown) => agents.save((payload as { manifest?: unknown })?.manifest));
-  ipcMain.handle("agent.delete", (_e, payload: unknown) => agents.delete((payload as { id?: string })?.id ?? ""));
-  ipcMain.handle("agent.restore", (_e, payload: unknown) => agents.restore((payload as { id?: string })?.id ?? ""));
-  ipcMain.handle("agent.purge", (_e, payload: unknown) => agents.purge((payload as { id?: string })?.id ?? ""));
+  ipcMain.handle("agent.save", (_e, payload: unknown) =>
+    agents.save((payload as { manifest?: unknown })?.manifest),
+  );
+  ipcMain.handle("agent.delete", (_e, payload: unknown) =>
+    agents.delete((payload as { id?: string })?.id ?? ""),
+  );
+  ipcMain.handle("agent.restore", (_e, payload: unknown) =>
+    agents.restore((payload as { id?: string })?.id ?? ""),
+  );
+  ipcMain.handle("agent.purge", (_e, payload: unknown) =>
+    agents.purge((payload as { id?: string })?.id ?? ""),
+  );
   ipcMain.handle("agent.setEnabled", (_e, payload: unknown) => {
     const p = payload as { id?: string; enabled?: boolean };
     return agents.setEnabled(p?.id ?? "", p?.enabled ?? false);
@@ -2763,17 +2805,23 @@ export function registerIpcHandlers(
     const p = payload as { id?: string; binding?: { mode?: unknown; pinnedSkillId?: unknown } };
     return agents.setSkillBinding(p?.id ?? "", {
       mode: p?.binding?.mode as "pinned" | "automatic" | "none",
-      ...(typeof p?.binding?.pinnedSkillId === "string" ? { pinnedSkillId: p.binding.pinnedSkillId } : {}),
+      ...(typeof p?.binding?.pinnedSkillId === "string"
+        ? { pinnedSkillId: p.binding.pinnedSkillId }
+        : {}),
     });
   });
-  ipcMain.handle("agent.import", (_e, payload: unknown) => agents.import((payload as { content?: string })?.content ?? ""));
+  ipcMain.handle("agent.import", (_e, payload: unknown) =>
+    agents.import((payload as { content?: string })?.content ?? ""),
+  );
   ipcMain.handle("agent.importDirectory", () => {
     if (!options.selectAgentDirectory) {
       throw new TypedError("E_INTERNAL", "当前运行环境不支持选择 Agent 文件夹");
     }
     return agents.importDirectory(options.selectAgentDirectory);
   });
-  ipcMain.handle("agent.export", (_e, payload: unknown) => agents.export((payload as { id?: string })?.id ?? ""));
+  ipcMain.handle("agent.export", (_e, payload: unknown) =>
+    agents.export((payload as { id?: string })?.id ?? ""),
+  );
   ipcMain.handle("report.getConfig", () => report.getConfig());
   ipcMain.handle("report.saveConfig", (_e, payload: unknown) => report.saveConfig(payload));
   ipcMain.handle("report.selectDirectory", () => report.selectDirectory());

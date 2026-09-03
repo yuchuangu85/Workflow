@@ -87,17 +87,17 @@ describe("AgentService", () => {
         loads.push({ ...options });
         return {
           ...entry,
-        version: "1.0.0",
-        instructions: "按订单状态机检查结算失败。",
-        sha256: "a".repeat(64),
-        scripts: [
-          {
-            path: "scripts/recover.py",
-            content: "print('recover')",
-            sha256: "b".repeat(64),
-            size: 16,
-          },
-        ],
+          version: "1.0.0",
+          instructions: "按订单状态机检查结算失败。",
+          sha256: "a".repeat(64),
+          scripts: [
+            {
+              path: "scripts/recover.py",
+              content: "print('recover')",
+              sha256: "b".repeat(64),
+              size: 16,
+            },
+          ],
         };
       },
     };
@@ -139,7 +139,6 @@ describe("AgentService", () => {
     expect(JSON.stringify(events)).not.toContain("print('recover')");
   });
 });
-
 
 it("通过受控 Provider 运行持久化 Tool Loop，并在下一 Turn 回填 Host 执行的结果", async () => {
   const events: ToolLoopEvent[] = [];
@@ -202,10 +201,21 @@ it("通过受控 Provider 运行持久化 Tool Loop，并在下一 Turn 回填 H
     { turn: 1, results: [] },
     {
       turn: 2,
-      results: [expect.objectContaining({ callId: "catalog-1", toolName: "list_skills", ok: true })],
+      results: [
+        expect.objectContaining({ callId: "catalog-1", toolName: "list_skills", ok: true }),
+      ],
     },
   ]);
-  expect(events.map((event) => event.type)).toEqual(["started", "turn", "tool-result", "turn", "stopped"]);
+  expect(events.map((event) => event.type)).toEqual([
+    "started",
+    "turn",
+    "tool-call",
+    "tool-call",
+    "tool-call",
+    "tool-result",
+    "turn",
+    "stopped",
+  ]);
   expect(results).toEqual([
     expect.objectContaining({
       agentId: manifest.id,
@@ -255,7 +265,10 @@ describe("AgentService Tool Loop fallback boundaries", () => {
       hypotheses: [],
       suspects: [],
       confidence: 0,
-      evidenceRefs: [expect.stringMatching(/^tool-loop:agent-task-provider-failure-/), "tool-loop:provider_error"],
+      evidenceRefs: [
+        expect.stringMatching(/^tool-loop:agent-task-provider-failure-/),
+        "tool-loop:provider_error",
+      ],
     });
     expect(result!.evidenceRefs).not.toContain("tool-loop:not-configured");
   });
@@ -269,8 +282,13 @@ describe("Agent Application Skill bindings", () => {
     const agents = new AgentService(agentsDir, stateFile);
     agents.save(manifest);
 
-    expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({ mode: "automatic" });
-    agents.setSkillBinding(manifest.id, { mode: "pinned", pinnedSkillId: "workspace/log-analysis" });
+    expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
+      mode: "automatic",
+    });
+    agents.setSkillBinding(manifest.id, {
+      mode: "pinned",
+      pinnedSkillId: "workspace/log-analysis",
+    });
     expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
       mode: "pinned",
       pinnedSkillId: "workspace/log-analysis",
@@ -282,6 +300,8 @@ describe("Agent Application Skill bindings", () => {
       pinnedSkillId: "workspace/log-analysis",
     });
     reloaded.setSkillBinding(manifest.id, { mode: "none" });
-    expect(reloaded.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({ mode: "none" });
+    expect(reloaded.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
+      mode: "none",
+    });
   });
 });

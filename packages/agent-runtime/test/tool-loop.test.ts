@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  interruptedToolCallEvents,
+  recoverToolLoop,
   runToolLoop,
   type AgentToolCall,
   type AgentToolExecution,
   type ToolLoopEvent,
   type ToolLoopExecutor,
+  type ToolLoopPrivateEvent,
   type ToolLoopProvider,
 } from "../src/tool-loop";
 
@@ -76,10 +79,13 @@ describe("provider-neutral Tool Loop", () => {
     expect(result.toolResults).toEqual([
       expect.objectContaining({ callId: "call-list", toolName: "list_skills", ok: true }),
     ]);
-    expect(observedEventCounts).toEqual([1, 3]);
+    expect(observedEventCounts).toEqual([1, 6]);
     expect(events.map((event) => event.type)).toEqual([
       "started",
       "turn",
+      "tool-call",
+      "tool-call",
+      "tool-call",
       "tool-result",
       "turn",
       "stopped",
@@ -90,7 +96,8 @@ describe("provider-neutral Tool Loop", () => {
       assistantText: "I need the catalog",
       toolCalls: [{ callId: "call-list", name: "list_skills" }],
     });
-    expect(events[2]).toMatchObject({ type: "tool-result", callId: "call-list" });
+    expect(events[2]).toMatchObject({ type: "tool-call", callId: "call-list", status: "prepared" });
+    expect(events[5]).toMatchObject({ type: "tool-result", callId: "call-list" });
   });
 
   it("returns partial output after the fourth request for one tool without executing it", async () => {
@@ -173,27 +180,30 @@ describe("provider-neutral Tool Loop", () => {
           finishReason: "tool_calls",
         },
       ]),
-      executor: executor(async (toolCall, attempt) => {
-        scriptAttempts += 1;
-        return attempt === 1
-          ? {
-              kind: "script",
-              callId: toolCall.callId,
-              toolName: toolCall.name,
-              ok: false,
-              summary: "tool timed out",
-              errorCode: "E_SKILL_TOOL_TIMEOUT",
-              retryable: true,
-            }
-          : {
-              kind: "script",
-              callId: toolCall.callId,
-              toolName: toolCall.name,
-              ok: true,
-              output: { answer: "ok" },
-              summary: "script completed",
-            };
-      }),
+      executor: {
+        ...executor(async (toolCall, attempt) => {
+          scriptAttempts += 1;
+          return attempt === 1
+            ? {
+                kind: "script",
+                callId: toolCall.callId,
+                toolName: toolCall.name,
+                ok: false,
+                summary: "tool timed out",
+                errorCode: "E_SKILL_TOOL_TIMEOUT",
+                retryable: true,
+              }
+            : {
+                kind: "script",
+                callId: toolCall.callId,
+                toolName: toolCall.name,
+                ok: true,
+                output: { answer: "ok" },
+                summary: "script completed",
+              };
+        }),
+        describeCall: () => ({ kind: "script", idempotent: true }),
+      },
     });
     expect(scriptAttempts).toBe(2);
     expect(retried.toolResults).toEqual([
@@ -261,6 +271,192 @@ describe("provider-neutral Tool Loop", () => {
       snapshot: { state: "partial", stopReason: "max_turns" },
     });
   });
+
+  it("recovers a crash from the last complete Turn and retries only explicit idempotent calls", async () => {
+    const events: ToolLoopEvent[] = [];
+    const privateEvents: ToolLoopPrivateEvent[] = [];
+    let crashAtRunning = true;
+    const initialExecutor: ToolLoopExecutor = {
+      describeCall: () => ({ kind: "script", idempotent: true }),
+      execute: async (toolCall) => ({
+        kind: "script",
+        callId: toolCall.callId,
+        toolName: toolCall.name,
+        ok: true,
+        summary: "should not execute",
+      }),
+    };
+    await expect(
+      runToolLoop({
+        runId: "crash-idempotent",
+        provider: provider([
+          {
+            assistantText: "run",
+            toolCalls: [call("retry", "run_skill_script")],
+            finishReason: "tool_calls",
+          },
+        ]),
+        executor: initialExecutor,
+        persistence: {
+          append: async (event, privateEvent) => {
+            events.push(event);
+            if (privateEvent) privateEvents.push(privateEvent);
+            if (event.type === "tool-call" && event.status === "running" && crashAtRunning) {
+              crashAtRunning = false;
+              throw new Error("crash injection");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("crash injection");
+
+    const recovery = recoverToolLoop({ runId: "crash-idempotent", events, privateEvents });
+    expect(recovery).toMatchObject({
+      resumable: true,
+      pendingTurn: { calls: [{ call: { callId: "retry" }, idempotent: true }] },
+    });
+    expect(interruptedToolCallEvents(recovery, "application_restart")).toHaveLength(1);
+
+    let retried = 0;
+    const resumed = await runToolLoop({
+      runId: "crash-idempotent",
+      recovery,
+      provider: provider([{ assistantText: "done", toolCalls: [], finishReason: "stop" }]),
+      executor: {
+        describeCall: () => ({ kind: "script", idempotent: true }),
+        execute: async (toolCall) => {
+          retried += 1;
+          return {
+            kind: "script",
+            callId: toolCall.callId,
+            toolName: toolCall.name,
+            ok: true,
+            output: { ok: true },
+            summary: "retried",
+          };
+        },
+      },
+      persistence: {
+        append: async (event, privateEvent) => {
+          events.push(event);
+          if (privateEvent) privateEvents.push(privateEvent);
+        },
+      },
+    });
+    expect(retried).toBe(1);
+    expect(resumed).toMatchObject({ status: "completed", turns: 2 });
+  });
+
+  it("requires confirmation for an interrupted non-idempotent call and is idempotent across duplicate recovery", async () => {
+    const events: ToolLoopEvent[] = [
+      {
+        type: "started",
+        at: "2026-09-03T00:00:00.000Z",
+        runId: "manual",
+        snapshot: { runId: "manual", state: "running", turns: 0, toolCalls: 0 },
+      },
+      {
+        type: "turn",
+        at: "2026-09-03T00:00:01.000Z",
+        runId: "manual",
+        turn: 1,
+        assistantText: "run",
+        finishReason: "tool_calls",
+        toolCalls: [{ callId: "write", name: "run_skill_script", inputSummary: "{}" }],
+        snapshot: { runId: "manual", state: "running", turns: 1, toolCalls: 0 },
+      },
+      {
+        type: "tool-call",
+        at: "2026-09-03T00:00:02.000Z",
+        runId: "manual",
+        turn: 1,
+        callId: "write",
+        toolName: "run_skill_script",
+        kind: "script",
+        idempotent: false,
+        status: "running",
+        attempts: 1,
+        snapshot: { runId: "manual", state: "running", turns: 1, toolCalls: 1 },
+      },
+    ];
+    const privateEvents: ToolLoopPrivateEvent[] = [
+      {
+        type: "turn",
+        runId: "manual",
+        turn: 1,
+        toolCalls: [{ callId: "write", name: "run_skill_script", input: { change: true } }],
+      },
+    ];
+    const recovery = recoverToolLoop({ runId: "manual", events, privateEvents });
+    const interrupted = interruptedToolCallEvents(recovery, "application_restart");
+    expect(interrupted).toHaveLength(1);
+    events.push(...interrupted);
+    const duplicate = recoverToolLoop({ runId: "manual", events, privateEvents });
+    expect(interruptedToolCallEvents(duplicate, "application_restart")).toEqual([]);
+    let executions = 0;
+    const result = await runToolLoop({
+      runId: "manual",
+      recovery: duplicate,
+      provider: provider([]),
+      executor: {
+        execute: async () => {
+          executions += 1;
+          throw new Error("must not run");
+        },
+      },
+      persistence: { append: async (event) => void events.push(event) },
+    });
+    expect(executions).toBe(0);
+    expect(result.stopReason).toBe("recovery_confirmation_required");
+  });
+
+  it("records cancellation as interruption and never publishes a completed result in the cancellation race", async () => {
+    const events: ToolLoopEvent[] = [];
+    let cancelled = false;
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const loop = runToolLoop({
+      runId: "cancel-race",
+      provider: provider([
+        {
+          assistantText: "run",
+          toolCalls: [call("slow", "run_skill_script")],
+          finishReason: "tool_calls",
+        },
+      ]),
+      executor: {
+        describeCall: () => ({ kind: "script", idempotent: true }),
+        execute: async (toolCall) => {
+          await wait;
+          return {
+            kind: "script",
+            callId: toolCall.callId,
+            toolName: toolCall.name,
+            ok: true,
+            summary: "late success",
+          };
+        },
+      },
+      persistence: { append: async (event) => void events.push(event) },
+      isCancelled: () => cancelled,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    cancelled = true;
+    release();
+    const result = await loop;
+    expect(result.stopReason).toBe("cancelled");
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "tool-call", callId: "slow", status: "interrupted" }),
+    );
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ type: "tool-call", callId: "slow", status: "completed" }),
+    );
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ type: "tool-result", callId: "slow" }),
+    );
+  });
 });
 
 it("persists only renderer-safe script run and artifact metadata", async () => {
@@ -268,7 +464,11 @@ it("persists only renderer-safe script run and artifact metadata", async () => {
   await runToolLoop({
     runId: "run-script-artifact",
     provider: provider([
-      { assistantText: "run", toolCalls: [call("script", "run_skill_script")], finishReason: "tool_calls" },
+      {
+        assistantText: "run",
+        toolCalls: [call("script", "run_skill_script")],
+        finishReason: "tool_calls",
+      },
     ]),
     executor: executor(async (toolCall) => ({
       kind: "script",
@@ -280,7 +480,13 @@ it("persists only renderer-safe script run and artifact metadata", async () => {
         skillId: "workspace/log-analysis",
         toolName: "analyze-log",
         result: { summary: "private output is only returned to the Provider" },
-        artifacts: [{ handle: "application-skill-artifact://script-run-1/report.json", path: "report.json", bytes: 8 }],
+        artifacts: [
+          {
+            handle: "application-skill-artifact://script-run-1/report.json",
+            path: "report.json",
+            bytes: 8,
+          },
+        ],
         durationMs: 12,
         backend: "trusted-local",
         stderr: "secret stderr",
@@ -290,17 +496,25 @@ it("persists only renderer-safe script run and artifact metadata", async () => {
     persistence: { append: async (event) => void events.push(event) },
   });
 
-  expect(events).toContainEqual(expect.objectContaining({
-    type: "tool-result",
-    scriptRun: {
-      runId: "script-run-1",
-      skillId: "workspace/log-analysis",
-      toolName: "analyze-log",
-      durationMs: 12,
-      backend: "trusted-local",
-      artifacts: [{ handle: "application-skill-artifact://script-run-1/report.json", path: "report.json", bytes: 8 }],
-    },
-  }));
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      type: "tool-result",
+      scriptRun: {
+        runId: "script-run-1",
+        skillId: "workspace/log-analysis",
+        toolName: "analyze-log",
+        durationMs: 12,
+        backend: "trusted-local",
+        artifacts: [
+          {
+            handle: "application-skill-artifact://script-run-1/report.json",
+            path: "report.json",
+            bytes: 8,
+          },
+        ],
+      },
+    }),
+  );
   expect(JSON.stringify(events)).not.toContain("secret stderr");
   expect(JSON.stringify(events)).not.toContain("private output");
 });

@@ -29,23 +29,25 @@ function writeSkill(directory: string): void {
     path.join(directory, "skill.json"),
     JSON.stringify({
       schemaVersion: 1,
-      tools: [{
-        name: "analyze-log",
-        description: "Analyze a log payload.",
-        entry: "scripts/analyze.py",
-        inputSchema: {
-          type: "object",
-          additionalProperties: false,
-          properties: { query: { type: "string", minLength: 1 } },
-          required: ["query"],
+      tools: [
+        {
+          name: "analyze-log",
+          description: "Analyze a log payload.",
+          entry: "scripts/analyze.py",
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            properties: { query: { type: "string", minLength: 1 } },
+            required: ["query"],
+          },
+          outputSchema: {
+            type: "object",
+            additionalProperties: false,
+            properties: { summary: { type: "string" } },
+            required: ["summary"],
+          },
         },
-        outputSchema: {
-          type: "object",
-          additionalProperties: false,
-          properties: { summary: { type: "string" } },
-          required: ["summary"],
-        },
-      }],
+      ],
     }),
   );
   fs.writeFileSync(
@@ -72,21 +74,24 @@ function runtimeFixture(options: { grant?: boolean; prepareEnvironment?: boolean
     JSON.stringify({
       version: 1,
       skills: {
-        roots: [{
-          id: "workspace",
-          path: root,
-          scope: "workspace",
-          enabled: true,
-          priority: 10,
-          trustLevel: "trusted-local",
-          runtime: { backend: "trusted-local", python: interpreter },
-        }],
+        roots: [
+          {
+            id: "workspace",
+            path: root,
+            scope: "workspace",
+            enabled: true,
+            priority: 10,
+            trustLevel: "trusted-local",
+            runtime: { backend: "trusted-local", python: interpreter },
+          },
+        ],
       },
     }),
   );
   const commandRunner: ApplicationSkillCommandRunner = (_command, args) => {
     if (args.join(" ") === "--version") return { status: 0, stdout: "Python 3.12.4\n", stderr: "" };
-    if (args.join(" ") === "-m venv --help") return { status: 0, stdout: "venv help\n", stderr: "" };
+    if (args.join(" ") === "-m venv --help")
+      return { status: 0, stdout: "venv help\n", stderr: "" };
     if (args[0] === "-m" && args[1] === "venv") {
       const environment = args.at(-1)!;
       fs.mkdirSync(path.join(environment, "bin"), { recursive: true });
@@ -108,7 +113,8 @@ function runtimeFixture(options: { grant?: boolean; prepareEnvironment?: boolean
     { runCommand: commandRunner },
   );
   if (options.grant !== false) runtime.grant({ skillId, capabilities: ["python"] });
-  if (options.grant !== false && options.prepareEnvironment !== false) runtime.prepareEnvironment({ skillId });
+  if (options.grant !== false && options.prepareEnvironment !== false)
+    runtime.prepareEnvironment({ skillId });
   return { directory, runtime, artifacts: path.join(directory, "task-artifacts") };
 }
 
@@ -132,7 +138,12 @@ class FakeChild extends EventEmitter {
 }
 
 function spawnWith(
-  behavior: (child: FakeChild, command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; shell?: boolean }) => void,
+  behavior: (
+    child: FakeChild,
+    command: string,
+    args: string[],
+    options: { cwd?: string; env?: NodeJS.ProcessEnv; shell?: boolean },
+  ) => void,
 ): ApplicationSkillToolSpawn {
   return ((command, args, options) => {
     const child = new FakeChild();
@@ -152,12 +163,16 @@ describe("ApplicationSkillToolRunner", () => {
         expect(options.shell).toBe(false);
         expect(options.env).toEqual({});
         expect(options.cwd).toBeTruthy();
-        child.stdin.on("data", (chunk) => { received += chunk.toString(); });
+        child.stdin.on("data", (chunk) => {
+          received += chunk.toString();
+        });
         child.stdin.on("end", () => {
           fs.mkdirSync(path.join(options.cwd!, "artifacts"), { recursive: true });
           fs.writeFileSync(path.join(options.cwd!, "artifacts", "report.json"), "{}\n");
           child.stderr.end("diagnostic\n");
-          child.stdout.end(JSON.stringify({ ok: true, result: { summary: "done" }, artifacts: ["report.json"] }));
+          child.stdout.end(
+            JSON.stringify({ ok: true, result: { summary: "done" }, artifacts: ["report.json"] }),
+          );
           child.emit("close", 0, null);
         });
       }),
@@ -172,25 +187,51 @@ describe("ApplicationSkillToolRunner", () => {
 
     expect(JSON.parse(received)).toMatchObject({ tool: "analyze-log", input: { query: "ANR" } });
     expect(result).toMatchObject({ ok: true, result: { summary: "done" }, stderr: "diagnostic\n" });
-    expect(result.artifacts).toEqual([expect.objectContaining({ handle: expect.stringMatching(/^application-skill-artifact:\/\//) })]);
-    expect(fs.existsSync(path.join(setup.artifacts, "task-7", result.runId, "artifacts", "report.json"))).toBe(true);
-    const audit = fs.readFileSync(path.join(setup.artifacts, "application-skill-tool-audit.jsonl"), "utf8");
+    expect(result.artifacts).toEqual([
+      expect.objectContaining({
+        handle: expect.stringMatching(/^application-skill-artifact:\/\//),
+      }),
+    ]);
+    expect(
+      fs.existsSync(path.join(setup.artifacts, "task-7", result.runId, "artifacts", "report.json")),
+    ).toBe(true);
+    const audit = fs.readFileSync(
+      path.join(setup.artifacts, "application-skill-tool-audit.jsonl"),
+      "utf8",
+    );
     expect(audit).toContain('"event":"started"');
     expect(audit).toContain('"event":"completed"');
     expect(audit).toContain(result.artifacts[0]!.handle);
     expect(audit).not.toContain(setup.directory);
-    expect(fs.readFileSync(path.join(setup.artifacts, "task-7", result.runId, "stderr.log"), "utf8")).toBe("diagnostic\n");
+    expect(
+      fs.readFileSync(path.join(setup.artifacts, "task-7", result.runId, "stderr.log"), "utf8"),
+    ).toBe("diagnostic\n");
   });
 
   it("拒绝 helper、未授权/未准备环境、非法 input/output 与路径逃逸", async () => {
     const grantRequired = runtimeFixture({ grant: false });
-    const ungranted = new ApplicationSkillToolRunner(grantRequired.runtime, grantRequired.artifacts);
-    await expect(ungranted.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    const ungranted = new ApplicationSkillToolRunner(
+      grantRequired.runtime,
+      grantRequired.artifacts,
+    );
+    await expect(
+      ungranted.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_GRANT_REQUIRED",
     });
     const environmentRequired = runtimeFixture({ prepareEnvironment: false });
-    const noEnvironment = new ApplicationSkillToolRunner(environmentRequired.runtime, environmentRequired.artifacts);
-    await expect(noEnvironment.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    const noEnvironment = new ApplicationSkillToolRunner(
+      environmentRequired.runtime,
+      environmentRequired.artifacts,
+    );
+    await expect(
+      noEnvironment.run({
+        taskId: "task-7",
+        skillId,
+        toolName: "analyze-log",
+        input: { query: "x" },
+      }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_ENVIRONMENT_REQUIRED",
     });
 
@@ -198,19 +239,27 @@ describe("ApplicationSkillToolRunner", () => {
     const runner = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
       spawn: spawnWith((child) => {
         child.stdin.on("end", () => {
-          child.stdout.end(JSON.stringify({ ok: true, result: { summary: "done" }, artifacts: ["../escape.txt"] }));
+          child.stdout.end(
+            JSON.stringify({ ok: true, result: { summary: "done" }, artifacts: ["../escape.txt"] }),
+          );
           child.emit("close", 0, null);
         });
       }),
     });
 
-    await expect(runner.run({ taskId: "task-7", skillId, toolName: "helper", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      runner.run({ taskId: "task-7", skillId, toolName: "helper", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_NOT_DECLARED",
     } satisfies Partial<ApplicationSkillToolRunError>);
-    await expect(runner.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: {} })).rejects.toMatchObject({
+    await expect(
+      runner.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: {} }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_INPUT_INVALID",
     } satisfies Partial<ApplicationSkillToolRunError>);
-    await expect(runner.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      runner.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_ARTIFACT_INVALID",
     } satisfies Partial<ApplicationSkillToolRunError>);
   });
@@ -221,16 +270,28 @@ describe("ApplicationSkillToolRunner", () => {
       timeoutMs: 5,
       spawn: spawnWith(() => undefined),
     });
-    await expect(neverExit.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      neverExit.run({ taskId: "task-7", skillId, toolName: "analyze-log", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_TIMEOUT",
     } satisfies Partial<ApplicationSkillToolRunError>);
 
     let terminated = false;
     const cancellable = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
       spawn: spawnWith(() => undefined),
-      processTree: { terminate: (child) => { terminated = true; child.kill("SIGTERM"); } },
+      processTree: {
+        terminate: (child) => {
+          terminated = true;
+          child.kill("SIGTERM");
+        },
+      },
     });
-    const execution = cancellable.start({ taskId: "task-8", skillId, toolName: "analyze-log", input: { query: "x" } });
+    const execution = cancellable.start({
+      taskId: "task-8",
+      skillId,
+      toolName: "analyze-log",
+      input: { query: "x" },
+    });
     execution.cancel();
     await expect(execution.result).rejects.toMatchObject({
       code: "E_SKILL_TOOL_CANCELLED",
@@ -240,7 +301,9 @@ describe("ApplicationSkillToolRunner", () => {
     const nonzero = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
       spawn: spawnWith((child) => queueMicrotask(() => child.emit("close", 2, null))),
     });
-    await expect(nonzero.run({ taskId: "task-9", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      nonzero.run({ taskId: "task-9", skillId, toolName: "analyze-log", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_EXIT_NONZERO",
     } satisfies Partial<ApplicationSkillToolRunError>);
 
@@ -253,7 +316,9 @@ describe("ApplicationSkillToolRunner", () => {
         });
       }),
     });
-    await expect(oversized.run({ taskId: "task-10", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      oversized.run({ taskId: "task-10", skillId, toolName: "analyze-log", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_OUTPUT_LIMIT",
     } satisfies Partial<ApplicationSkillToolRunError>);
   });
@@ -261,24 +326,68 @@ describe("ApplicationSkillToolRunner", () => {
   it("拒绝损坏的 JSON Envelope 与不符合输出 Schema 的结果", async () => {
     const setup = runtimeFixture();
     const malformed = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
-      spawn: spawnWith((child) => queueMicrotask(() => {
-        child.stdout.end('{"ok":true} trailing');
-        child.emit("close", 0, null);
-      })),
+      spawn: spawnWith((child) =>
+        queueMicrotask(() => {
+          child.stdout.end('{"ok":true} trailing');
+          child.emit("close", 0, null);
+        }),
+      ),
     });
-    await expect(malformed.run({ taskId: "task-11", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      malformed.run({ taskId: "task-11", skillId, toolName: "analyze-log", input: { query: "x" } }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_PROTOCOL_INVALID",
     } satisfies Partial<ApplicationSkillToolRunError>);
 
     const wrongOutput = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
-      spawn: spawnWith((child) => queueMicrotask(() => {
-        child.stdout.end(JSON.stringify({ ok: true, result: { unexpected: true }, artifacts: [] }));
-        child.emit("close", 0, null);
-      })),
+      spawn: spawnWith((child) =>
+        queueMicrotask(() => {
+          child.stdout.end(
+            JSON.stringify({ ok: true, result: { unexpected: true }, artifacts: [] }),
+          );
+          child.emit("close", 0, null);
+        }),
+      ),
     });
-    await expect(wrongOutput.run({ taskId: "task-12", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({
+    await expect(
+      wrongOutput.run({
+        taskId: "task-12",
+        skillId,
+        toolName: "analyze-log",
+        input: { query: "x" },
+      }),
+    ).rejects.toMatchObject({
       code: "E_SKILL_TOOL_OUTPUT_INVALID",
     } satisfies Partial<ApplicationSkillToolRunError>);
   });
+});
 
+describe("ApplicationSkillToolRunner process ownership", () => {
+  it("terminates only the process tree proven by the current task/run/call token", async () => {
+    const setup = runtimeFixture();
+    let terminated = 0;
+    const runner = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
+      spawn: spawnWith(() => undefined),
+      processTree: {
+        terminate: (child) => {
+          terminated += 1;
+          child.kill("SIGTERM");
+        },
+      },
+    });
+    const ownership = { taskId: "task-owned", runId: "loop-1", callId: "call-1", token: "token-1" };
+    const execution = runner.start(
+      { taskId: "task-owned", skillId, toolName: "analyze-log", input: { query: "x" } },
+      ownership,
+    );
+    expect(runner.cancelOwned({ ...ownership, token: "wrong-token" })).toBe(false);
+    expect(terminated).toBe(0);
+    expect(runner.cancelOwned({ ...ownership, callId: "unknown-call" })).toBe(false);
+    expect(terminated).toBe(0);
+    expect(runner.cancelOwned(ownership)).toBe(true);
+    await expect(execution.result).rejects.toMatchObject({ code: "E_SKILL_TOOL_CANCELLED" });
+    expect(terminated).toBe(1);
+    // Completion removes ownership, so a stale cleanup request cannot adopt a later/orphan process.
+    expect(runner.cancelOwned(ownership)).toBe(false);
+  });
 });

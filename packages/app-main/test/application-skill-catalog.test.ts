@@ -5,7 +5,11 @@ import { describe, expect, it } from "vitest";
 import { SkillRootStore } from "@mx/core-config";
 import { ApplicationSkillCatalog } from "../src/application-skill-catalog";
 
-function writeSkill(directory: string, name: string, description = "Diagnose logs when a task fails."): void {
+function writeSkill(
+  directory: string,
+  name: string,
+  description = "Diagnose logs when a task fails.",
+): void {
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(
     path.join(directory, "SKILL.md"),
@@ -47,7 +51,16 @@ describe("ApplicationSkillCatalog", () => {
       JSON.stringify({
         schemaVersion: 1,
         runtime: { kind: "python" },
-        tools: [{ name: "analyze-log", description: "Analyze a log.", entry: "scripts/analyze.py", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
+        tools: [
+          {
+            name: "analyze-log",
+            description: "Analyze a log.",
+            entry: "scripts/analyze.py",
+            inputSchema: { type: "object" },
+            outputSchema: { type: "object" },
+            idempotent: true,
+          },
+        ],
       }),
     );
 
@@ -57,7 +70,9 @@ describe("ApplicationSkillCatalog", () => {
       path.join(legacy, "skill.json"),
       JSON.stringify({
         schemaVersion: 1,
-        tools: [{ name: "legacy-tool", description: "Must not be runnable.", entry: "scripts/noop.py" }],
+        tools: [
+          { name: "legacy-tool", description: "Must not be runnable.", entry: "scripts/noop.py" },
+        ],
       }),
     );
     fs.mkdirSync(path.join(legacy, "scripts"));
@@ -81,7 +96,9 @@ describe("ApplicationSkillCatalog", () => {
       path.join(caseMismatch, "skill.json"),
       JSON.stringify({
         schemaVersion: 1,
-        tools: [{ name: "case-test", description: "Reject case escape.", entry: "scripts/ANALYZE.py" }],
+        tools: [
+          { name: "case-test", description: "Reject case escape.", entry: "scripts/ANALYZE.py" },
+        ],
       }),
     );
 
@@ -104,7 +121,11 @@ describe("ApplicationSkillCatalog", () => {
 
     expect(catalog.roots).toEqual([
       expect.objectContaining({ rootId: "workspace", status: "available" }),
-      expect.objectContaining({ rootId: "unavailable", status: "unavailable", reason: expect.any(String) }),
+      expect.objectContaining({
+        rootId: "unavailable",
+        status: "unavailable",
+        reason: expect.any(String),
+      }),
     ]);
     expect(catalog.entries.map((entry) => entry.skillId)).toEqual([
       "case-mismatch",
@@ -117,7 +138,15 @@ describe("ApplicationSkillCatalog", () => {
     expect(catalog.entries.find((entry) => entry.skillId === "log-analysis")).toMatchObject({
       compatibility: "standard",
       status: "ready",
-      tools: [{ name: "analyze-log", entry: "scripts/analyze.py", inputSchema: { type: "object" }, outputSchema: { type: "object" } }],
+      tools: [
+        {
+          name: "analyze-log",
+          entry: "scripts/analyze.py",
+          inputSchema: { type: "object" },
+          outputSchema: { type: "object" },
+          idempotent: true,
+        },
+      ],
       resources: { files: 5, scripts: 1, references: 1, assets: 1, toolEntrypoints: 1 },
     });
     expect(catalog.entries.find((entry) => entry.skillId === "Legacy_Name")).toMatchObject({
@@ -144,7 +173,6 @@ describe("ApplicationSkillCatalog", () => {
     });
   });
 
-
   it("仅要求 Standard Tool 声明输入和输出 Schema，Legacy 声明始终只读", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-schema-"));
     const rootDirectory = path.join(directory, "skills");
@@ -152,19 +180,29 @@ describe("ApplicationSkillCatalog", () => {
     writeSkill(missingSchema, "missing-schema");
     fs.mkdirSync(path.join(missingSchema, "scripts"));
     fs.writeFileSync(path.join(missingSchema, "scripts", "run.py"), "print('ok')\n");
-    fs.writeFileSync(path.join(missingSchema, "skill.json"), JSON.stringify({
-      schemaVersion: 1,
-      tools: [{ name: "run", description: "Missing schemas.", entry: "scripts/run.py" }],
-    }));
+    fs.writeFileSync(
+      path.join(missingSchema, "skill.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tools: [{ name: "run", description: "Missing schemas.", entry: "scripts/run.py" }],
+      }),
+    );
 
     const legacy = path.join(rootDirectory, "legacy");
     writeSkill(legacy, "Legacy_Name");
-    fs.writeFileSync(path.join(legacy, "skill.json"), JSON.stringify({
-      schemaVersion: 1,
-      tools: [{ name: "ignored", description: "Ignored without schemas.", entry: "../unsafe.py" }],
-    }));
+    fs.writeFileSync(
+      path.join(legacy, "skill.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tools: [
+          { name: "ignored", description: "Ignored without schemas.", entry: "../unsafe.py" },
+        ],
+      }),
+    );
 
-    const store = writeConfig(path.join(directory, "config.json"), [root("workspace", rootDirectory, "workspace", 10)]);
+    const store = writeConfig(path.join(directory, "config.json"), [
+      root("workspace", rootDirectory, "workspace", 10),
+    ]);
     const entries = new ApplicationSkillCatalog(store).scan().entries;
 
     expect(entries.find((entry) => entry.skillId === "missing-schema")).toMatchObject({
@@ -180,14 +218,16 @@ describe("ApplicationSkillCatalog", () => {
     });
   });
 
-
   it("隔离超过资源上限的 Package，而不扫描或选择它", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-limits-"));
     const rootDirectory = path.join(directory, "skills");
     const oversized = path.join(rootDirectory, "oversized");
     writeSkill(oversized, "oversized");
     fs.mkdirSync(path.join(oversized, "references"));
-    fs.writeFileSync(path.join(oversized, "references", "runbook.md"), "# large enough for the file-count limit\n");
+    fs.writeFileSync(
+      path.join(oversized, "references", "runbook.md"),
+      "# large enough for the file-count limit\n",
+    );
     const store = writeConfig(path.join(directory, "config.json"), [
       root("workspace", rootDirectory, "workspace", 1),
     ]);
@@ -232,5 +272,39 @@ describe("ApplicationSkillCatalog", () => {
       expect.objectContaining({ rootId: "beta", status: "conflict", compatibility: "standard" }),
       expect.objectContaining({ rootId: "user", status: "ready", compatibility: "standard" }),
     ]);
+  });
+
+  it("accepts only an explicit boolean idempotent declaration and otherwise fails closed", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-idempotent-"));
+    const rootDirectory = path.join(directory, "skills");
+    const skill = path.join(rootDirectory, "recovery-tool");
+    writeSkill(skill, "recovery-tool");
+    fs.mkdirSync(path.join(skill, "scripts"));
+    fs.writeFileSync(path.join(skill, "scripts", "run.py"), "print('ok')\n");
+    fs.writeFileSync(
+      path.join(skill, "skill.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tools: [
+          {
+            name: "run",
+            description: "Run",
+            entry: "scripts/run.py",
+            inputSchema: { type: "object" },
+            outputSchema: { type: "object" },
+            idempotent: "yes",
+          },
+        ],
+      }),
+    );
+    const catalog = new ApplicationSkillCatalog(
+      writeConfig(path.join(directory, "config.json"), [
+        root("workspace", rootDirectory, "workspace", 1),
+      ]),
+    ).scan();
+    expect(catalog.entries.find((entry) => entry.skillId === "recovery-tool")).toMatchObject({
+      status: "invalid",
+      reasons: [expect.stringContaining("idempotent")],
+    });
   });
 });

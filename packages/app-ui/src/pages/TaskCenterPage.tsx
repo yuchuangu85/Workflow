@@ -6,7 +6,12 @@ import { useTranslation } from "react-i18next";
 import { taskApi } from "../bridge";
 import type { IpcBridge, TaskGroup, TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
-import { jiraStatusTone, localStatusBadge, taskCurrentStatusBadge, TASK_GROUP_LABELS } from "../task-status";
+import {
+  jiraStatusTone,
+  localStatusBadge,
+  taskCurrentStatusBadge,
+  TASK_GROUP_LABELS,
+} from "../task-status";
 
 interface Props {
   bridge: IpcBridge;
@@ -174,37 +179,53 @@ function TaskRow(props: {
   );
 }
 
-
 function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 function AgentSkillRunSummary({ output }: { output: Record<string, unknown> }): JSX.Element | null {
   const selection = record(output.agentSkillSelection);
   const run = record(output.agentSkillRun);
-  if (!selection && !run) return null;
-  const artifacts = Array.isArray(run?.artifacts) ? run.artifacts.flatMap((artifact) => {
-    const item = record(artifact);
-    return item && typeof item.path === "string" && typeof item.bytes === "number"
-      ? [{ path: item.path, bytes: item.bytes }]
-      : [];
-  }) : [];
+  const recovery = record(output.agentSkillRecovery);
+  if (!selection && !run && !recovery) return null;
+  const artifacts = Array.isArray(run?.artifacts)
+    ? run.artifacts.flatMap((artifact) => {
+        const item = record(artifact);
+        return item && typeof item.path === "string" && typeof item.bytes === "number"
+          ? [{ path: item.path, bytes: item.bytes }]
+          : [];
+      })
+    : [];
   return (
     <div aria-label="Application Skill 运行摘要" style={{ marginTop: 5, fontSize: 12 }}>
       {selection && (
         <div>
-          <strong>Skill：</strong>{typeof selection.mode === "string" ? selection.mode : "—"}
+          <strong>Skill：</strong>
+          {typeof selection.mode === "string" ? selection.mode : "—"}
           {typeof selection.skillId === "string" ? ` · ${selection.skillId}` : ""}
           {typeof selection.selectionReason === "string" ? ` · ${selection.selectionReason}` : ""}
           {typeof selection.errorCode === "string" ? ` · 停止：${selection.errorCode}` : ""}
         </div>
       )}
+      {recovery && (
+        <div>
+          <strong>恢复：</strong>
+          {typeof recovery.reason === "string" ? recovery.reason : "检测到中断调用"}
+          {typeof recovery.pendingAction === "string" ? ` · 待处理：${recovery.pendingAction}` : ""}
+          {typeof recovery.status === "string" ? ` · ${recovery.status}` : ""}
+        </div>
+      )}
       {run && (
         <div>
-          <strong>调用：</strong>{typeof run.toolName === "string" ? run.toolName : "script"}
+          <strong>调用：</strong>
+          {typeof run.toolName === "string" ? run.toolName : "script"}
           {typeof run.status === "string" ? ` · ${run.status}` : ""}
           {typeof run.stopReason === "string" ? ` · 停止：${run.stopReason}` : ""}
-          {artifacts.length > 0 ? ` · Artifact：${artifacts.map((item) => `${item.path} (${item.bytes} B)`).join("，")}` : ""}
+          {artifacts.length > 0
+            ? ` · Artifact：${artifacts.map((item) => `${item.path} (${item.bytes} B)`).join("，")}`
+            : ""}
         </div>
       )}
     </div>

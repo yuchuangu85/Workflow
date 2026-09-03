@@ -23,6 +23,8 @@ import type {
   ToolLoopEvent,
   ToolLoopExecutor,
   ToolLoopProvider,
+  ToolLoopPrivateEvent,
+  ToolLoopRecoveryPlan,
 } from "@mx/agent-runtime";
 import type { DeclarativeManifest } from "@mx/agent-runtime";
 import {
@@ -91,7 +93,12 @@ export interface AgentExecutionInput {
   sourceRepository?: { id: string; path: string };
   history?: Array<{ at: string; actor: "human" | "ai"; note: string }>;
   /** The TaskRunner persists each loop event before the Provider can receive a later Turn. */
-  onToolLoopEvent?: (event: ToolLoopEvent) => void | Promise<void>;
+  onToolLoopEvent?: (
+    event: ToolLoopEvent,
+    privateEvent?: ToolLoopPrivateEvent,
+  ) => void | Promise<void>;
+  /** Host-private checkpoint selected by TaskRunner after a restart. */
+  toolLoopRecovery?: ToolLoopRecoveryPlan;
   /** Persisted by TaskRunner alongside the Tool Loop snapshots. */
   onSkillSelection?: (event: AgentSkillSelectionEvent) => void | Promise<void>;
 }
@@ -99,6 +106,8 @@ export interface AgentExecutionInput {
 export interface AgentExecutionService {
   route(input: AgentExecutionInput): Promise<RouteDecision>;
   analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]>;
+  /** Cancels only an in-memory executor instance registered for this task. */
+  cancelTask?(taskId: string): void;
 }
 
 export interface AgentSkillSelectionEvent {
@@ -122,10 +131,7 @@ export interface AgentSkillSelectionEvent {
 }
 
 export type AgentSkillRepairAction =
-  | "grant_trust"
-  | "prepare_environment"
-  | "configure_python"
-  | "rescan_or_fix_root";
+  "grant_trust" | "prepare_environment" | "configure_python" | "rescan_or_fix_root";
 
 export interface AgentSkillSelectionPlan {
   mode: AgentSkillMode;
@@ -141,6 +147,8 @@ export interface AgentToolLoopScope extends AgentSkillSelectionPlan {
   taskId: string;
   runId: string;
   agentId: string;
+  /** Host-private complete history and pending call policy for a resumed run. */
+  recovery?: ToolLoopRecoveryPlan;
 }
 
 /** A pinned Skill is an explicit dependency, so host readiness failure pauses the task. */
@@ -211,7 +219,10 @@ function validateManifest(manifest: unknown): asserts manifest is DeclarativeMan
     !Array.isArray(candidate.category) ||
     candidate.category.some((category) => typeof category !== "string" || !category.trim())
   ) {
-    throw new TypedError("E_VALIDATION", "Agent 清单必须包含 agentManifest、id、名称、版本、分类、描述和 prompt");
+    throw new TypedError(
+      "E_VALIDATION",
+      "Agent 清单必须包含 agentManifest、id、名称、版本、分类、描述和 prompt",
+    );
   }
 }
 
@@ -225,15 +236,19 @@ function safeDirectoryName(id: string): string {
 
 function resultFor(agent: Agent, ctx: AgentContext): AgentResult {
   const summary = ctx.evidence.summary || ctx.ticket.description || ctx.ticket.title;
-  const sourceRepository = (ctx.tools as { sourceRepository?: { id: string; path: string } } | undefined)
-    ?.sourceRepository;
+  const sourceRepository = (
+    ctx.tools as { sourceRepository?: { id: string; path: string } } | undefined
+  )?.sourceRepository;
   const suspects = (ctx.evidence.stackFrames ?? [])
     .map((frame) => {
       const match = frame.match(/(.+\.(?:kt|java|ts|tsx|js|jsx|py|cpp|c|m|mm)):(\d+)/);
       if (!match || !sourceRepository) return null;
       const candidate = match[1].replace(/^\/+/, "");
       const absolute = path.resolve(sourceRepository.path, candidate);
-      if (!absolute.startsWith(path.resolve(sourceRepository.path) + path.sep) || !fs.existsSync(absolute)) {
+      if (
+        !absolute.startsWith(path.resolve(sourceRepository.path) + path.sep) ||
+        !fs.existsSync(absolute)
+      ) {
         return null;
       }
       return {
@@ -287,6 +302,10 @@ export class AgentService implements AgentExecutionService {
   private registry = new AgentRegistry();
   private readonly analyzer = createLocalAnalyzer();
   private readonly router = new Router();
+  private readonly activeToolLoops = new Map<
+    string,
+    { executor: ToolLoopExecutor; cancelled: boolean; runId: string }
+  >();
 
   constructor(
     private readonly agentsDir: string,
@@ -299,7 +318,8 @@ export class AgentService implements AgentExecutionService {
 
   private loadState(): AgentState {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as AgentState | AgentStateV1;
+      const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as
+        AgentState | AgentStateV1;
       if (parsed.version === 2 && parsed.entries && typeof parsed.entries === "object") {
         return parsed;
       }
@@ -307,7 +327,10 @@ export class AgentService implements AgentExecutionService {
         return {
           version: 2,
           entries: Object.fromEntries(
-            Object.entries(parsed.entries).map(([id, entry]) => [id, { ...entry, binding: { ...DEFAULT_BINDING } }]),
+            Object.entries(parsed.entries).map(([id, entry]) => [
+              id,
+              { ...entry, binding: { ...DEFAULT_BINDING } },
+            ]),
           ),
         };
       }
@@ -387,7 +410,8 @@ export class AgentService implements AgentExecutionService {
     }
     for (const manifest of this.userManifests()) {
       const state = this.stateOf(manifest.id);
-      if (!state.deleted && state.enabled) this.registry.register(loadDeclarative(manifest, this.analyzer));
+      if (!state.deleted && state.enabled)
+        this.registry.register(loadDeclarative(manifest, this.analyzer));
     }
   }
 
@@ -412,7 +436,8 @@ export class AgentService implements AgentExecutionService {
     const previous = this.stateOf(id);
     this.state.entries[id] = {
       ...previous,
-      binding: binding.mode === "pinned" ? { mode: "pinned", pinnedSkillId } : { mode: binding.mode },
+      binding:
+        binding.mode === "pinned" ? { mode: "pinned", pinnedSkillId } : { mode: binding.mode },
     };
     this.persist();
     return { ok: true };
@@ -467,7 +492,8 @@ export class AgentService implements AgentExecutionService {
   purge(id: string): { ok: true } {
     const entry = this.allEntries().find((item) => item.id === id);
     if (!entry) throw new TypedError("E_NOT_FOUND", "Agent 不存在: " + id);
-    if (entry.level === "builtin") throw new TypedError("E_VALIDATION", "内置 Agent 不支持永久删除");
+    if (entry.level === "builtin")
+      throw new TypedError("E_VALIDATION", "内置 Agent 不支持永久删除");
     fs.rmSync(path.join(this.agentsDir, safeDirectoryName(id)), { recursive: true, force: true });
     delete this.state.entries[id];
     this.persist();
@@ -507,7 +533,8 @@ export class AgentService implements AgentExecutionService {
     const directory = await selectDirectory();
     if (!directory) return { canceled: true, imported: 0, conflicts: [] };
     const file = path.join(directory, "manifest.json");
-    if (!fs.existsSync(file)) throw new TypedError("E_NOT_FOUND", "Agent 文件夹必须包含 manifest.json");
+    if (!fs.existsSync(file))
+      throw new TypedError("E_NOT_FOUND", "Agent 文件夹必须包含 manifest.json");
     const result = this.import(fs.readFileSync(file, "utf8"));
     const manifest = JSON.parse(fs.readFileSync(file, "utf8")) as DeclarativeManifest;
     return { canceled: false, ...result, sourcePath: directory, id: manifest.id };
@@ -546,7 +573,8 @@ export class AgentService implements AgentExecutionService {
         ? "grant_trust"
         : reasonCode === "E_SKILL_ENVIRONMENT_REQUIRED"
           ? "prepare_environment"
-          : reasonCode === "E_SKILL_PYTHON_NOT_CONFIGURED" || reasonCode === "E_SKILL_PYTHON_INVALID"
+          : reasonCode === "E_SKILL_PYTHON_NOT_CONFIGURED" ||
+              reasonCode === "E_SKILL_PYTHON_INVALID"
             ? "configure_python"
             : "rescan_or_fix_root";
     return new AgentSkillBlockedError({
@@ -732,7 +760,11 @@ export class AgentService implements AgentExecutionService {
       catalogSize: plan.catalogSize,
       candidates: plan.candidates,
       ...(ranked[0]
-        ? { skillId: ranked[0].entry.id, score: ranked[0].score, matchedTerms: ranked[0].matchedTerms }
+        ? {
+            skillId: ranked[0].entry.id,
+            score: ranked[0].score,
+            matchedTerms: ranked[0].matchedTerms,
+          }
         : {}),
     });
     return plan;
@@ -744,11 +776,16 @@ export class AgentService implements AgentExecutionService {
     if (!catalog || binding.mode === "none") return undefined;
     try {
       const entries = await catalog.list();
-      const selection = binding.mode === "pinned"
-        ? entries.find((entry) => entry.id === binding.pinnedSkillId)
-          ? { entry: entries.find((entry) => entry.id === binding.pinnedSkillId)!, score: undefined, matchedTerms: ["pinned"] }
-          : undefined
-        : selectCatalogSkill(entries, this.selectionInput(agent, input));
+      const selection =
+        binding.mode === "pinned"
+          ? entries.find((entry) => entry.id === binding.pinnedSkillId)
+            ? {
+                entry: entries.find((entry) => entry.id === binding.pinnedSkillId)!,
+                score: undefined,
+                matchedTerms: ["pinned"],
+              }
+            : undefined
+          : selectCatalogSkill(entries, this.selectionInput(agent, input));
       if (!selection) {
         if (binding.mode === "pinned" && binding.pinnedSkillId) {
           const plan: AgentSkillSelectionPlan = {
@@ -766,7 +803,8 @@ export class AgentService implements AgentExecutionService {
           agentId: agent.descriptor.id,
           status: "none",
           mode: binding.mode,
-          selectionReason: "No unambiguous automatic Application Skill matched this deterministic analysis.",
+          selectionReason:
+            "No unambiguous automatic Application Skill matched this deterministic analysis.",
           catalogSize: entries.length,
         });
         return undefined;
@@ -777,7 +815,10 @@ export class AgentService implements AgentExecutionService {
         agentId: agent.descriptor.id,
         status: "selected",
         mode: binding.mode,
-        selectionReason: binding.mode === "pinned" ? "Pinned by the Agent configuration." : "Unique deterministic candidate selected.",
+        selectionReason:
+          binding.mode === "pinned"
+            ? "Pinned by the Agent configuration."
+            : "Unique deterministic candidate selected.",
         catalogSize: entries.length,
         skillId: skill.id,
         skillVersion: skill.version,
@@ -826,7 +867,10 @@ export class AgentService implements AgentExecutionService {
         });
         throw blocked;
       }
-      log.warn({ agentId: agent.descriptor.id, error: message }, "动态 Skill 加载失败，降级为无 Skill 分析");
+      log.warn(
+        { agentId: agent.descriptor.id, error: message },
+        "动态 Skill 加载失败，降级为无 Skill 分析",
+      );
       await this.emitSkillSelection(input, {
         taskId: input.taskId,
         agentId: agent.descriptor.id,
@@ -846,16 +890,30 @@ export class AgentService implements AgentExecutionService {
   ): Promise<AgentResult> {
     const toolLoop = this.options.toolLoop;
     if (!toolLoop) return agent.analyze(context);
-    const runId = `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
+    const runId = input.toolLoopRecovery?.resumable
+      ? input.toolLoopRecovery.runId
+      : `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
     const selection = await this.toolLoopSelection(agent, input);
-    const scope: AgentToolLoopScope = { ...selection, taskId: input.taskId, runId, agentId: agent.descriptor.id };
+    const scope: AgentToolLoopScope = {
+      ...selection,
+      taskId: input.taskId,
+      runId,
+      agentId: agent.descriptor.id,
+      ...(input.toolLoopRecovery?.resumable ? { recovery: input.toolLoopRecovery } : {}),
+    };
     if (selection.mode === "pinned" && toolLoop.preflightPinnedSkill) {
       try {
         await toolLoop.preflightPinnedSkill(scope);
       } catch (error) {
-        const blocked = error instanceof AgentSkillBlockedError
-          ? error
-          : this.blocked(agent, selection.pinnedSkillId!, "E_SKILL_RUNTIME_UNAVAILABLE", selection);
+        const blocked =
+          error instanceof AgentSkillBlockedError
+            ? error
+            : this.blocked(
+                agent,
+                selection.pinnedSkillId!,
+                "E_SKILL_RUNTIME_UNAVAILABLE",
+                selection,
+              );
         await this.emitSkillSelection(input, {
           taskId: input.taskId,
           agentId: agent.descriptor.id,
@@ -874,35 +932,53 @@ export class AgentService implements AgentExecutionService {
       : toolLoop.executor;
     if (!executor) throw new TypedError("E_INTERNAL", "Agent Tool Loop 缺少 Host Tool Executor");
     const prompt = (agent.descriptor as unknown as { prompt?: string }).prompt ?? "";
-    const result = await runToolLoop({
-      runId,
-      taskId: input.taskId,
-      provider: toolLoop.provider,
-      executor,
-      ...(toolLoop.maxTurns === undefined ? {} : { maxTurns: toolLoop.maxTurns }),
-      ...(toolLoop.maxCallsPerTool === undefined ? {} : { maxCallsPerTool: toolLoop.maxCallsPerTool }),
-      persistence: { append: async (event) => input.onToolLoopEvent?.(event) },
-      initialMessages: [
-        {
-          role: "system",
-          content: [
-            prompt,
-            `Advertised Application Skill metadata (maximum 20): ${JSON.stringify(selection.candidates)}`,
-            "Only request list_skills, load_skill, read_skill_resource, or run_skill_script when needed. The host executes requests; do not claim activation or local execution until a successful Tool Result confirms it.",
-            selection.mode === "automatic"
-              ? "If a candidate load or script fails, you may choose another advertised candidate, continue read-only, or finish with no Skill. Never use an unadvertised Skill."
-              : "The pinned Skill is the only advertised Skill. A failed Tool Result is not a successful activation; continue read-only only when the result permits it.",
-            "Finish with the existing AgentResult JSON contract.",
-          ]
-            .filter(Boolean)
-            .join("\n\n"),
+    const control = { executor, cancelled: false, runId };
+    this.activeToolLoops.set(input.taskId, control);
+    let result;
+    try {
+      result = await runToolLoop({
+        runId,
+        taskId: input.taskId,
+        provider: toolLoop.provider,
+        executor,
+        ...(toolLoop.maxTurns === undefined ? {} : { maxTurns: toolLoop.maxTurns }),
+        ...(toolLoop.maxCallsPerTool === undefined
+          ? {}
+          : { maxCallsPerTool: toolLoop.maxCallsPerTool }),
+        ...(input.toolLoopRecovery?.resumable ? { recovery: input.toolLoopRecovery } : {}),
+        isCancelled: () => control.cancelled,
+        persistence: {
+          append: async (event, privateEvent) => input.onToolLoopEvent?.(event, privateEvent),
         },
-        {
-          role: "user",
-          content: JSON.stringify({ ticket: context.ticket, evidence: context.evidence, history: context.history ?? [] }),
-        },
-      ],
-    });
+        initialMessages: [
+          {
+            role: "system",
+            content: [
+              prompt,
+              `Advertised Application Skill metadata (maximum 20): ${JSON.stringify(selection.candidates)}`,
+              "Only request list_skills, load_skill, read_skill_resource, or run_skill_script when needed. The host executes requests; do not claim activation or local execution until a successful Tool Result confirms it.",
+              selection.mode === "automatic"
+                ? "If a candidate load or script fails, you may choose another advertised candidate, continue read-only, or finish with no Skill. Never use an unadvertised Skill."
+                : "The pinned Skill is the only advertised Skill. A failed Tool Result is not a successful activation; continue read-only only when the result permits it.",
+              "Finish with the existing AgentResult JSON contract.",
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+          },
+          {
+            role: "user",
+            content: JSON.stringify({
+              ticket: context.ticket,
+              evidence: context.evidence,
+              history: context.history ?? [],
+            }),
+          },
+        ],
+      });
+    } finally {
+      if (this.activeToolLoops.get(input.taskId) === control)
+        this.activeToolLoops.delete(input.taskId);
+    }
     if (result.status === "failed") {
       log.warn(
         { agentId: agent.descriptor.id, runId: result.runId, stopReason: result.stopReason },
@@ -934,8 +1010,22 @@ export class AgentService implements AgentExecutionService {
     }
   }
 
+  cancelTask(taskId: string): void {
+    const control = this.activeToolLoops.get(taskId);
+    if (!control) return;
+    control.cancelled = true;
+    try {
+      control.executor.cancel?.({ runId: control.runId, taskId });
+    } catch {
+      // The running Tool Loop observes cancellation and records interruption; never widen cleanup.
+    }
+  }
+
   async analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]> {
-    const context = buildContext({ ...input, tools: { sourceRepository: input.sourceRepository } }).ctx;
+    const context = buildContext({
+      ...input,
+      tools: { sourceRepository: input.sourceRepository },
+    }).ctx;
     const agents = this.registry.resolve(agentIds);
     return Promise.all(
       agents.map(async (agent) => {
@@ -946,5 +1036,4 @@ export class AgentService implements AgentExecutionService {
       }),
     );
   }
-
 }

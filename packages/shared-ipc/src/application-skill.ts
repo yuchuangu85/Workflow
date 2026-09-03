@@ -12,7 +12,8 @@ export type ApplicationSkillRuntimeBackend = "trusted-local" | "container";
 export type ApplicationSkillRootStatus = "available" | "unavailable";
 export type ApplicationSkillCompatibility = "standard" | "legacy" | "invalid";
 export type ApplicationSkillCatalogEntryStatus = "ready" | "conflict" | "invalid";
-export type ApplicationSkillCatalogRootStatus = "available" | "unavailable" | "disabled" | "limited";
+export type ApplicationSkillCatalogRootStatus =
+  "available" | "unavailable" | "disabled" | "limited";
 
 export interface ApplicationSkillResourceSummaryDto {
   files: number;
@@ -33,6 +34,8 @@ export interface ApplicationSkillToolDto {
   description?: string;
   inputSchema?: ApplicationSkillJsonSchema;
   outputSchema?: ApplicationSkillJsonSchema;
+  /** Automatic recovery retries are allowed only when explicitly true. */
+  idempotent?: boolean;
 }
 
 /** Discovery output is metadata only: it never exposes SKILL.md or resource contents. */
@@ -168,10 +171,7 @@ export interface ApplicationSkillPythonCheckDto {
 
 export type ApplicationSkillEnvironmentState = "ready" | "failed";
 export type ApplicationSkillEnvironmentProgress =
-  | "checking_python"
-  | "creating_venv"
-  | "installing_offline"
-  | "ready";
+  "checking_python" | "creating_venv" | "installing_offline" | "ready";
 
 export interface ApplicationSkillEnvironmentDto {
   skillId: string;
@@ -199,7 +199,6 @@ export interface CheckApplicationSkillPythonDto {
 export interface PrepareApplicationSkillEnvironmentDto {
   skillId: string;
 }
-
 
 export interface TestApplicationSkillToolDto {
   taskId: string;

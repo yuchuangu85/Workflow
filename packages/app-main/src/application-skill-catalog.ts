@@ -104,10 +104,17 @@ function compareRoots(a: SkillRootView, b: SkillRootView): number {
   return a.id.localeCompare(b.id);
 }
 
-function compareEntries(a: ApplicationSkillCatalogEntryDto, b: ApplicationSkillCatalogEntryDto): number {
+function compareEntries(
+  a: ApplicationSkillCatalogEntryDto,
+  b: ApplicationSkillCatalogEntryDto,
+): number {
   if (a.rootScope !== b.rootScope) return a.rootScope === "workspace" ? -1 : 1;
   if (a.rootPriority !== b.rootPriority) return b.rootPriority - a.rootPriority;
-  return a.rootId.localeCompare(b.rootId) || a.skillId.localeCompare(b.skillId) || a.id.localeCompare(b.id);
+  return (
+    a.rootId.localeCompare(b.rootId) ||
+    a.skillId.localeCompare(b.skillId) ||
+    a.id.localeCompare(b.id)
+  );
 }
 
 function emptyResources(): ApplicationSkillResourceSummaryDto {
@@ -150,7 +157,8 @@ function parseSkillDocument(content: string): ParsedSkillDocument {
       break;
     }
   }
-  if (closingIndex < 0) return { name: "", description: "", error: "SKILL.md YAML frontmatter 未闭合" };
+  if (closingIndex < 0)
+    return { name: "", description: "", error: "SKILL.md YAML frontmatter 未闭合" };
 
   const fields = new Map<string, string>();
   for (let index = 1; index < closingIndex; index += 1) {
@@ -185,7 +193,9 @@ function collectResources(
   const visit = (directory: string): void => {
     let directoryEntries: fs.Dirent[];
     try {
-      directoryEntries = fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      directoryEntries = fs
+        .readdirSync(directory, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       errors.push(`无法读取资源目录: ${relativeWithin(root, directory) ?? "."}`);
       return;
@@ -271,9 +281,11 @@ function parseManifest(
     return { tools: [], legacyToolDeclarations: false, error: "skill.json 必须是对象" };
   }
   const manifest = raw as Record<string, unknown>;
-  if (manifest.schemaVersion !== 1) return { tools: [], legacyToolDeclarations: false, error: "skill.json schemaVersion 必须为 1" };
+  if (manifest.schemaVersion !== 1)
+    return { tools: [], legacyToolDeclarations: false, error: "skill.json schemaVersion 必须为 1" };
   if (manifest.tools === undefined) return { tools: [], legacyToolDeclarations: false };
-  if (!Array.isArray(manifest.tools)) return { tools: [], legacyToolDeclarations: false, error: "skill.json tools 必须是数组" };
+  if (!Array.isArray(manifest.tools))
+    return { tools: [], legacyToolDeclarations: false, error: "skill.json tools 必须是数组" };
   if (!requireExecutableSchemas) {
     return { tools: [], legacyToolDeclarations: manifest.tools.length > 0 };
   }
@@ -289,21 +301,60 @@ function parseManifest(
       return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool name 不合法" };
     }
     if (typeof tool.description !== "string" || !tool.description.trim()) {
-      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool description 必须为非空字符串" };
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: "skill.json Tool description 必须为非空字符串",
+      };
     }
-    if (typeof tool.entry !== "string") return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool entry 必须是字符串" };
+    if (typeof tool.entry !== "string")
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: "skill.json Tool entry 必须是字符串",
+      };
     const entry = safeRelativePath(tool.entry);
     if (!entry || !entry.startsWith("scripts/")) {
-      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool entry 必须是 scripts/ 下的相对路径" };
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: "skill.json Tool entry 必须是 scripts/ 下的相对路径",
+      };
     }
     if (!files.has(entry)) {
-      return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool entry 不存在、不是普通文件或大小写不匹配: ${entry}` };
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: `skill.json Tool entry 不存在、不是普通文件或大小写不匹配: ${entry}`,
+      };
     }
     const inputSchemaError = applicationSkillSchemaError(tool.inputSchema);
-    if (inputSchemaError) return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool inputSchema 无效: ${inputSchemaError}` };
+    if (inputSchemaError)
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: `skill.json Tool inputSchema 无效: ${inputSchemaError}`,
+      };
     const outputSchemaError = applicationSkillSchemaError(tool.outputSchema);
-    if (outputSchemaError) return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool outputSchema 无效: ${outputSchemaError}` };
-    if (names.has(tool.name)) return { tools: [], legacyToolDeclarations: false, error: `skill.json Tool name 重复: ${tool.name}` };
+    if (outputSchemaError)
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: `skill.json Tool outputSchema 无效: ${outputSchemaError}`,
+      };
+    if (tool.idempotent !== undefined && typeof tool.idempotent !== "boolean") {
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: "skill.json Tool idempotent 必须是布尔值",
+      };
+    }
+    if (names.has(tool.name))
+      return {
+        tools: [],
+        legacyToolDeclarations: false,
+        error: `skill.json Tool name 重复: ${tool.name}`,
+      };
     names.add(tool.name);
     tools.push({
       name: tool.name,
@@ -311,13 +362,16 @@ function parseManifest(
       entry,
       inputSchema: tool.inputSchema as ApplicationSkillJsonSchema,
       outputSchema: tool.outputSchema as ApplicationSkillJsonSchema,
+      ...(tool.idempotent === true ? { idempotent: true } : {}),
     });
   }
   return { tools, legacyToolDeclarations: false };
 }
 
 function rootUnavailableReason(root: SkillRootView): string {
-  return root.status === "unavailable" ? "Root 路径不存在、不是目录或不可读取" : "Root 无法解析为目录";
+  return root.status === "unavailable"
+    ? "Root 路径不存在、不是目录或不可读取"
+    : "Root 无法解析为目录";
 }
 
 export class ApplicationSkillCatalog {
@@ -354,7 +408,9 @@ export class ApplicationSkillCatalog {
       roots.push({
         rootId: root.id,
         status: result.limited ? "limited" : "available",
-        ...(result.limited ? { reason: `目录扫描达到 ${this.options.maxDirectories} 个目录上限；其余内容已隔离` } : {}),
+        ...(result.limited
+          ? { reason: `目录扫描达到 ${this.options.maxDirectories} 个目录上限；其余内容已隔离` }
+          : {}),
       });
       packages.push(...result.packages);
     }
@@ -390,7 +446,10 @@ export class ApplicationSkillCatalog {
     });
   }
 
-  private scanRoot(root: SkillRootView, rootPath: string): { packages: PackageInspection[]; limited: boolean } {
+  private scanRoot(
+    root: SkillRootView,
+    rootPath: string,
+  ): { packages: PackageInspection[]; limited: boolean } {
     const packages: PackageInspection[] = [];
     let scannedDirectories = 0;
     let limited = false;
@@ -404,7 +463,8 @@ export class ApplicationSkillCatalog {
       const skillFile = path.join(directory, "SKILL.md");
       try {
         const stat = fs.lstatSync(skillFile);
-        if (stat.isSymbolicLink()) packages.push(this.invalidPackage(root, rootPath, directory, "SKILL.md 不允许符号链接"));
+        if (stat.isSymbolicLink())
+          packages.push(this.invalidPackage(root, rootPath, directory, "SKILL.md 不允许符号链接"));
         else if (stat.isFile()) packages.push(this.inspectPackage(root, rootPath, directory));
       } catch {
         // A directory without SKILL.md is not an Application Skill package.
@@ -412,7 +472,9 @@ export class ApplicationSkillCatalog {
       if (depth >= this.options.maxDepth) return;
       let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        entries = fs
+          .readdirSync(directory, { withFileTypes: true })
+          .sort((a, b) => a.name.localeCompare(b.name));
       } catch {
         limited = true;
         return;
@@ -424,11 +486,20 @@ export class ApplicationSkillCatalog {
         try {
           const realChild = fs.realpathSync(child);
           if (!relativeWithin(rootPath, realChild)) {
-            packages.push(this.invalidPackage(root, rootPath, directory, `目录路径越过 Root 边界: ${item.name}`));
+            packages.push(
+              this.invalidPackage(
+                root,
+                rootPath,
+                directory,
+                `目录路径越过 Root 边界: ${item.name}`,
+              ),
+            );
             continue;
           }
         } catch {
-          packages.push(this.invalidPackage(root, rootPath, directory, `无法解析目录: ${item.name}`));
+          packages.push(
+            this.invalidPackage(root, rootPath, directory, `无法解析目录: ${item.name}`),
+          );
           continue;
         }
         visit(child, depth + 1);
@@ -465,7 +536,11 @@ export class ApplicationSkillCatalog {
     };
   }
 
-  private inspectPackage(root: SkillRootView, rootPath: string, directory: string): PackageInspection {
+  private inspectPackage(
+    root: SkillRootView,
+    rootPath: string,
+    directory: string,
+  ): PackageInspection {
     const expectedRelativePath = relativeWithin(rootPath, directory) ?? ".";
     let source: string;
     try {
@@ -476,7 +551,12 @@ export class ApplicationSkillCatalog {
         !stat.isDirectory() ||
         relativeWithin(rootPath, source) !== expectedRelativePath
       ) {
-        return this.invalidPackage(root, rootPath, directory, "Skill 目录路径逃逸、符号链接或大小写不匹配");
+        return this.invalidPackage(
+          root,
+          rootPath,
+          directory,
+          "Skill 目录路径逃逸、符号链接或大小写不匹配",
+        );
       }
     } catch {
       return this.invalidPackage(root, rootPath, directory, "无法安全解析 Skill 目录");
@@ -489,7 +569,12 @@ export class ApplicationSkillCatalog {
         return this.invalidPackage(root, rootPath, directory, "SKILL.md 必须是普通文件");
       }
       if (stat.size > this.options.maxSkillBytes) {
-        return this.invalidPackage(root, rootPath, directory, `SKILL.md 超过 ${this.options.maxSkillBytes} 字节限制`);
+        return this.invalidPackage(
+          root,
+          rootPath,
+          directory,
+          `SKILL.md 超过 ${this.options.maxSkillBytes} 字节限制`,
+        );
       }
       content = fs.readFileSync(path.join(source, "SKILL.md"), "utf8");
     } catch {
@@ -519,7 +604,8 @@ export class ApplicationSkillCatalog {
     if (document.error || resources.errors.length > 0 || manifest.error) compatibility = "invalid";
     if (compatibility === "legacy") {
       if (!document.name) reasons.push("Legacy Skill 缺少标准 name");
-      else if (!STANDARD_SKILL_NAME.test(document.name)) reasons.push("Legacy Skill name 不符合开放规范");
+      else if (!STANDARD_SKILL_NAME.test(document.name))
+        reasons.push("Legacy Skill name 不符合开放规范");
       else if (document.name !== fallbackId) reasons.push("Legacy Skill name 与目录名不一致");
       if (!document.description || document.description.length > 1024) {
         reasons.push("Legacy Skill description 缺失或超过 1024 字符");
@@ -558,7 +644,9 @@ export class ApplicationSkillCatalog {
       if (group.length < 2) continue;
       for (const entry of group) {
         entry.status = "conflict";
-        entry.reasons.push("同一 scope 和 priority 下存在重复 Standard Skill identity；不会自动选择");
+        entry.reasons.push(
+          "同一 scope 和 priority 下存在重复 Standard Skill identity；不会自动选择",
+        );
       }
     }
   }

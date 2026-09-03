@@ -3,7 +3,7 @@
  *
  * Providers may request tools and receive normalized results, but they never
  * receive an executor or a local filesystem capability. The host owns every
- * execution, retry, limit, and durable trace decision.
+ * execution, retry, limit, cancellation, and durable trace decision.
  */
 export type AgentToolExecutionKind = "read" | "script";
 export type AgentTurnFinishReason =
@@ -15,7 +15,10 @@ export type ToolLoopStopReason =
   | "max_turns"
   | "tool_call_limit"
   | "invalid_turn"
-  | "provider_error";
+  | "provider_error"
+  | "cancelled"
+  | "recovery_confirmation_required"
+  | "recovery_invalid";
 
 export interface AgentToolCall {
   callId: string;
@@ -34,7 +37,7 @@ export interface AgentToolResult {
   callId: string;
   toolName: string;
   ok: boolean;
-  /** Host-provided data for the next Provider Turn. It is not written to the trace. */
+  /** Host-provided data for the next Provider Turn. It is never part of the renderer-safe trace. */
   output?: unknown;
   /** Bounded, non-secret audit/display summary. */
   summary: string;
@@ -46,6 +49,8 @@ export interface AgentToolResult {
 /** A local executor result; only the host may assign the execution kind. */
 export interface AgentToolExecution extends Omit<AgentToolResult, "attempts"> {
   kind: AgentToolExecutionKind;
+  /** Script retries are fail-closed unless the declared Tool explicitly sets this to true. */
+  idempotent?: boolean;
 }
 
 export interface ToolLoopMessage {
@@ -79,8 +84,21 @@ export interface ToolLoopExecutionContext {
   taskId?: string;
 }
 
+/** Metadata is resolved before execution so the durable call record can fail closed. */
+export interface ToolLoopCallPolicy {
+  kind: AgentToolExecutionKind;
+  idempotent: boolean;
+}
+
 export interface ToolLoopExecutor {
   execute(call: AgentToolCall, context: ToolLoopExecutionContext): Promise<AgentToolExecution>;
+  /** Host-side declaration lookup. Omission means non-idempotent. */
+  describeCall?(
+    call: AgentToolCall,
+    context: ToolLoopExecutionContext,
+  ): ToolLoopCallPolicy | Promise<ToolLoopCallPolicy>;
+  /** Best-effort cancellation of only executions this executor owns. */
+  cancel?(context: ToolLoopExecutionContext): boolean | void;
 }
 
 export interface ToolLoopSnapshot {
@@ -108,6 +126,27 @@ export interface PersistedScriptToolRun {
   artifacts: Array<{ handle: string; path: string; bytes: number }>;
 }
 
+export type ToolCallLifecycle =
+  "prepared" | "running" | "completed" | "interrupted" | "awaiting_confirmation" | "abandoned";
+
+export interface PersistedToolCallLifecycle {
+  type: "tool-call";
+  at: string;
+  runId: string;
+  turn: number;
+  callId: string;
+  toolName: string;
+  kind: AgentToolExecutionKind;
+  /** Default false: only an explicit Tool declaration enables automatic retry. */
+  idempotent: boolean;
+  status: ToolCallLifecycle;
+  attempts: number;
+  recoveryReason?: "application_restart" | "task_cancelled";
+  pendingAction?: "retry" | "abandon";
+  recoveryDecision?: "retry" | "abandon";
+  snapshot: ToolLoopSnapshot;
+}
+
 export type ToolLoopEvent =
   | { type: "started"; at: string; runId: string; snapshot: ToolLoopSnapshot }
   | {
@@ -120,6 +159,7 @@ export type ToolLoopEvent =
       toolCalls: PersistedToolCall[];
       snapshot: ToolLoopSnapshot;
     }
+  | PersistedToolCallLifecycle
   | {
       type: "tool-result";
       at: string;
@@ -143,8 +183,58 @@ export type ToolLoopEvent =
       snapshot: ToolLoopSnapshot;
     };
 
+/**
+ * Host-private recovery data. Implementations must never forward it to audit
+ * or renderer state: it can contain Provider-visible Tool input/output.
+ */
+export type ToolLoopPrivateEvent =
+  | { type: "turn"; runId: string; turn: number; toolCalls: AgentToolCall[] }
+  | { type: "tool-result"; runId: string; turn: number; callId: string; result: AgentToolResult };
+
 export interface ToolLoopPersistence {
-  append(event: ToolLoopEvent): void | Promise<void>;
+  /**
+   * Persist the public trace and optional private recovery payload atomically.
+   * The Tool Loop awaits this operation before executing or asking the Provider
+   * for another Turn.
+   */
+  append(event: ToolLoopEvent, privateEvent?: ToolLoopPrivateEvent): void | Promise<void>;
+}
+
+/** Durable host-only state supplied when continuing a previously interrupted run. */
+export interface ToolLoopRecoveryState {
+  runId: string;
+  events: ToolLoopEvent[];
+  privateEvents: ToolLoopPrivateEvent[];
+}
+
+export interface ToolLoopRecoveredCall {
+  turn: number;
+  call: AgentToolCall;
+  kind: AgentToolExecutionKind;
+  idempotent: boolean;
+  attempts: number;
+  status: ToolCallLifecycle | undefined;
+  /** Set only after a human selected retry for a non-idempotent interrupted call. */
+  recoveryDecision?: "retry";
+}
+
+export interface ToolLoopRecoveryPlan {
+  runId: string;
+  /** False when a completed durable stop exists or required private state is missing. */
+  resumable: boolean;
+  invalidReason?: string;
+  messages: ToolLoopMessage[];
+  nextTurnResults: AgentToolResult[];
+  turns: number;
+  toolCalls: number;
+  callsByName: Record<string, number>;
+  lastAssistantText: string;
+  /** The sole partially completed assistant Turn, if the process stopped mid-Turn. */
+  pendingTurn?: {
+    turn: number;
+    calls: ToolLoopRecoveredCall[];
+    completedResults: AgentToolResult[];
+  };
 }
 
 export interface ToolLoopRunOptions {
@@ -156,6 +246,10 @@ export interface ToolLoopRunOptions {
   initialMessages?: readonly ToolLoopMessage[];
   maxTurns?: number;
   maxCallsPerTool?: number;
+  /** Recovery plans are host-only; callers must not construct them from renderer state. */
+  recovery?: ToolLoopRecoveryPlan;
+  /** A task-owned cancellation signal checked before and after every execution. */
+  isCancelled?: () => boolean;
 }
 
 export interface ToolLoopRunResult {
@@ -224,8 +318,9 @@ function validTurn(turn: AgentTurn): string | undefined {
   return undefined;
 }
 
-function canRetry(execution: AgentToolExecution): boolean {
-  if (!execution.retryable || execution.kind !== "script" || execution.ok) return false;
+function canRetry(execution: AgentToolExecution, policy: ToolLoopCallPolicy): boolean {
+  if (!policy.idempotent || !execution.retryable || execution.kind !== "script" || execution.ok)
+    return false;
   const code = execution.errorCode?.toUpperCase() ?? "";
   return !NON_RETRYABLE_ERROR_MARKERS.some((marker) => code.includes(marker));
 }
@@ -262,25 +357,23 @@ function persistedScriptRun(result: AgentToolResult): PersistedScriptToolRun | u
   const artifacts = value.artifacts.flatMap((artifact) => {
     if (!artifact || typeof artifact !== "object" || Array.isArray(artifact)) return [];
     const item = artifact as Record<string, unknown>;
-    return typeof item.handle === "string" && typeof item.path === "string" && typeof item.bytes === "number" && Number.isFinite(item.bytes)
+    return typeof item.handle === "string" &&
+      typeof item.path === "string" &&
+      typeof item.bytes === "number"
       ? [{ handle: item.handle, path: item.path, bytes: item.bytes }]
       : [];
-  }).slice(0, 20);
+  });
   return {
     runId: value.runId,
     skillId: value.skillId,
     toolName: value.toolName,
-    durationMs: Math.max(0, Math.trunc(value.durationMs)),
+    durationMs: value.durationMs,
     backend: value.backend,
     artifacts,
   };
 }
 
-function limitResult(
-  call: AgentToolCall,
-  errorCode: "E_TOOL_CALL_LIMIT" | "E_TOOL_LOOP_STOPPED",
-  summary: string,
-): AgentToolResult {
+function limitResult(call: AgentToolCall, errorCode: string, summary: string): AgentToolResult {
   return {
     callId: call.callId,
     toolName: call.name,
@@ -292,21 +385,235 @@ function limitResult(
   };
 }
 
+function failedExecution(
+  call: AgentToolCall,
+  kind: AgentToolExecutionKind,
+  summary: string,
+): AgentToolExecution {
+  return {
+    kind,
+    callId: call.callId,
+    toolName: call.name,
+    ok: false,
+    summary,
+    errorCode: "E_TOOL_EXECUTION",
+    retryable: false,
+  };
+}
+
+function abandonedResult(call: AgentToolCall, attempts: number): AgentToolResult {
+  return {
+    callId: call.callId,
+    toolName: call.name,
+    ok: false,
+    summary: "Tool 调用已由人工放弃，未重新执行",
+    errorCode: "E_TOOL_ABANDONED",
+    retryable: false,
+    attempts,
+  };
+}
+
+function safePolicy(
+  value: ToolLoopCallPolicy | undefined,
+  fallbackKind: AgentToolExecutionKind,
+): ToolLoopCallPolicy {
+  return {
+    kind: value?.kind === "script" ? "script" : fallbackKind,
+    idempotent: value?.idempotent === true,
+  };
+}
+
+async function callPolicy(
+  executor: ToolLoopExecutor,
+  call: AgentToolCall,
+  context: ToolLoopExecutionContext,
+): Promise<ToolLoopCallPolicy> {
+  try {
+    return safePolicy(
+      await executor.describeCall?.(call, context),
+      call.name === "run_skill_script" ? "script" : "read",
+    );
+  } catch {
+    return { kind: call.name === "run_skill_script" ? "script" : "read", idempotent: false };
+  }
+}
+
+function stopped(events: readonly ToolLoopEvent[]): boolean {
+  return events.some((event) => event.type === "stopped");
+}
+
+function lifecycleEvents(
+  events: readonly ToolLoopEvent[],
+): Map<string, PersistedToolCallLifecycle> {
+  const states = new Map<string, PersistedToolCallLifecycle>();
+  for (const event of events) {
+    if (event.type === "tool-call") states.set(event.callId, event);
+  }
+  return states;
+}
+
+function cloneCall(call: AgentToolCall): AgentToolCall {
+  return { callId: call.callId, name: call.name, input: call.input };
+}
+
 /**
- * Runs a Provider-neutral conversation. Every returned Turn, each Tool Call
- * result, and the terminal decision are awaited through persistence before a
- * subsequent Provider request can occur.
+ * Reconstructs only the fully durable Provider history. A lifecycle without a
+ * terminal `completed`/`abandoned` record remains pending; it is never inferred
+ * to have succeeded merely because a process disappeared.
  */
+export function recoverToolLoop(state: ToolLoopRecoveryState): ToolLoopRecoveryPlan {
+  const events = state.events.filter((event) => event.runId === state.runId);
+  const privateEvents = state.privateEvents.filter((event) => event.runId === state.runId);
+  const invalid = (invalidReason: string): ToolLoopRecoveryPlan => ({
+    runId: state.runId,
+    resumable: false,
+    invalidReason,
+    messages: [],
+    nextTurnResults: [],
+    turns: 0,
+    toolCalls: 0,
+    callsByName: {},
+    lastAssistantText: "",
+  });
+  if (!events.length) return invalid("缺少 Tool Loop 持久化记录");
+  if (stopped(events)) return invalid("Tool Loop 已持久化停止状态");
+
+  const privateTurns = new Map<number, AgentToolCall[]>();
+  const privateResults = new Map<string, AgentToolResult>();
+  for (const event of privateEvents) {
+    if (event.type === "turn") privateTurns.set(event.turn, event.toolCalls.map(cloneCall));
+    if (event.type === "tool-result") privateResults.set(event.callId, event.result);
+  }
+  const lifecycles = lifecycleEvents(events);
+  const turns = events
+    .filter((event): event is Extract<ToolLoopEvent, { type: "turn" }> => event.type === "turn")
+    .sort((a, b) => a.turn - b.turn);
+  const messages: ToolLoopMessage[] = [];
+  const callsByName: Record<string, number> = {};
+  const seenStartedCalls = new Set<string>();
+  for (const event of events) {
+    if (event.type !== "tool-call" || seenStartedCalls.has(event.callId)) continue;
+    seenStartedCalls.add(event.callId);
+    callsByName[event.toolName] = (callsByName[event.toolName] ?? 0) + 1;
+  }
+
+  let lastAssistantText = "";
+  let nextTurnResults: AgentToolResult[] = [];
+  let pendingTurn: ToolLoopRecoveryPlan["pendingTurn"];
+  for (const turn of turns) {
+    const calls = privateTurns.get(turn.turn);
+    if (!calls || calls.length !== turn.toolCalls.length) {
+      return invalid(`Turn ${turn.turn} 缺少私有 Tool Call 记录`);
+    }
+    lastAssistantText = turn.assistantText;
+    const completedResults: AgentToolResult[] = [];
+    const pending: ToolLoopRecoveredCall[] = [];
+    for (const call of calls) {
+      const lifecycle = lifecycles.get(call.callId);
+      const result = privateResults.get(call.callId);
+      if (lifecycle?.status === "completed" && result) {
+        completedResults.push(result);
+        continue;
+      }
+      if (lifecycle?.status === "abandoned") {
+        completedResults.push(abandonedResult(call, lifecycle.attempts));
+        continue;
+      }
+      pending.push({
+        turn: turn.turn,
+        call,
+        kind: lifecycle?.kind ?? (call.name === "run_skill_script" ? "script" : "read"),
+        idempotent: lifecycle?.idempotent === true,
+        attempts: lifecycle?.attempts ?? 0,
+        status: lifecycle?.status,
+        ...(lifecycle?.recoveryDecision === "retry" ? { recoveryDecision: "retry" as const } : {}),
+      });
+    }
+
+    messages.push({
+      role: "assistant",
+      turn: turn.turn,
+      content: turn.assistantText,
+      ...(calls.length ? { toolCalls: calls.map(cloneCall) } : {}),
+    });
+    for (const result of completedResults)
+      messages.push({ role: "tool", turn: turn.turn, toolResult: result });
+
+    if (pending.length) {
+      pendingTurn = { turn: turn.turn, calls: pending, completedResults };
+      break;
+    }
+    nextTurnResults = completedResults;
+  }
+
+  const turnCount = turns.length ? turns.at(-1)!.turn : 0;
+  return {
+    runId: state.runId,
+    resumable: true,
+    messages,
+    nextTurnResults,
+    turns: turnCount,
+    toolCalls: seenStartedCalls.size,
+    callsByName,
+    lastAssistantText,
+    ...(pendingTurn ? { pendingTurn } : {}),
+  };
+}
+
+/** Public, idempotent lifecycle update used by application-start and task-cancel recovery. */
+export function interruptedToolCallEvents(
+  recovery: ToolLoopRecoveryPlan,
+  reason: "application_restart" | "task_cancelled",
+): PersistedToolCallLifecycle[] {
+  if (!recovery.resumable || !recovery.pendingTurn) return [];
+  return recovery.pendingTurn.calls
+    .filter(
+      (call) =>
+        call.status !== "interrupted" &&
+        call.status !== "awaiting_confirmation" &&
+        call.status !== "abandoned",
+    )
+    .map((call) => ({
+      type: "tool-call",
+      at: now(),
+      runId: recovery.runId,
+      turn: call.turn,
+      callId: call.call.callId,
+      toolName: call.call.name,
+      kind: call.kind,
+      idempotent: call.idempotent,
+      status: "interrupted",
+      attempts: call.attempts,
+      recoveryReason: reason,
+      pendingAction: call.idempotent ? "retry" : "abandon",
+      snapshot: {
+        runId: recovery.runId,
+        state: "partial",
+        turns: recovery.turns,
+        toolCalls: recovery.toolCalls,
+        stopReason: "cancelled",
+      },
+    }));
+}
+
 export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoopRunResult> {
   const maxTurns = normalizeLimit(options.maxTurns, DEFAULT_MAX_TURNS);
   const maxCallsPerTool = normalizeLimit(options.maxCallsPerTool, DEFAULT_MAX_CALLS_PER_TOOL);
-  const messages: ToolLoopMessage[] = [...(options.initialMessages ?? [])];
+  const context: ToolLoopExecutionContext = {
+    runId: options.runId,
+    ...(options.taskId ? { taskId: options.taskId } : {}),
+  };
+  const recovery = options.recovery;
+  const messages: ToolLoopMessage[] = [
+    ...(options.initialMessages ?? []),
+    ...(recovery?.messages ?? []),
+  ];
   const toolResults: AgentToolResult[] = [];
-  let nextTurnResults: AgentToolResult[] = [];
-  const toolCallsByName = new Map<string, number>();
-  let turns = 0;
-  let totalToolCalls = 0;
-  let lastAssistantText = "";
+  let nextTurnResults: AgentToolResult[] = recovery?.nextTurnResults ?? [];
+  const toolCallsByName = new Map<string, number>(Object.entries(recovery?.callsByName ?? {}));
+  let turns = recovery?.turns ?? 0;
+  let totalToolCalls = recovery?.toolCalls ?? 0;
+  let lastAssistantText = recovery?.lastAssistantText ?? "";
 
   const snapshot = (
     state: ToolLoopState,
@@ -320,22 +627,53 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
     ...(stopReason ? { stopReason } : {}),
     ...(stopDetail ? { stopDetail } : {}),
   });
-  const append = async (event: ToolLoopEvent): Promise<void> => {
-    await options.persistence?.append(event);
+  const append = async (
+    event: ToolLoopEvent,
+    privateEvent?: ToolLoopPrivateEvent,
+  ): Promise<void> => {
+    await options.persistence?.append(event, privateEvent);
   };
   const appendResult = async (turn: number, result: AgentToolResult): Promise<void> => {
+    await append(
+      {
+        type: "tool-result",
+        at: now(),
+        runId: options.runId,
+        turn,
+        callId: result.callId,
+        toolName: result.toolName,
+        ok: result.ok,
+        summary: result.summary,
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+        attempts: result.attempts,
+        ...(persistedScriptRun(result) ? { scriptRun: persistedScriptRun(result) } : {}),
+        snapshot: snapshot("running"),
+      },
+      { type: "tool-result", runId: options.runId, turn, callId: result.callId, result },
+    );
+  };
+  const appendLifecycle = async (
+    turn: number,
+    call: AgentToolCall,
+    policy: ToolLoopCallPolicy,
+    status: ToolCallLifecycle,
+    attempts: number,
+    details: Partial<
+      Pick<PersistedToolCallLifecycle, "recoveryReason" | "pendingAction" | "recoveryDecision">
+    > = {},
+  ): Promise<void> => {
     await append({
-      type: "tool-result",
+      type: "tool-call",
       at: now(),
       runId: options.runId,
       turn,
-      callId: result.callId,
-      toolName: result.toolName,
-      ok: result.ok,
-      summary: result.summary,
-      ...(result.errorCode ? { errorCode: result.errorCode } : {}),
-      attempts: result.attempts,
-      ...(persistedScriptRun(result) ? { scriptRun: persistedScriptRun(result) } : {}),
+      callId: call.callId,
+      toolName: call.name,
+      kind: policy.kind,
+      idempotent: policy.idempotent,
+      status,
+      attempts,
+      ...details,
       snapshot: snapshot("running"),
     });
   };
@@ -364,10 +702,143 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
       snapshot: finalSnapshot,
     };
   };
+  const cancelled = (): boolean => options.isCancelled?.() === true;
 
-  await append({ type: "started", at: now(), runId: options.runId, snapshot: snapshot("running") });
+  if (recovery && (!recovery.resumable || recovery.runId !== options.runId)) {
+    return stop("failed", "recovery_invalid", {
+      reason: recovery.invalidReason ?? "恢复检查点无效",
+    });
+  }
+  if (!recovery)
+    await append({
+      type: "started",
+      at: now(),
+      runId: options.runId,
+      snapshot: snapshot("running"),
+    });
+
+  const executeOne = async (
+    turn: number,
+    call: AgentToolCall,
+    policy: ToolLoopCallPolicy,
+    startingAttempts: number,
+    alreadyPersisted: boolean,
+    recoveryDecision?: "retry",
+  ): Promise<{ result?: AgentToolResult; cancelled?: true }> => {
+    let attempts = startingAttempts;
+    if (!alreadyPersisted) {
+      await appendLifecycle(turn, call, policy, "prepared", attempts);
+    }
+    if (cancelled()) {
+      await appendLifecycle(turn, call, policy, "interrupted", attempts, {
+        recoveryReason: "task_cancelled",
+      });
+      return { cancelled: true };
+    }
+    attempts += 1;
+    await appendLifecycle(
+      turn,
+      call,
+      policy,
+      "running",
+      attempts,
+      recoveryDecision ? { recoveryDecision } : {},
+    );
+    let execution: AgentToolExecution;
+    try {
+      execution = await options.executor.execute(call, context);
+    } catch {
+      execution = failedExecution(call, policy.kind, "本地 Tool Executor 失败");
+    }
+    if (cancelled()) {
+      await appendLifecycle(turn, call, policy, "interrupted", attempts, {
+        recoveryReason: "task_cancelled",
+      });
+      return { cancelled: true };
+    }
+    if (canRetry(execution, policy)) {
+      attempts += 1;
+      await appendLifecycle(turn, call, policy, "running", attempts);
+      try {
+        execution = await options.executor.execute(call, context);
+      } catch {
+        execution = failedExecution(call, policy.kind, "本地 Script Tool Executor 重试失败");
+      }
+      if (cancelled()) {
+        await appendLifecycle(turn, call, policy, "interrupted", attempts, {
+          recoveryReason: "task_cancelled",
+        });
+        return { cancelled: true };
+      }
+    }
+    const result = toResult(execution, attempts);
+    // A terminal lifecycle update is durable before the result can be sent to a later Provider Turn.
+    await appendLifecycle(turn, call, policy, "completed", attempts);
+    await appendResult(turn, result);
+    return { result };
+  };
+
+  if (recovery?.pendingTurn) {
+    const replayResults = new Map(
+      recovery.pendingTurn.completedResults.map((result) => [result.callId, result]),
+    );
+    for (const pending of recovery.pendingTurn.calls) {
+      if (pending.status === "abandoned") {
+        const result = abandonedResult(pending.call, pending.attempts);
+        replayResults.set(result.callId, result);
+        await appendResult(pending.turn, result);
+        continue;
+      }
+      if (!pending.idempotent && pending.recoveryDecision !== "retry") {
+        await appendLifecycle(
+          pending.turn,
+          pending.call,
+          { kind: pending.kind, idempotent: false },
+          "awaiting_confirmation",
+          pending.attempts,
+          { recoveryReason: "application_restart", pendingAction: "retry" },
+        );
+        return stop("partial", "recovery_confirmation_required", {
+          callId: pending.call.callId,
+          toolName: pending.call.name,
+        });
+      }
+      const executed = await executeOne(
+        pending.turn,
+        pending.call,
+        { kind: pending.kind, idempotent: pending.idempotent },
+        pending.attempts,
+        true,
+        pending.recoveryDecision,
+      );
+      if (executed.cancelled) return stop("partial", "cancelled");
+      if (executed.result) replayResults.set(executed.result.callId, executed.result);
+    }
+    const ordered = [
+      ...recovery.pendingTurn.completedResults,
+      ...recovery.pendingTurn.calls.flatMap((pending) => {
+        const result = replayResults.get(pending.call.callId);
+        return result ? [result] : [];
+      }),
+    ].filter(
+      (result, index, all) =>
+        all.findIndex((candidate) => candidate.callId === result.callId) === index,
+    );
+    for (const result of ordered) {
+      if (
+        !messages.some(
+          (message) => message.role === "tool" && message.toolResult?.callId === result.callId,
+        )
+      ) {
+        messages.push({ role: "tool", turn: recovery.pendingTurn.turn, toolResult: result });
+      }
+      toolResults.push(result);
+    }
+    nextTurnResults = ordered;
+  }
 
   while (turns < maxTurns) {
+    if (cancelled()) return stop("partial", "cancelled");
     let turn: AgentTurn;
     try {
       turn = await options.provider.nextTurn({
@@ -391,37 +862,37 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
       role: "assistant",
       turn: turns,
       content: turn.assistantText,
-      ...(turn.toolCalls.length ? { toolCalls: turn.toolCalls.map((call) => ({ ...call })) } : {}),
+      ...(turn.toolCalls.length ? { toolCalls: turn.toolCalls.map(cloneCall) } : {}),
     });
-    await append({
-      type: "turn",
-      at: now(),
-      runId: options.runId,
-      turn: turns,
-      assistantText: turn.assistantText,
-      finishReason: turn.finishReason,
-      toolCalls: turn.toolCalls.map((call) => ({
-        callId: call.callId,
-        name: call.name,
-        inputSummary: summarize(call.input),
-      })),
-      snapshot: snapshot("running"),
-    });
+    await append(
+      {
+        type: "turn",
+        at: now(),
+        runId: options.runId,
+        turn: turns,
+        assistantText: turn.assistantText,
+        finishReason: turn.finishReason,
+        toolCalls: turn.toolCalls.map((call) => ({
+          callId: call.callId,
+          name: call.name,
+          inputSummary: summarize(call.input),
+        })),
+        snapshot: snapshot("running"),
+      },
+      { type: "turn", runId: options.runId, turn: turns, toolCalls: turn.toolCalls.map(cloneCall) },
+    );
 
     if (turn.toolCalls.length === 0) {
       return stop(
         turn.finishReason === "stop" ? "completed" : "partial",
         turn.finishReason === "stop" ? "provider_stop" : "provider_finished",
-        {
-          finishReason: turn.finishReason,
-        },
+        { finishReason: turn.finishReason },
       );
     }
 
     const turnResults: AgentToolResult[] = [];
     let limitDetail: Record<string, unknown> | undefined;
-    for (let index = 0; index < turn.toolCalls.length; index += 1) {
-      const call = turn.toolCalls[index]!;
+    for (const call of turn.toolCalls) {
       if (limitDetail) {
         const result = limitResult(
           call,
@@ -445,49 +916,12 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
         continue;
       }
 
+      const policy = await callPolicy(options.executor, call, context);
       toolCallsByName.set(call.name, calls + 1);
       totalToolCalls += 1;
-      let execution: AgentToolExecution;
-      try {
-        execution = await options.executor.execute(call, {
-          runId: options.runId,
-          taskId: options.taskId,
-        });
-      } catch {
-        execution = {
-          kind: "read",
-          callId: call.callId,
-          toolName: call.name,
-          ok: false,
-          summary: "本地 Tool Executor 失败",
-          errorCode: "E_TOOL_EXECUTION",
-          retryable: false,
-        };
-      }
-      let result = toResult(execution, 1);
-      await appendResult(turns, result);
-
-      if (canRetry(execution)) {
-        try {
-          execution = await options.executor.execute(call, {
-            runId: options.runId,
-            taskId: options.taskId,
-          });
-        } catch {
-          execution = {
-            kind: "script",
-            callId: call.callId,
-            toolName: call.name,
-            ok: false,
-            summary: "本地 Script Tool Executor 重试失败",
-            errorCode: "E_TOOL_EXECUTION",
-            retryable: false,
-          };
-        }
-        result = toResult(execution, 2);
-        await appendResult(turns, result);
-      }
-      turnResults.push(result);
+      const executed = await executeOne(turns, call, policy, 0, false);
+      if (executed.cancelled) return stop("partial", "cancelled");
+      if (executed.result) turnResults.push(executed.result);
     }
 
     for (const result of turnResults) {

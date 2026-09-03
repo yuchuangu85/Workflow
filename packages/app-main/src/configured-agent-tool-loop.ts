@@ -12,7 +12,10 @@ import {
   type AgentToolLoopScope,
 } from "./agent-service";
 import { ApplicationSkillActivationService } from "./application-skill-activation";
-import { ApplicationSkillRuntimeError, ApplicationSkillRuntimeService } from "./application-skill-runtime";
+import {
+  ApplicationSkillRuntimeError,
+  ApplicationSkillRuntimeService,
+} from "./application-skill-runtime";
 import { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
 import {
   ApplicationSkillScopedToolExecutor,
@@ -35,17 +38,48 @@ function resolveVault(vault: Vault, ref: string): Promise<string> {
 function repairAction(code: string): AgentSkillRepairAction {
   if (code === "E_SKILL_GRANT_REQUIRED" || code === "E_SKILL_GRANT_INVALID") return "grant_trust";
   if (code === "E_SKILL_ENVIRONMENT_REQUIRED") return "prepare_environment";
-  if (code === "E_SKILL_PYTHON_NOT_CONFIGURED" || code === "E_SKILL_PYTHON_INVALID") return "configure_python";
+  if (code === "E_SKILL_PYTHON_NOT_CONFIGURED" || code === "E_SKILL_PYTHON_INVALID")
+    return "configure_python";
   return "rescan_or_fix_root";
 }
 
-function blocked(scope: AgentToolLoopScope, error: ApplicationSkillRuntimeError): AgentSkillBlockedError {
+function blocked(
+  scope: AgentToolLoopScope,
+  error: ApplicationSkillRuntimeError,
+): AgentSkillBlockedError {
   return new AgentSkillBlockedError({
     agentId: scope.agentId,
     skillId: scope.pinnedSkillId!,
     reasonCode: error.code,
     repairAction: repairAction(error.code),
     selection: scope,
+  });
+}
+
+function recoveredActivations(
+  scope: AgentToolLoopScope,
+): Array<{ activationId: string; skillId: string }> {
+  const seen = new Set<string>();
+  return (scope.recovery?.messages ?? []).flatMap((message) => {
+    const result = message.toolResult;
+    const output = result?.output;
+    if (
+      !result?.ok ||
+      result.toolName !== "load_skill" ||
+      !output ||
+      typeof output !== "object" ||
+      Array.isArray(output)
+    )
+      return [];
+    const activation = output as Record<string, unknown>;
+    if (
+      typeof activation.activationId !== "string" ||
+      typeof activation.skillId !== "string" ||
+      seen.has(activation.activationId)
+    )
+      return [];
+    seen.add(activation.activationId);
+    return [{ activationId: activation.activationId, skillId: activation.skillId }];
   });
 }
 
@@ -86,10 +120,12 @@ export function createConfiguredAgentToolLoop(
         tools: APPLICATION_SKILL_TOOL_DEFINITIONS,
         providerId: llm.default,
       }),
-      executorFactory: (scope) => new ApplicationSkillScopedToolExecutor(activation, runner, {
-        allowedSkillIds: scope.allowedSkillIds,
-        advertisedSkills: scope.candidates,
-      }),
+      executorFactory: (scope) =>
+        new ApplicationSkillScopedToolExecutor(activation, runner, {
+          allowedSkillIds: scope.allowedSkillIds,
+          advertisedSkills: scope.candidates,
+          restoredActivations: recoveredActivations(scope),
+        }),
       preflightPinnedSkill: (scope) => {
         try {
           runtime.preparedExecution({ skillId: scope.pinnedSkillId! });

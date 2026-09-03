@@ -55,28 +55,32 @@ const workflow = {
   },
 } as unknown as JiraWorkflowService;
 
-const registry = new TaskRegistry({
-  tickets,
-  tasks,
-  audit,
-  gate,
-  jira: fakeJira,
-  workflow,
-  downloadRoot: path.join(dir, "downloads"),
-  sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-  onEvent: (topic, payload) => events.push({ topic, payload: payload as Record<string, unknown> }),
-  upsertTicket: (t) =>
-    tickets.upsert({
-      ...t,
-      components: JSON.stringify(t.components),
-      labels: JSON.stringify(t.labels),
-      fix_versions: JSON.stringify(t.fixVersions),
-      affects_versions: JSON.stringify(t.affectsVersions),
-      description_md: t.descriptionMd,
-      created_at: t.createdAt,
-      updated_at: t.updatedAt,
-    }),
-}, { maxConcurrentTasks: 5 });
+const registry = new TaskRegistry(
+  {
+    tickets,
+    tasks,
+    audit,
+    gate,
+    jira: fakeJira,
+    workflow,
+    downloadRoot: path.join(dir, "downloads"),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+    onEvent: (topic, payload) =>
+      events.push({ topic, payload: payload as Record<string, unknown> }),
+    upsertTicket: (t) =>
+      tickets.upsert({
+        ...t,
+        components: JSON.stringify(t.components),
+        labels: JSON.stringify(t.labels),
+        fix_versions: JSON.stringify(t.fixVersions),
+        affects_versions: JSON.stringify(t.affectsVersions),
+        description_md: t.descriptionMd,
+        created_at: t.createdAt,
+        updated_at: t.updatedAt,
+      }),
+  },
+  { maxConcurrentTasks: 5 },
+);
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -110,29 +114,32 @@ function createBlockingN1Registry(ticketKey: string) {
     created_at: "2026-02-03T00:00:00.000Z",
     updated_at: "2026-02-04T00:00:00.000Z",
   });
-  const blockingRegistry = new TaskRegistry({
-    tickets,
-    tasks,
-    audit,
-    gate: new GateManager(),
-    jira: undefined,
-    ticketSource: source,
-    workflow,
-    downloadRoot: path.join(dir, `downloads-${ticketKey}`),
-    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-    onEvent: () => undefined,
-    upsertTicket: (t) =>
-      tickets.upsert({
-        ...t,
-        components: JSON.stringify(t.components),
-        labels: JSON.stringify(t.labels),
-        fix_versions: JSON.stringify(t.fixVersions),
-        affects_versions: JSON.stringify(t.affectsVersions),
-        description_md: t.descriptionMd,
-        created_at: t.createdAt,
-        updated_at: t.updatedAt,
-      }),
-  }, { maxConcurrentTasks: 1 });
+  const blockingRegistry = new TaskRegistry(
+    {
+      tickets,
+      tasks,
+      audit,
+      gate: new GateManager(),
+      jira: undefined,
+      ticketSource: source,
+      workflow,
+      downloadRoot: path.join(dir, `downloads-${ticketKey}`),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      onEvent: () => undefined,
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    },
+    { maxConcurrentTasks: 1 },
+  );
   return { registry: blockingRegistry, calls: () => calls, resolveFirst };
 }
 
@@ -199,7 +206,8 @@ describe("日志下载来源扫描", () => {
   it("N2 把扫描结果持久化到日志下载确认检查点", async () => {
     const ticket = {
       ...fakeTicket("MX-LOG-SOURCES"),
-      descriptionMd: "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
+      descriptionMd:
+        "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
     };
     const sourceRegistry = new TaskRegistry({
       tickets,
@@ -314,7 +322,9 @@ describe("TaskRunner（S17 全流程）", () => {
     await waitFor(() => runner.state.phase === "VERIFIED" && runner.pending?.gate === "VERIFY");
     // 验证不通过 → 回 ANALYZING（FSM 回退路径）
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
@@ -328,7 +338,9 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "方案不可行");
     expect(runner.state.phase).toBe("FAILED");
     runner.retry();
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY");
@@ -370,7 +382,11 @@ describe("TaskRunner（S17 全流程）", () => {
       await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
       expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
       expect(runner.queueState).toBe("RUNNING");
-      expect(tasks.get(runner.state.id)).toMatchObject({ phase: "FETCHED", node_index: 1, queue_state: "RUNNING" });
+      expect(tasks.get(runner.state.id)).toMatchObject({
+        phase: "FETCHED",
+        node_index: 1,
+        queue_state: "RUNNING",
+      });
     } finally {
       race.resolveFirst(fakeTicket("MX-ABORT-RETRY"));
     }
@@ -508,7 +524,9 @@ describe("TaskRunner N5 源码配置门禁", () => {
     const sourcePath = fs.mkdtempSync(path.join(dir, "source-configured-"));
     sources.push({ id: "configured", name: "已配置源码", path: sourcePath });
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -556,7 +574,9 @@ describe("TaskRunner N5 源码配置门禁", () => {
     expect(runner.pending?.gate).toBe("SOURCE_SELECT");
 
     await runner.decide(runner.pending!.approvalId, "approve", { repositoryId: "library" });
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -596,7 +616,7 @@ describe("TaskRunner G1 修复方案多轮人机确认", () => {
       }),
       expect.objectContaining({ role: "assistant", revision: 2 }),
     ]);
-    expect((tasks.get(runner.state.id)?.output_json ?? "")).toContain("空指针防护");
+    expect(tasks.get(runner.state.id)?.output_json ?? "").toContain("空指针防护");
     expect(
       events.some(
         (event) =>
@@ -664,7 +684,14 @@ describe("TaskRunner Agent 分析集成", () => {
             selectionReason: "Top deterministic metadata candidates matched the ticket.",
             catalogSize: 1,
             skillId: "workspace/log-analysis",
-            candidates: [{ id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs", score: 42 }],
+            candidates: [
+              {
+                id: "workspace/log-analysis",
+                name: "log-analysis",
+                description: "Analyze logs",
+                score: 42,
+              },
+            ],
           });
           await input.onToolLoopEvent?.({
             type: "tool-result",
@@ -682,7 +709,13 @@ describe("TaskRunner Agent 分析集成", () => {
               toolName: "analyze-log",
               durationMs: 4,
               backend: "trusted-local",
-              artifacts: [{ handle: "application-skill-artifact://skill-run-1/report.json", path: "report.json", bytes: 8 }],
+              artifacts: [
+                {
+                  handle: "application-skill-artifact://skill-run-1/report.json",
+                  path: "report.json",
+                  bytes: 8,
+                },
+              ],
             },
             snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 1, toolCalls: 1 },
           });
@@ -778,7 +811,9 @@ describe("TaskRunner Agent 分析集成", () => {
         artifacts: [{ path: "report.json", bytes: 8 }],
       },
     });
-    expect(audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 })).toHaveLength(3);
+    expect(
+      audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 }),
+    ).toHaveLength(3);
     expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
     expect(runner.output.plan).toMatchObject({
       summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
@@ -813,7 +848,6 @@ describe("TaskRunner Agent 分析集成", () => {
   });
 });
 
-
 it("pauses N5 with actionable repair data when a pinned Application Skill is blocked", async () => {
   const blockedRegistry = new TaskRegistry({
     tickets,
@@ -826,7 +860,13 @@ it("pauses N5 with actionable repair data when a pinned Application Skill is blo
     sourceRepositories: () => [{ id: "source-blocked", name: "源码", path: dir }],
     agentExecution: {
       async route() {
-        return { primary: ["blocked-agent"], confidence: 1, reason: "test", source: "l1", evidenceRefs: [] };
+        return {
+          primary: ["blocked-agent"],
+          confidence: 1,
+          reason: "test",
+          source: "l1",
+          evidenceRefs: [],
+        };
       },
       async analyze() {
         throw new AgentSkillBlockedError({
@@ -838,7 +878,9 @@ it("pauses N5 with actionable repair data when a pinned Application Skill is blo
             mode: "pinned",
             selectionReason: "Pinned by test.",
             catalogSize: 1,
-            candidates: [{ id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs" }],
+            candidates: [
+              { id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs" },
+            ],
             allowedSkillIds: ["workspace/log-analysis"],
             pinnedSkillId: "workspace/log-analysis",
           },
@@ -846,16 +888,17 @@ it("pauses N5 with actionable repair data when a pinned Application Skill is blo
       },
     },
     onEvent: () => undefined,
-    upsertTicket: (t) => tickets.upsert({
-      ...t,
-      components: JSON.stringify(t.components),
-      labels: JSON.stringify(t.labels),
-      fix_versions: JSON.stringify(t.fixVersions),
-      affects_versions: JSON.stringify(t.affectsVersions),
-      description_md: t.descriptionMd,
-      created_at: t.createdAt,
-      updated_at: t.updatedAt,
-    }),
+    upsertTicket: (t) =>
+      tickets.upsert({
+        ...t,
+        components: JSON.stringify(t.components),
+        labels: JSON.stringify(t.labels),
+        fix_versions: JSON.stringify(t.fixVersions),
+        affects_versions: JSON.stringify(t.affectsVersions),
+        description_md: t.descriptionMd,
+        created_at: t.createdAt,
+        updated_at: t.updatedAt,
+      }),
   });
 
   const runner = await blockedRegistry.create("MX-AGENT-SKILL-BLOCKED");
@@ -872,4 +915,132 @@ it("pauses N5 with actionable repair data when a pinned Application Skill is blo
   });
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
   await waitFor(() => runner.pending?.gate === "AGENT_SKILL_REPAIR");
+});
+
+describe("Skill Tool Loop recovery", () => {
+  it("restores an interrupted non-idempotent call as a safe confirmation gate without exposing its private input", () => {
+    const taskId = "task-recovery-confirmation";
+    const ticketKey = "MX-RECOVERY-CONFIRM";
+    tickets.upsert({
+      ...fakeTicket(ticketKey),
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "",
+      created_at: "2026-09-03T00:00:00.000Z",
+      updated_at: "2026-09-03T00:00:00.000Z",
+    });
+    const runId = "agent-task-recovery-confirmation-agent-1";
+    tasks.upsert({
+      id: taskId,
+      ticket_key: ticketKey,
+      phase: "LOCATING",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 5,
+      output_json: JSON.stringify({
+        _agentToolLoopRecovery: {
+          version: 1,
+          runs: {
+            [runId]: {
+              events: [
+                {
+                  type: "started",
+                  at: "2026-09-03T00:00:00.000Z",
+                  runId,
+                  snapshot: { runId, state: "running", turns: 0, toolCalls: 0 },
+                },
+                {
+                  type: "turn",
+                  at: "2026-09-03T00:00:01.000Z",
+                  runId,
+                  turn: 1,
+                  assistantText: "run",
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    { callId: "write", name: "run_skill_script", inputSummary: "[private]" },
+                  ],
+                  snapshot: { runId, state: "running", turns: 1, toolCalls: 0 },
+                },
+                {
+                  type: "tool-call",
+                  at: "2026-09-03T00:00:02.000Z",
+                  runId,
+                  turn: 1,
+                  callId: "write",
+                  toolName: "run_skill_script",
+                  kind: "script",
+                  idempotent: false,
+                  status: "running",
+                  attempts: 1,
+                  snapshot: { runId, state: "running", turns: 1, toolCalls: 1 },
+                },
+              ],
+              privateEvents: [
+                {
+                  type: "turn",
+                  runId,
+                  turn: 1,
+                  toolCalls: [
+                    {
+                      callId: "write",
+                      name: "run_skill_script",
+                      input: { secret: "never-rendered" },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }),
+      pending_json: null,
+      last_error: null,
+      created_at: "2026-09-03T00:00:00.000Z",
+      updated_at: "2026-09-03T00:00:00.000Z",
+    });
+    const restored = new TaskRegistry({
+      tickets,
+      tasks,
+      audit,
+      gate: new GateManager(),
+      jira: fakeJira,
+      workflow,
+      downloadRoot: path.join(dir, "downloads-recovery-confirmation"),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      onEvent: () => undefined,
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    });
+    restored.restorePersisted();
+    const runner = restored.get(taskId)!;
+    expect(runner.pending).toMatchObject({ gate: "AGENT_TOOL_RECOVERY" });
+    expect(runner.output.agentSkillRecovery).toMatchObject({
+      status: "awaiting_confirmation",
+      pendingAction: "retry_or_abandon",
+      calls: [{ callId: "write", idempotent: false }],
+    });
+    expect(JSON.stringify(runner.output.agentSkillRecovery)).not.toContain("never-rendered");
+    const stored = JSON.parse(tasks.get(taskId)!.output_json!);
+    expect(stored.agentSkillRecovery).toMatchObject({ status: "awaiting_confirmation" });
+    // The only durable terminal update created by recovery is interruption; it does not republish success/audit artifacts.
+    expect(
+      stored._agentToolLoopRecovery.runs[runId].events.filter(
+        (event: { type: string; status?: string }) =>
+          event.type === "tool-call" && event.status === "interrupted",
+      ),
+    ).toHaveLength(1);
+  });
 });
