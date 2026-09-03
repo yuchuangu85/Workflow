@@ -7,6 +7,7 @@ export * from "./bus";
 export * from "./blackboard";
 export * from "./context";
 export * from "./analyzer";
+export * from "./tool-loop";
 export * from "./router";
 export * from "./builtin/prompts";
 export * from "./builtin/agents";

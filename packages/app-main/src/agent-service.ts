@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import { randomUUID } from "crypto";
 import * as path from "path";
 import { TypedError } from "@mx/shared-ipc";
 import { createLogger } from "@mx/shared-telemetry";
@@ -8,6 +9,8 @@ import {
   buildContext,
   createBuiltinAgents,
   loadDeclarative,
+  parseResult,
+  runToolLoop,
 } from "@mx/agent-runtime";
 import type {
   Agent,
@@ -17,6 +20,9 @@ import type {
   Analyzer,
   EvidenceBundle,
   RouteDecision,
+  ToolLoopEvent,
+  ToolLoopExecutor,
+  ToolLoopProvider,
 } from "@mx/agent-runtime";
 import type { DeclarativeManifest } from "@mx/agent-runtime";
 import {
@@ -54,6 +60,8 @@ export interface AgentExecutionInput {
   evidence: EvidenceBundle;
   sourceRepository?: { id: string; path: string };
   history?: Array<{ at: string; actor: "human" | "ai"; note: string }>;
+  /** The TaskRunner persists each loop event before the Provider can receive a later Turn. */
+  onToolLoopEvent?: (event: ToolLoopEvent) => void | Promise<void>;
 }
 
 export interface AgentExecutionService {
@@ -76,9 +84,19 @@ export interface AgentSkillSelectionEvent {
   error?: string;
 }
 
+export interface AgentToolLoopOptions {
+  /** Provider requests Turns only; it never receives the local executor. */
+  provider: ToolLoopProvider;
+  /** Host-owned executor; Issue #6 wires this to read-only Application Skill operations. */
+  executor: ToolLoopExecutor;
+  maxTurns?: number;
+  maxCallsPerTool?: number;
+}
+
 export interface AgentServiceOptions {
   skillCatalog?: SkillCatalogProvider;
   onSkillSelection?: (event: AgentSkillSelectionEvent) => void;
+  toolLoop?: AgentToolLoopOptions;
 }
 
 const DEFAULT_STATE: AgentState = { version: 1, entries: {} };
@@ -427,11 +445,60 @@ export class AgentService implements AgentExecutionService {
     }
   }
 
+  private async analyzeWithToolLoop(
+    agent: Agent,
+    context: AgentContext,
+    input: AgentExecutionInput,
+  ): Promise<AgentResult> {
+    const toolLoop = this.options.toolLoop;
+    if (!toolLoop) return agent.analyze(context);
+    const prompt = (agent.descriptor as unknown as { prompt?: string }).prompt ?? "";
+    const result = await runToolLoop({
+      runId: `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`,
+      taskId: input.taskId,
+      provider: toolLoop.provider,
+      executor: toolLoop.executor,
+      ...(toolLoop.maxTurns === undefined ? {} : { maxTurns: toolLoop.maxTurns }),
+      ...(toolLoop.maxCallsPerTool === undefined ? {} : { maxCallsPerTool: toolLoop.maxCallsPerTool }),
+      persistence: { append: async (event) => input.onToolLoopEvent?.(event) },
+      initialMessages: [
+        {
+          role: "system",
+          content: [
+            prompt,
+            "Only request list_skills, load_skill, or read_skill_resource when needed. The host executes requests; do not claim local execution.",
+            "Finish with the existing AgentResult JSON contract.",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        },
+        {
+          role: "user",
+          content: JSON.stringify({ ticket: context.ticket, evidence: context.evidence, history: context.history ?? [] }),
+        },
+      ],
+    });
+    try {
+      return parseResult(agent.descriptor.id, result.lastAssistantText);
+    } catch (error) {
+      log.warn(
+        { agentId: agent.descriptor.id, runId: result.runId, stopReason: result.stopReason, error },
+        "Tool Loop 未返回可解析的 AgentResult，回退为确定性只读结果",
+      );
+      const fallback = resultFor(agent, context);
+      return {
+        ...fallback,
+        evidenceRefs: [...fallback.evidenceRefs, `tool-loop:${result.runId}`],
+      };
+    }
+  }
+
   async analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]> {
     const context = buildContext({ ...input, tools: { sourceRepository: input.sourceRepository } }).ctx;
     const agents = this.registry.resolve(agentIds);
     return Promise.all(
       agents.map(async (agent) => {
+        if (this.options.toolLoop) return this.analyzeWithToolLoop(agent, context, input);
         const skill = await this.skillFor(agent, input);
         return agent.analyze(skill ? { ...context, skills: [skill] } : context);
       }),

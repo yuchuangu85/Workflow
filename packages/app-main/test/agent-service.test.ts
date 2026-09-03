@@ -3,6 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { AgentService, type AgentSkillSelectionEvent } from "../src/agent-service";
+import type { AgentToolResult, ToolLoopEvent, ToolLoopProviderInput } from "@mx/agent-runtime";
 import type { SkillCatalogProvider } from "../src/agent-skill-catalog";
 
 function service(options?: ConstructorParameters<typeof AgentService>[2]): AgentService {
@@ -137,4 +138,73 @@ describe("AgentService", () => {
     ]);
     expect(JSON.stringify(events)).not.toContain("print('recover')");
   });
+});
+
+
+it("通过受控 Provider 运行持久化 Tool Loop，并在下一 Turn 回填 Host 执行的结果", async () => {
+  const events: ToolLoopEvent[] = [];
+  const providerCalls: Array<{ turn: number; results: readonly AgentToolResult[] }> = [];
+  const toolCalls: string[] = [];
+  const controlledProvider = {
+    nextTurn: async (input: ToolLoopProviderInput) => {
+      providerCalls.push({ turn: input.turn, results: input.toolResults });
+      return input.turn === 1
+        ? {
+            assistantText: "先读取目录",
+            toolCalls: [{ callId: "catalog-1", name: "list_skills", input: {} }],
+            finishReason: "tool_calls" as const,
+          }
+        : {
+            assistantText: JSON.stringify({
+              agentId: "checkout-review",
+              hypotheses: [],
+              suspects: [],
+              confidence: 0.8,
+              evidenceRefs: ["catalog"],
+            }),
+            toolCalls: [],
+            finishReason: "stop" as const,
+          };
+    },
+  };
+  const agents = service({
+    toolLoop: {
+      provider: controlledProvider,
+      executor: {
+        execute: async (toolCall) => {
+          toolCalls.push(toolCall.name);
+          return {
+            kind: "read" as const,
+            callId: toolCall.callId,
+            toolName: toolCall.name,
+            ok: true,
+            output: [{ id: "checkout-recovery" }],
+            summary: "1 Application Skill listed",
+          };
+        },
+      },
+    },
+  });
+  agents.save(manifest);
+
+  const results = await agents.analyze(
+    {
+      taskId: "task-tool-loop",
+      ticket: { key: "MX-TOOL", title: "结算失败" },
+      evidence: { summary: "结算失败" },
+      onToolLoopEvent: async (event) => void events.push(event),
+    },
+    [manifest.id],
+  );
+
+  expect(toolCalls).toEqual(["list_skills"]);
+  expect(providerCalls).toEqual([
+    { turn: 1, results: [] },
+    {
+      turn: 2,
+      results: [expect.objectContaining({ callId: "catalog-1", toolName: "list_skills", ok: true })],
+    },
+  ]);
+  expect(events.map((event) => event.type)).toEqual(["started", "turn", "tool-result", "turn", "stopped"]);
+  expect(results).toEqual([expect.objectContaining({ agentId: manifest.id, confidence: 0.8, evidenceRefs: ["catalog"] })]);
 });

@@ -19,7 +19,7 @@ import type {
 } from "@mx/task-core";
 import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
 import type { RenderContext, SkillStore } from "@mx/skill-engine";
-import type { AgentResult, EvidenceBundle } from "@mx/agent-runtime";
+import type { AgentResult, EvidenceBundle, ToolLoopEvent } from "@mx/agent-runtime";
 import type { AgentExecutionInput, AgentExecutionService } from "./agent-service";
 import type { JiraTicketSource } from "./jira-mcp-source";
 
@@ -288,6 +288,27 @@ export class TaskRunner {
     };
   }
 
+  private recordToolLoopEvent(event: ToolLoopEvent): void {
+    const existing = this.output.agentToolLoops;
+    const loops =
+      existing && typeof existing === "object" && !Array.isArray(existing)
+        ? (existing as Record<string, unknown>)
+        : {};
+    loops[event.runId] = event.snapshot;
+    this.output.agentToolLoops = loops;
+    this.output.agentToolLoop = event.snapshot;
+    // The Tool Loop awaits this callback. Therefore the checkpoint and audit
+    // below are durable before it may request the next Provider Turn.
+    this.persist();
+    this.deps.audit.append({
+      actor: "system",
+      action: "agent.tool_loop",
+      taskId: this.state.id,
+      payload: event,
+    });
+    this.emit("task.tool_loop", { taskId: this.state.id, snapshot: event.snapshot });
+  }
+
   private agentInput(
     sourceRepository?: SourceRepository,
     history?: AgentExecutionInput["history"],
@@ -308,6 +329,7 @@ export class TaskRunner {
       evidence,
       sourceRepository,
       history,
+      onToolLoopEvent: (event) => this.recordToolLoopEvent(event),
     };
   }
 

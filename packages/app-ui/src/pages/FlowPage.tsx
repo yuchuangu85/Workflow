@@ -8,6 +8,7 @@ import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
 import { RichText } from "../components/RichText";
 import { looksLikeHtml } from "../rich-text";
+import { toolLoopStatusBadge } from "../task-status";
 
 interface Props {
   bridge: IpcBridge;
@@ -274,6 +275,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const flowStatusLabel = view.status === "ABORTED" ? "中止" : isQueued ? t("排队中") : view.phase;
   const flowStatusTone =
     isQueued ? "purple" : view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue";
+  const toolLoopStatus = toolLoopStatusBadge(view.output);
   const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
   const canContinue =
     view.live &&
@@ -340,6 +342,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
           {view.ticketKey} {t("分析流程")}
         </h2>
         <StatusBadge text={flowStatusLabel} tone={flowStatusTone} />
+        {toolLoopStatus && <StatusBadge text={toolLoopStatus.label} tone={toolLoopStatus.tone} />}
         {view.lastError && view.status !== "ABORTED" && (
           <span className="error-message">{view.lastError}</span>
         )}

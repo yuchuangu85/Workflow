@@ -655,6 +655,27 @@ describe("TaskRunner Agent 分析集成", () => {
             sourceRepository: input.sourceRepository,
             history: input.history?.map(({ actor, note }) => ({ actor, note })),
           });
+          await input.onToolLoopEvent?.({
+            type: "started",
+            at: "2026-09-03T00:00:00.000Z",
+            runId: "tool-loop-checkpoint",
+            snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 0, toolCalls: 0 },
+          });
+          await input.onToolLoopEvent?.({
+            type: "stopped",
+            at: "2026-09-03T00:00:01.000Z",
+            runId: "tool-loop-checkpoint",
+            stopReason: "max_turns",
+            stopDetail: { maxTurns: 8 },
+            snapshot: {
+              runId: "tool-loop-checkpoint",
+              state: "partial",
+              turns: 8,
+              toolCalls: 8,
+              stopReason: "max_turns",
+              stopDetail: { maxTurns: 8 },
+            },
+          });
           return [
             {
               agentId: "checkout-agent",
@@ -708,6 +729,16 @@ describe("TaskRunner Agent 分析集成", () => {
     });
     expect(runner.output.route).toMatchObject({ agents: ["checkout-agent"] });
     expect(runner.output.agentResult).toMatchObject({ agentId: "checkout-agent" });
+    expect(runner.output.agentToolLoop).toMatchObject({
+      state: "partial",
+      turns: 8,
+      stopReason: "max_turns",
+      stopDetail: { maxTurns: 8 },
+    });
+    expect(JSON.parse(tasks.get(runner.state.id)!.output_json)).toMatchObject({
+      agentToolLoop: { state: "partial", stopReason: "max_turns" },
+    });
+    expect(audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 })).toHaveLength(2);
     expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
     expect(runner.output.plan).toMatchObject({
       summary: "Agent 修复方案：补齐结算成功后的状态刷新。",

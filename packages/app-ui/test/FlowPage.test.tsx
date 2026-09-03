@@ -815,3 +815,36 @@ describe("FlowPage（S17）", () => {
     expect(screen.queryByRole("button", { name: /继续执行/ })).toBeNull();
   });
 });
+
+
+describe("FlowPage Agent Tool Loop 状态", () => {
+  it("展示已持久化的运行中、部分完成和回合上限停止状态", async () => {
+    const running: TaskView = {
+      ...baseView,
+      pending: null,
+      output: {
+        agentToolLoop: { runId: "run-1", state: "running", turns: 2, toolCalls: 2 },
+      },
+    };
+    const { bridge } = makeBridge(running);
+    const rendered = render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    expect(await screen.findByText("Skill 工具运行中")).toBeTruthy();
+
+    const partial: TaskView = {
+      ...running,
+      output: {
+        agentToolLoop: {
+          runId: "run-1",
+          state: "partial",
+          turns: 8,
+          toolCalls: 8,
+          stopReason: "max_turns",
+          stopDetail: { maxTurns: 8 },
+        },
+      },
+    };
+    const next = makeBridge(partial);
+    rendered.rerender(<FlowPage bridge={next.bridge} taskId="t1" onBack={vi.fn()} />);
+    expect(await screen.findByText("Skill 部分完成：达到 8 Turn 上限")).toBeTruthy();
+  });
+});

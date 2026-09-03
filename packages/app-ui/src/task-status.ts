@@ -75,3 +75,26 @@ export const TASK_GROUP_LABELS: Record<TaskGroup, string> = {
   done: "已完成",
   failed: "失败",
 };
+
+/** Agent Tool Loop is projected from the TaskRunner checkpoint; no live-only state is required. */
+export function toolLoopStatusBadge(output: Record<string, unknown>): LocalStatusBadge | undefined {
+  const raw = output.agentToolLoop;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const loop = raw as Record<string, unknown>;
+  if (loop.state === "running") return { label: "Skill 工具运行中", tone: "blue" };
+  if (loop.state === "completed") return { label: "Skill 工具已完成", tone: "green" };
+  if (loop.state !== "partial") return undefined;
+  const detail =
+    loop.stopDetail && typeof loop.stopDetail === "object" && !Array.isArray(loop.stopDetail)
+      ? (loop.stopDetail as Record<string, unknown>)
+      : {};
+  if (loop.stopReason === "max_turns") {
+    const maxTurns = typeof detail.maxTurns === "number" ? detail.maxTurns : 8;
+    return { label: `Skill 部分完成：达到 ${maxTurns} Turn 上限`, tone: "yellow" };
+  }
+  if (loop.stopReason === "tool_call_limit") {
+    const toolName = typeof detail.toolName === "string" ? `（${detail.toolName}）` : "";
+    return { label: `Skill 部分完成：达到工具调用上限${toolName}`, tone: "yellow" };
+  }
+  return { label: "Skill 部分完成：运行已停止", tone: "yellow" };
+}
