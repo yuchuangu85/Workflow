@@ -12,6 +12,7 @@
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.267",
     "@jira/llm-client": "workspace:*",
     "@jira/shared-ipc": "workspace:*",
     "@jira/shared-telemetry": "workspace:*",

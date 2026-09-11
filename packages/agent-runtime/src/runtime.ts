@@ -51,6 +51,23 @@ export type AgentRuntimeEvent =
       at: string;
     }
   | {
+      type: "permission.requested";
+      taskId: string;
+      runId: string;
+      permission: "read" | "write" | "bash" | "network" | "mcp" | "external-process";
+      toolName: string;
+      inputSummary: string;
+      at: string;
+    }
+  | {
+      type: "permission.denied";
+      taskId: string;
+      runId: string;
+      toolName: string;
+      errorCode: "E_AGENT_RUNTIME_PERMISSION_DENIED";
+      at: string;
+    }
+  | {
       type: "turn.completed";
       taskId: string;
       runId: string;

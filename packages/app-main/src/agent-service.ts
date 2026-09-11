@@ -13,6 +13,7 @@ import {
   runToolLoop,
   AgentRuntimeRegistry,
   CodexSdkRuntime,
+  ClaudeAgentSdkRuntime,
 } from "@jira/agent-runtime";
 import type {
   Agent,
@@ -341,6 +342,11 @@ export class AgentService implements AgentExecutionService {
     this.runtimeRegistry = options.runtimeRegistry ?? new AgentRuntimeRegistry();
     if (!options.runtimeRegistry && !this.runtimeRegistry.get("codex-local")) {
       this.runtimeRegistry.register(new CodexSdkRuntime());
+    }
+    if (!options.runtimeRegistry && !this.runtimeRegistry.get("claude-agent-sdk")) {
+      // Claude requires an explicit host-selected API key/provider. The unconfigured
+      // provider remains discoverable but fails closed with E_CLAUDE_AUTH_REQUIRED.
+      this.runtimeRegistry.register(new ClaudeAgentSdkRuntime());
     }
     this.reload();
   }
@@ -919,7 +925,7 @@ export class AgentService implements AgentExecutionService {
         evidenceRefs: [...parsed.evidenceRefs, `runtime:${result.runId}`],
       };
     } catch (error) {
-      log.warn({ agentId: agent.descriptor.id, runId: result.runId, error }, "Codex Runtime 未返回合法 AgentResult");
+      log.warn({ agentId: agent.descriptor.id, runId: result.runId, error }, "Agent Runtime 未返回合法 AgentResult");
       return {
         agentId: agent.descriptor.id,
         runtime: { ...runtime, status: "failed" },

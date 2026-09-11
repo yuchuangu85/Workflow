@@ -234,12 +234,14 @@
 
 #### 2. Claude Agent SDK Runtime
 
-- [ ] 新增独立的 `claude-agent-sdk` Agent Runtime 插件/Provider，使用 Claude Agent SDK 的 Agent Loop、Session、MCP、权限、Hook 和 Skill 能力。
-- [ ] 明确 Claude SDK 的 `settingSources` 策略，默认只加载项目级配置；用户级配置、Hooks、Plugins、MCP 和危险权限不得静默继承。
-- [ ] 使用 API Key、企业 Provider 或受控本地 Proxy；不默认复用消费者登录态、OAuth Session 或其他不可审计凭证。
-- [ ] 将 Claude Session、MCP Tool、权限请求、取消、恢复和最终 `AgentResult` 映射到 Workflow 的统一 Agent Runtime 事件与审计模型。
-- [ ] 默认只开放只读工具和 Workflow 任务级 Gateway；写文件、Bash、网络、Jira 写操作和外部进程必须单独声明、授权和验收。
-- [ ] 增加 Claude Agent SDK 的版本、认证、Session 恢复、MCP 调用和权限拒绝契约测试；不以 SDK 安装成功替代真实 Agent E2E。
+- [x] 新增独立的 `claude-agent-sdk` Agent Runtime Provider，接入 Claude Agent SDK Agent Loop、Session、MCP、权限、受控 Hook 和 Skill 选项。
+- [x] 明确 Claude SDK 的 `settingSources` 策略，默认只加载项目级配置；拒绝 user/local source，并对项目 Hooks、Plugins、MCP、权限和认证辅助配置 fail-closed，不静默继承。
+- [x] 支持显式 API Key、企业 Provider 环境和受控本地 Proxy；SDK 子进程使用隔离 `CLAUDE_CONFIG_DIR` 与最小环境，不复用消费者 OAuth/Session，凭证不进入事件、结果或配置 Hash。
+- [x] 将 Claude Session、MCP Tool、权限请求/拒绝、取消、超时、恢复和最终 `AgentResult` 映射到 Workflow 的统一 Agent Runtime 事件、结果和审计回调。
+- [x] 默认仅开放任务级只读 Gateway 工具；写文件、Bash、网络、Jira 写操作和 Python/其他外部进程工具在 Claude Provider 层拒绝，需后续单独声明、授权和验收。
+- [x] 增加 Claude Agent SDK 版本、认证、Session 恢复、MCP 配置、权限拒绝、取消/超时、配置隔离和 lazy-import 适配器契约测试；真实 SDK lazy-import 调用、Agent/MCP 网络 E2E 仍未执行，SDK 安装成功不作为 E2E 证据。
+
+> **阶段进度（2026-09-11）：** Claude Agent SDK Provider、AgentService 默认注册、项目配置隔离、显式认证边界、任务级 Gateway、只读/权限事件、Session 恢复、取消/超时和契约测试已完成；真实凭证、Claude CLI 网络调用和独立 Gateway Server E2E 保留为后续验收。
 
 #### 3. Provider/Profile 与 CC Switch 风格接入
 
