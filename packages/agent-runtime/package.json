@@ -1,5 +1,5 @@
 {
-  "name": "@mx/agent-runtime",
+  "name": "@jira/agent-runtime",
   "version": "0.1.0",
   "private": true,
   "main": "dist/index.js",
@@ -12,9 +12,10 @@
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
-    "@mx/llm-client": "workspace:*",
-    "@mx/shared-ipc": "workspace:*",
-    "@mx/shared-telemetry": "workspace:*",
+    "@jira/llm-client": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
+    "@jira/shared-telemetry": "workspace:*",
+    "@openai/codex-sdk": "0.154.0",
     "ajv": "^8.17.1"
   },
   "devDependencies": {

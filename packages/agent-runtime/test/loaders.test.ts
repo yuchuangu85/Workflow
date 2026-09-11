@@ -43,6 +43,7 @@ describe("声明式 loader（S9 验收：新增 Agent 不改内核）", () => {
         parallelizable: true,
         handoff: { accepts: [], emits: [] },
         prompt: "battery-system.md",
+        runtime: { provider: "codex-local", mode: "read-only" },
       }),
     );
     // 目录加载 + 失败隔离（放一个坏 manifest 不影响）。

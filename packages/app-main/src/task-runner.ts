@@ -3,11 +3,11 @@
 // 人工门禁 G1~G4 经 GateManager + task.waiting_human 事件 + task.approve 驱动续跑。
 import * as fs from "fs";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
-import { createLogger } from "@mx/shared-telemetry";
-import type { AuditWriter, TaskDao, TaskSessionRow, TicketDao } from "@mx/core-storage";
-import type { JiraAttachment, JiraRestClient, JiraTicket } from "@mx/jira-client";
-import { analyzeLogs, createTask, downloadLogs, Pipeline, TaskFSM } from "@mx/task-core";
+import { TypedError } from "@jira/shared-ipc";
+import { createLogger } from "@jira/shared-telemetry";
+import type { AuditWriter, TaskDao, TaskSessionRow, TicketDao } from "@jira/core-storage";
+import type { JiraAttachment, JiraRestClient, JiraTicket } from "@jira/jira-client";
+import { analyzeLogs, createTask, downloadLogs, Pipeline, TaskFSM } from "@jira/task-core";
 import type {
   GateKind,
   GateManager,
@@ -16,23 +16,11 @@ import type {
   TaskPhase,
   TaskState,
   WalkOrderRequest,
-} from "@mx/task-core";
-import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
-import type { RenderContext, SkillStore } from "@mx/skill-engine";
-import { interruptedToolCallEvents, recoverToolLoop } from "@mx/agent-runtime";
-import type {
-  AgentResult,
-  EvidenceBundle,
-  ToolLoopEvent,
-  ToolLoopPrivateEvent,
-  ToolLoopRecoveryPlan,
-} from "@mx/agent-runtime";
-import { AgentSkillBlockedError } from "./agent-service";
-import type {
-  AgentExecutionInput,
-  AgentExecutionService,
-  AgentSkillActivationEvent,
-} from "./agent-service";
+} from "@jira/task-core";
+import { renderAndValidate, renderCommentTemplate } from "@jira/skill-engine";
+import type { RenderContext, SkillStore } from "@jira/skill-engine";
+import type { AgentResult, AgentRuntimeEvent, EvidenceBundle } from "@jira/agent-runtime";
+import type { AgentExecutionInput, AgentExecutionService } from "./agent-service";
 import type { JiraTicketSource } from "./jira-mcp-source";
 
 const log = createLogger("app.task");
@@ -173,8 +161,6 @@ const RESTORABLE_GATES = new Set<GateKind | "VERIFY">([
   "SOURCE_CONFIG",
   "SOURCE_SELECT",
   "SOURCE_LOCATE_CONFIRM",
-  "AGENT_SKILL_REPAIR",
-  "AGENT_TOOL_RECOVERY",
   "G1",
   "G2",
   "G3",
@@ -211,73 +197,6 @@ const LINEAR_PHASES: TaskPhase[] = [
   "DONE",
 ];
 
-interface PrivateToolLoopRun {
-  events: ToolLoopEvent[];
-  privateEvents: ToolLoopPrivateEvent[];
-}
-
-interface PrivateToolLoopCheckpoint {
-  version: 1;
-  runs: Record<string, PrivateToolLoopRun>;
-}
-
-const PRIVATE_TOOL_LOOP_KEY = "_agentToolLoopRecovery";
-const MAX_PRIVATE_TOOL_LOOP_EVENTS = 160;
-
-function privateToolLoopCheckpoint(output: Record<string, unknown>): PrivateToolLoopCheckpoint {
-  const raw = output[PRIVATE_TOOL_LOOP_KEY];
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { version: 1, runs: {} };
-  const value = raw as Record<string, unknown>;
-  const rawRuns = value.runs;
-  if (value.version !== 1 || !rawRuns || typeof rawRuns !== "object" || Array.isArray(rawRuns)) {
-    return { version: 1, runs: {} };
-  }
-  const runs: Record<string, PrivateToolLoopRun> = {};
-  for (const [runId, candidate] of Object.entries(rawRuns)) {
-    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
-    const record = candidate as Record<string, unknown>;
-    if (!Array.isArray(record.events) || !Array.isArray(record.privateEvents)) continue;
-    runs[runId] = {
-      events: record.events as ToolLoopEvent[],
-      privateEvents: record.privateEvents as ToolLoopPrivateEvent[],
-    };
-  }
-  return { version: 1, runs };
-}
-
-function latestRecoverableToolLoop(
-  output: Record<string, unknown>,
-): ToolLoopRecoveryPlan | undefined {
-  const checkpoint = privateToolLoopCheckpoint(output);
-  const plans = Object.entries(checkpoint.runs)
-    .map(([runId, run]) =>
-      recoverToolLoop({ runId, events: run.events, privateEvents: run.privateEvents }),
-    )
-    .filter((plan) => plan.resumable)
-    .sort((a, b) => b.turns - a.turns || b.runId.localeCompare(a.runId));
-  return plans[0];
-}
-
-function recoverySummary(recovery: ToolLoopRecoveryPlan): Record<string, unknown> | undefined {
-  const calls = recovery.pendingTurn?.calls ?? [];
-  if (!calls.length) return undefined;
-  const needsConfirmation = calls.some(
-    (call) => !call.idempotent && call.recoveryDecision !== "retry",
-  );
-  return {
-    reason: "应用启动时发现未完成的 Skill Tool 调用",
-    runId: recovery.runId,
-    status: needsConfirmation ? "awaiting_confirmation" : "interrupted",
-    pendingAction: needsConfirmation ? "retry_or_abandon" : "automatic_retry",
-    calls: calls.map((call) => ({
-      callId: call.call.callId,
-      toolName: call.call.name,
-      idempotent: call.idempotent,
-      status: call.status ?? "interrupted",
-    })),
-  };
-}
-
 function parseOutput(json: string | undefined): Record<string, unknown> {
   if (!json) return {};
   try {
@@ -299,11 +218,7 @@ function parsePending(json: string | null | undefined): PendingApproval | null {
     const gate = record.gate;
     if (typeof record.approvalId !== "string" || typeof gate !== "string") return null;
     if (!RESTORABLE_GATES.has(gate as GateKind | "VERIFY")) return null;
-    return {
-      approvalId: record.approvalId,
-      gate: gate as GateKind | "VERIFY",
-      payload: record.payload,
-    };
+    return { approvalId: record.approvalId, gate: gate as GateKind | "VERIFY", payload: record.payload };
   } catch {
     return null;
   }
@@ -362,7 +277,8 @@ export class TaskRunner {
       try {
         attachments = await this.deps.jira.listAttachments(this.state.ticketKey);
       } catch (err) {
-        attachmentScanWarning = "未能读取 Jira 附件列表；仍已展示工单描述中识别到的下载链接。";
+        attachmentScanWarning =
+          "未能读取 Jira 附件列表；仍已展示工单描述中识别到的下载链接。";
         log.warn({ taskId: this.state.id, err }, "扫描日志附件失败");
       }
     }
@@ -370,192 +286,6 @@ export class TaskRunner {
       sources: findLogDownloadSources(ticket?.descriptionMd, attachments),
       attachmentScanWarning,
     };
-  }
-
-  private recordToolLoopEvent(event: ToolLoopEvent, privateEvent?: ToolLoopPrivateEvent): void {
-    const checkpoint = privateToolLoopCheckpoint(this.output);
-    const run = checkpoint.runs[event.runId] ?? { events: [], privateEvents: [] };
-    run.events = [...run.events, event].slice(-MAX_PRIVATE_TOOL_LOOP_EVENTS);
-    if (privateEvent)
-      run.privateEvents = [...run.privateEvents, privateEvent].slice(-MAX_PRIVATE_TOOL_LOOP_EVENTS);
-    checkpoint.runs[event.runId] = run;
-    this.output[PRIVATE_TOOL_LOOP_KEY] = checkpoint;
-    const existing = this.output.agentToolLoops;
-    const loops =
-      existing && typeof existing === "object" && !Array.isArray(existing)
-        ? (existing as Record<string, unknown>)
-        : {};
-    loops[event.runId] = event.snapshot;
-    this.output.agentToolLoops = loops;
-    this.output.agentToolLoop = event.snapshot;
-    if (event.type === "tool-call" && event.toolName === "run_skill_script") {
-      if (event.status === "abandoned") {
-        this.output.agentSkillRecovery = {
-          reason: "人工已放弃被中断的非幂等 Skill Tool 调用",
-          runId: event.runId,
-          status: "abandoned",
-          pendingAction: "none",
-          calls: [
-            {
-              callId: event.callId,
-              toolName: event.toolName,
-              idempotent: event.idempotent,
-              status: "abandoned",
-            },
-          ],
-        };
-      } else {
-        const recovery = latestRecoverableToolLoop(this.output);
-        if (recovery) this.output.agentSkillRecovery = recoverySummary(recovery);
-        else if (event.status === "completed") delete this.output.agentSkillRecovery;
-      }
-    }
-    if (event.type === "tool-result" && event.toolName === "run_skill_script") {
-      const existingRuns = Array.isArray(this.output.agentSkillRuns)
-        ? this.output.agentSkillRuns.filter((item): item is Record<string, unknown> =>
-            Boolean(item && typeof item === "object" && !Array.isArray(item)),
-          )
-        : [];
-      const run = {
-        runId: event.scriptRun?.runId ?? `${event.runId}:${event.callId}`,
-        ...(event.scriptRun?.skillId ? { skillId: event.scriptRun.skillId } : {}),
-        toolName: event.scriptRun?.toolName ?? "run_skill_script",
-        status: event.ok ? "completed" : "failed",
-        ...(event.errorCode ? { stopReason: event.errorCode } : {}),
-        ...(event.scriptRun
-          ? {
-              durationMs: event.scriptRun.durationMs,
-              backend: event.scriptRun.backend,
-              artifacts: event.scriptRun.artifacts,
-            }
-          : {}),
-      };
-      this.output.agentSkillRuns = [...existingRuns.slice(-19), run];
-      this.output.agentSkillRun = run;
-    }
-    const activation = this.activationFromToolLoopEvent(event, privateEvent);
-    if (activation) this.appendSkillActivation(activation);
-    const toolCall = this.skillToolCallFromToolLoopEvent(event);
-    // The Tool Loop awaits this callback. Therefore the checkpoint and audit
-    // below are durable before it may request the next Provider Turn.
-    this.persist();
-    this.deps.audit.append({
-      actor: "system",
-      action: "agent.tool_loop",
-      taskId: this.state.id,
-      payload: event,
-    });
-    if (activation) {
-      this.deps.audit.append({
-        actor: "system",
-        action: "agent.skill_activation",
-        taskId: this.state.id,
-        payload: activation,
-      });
-      this.emit("task.agent_skill_activation", { taskId: this.state.id, activation });
-    }
-    if (toolCall) {
-      this.deps.audit.append({
-        actor: "system",
-        action: "agent.skill_tool_call",
-        taskId: this.state.id,
-        payload: toolCall,
-      });
-      this.emit("task.agent_skill_tool_call", { taskId: this.state.id, toolCall });
-    }
-    this.emit("task.tool_loop", { taskId: this.state.id, snapshot: event.snapshot });
-  }
-
-  private activationFromToolLoopEvent(
-    event: ToolLoopEvent,
-    privateEvent?: ToolLoopPrivateEvent,
-  ): Record<string, unknown> | undefined {
-    if (event.type !== "tool-result" || event.toolName !== "load_skill") return undefined;
-    const output =
-      privateEvent?.type === "tool-result" && privateEvent.callId === event.callId
-        ? privateEvent.result.output
-        : undefined;
-    const payload = output && typeof output === "object" && !Array.isArray(output)
-      ? (output as Record<string, unknown>)
-      : undefined;
-    const text = (field: string): string | undefined =>
-      typeof payload?.[field] === "string" && payload[field].trim() ? payload[field].trim() : undefined;
-    return {
-      runId: event.runId,
-      callId: event.callId,
-      status: event.ok ? "activated" : "failed",
-      ...(text("skillId") ? { skillId: text("skillId") } : {}),
-      ...(text("activationId") ? { activationId: text("activationId") } : {}),
-      ...(text("bundleHash") ? { sha256: text("bundleHash") } : {}),
-      ...(text("snapshotStatus") ? { snapshotStatus: text("snapshotStatus") } : {}),
-      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-    };
-  }
-
-  private skillToolCallFromToolLoopEvent(event: ToolLoopEvent): Record<string, unknown> | undefined {
-    if (event.type !== "tool-call" && event.type !== "tool-result") return undefined;
-    if (!new Set(["list_skills", "load_skill", "read_skill_resource", "run_skill_script"]).has(event.toolName)) {
-      return undefined;
-    }
-    if (event.type === "tool-call") {
-      return {
-        runId: event.runId,
-        callId: event.callId,
-        toolName: event.toolName,
-        phase: "requested",
-        status: event.status,
-        ...(event.idempotent === undefined ? {} : { idempotent: event.idempotent }),
-      };
-    }
-    return {
-      runId: event.runId,
-      callId: event.callId,
-      toolName: event.toolName,
-      phase: "result",
-      status: event.ok ? "completed" : "failed",
-      ...(event.scriptRun?.skillId ? { skillId: event.scriptRun.skillId } : {}),
-      ...(event.scriptRun?.toolName ? { declaredToolName: event.scriptRun.toolName } : {}),
-      ...(event.scriptRun?.backend ? { backend: event.scriptRun.backend } : {}),
-      ...(event.scriptRun?.artifacts ? {
-        artifactCount: event.scriptRun.artifacts.length,
-        artifacts: event.scriptRun.artifacts.map(({ handle, bytes }) => ({ handle, bytes })),
-      } : {}),
-      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-    };
-  }
-
-  private appendSkillActivation(activation: Record<string, unknown>): void {
-    const existing = Array.isArray(this.output.agentSkillActivations)
-      ? this.output.agentSkillActivations.filter((item): item is Record<string, unknown> =>
-          Boolean(item && typeof item === "object" && !Array.isArray(item)),
-        )
-      : [];
-    this.output.agentSkillActivations = [...existing.slice(-19), activation];
-    this.output.agentSkillActivation = activation;
-  }
-
-  private recordSkillActivation(event: AgentSkillActivationEvent): void {
-    const activation: Record<string, unknown> = {
-      taskId: event.taskId,
-      agentId: event.agentId,
-      status: event.status,
-      mode: event.mode,
-      skillId: event.skillId,
-      ...(event.skillVersion ? { skillVersion: event.skillVersion } : {}),
-      ...(event.activationId ? { activationId: event.activationId } : {}),
-      ...(event.sha256 ? { sha256: event.sha256 } : {}),
-      ...(event.repairAction ? { repairAction: event.repairAction } : {}),
-      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-    };
-    this.appendSkillActivation(activation);
-    this.persist();
-    this.deps.audit.append({
-      actor: "system",
-      action: "agent.skill_activation",
-      taskId: this.state.id,
-      payload: activation,
-    });
-    this.emit("task.agent_skill_activation", { taskId: this.state.id, activation });
   }
 
   private agentInput(
@@ -566,6 +296,15 @@ export class TaskRunner {
     const evidence = (this.output.evidence ?? {
       summary: "尚未收集到日志证据，依据工单描述进行源码分析。",
     }) as EvidenceBundle;
+    const runtimeCheckpoint = this.output.agentRuntime as
+      | { runId?: unknown; threadId?: unknown; status?: unknown }
+      | undefined;
+    const runtimeRecovery =
+      typeof runtimeCheckpoint?.runId === "string" &&
+      typeof runtimeCheckpoint.threadId === "string" &&
+      (runtimeCheckpoint.status === "failed" || runtimeCheckpoint.status === "cancelled")
+        ? { runId: runtimeCheckpoint.runId, threadId: runtimeCheckpoint.threadId, resumable: true as const }
+        : undefined;
     return {
       taskId: this.state.id,
       ticket: {
@@ -578,11 +317,29 @@ export class TaskRunner {
       evidence,
       sourceRepository,
       history,
-      onToolLoopEvent: (event, privateEvent) => this.recordToolLoopEvent(event, privateEvent),
-      ...(latestRecoverableToolLoop(this.output)
-        ? { toolLoopRecovery: latestRecoverableToolLoop(this.output) }
-        : {}),
-      onSkillActivation: (event) => this.recordSkillActivation(event),
+      ...(runtimeRecovery ? { runtimeRecovery } : {}),
+      onRuntimeEvent: async (event: AgentRuntimeEvent) => {
+        const previous = (this.output.agentRuntime as Record<string, unknown> | undefined) ?? {};
+        this.output.agentRuntime = {
+          ...previous,
+          ...event,
+          status:
+            event.type === "completed"
+              ? "completed"
+              : event.type === "failed"
+                ? "failed"
+                : event.type === "cancelled"
+                  ? "cancelled"
+                  : previous.status,
+        };
+        this.persist();
+        this.deps.audit.append({
+          actor: "system",
+          action: "agent.runtime.event",
+          taskId: this.state.id,
+          payload: event,
+        });
+      },
     };
   }
 
@@ -650,37 +407,6 @@ export class TaskRunner {
         },
       },
     });
-    this.restoreInterruptedToolLoop();
-  }
-
-  private restoreInterruptedToolLoop(): void {
-    const recovery = latestRecoverableToolLoop(this.output);
-    if (!recovery?.resumable || !recovery.pendingTurn) return;
-    for (const event of interruptedToolCallEvents(recovery, "application_restart"))
-      this.recordToolLoopEvent(event);
-    const refreshed = latestRecoverableToolLoop(this.output);
-    if (!refreshed?.pendingTurn) return;
-    const summary = recoverySummary(refreshed);
-    if (summary) this.output.agentSkillRecovery = summary;
-    const requiresConfirmation = refreshed.pendingTurn.calls.some(
-      (call) =>
-        !call.idempotent && call.recoveryDecision !== "retry" && call.status !== "abandoned",
-    );
-    if (!requiresConfirmation || this.pending?.gate === "AGENT_TOOL_RECOVERY") return;
-    const approval = this.deps.gate.request(this.state.id, "AGENT_TOOL_RECOVERY", summary ?? {});
-    this.pending = {
-      approvalId: approval.approvalId,
-      gate: approval.kind,
-      payload: approval.payload,
-    };
-    this.persist();
-    this.deps.audit.append({
-      actor: "system",
-      action: "agent.tool_loop.recovery_required",
-      taskId: this.state.id,
-      payload: summary,
-    });
-    this.emit("task.waiting_human", { taskId: this.state.id, ...this.pending });
   }
 
   private emit(topic: string, payload: unknown): void {
@@ -839,8 +565,7 @@ export class TaskRunner {
             this.output.logDownloadSources = sources;
             this.gateRequest("LOG_DOWNLOAD_DECISION", {
               title: "是否下载日志",
-              reason:
-                "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
+              reason: "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
               downloadDir,
               downloadSources: sources,
               attachmentScanWarning,
@@ -895,8 +620,7 @@ export class TaskRunner {
           if (files.length > 0 && analysisMode !== "analyze" && analysisMode !== "skip") {
             this.gateRequest("LOG_ANALYSIS", {
               title: "是否分析日志",
-              reason:
-                "日志已准备完成。请确认是否使用日志分析；如测试步骤已足以推测原因，可跳过日志分析并直接进行源码定位。",
+              reason: "日志已准备完成。请确认是否使用日志分析；如测试步骤已足以推测原因，可跳过日志分析并直接进行源码定位。",
               downloadDir: path.join(this.downloadRoot(), key),
               fileCount: files.length,
             });
@@ -934,6 +658,12 @@ export class TaskRunner {
               source: decision.source,
               evidenceRefs: decision.evidenceRefs,
             };
+            this.deps.audit.append({
+              actor: "system",
+              action: "route.decision",
+              taskId: this.state.id,
+              payload: decision,
+            });
             return { nextPhase: "ROUTING" };
           }
           const evidence = this.output.evidence as
@@ -987,39 +717,13 @@ export class TaskRunner {
           this.output.sourceRepositoryId = sourceRepository.id;
           this.output.sourceRepository = sourceRepository;
           if (this.deps.agentExecution) {
-            const route = this.output.route as
-              { agents?: string[]; parallel?: string[] } | undefined;
+            const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
             const agentIds = [...(route?.agents ?? ["general"]), ...(route?.parallel ?? [])];
-            let results: AgentResult[];
-            try {
-              results = await this.deps.agentExecution.analyze(this.agentInput(sourceRepository), [
-                ...new Set(agentIds),
-              ]);
-            } catch (error) {
-              if (error instanceof AgentSkillBlockedError) {
-                const blocked = error.details;
-                const repair = {
-                  agentId: blocked.agentId,
-                  skillId: blocked.skillId,
-                  reasonCode: blocked.reasonCode,
-                  repairAction: blocked.repairAction,
-                  mode: blocked.selection.mode,
-                  selectionReason: blocked.selection.selectionReason,
-                  candidates: blocked.selection.candidates,
-                };
-                this.output.agentSkillBlock = repair;
-                this.gateRequest("AGENT_SKILL_REPAIR", {
-                  title: "修复 Pinned Application Skill",
-                  reason:
-                    "Pinned Application Skill 尚未满足运行条件；完成下方修复动作后重试源码定位。",
-                  ...repair,
-                });
-                return { waitingHuman: true };
-              }
-              throw error;
-            }
-            if (results.length === 0)
-              throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
+            const results = await this.deps.agentExecution.analyze(
+              this.agentInput(sourceRepository),
+              [...new Set(agentIds)],
+            );
+            if (results.length === 0) throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
             const winner = [...results].sort((a, b) => b.confidence - a.confidence)[0]!;
             this.output.agentResults = results;
             this.output.agentResult = winner;
@@ -1028,10 +732,7 @@ export class TaskRunner {
               actor: "system",
               action: "agent.analyzed",
               taskId: this.state.id,
-              payload: {
-                agentIds: results.map((result) => result.agentId),
-                confidence: winner.confidence,
-              },
+              payload: { agentIds: results.map((result) => result.agentId), confidence: winner.confidence },
             });
           } else {
             this.output.suspects = (this.output.suspects as unknown[]) ?? [];
@@ -1052,9 +753,10 @@ export class TaskRunner {
         name: "N6 修复方案(G1)",
         run: async () => {
           const agentResult = this.output.agentResult as AgentResult | undefined;
-          const hypotheses = agentResult?.hypotheses.length
-            ? agentResult.hypotheses.map((hypothesis) => hypothesis.statement)
-            : ["dev 占位假设（M4 接入 LLM 分析）"];
+          const hypotheses =
+            agentResult?.hypotheses.length
+              ? agentResult.hypotheses.map((hypothesis) => hypothesis.statement)
+              : ["dev 占位假设（M4 接入 LLM 分析）"];
           const planDraft = agentResult?.planDraft;
           const planSummary = planDraft?.summary ?? "dev 占位方案（M4 接入 LLM 生成）";
           // 方案数据落 output（报告导出/后续节点消费）。
@@ -1244,6 +946,7 @@ export class TaskRunner {
 
   pause(): void {
     this.runGeneration += 1;
+    this.deps.agentExecution?.cancelTask?.(this.state.id);
     this.fsm.pause();
     this.queueState = "PAUSED_BY_USER";
     this.persist();
@@ -1251,11 +954,7 @@ export class TaskRunner {
   }
 
   async resume(): Promise<void> {
-    if (
-      this.state.phase === "DONE" ||
-      this.state.phase === "FAILED" ||
-      this.state.status === "ABORTED"
-    ) {
+    if (this.state.phase === "DONE" || this.state.phase === "FAILED" || this.state.status === "ABORTED") {
       throw new TypedError("E_TASK_STATE", "已结束任务不能继续执行");
     }
     if (this.pending) {
@@ -1279,13 +978,8 @@ export class TaskRunner {
   }
 
   abort(reason: string): void {
-    this.deps.agentExecution?.cancelTask?.(this.state.id);
-    const recovery = latestRecoverableToolLoop(this.output);
-    if (recovery) {
-      for (const event of interruptedToolCallEvents(recovery, "task_cancelled"))
-        this.recordToolLoopEvent(event);
-    }
     this.runGeneration += 1;
+    this.deps.agentExecution?.cancelTask?.(this.state.id);
     this.fsm.abort(reason);
     this.queueState = "PAUSED_BY_USER";
     this.persist();
@@ -1338,66 +1032,6 @@ export class TaskRunner {
       this.pending = null;
       // N5 已完成，推进到 N6；不重跑源码定位。
       this.fsm.state.nodeIndex += 1;
-      await this.continuePipeline();
-      return;
-    }
-    if (pending.gate === "AGENT_TOOL_RECOVERY") {
-      const mode = (payload as { mode?: unknown } | undefined)?.mode;
-      if (decision !== "approve" || (mode !== "retry" && mode !== "abandon")) {
-        throw new TypedError("E_VALIDATION", "请选择重新执行或放弃被中断的非幂等 Skill Tool");
-      }
-      const recovery = latestRecoverableToolLoop(this.output);
-      if (!recovery?.pendingTurn)
-        throw new TypedError("E_GATE_REQUIRED", "没有可恢复的 Skill Tool 调用");
-      for (const call of recovery.pendingTurn.calls) {
-        if (call.idempotent || call.recoveryDecision === "retry" || call.status === "abandoned")
-          continue;
-        this.recordToolLoopEvent({
-          type: "tool-call",
-          at: new Date().toISOString(),
-          runId: recovery.runId,
-          turn: call.turn,
-          callId: call.call.callId,
-          toolName: call.call.name,
-          kind: call.kind,
-          idempotent: false,
-          status: mode === "retry" ? "prepared" : "abandoned",
-          attempts: call.attempts,
-          recoveryReason: "application_restart",
-          ...(mode === "retry" ? { recoveryDecision: "retry" as const } : {}),
-          snapshot: {
-            runId: recovery.runId,
-            state: "partial",
-            turns: recovery.turns,
-            toolCalls: recovery.toolCalls,
-          },
-        });
-      }
-      this.deps.gate.approve(approvalId, note);
-      this.deps.audit.append({
-        actor: "human",
-        action: "agent.tool_loop.recovery_decided",
-        taskId: this.state.id,
-        payload: { approvalId, mode },
-      });
-      this.pending = null;
-      const refreshed = latestRecoverableToolLoop(this.output);
-      if (refreshed?.pendingTurn) this.output.agentSkillRecovery = recoverySummary(refreshed);
-      await this.continuePipeline();
-      return;
-    }
-    if (pending.gate === "AGENT_SKILL_REPAIR") {
-      if (decision !== "approve" || (payload as { mode?: unknown } | undefined)?.mode !== "retry") {
-        throw new TypedError("E_VALIDATION", "请在 Skill 管理页完成修复后选择“重新检测”");
-      }
-      this.deps.gate.approve(approvalId, note);
-      this.deps.audit.append({
-        actor: "human",
-        action: "agent.skill_repair.retry",
-        taskId: this.state.id,
-        payload: { approvalId },
-      });
-      this.pending = null;
       await this.continuePipeline();
       return;
     }
@@ -1502,10 +1136,7 @@ export class TaskRunner {
       }
       const mode = (payload as { mode?: unknown } | undefined)?.mode;
       if (mode !== "manual" && mode !== "skip") {
-        throw new TypedError(
-          "E_VALIDATION",
-          "请选择“已手动下载，进入分析确认”或“不需要日志，直接源码定位”",
-        );
+        throw new TypedError("E_VALIDATION", "请选择“已手动下载，进入分析确认”或“不需要日志，直接源码定位”");
       }
       if (mode === "manual") {
         const downloadDir = path.join(this.downloadRoot(), this.state.ticketKey);
@@ -1569,18 +1200,14 @@ export class TaskRunner {
           const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
           const agentIds = [...(route?.agents ?? ["general"]), ...(route?.parallel ?? [])];
           const results = await this.deps.agentExecution.analyze(
-            this.agentInput(
-              sourceRepository,
-              conversation.map((message) => ({
-                at: message.createdAt,
-                actor: message.role === "human" ? "human" : "ai",
-                note: message.content,
-              })),
-            ),
+            this.agentInput(sourceRepository, conversation.map((message) => ({
+              at: message.createdAt,
+              actor: message.role === "human" ? "human" : "ai",
+              note: message.content,
+            }))),
             [...new Set(agentIds)],
           );
-          if (results.length === 0)
-            throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
+          if (results.length === 0) throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
           const nextAgentResult = [...results].sort((a, b) => b.confidence - a.confidence)[0]!;
           this.output.agentResults = results;
           this.output.agentResult = nextAgentResult;
@@ -1611,8 +1238,7 @@ export class TaskRunner {
             revision,
           };
         }
-        const response =
-          typeof nextPlan.summary === "string" ? nextPlan.summary : "Agent 已生成新的修复方案。";
+        const response = typeof nextPlan.summary === "string" ? nextPlan.summary : "Agent 已生成新的修复方案。";
         this.output.plan = nextPlan;
         this.output.planConversation = [
           ...conversation,
@@ -1767,10 +1393,7 @@ export class TaskRegistry {
   /** runner 用的 deps：事件先原样转发，再补一条 queue.changed。 */
   private readonly runnerDeps: TaskRuntimeDeps;
 
-  constructor(
-    private readonly deps: TaskRuntimeDeps,
-    options: TaskRegistryOptions = {},
-  ) {
+  constructor(private readonly deps: TaskRuntimeDeps, options: TaskRegistryOptions = {}) {
     this.maxConcurrentTasks = normalizeMaxConcurrentTasks(options.maxConcurrentTasks);
     this.runnerDeps = {
       ...deps,
@@ -1847,8 +1470,7 @@ export class TaskRegistry {
         const taskId = this.queuedIds.shift();
         if (!taskId) break;
         const runner = this.runners.get(taskId);
-        if (!runner || runner.queueState !== "QUEUED" || runner.state.status !== "RUNNING")
-          continue;
+        if (!runner || runner.queueState !== "QUEUED" || runner.state.status !== "RUNNING") continue;
         if (runner.isRunning) {
           this.queuedIds.push(taskId);
           break;
@@ -1884,14 +1506,12 @@ export class TaskRegistry {
       const pending = parsePending(row.pending_json);
       // 失败/中止任务不自动重跑，但恢复为暂停 runner，让流程页可以点击“重试”重新开始分析。
       if (!queueState && !isRetryableFailure && !isAborted) continue;
-      const needsManualContinue =
-        !isRetryableFailure && !isAborted && queueState === "RUNNING" && !pending;
-      const restoredQueueState: QueueState =
-        isRetryableFailure || isAborted
+      const needsManualContinue = !isRetryableFailure && !isAborted && queueState === "RUNNING" && !pending;
+      const restoredQueueState: QueueState = isRetryableFailure || isAborted
+        ? "PAUSED_BY_USER"
+        : needsManualContinue
           ? "PAUSED_BY_USER"
-          : needsManualContinue
-            ? "PAUSED_BY_USER"
-            : queueState!;
+          : queueState!;
       const state = taskStateFromRow(row, restoredQueueState);
       if (!state) continue;
       if (isAborted) state.status = "ABORTED";
@@ -1922,12 +1542,7 @@ export class TaskRegistry {
       this.deps.upsertTicket(t);
     }
     const existing = this.byTicket(ticketKey);
-    if (
-      existing &&
-      existing.state.phase !== "FAILED" &&
-      existing.state.phase !== "DONE" &&
-      existing.state.status !== "ABORTED"
-    ) {
+    if (existing && existing.state.phase !== "FAILED" && existing.state.phase !== "DONE" && existing.state.status !== "ABORTED") {
       throw new TypedError("E_CONFLICT", "工单已有任务在队列或运行中: " + existing.state.id);
     }
     if (existing) this.runners.delete(existing.state.id);

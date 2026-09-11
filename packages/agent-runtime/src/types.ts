@@ -14,6 +14,11 @@ export type RuleClause =
   | { field: "stackPattern"; in: string[] }
   | { field: "source"; in: string[] };
 
+export interface AgentRuntimeConfig {
+  provider: string;
+  mode?: "read-only" | "workspace-write";
+}
+
 export interface ToolPolicy {
   allow?: string[];
   deny?: string[];
@@ -34,6 +39,10 @@ export interface AgentDescriptor {
   parallelizable: boolean;
   handoff: { accepts: string[]; emits: string[] };
   manifestVersion: number;
+  /** Optional host-selected runtime; absent keeps the in-process Agent path. */
+  runtime?: AgentRuntimeConfig;
+  /** Prompt carried by declarative and builtin Agents. */
+  prompt?: string;
 }
 
 export interface EvidenceBundle {
@@ -119,6 +128,13 @@ export interface HandoffRequest {
 
 export interface AgentResult {
   agentId: string;
+  /** Runtime provenance retained for resume/audit and UI display. */
+  runtime?: {
+    providerId: string;
+    runId: string;
+    threadId?: string;
+    status: "completed" | "failed" | "cancelled";
+  };
   hypotheses: Hypothesis[];
   suspects: Suspect[];
   planDraft?: FixPlanDraft;

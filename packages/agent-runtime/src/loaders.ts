@@ -1,7 +1,7 @@
 // 三种扩展方式（Agent 分册 §4.2）：builtin / declarative（manifest+prompt）/ plugin（ESM）。
 import * as fs from "fs";
 import * as path from "path";
-import { createLogger } from "@mx/shared-telemetry";
+import { createLogger } from "@jira/shared-telemetry";
 import type {
   Agent,
   AgentContext,
@@ -26,6 +26,7 @@ export interface DeclarativeManifest {
   handoff?: { accepts: string[]; emits: string[] };
   prompt: string;
   model?: AgentDescriptor["model"];
+  runtime?: AgentDescriptor["runtime"];
 }
 
 // 方式 A：内置实现（编译期注册）。
@@ -47,6 +48,8 @@ export function loadDeclarative(manifest: DeclarativeManifest, analyzer: Analyze
     parallelizable: manifest.parallelizable ?? true,
     handoff: manifest.handoff ?? { accepts: [], emits: [] },
     manifestVersion: manifest.agentManifest,
+    runtime: manifest.runtime,
+    prompt: manifest.prompt,
   };
   return {
     descriptor,

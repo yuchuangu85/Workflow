@@ -1,8 +1,8 @@
 import * as fs from "fs";
 import { randomUUID } from "crypto";
 import * as path from "path";
-import { TypedError, type ApplicationSkillCapability } from "@mx/shared-ipc";
-import { createLogger } from "@mx/shared-telemetry";
+import { TypedError, type ApplicationSkillCapability } from "@jira/shared-ipc";
+import { createLogger } from "@jira/shared-telemetry";
 import {
   AgentRegistry,
   Router,
@@ -11,7 +11,9 @@ import {
   loadDeclarative,
   parseResult,
   runToolLoop,
-} from "@mx/agent-runtime";
+  AgentRuntimeRegistry,
+  CodexSdkRuntime,
+} from "@jira/agent-runtime";
 import type {
   Agent,
   AgentContext,
@@ -23,10 +25,14 @@ import type {
   ToolLoopEvent,
   ToolLoopExecutor,
   ToolLoopProvider,
+  AgentRuntimeProvider,
   ToolLoopPrivateEvent,
   ToolLoopRecoveryPlan,
-} from "@mx/agent-runtime";
-import type { DeclarativeManifest } from "@mx/agent-runtime";
+  AgentRuntimeEvent,
+  AgentRuntimeRecovery,
+  WorkflowToolGateway,
+} from "@jira/agent-runtime";
+import type { DeclarativeManifest } from "@jira/agent-runtime";
 import {
   rankCatalogSkills,
   selectCatalogSkill,
@@ -103,6 +109,10 @@ export interface AgentExecutionInput {
   toolLoopRecovery?: ToolLoopRecoveryPlan;
   /** Persisted only for an actual Application Skill activation attempt. */
   onSkillActivation?: (event: AgentSkillActivationEvent) => void | Promise<void>;
+  /** Optional host checkpoint used to resume a Codex thread after restart. */
+  runtimeRecovery?: AgentRuntimeRecovery;
+  /** Runtime events are emitted for UI/audit/checkpoint integration. */
+  onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }
 
 export interface AgentExecutionService {
@@ -185,6 +195,9 @@ export interface AgentServiceOptions {
   skillCatalog?: SkillCatalogProvider;
   onSkillActivation?: (event: AgentSkillActivationEvent) => void;
   toolLoop?: AgentToolLoopOptions;
+  runtimeRegistry?: AgentRuntimeRegistry;
+  workflowGateway?: WorkflowToolGateway | ((input: AgentExecutionInput) => WorkflowToolGateway | undefined);
+  onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }
 
 const DEFAULT_STATE: AgentState = { version: 2, entries: {} };
@@ -203,7 +216,8 @@ function descriptorManifest(descriptor: AgentDescriptor): DeclarativeManifest {
     parallelizable: descriptor.parallelizable,
     handoff: descriptor.handoff,
     model: descriptor.model,
-    prompt: "内置 Agent",
+    prompt: descriptor.prompt ?? "内置 Agent",
+    runtime: descriptor.runtime,
   };
 }
 
@@ -218,7 +232,15 @@ function validateManifest(manifest: unknown): asserts manifest is DeclarativeMan
     !candidate.description?.trim() ||
     !candidate.prompt?.trim() ||
     !Array.isArray(candidate.category) ||
-    candidate.category.some((category) => typeof category !== "string" || !category.trim())
+    candidate.category.some((category) => typeof category !== "string" || !category.trim()) ||
+    (candidate.runtime !== undefined &&
+      (!candidate.runtime ||
+        typeof candidate.runtime !== "object" ||
+        typeof candidate.runtime.provider !== "string" ||
+        !candidate.runtime.provider.trim() ||
+        (candidate.runtime.mode !== undefined &&
+          candidate.runtime.mode !== "read-only" &&
+          candidate.runtime.mode !== "workspace-write")))
   ) {
     throw new TypedError(
       "E_VALIDATION",
@@ -303,6 +325,8 @@ export class AgentService implements AgentExecutionService {
   private registry = new AgentRegistry();
   private readonly analyzer = createLocalAnalyzer();
   private readonly router = new Router();
+  private readonly runtimeRegistry: AgentRuntimeRegistry;
+  private readonly activeRuntimes = new Map<string, Set<{ provider: AgentRuntimeProvider; runId: string }>>();
   private readonly activeToolLoops = new Map<
     string,
     { executor: ToolLoopExecutor; cancelled: boolean; runId: string }
@@ -314,6 +338,10 @@ export class AgentService implements AgentExecutionService {
     private readonly options: AgentServiceOptions = {},
   ) {
     this.state = this.loadState();
+    this.runtimeRegistry = options.runtimeRegistry ?? new AgentRuntimeRegistry();
+    if (!options.runtimeRegistry && !this.runtimeRegistry.get("codex-local")) {
+      this.runtimeRegistry.register(new CodexSdkRuntime());
+    }
     this.reload();
   }
 
@@ -800,6 +828,109 @@ export class AgentService implements AgentExecutionService {
     };
   }
 
+  private runtimeGatewayFor(input: AgentExecutionInput): WorkflowToolGateway | undefined {
+    const gateway = this.options.workflowGateway;
+    return typeof gateway === "function" ? gateway(input) : gateway;
+  }
+
+  private async emitRuntimeEvent(input: AgentExecutionInput, event: AgentRuntimeEvent): Promise<void> {
+    await Promise.all([
+      this.options.onRuntimeEvent?.(event),
+      input.onRuntimeEvent?.(event),
+    ]);
+  }
+
+  private async analyzeWithRuntime(
+    agent: Agent,
+    context: AgentContext,
+    input: AgentExecutionInput,
+  ): Promise<AgentResult> {
+    const runtimeConfig = agent.descriptor.runtime;
+    if (!runtimeConfig) return agent.analyze(context);
+    const provider = this.runtimeRegistry.get(runtimeConfig.provider);
+    if (!provider) {
+      throw new TypedError("E_NOT_FOUND", `Agent Runtime 不可用: ${runtimeConfig.provider}`);
+    }
+    const recovery = input.runtimeRecovery;
+    const runId = recovery?.runId ?? `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
+    const runtimeInput = {
+      taskId: input.taskId,
+      runId,
+      agentId: agent.descriptor.id,
+      prompt: [
+        agent.descriptor.prompt ?? "",
+        "你是 Workflow 中的只读 Agent。只能通过已提供的 Workflow MCP Gateway 调用 Jira、Skill、Python 和源码工具；不得绕过 Gateway 直接访问凭证或修改源码。",
+        "请严格返回符合 AgentResult JSON contract 的 JSON，不要输出 Markdown 包裹。",
+        JSON.stringify({
+          ticket: context.ticket,
+          evidence: context.evidence,
+          history: context.history ?? [],
+          sourceRepository: input.sourceRepository,
+        }),
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+      sourceRepository: input.sourceRepository,
+      ...(recovery?.threadId ? { threadId: recovery.threadId } : {}),
+      sandboxMode: runtimeConfig.mode ?? "read-only",
+      workingDirectory: input.sourceRepository?.path,
+      outputSchema: {
+        type: "object",
+        required: ["agentId", "hypotheses", "suspects", "confidence", "evidenceRefs"],
+      },
+      workflowGateway: this.runtimeGatewayFor(input),
+      onEvent: (event: AgentRuntimeEvent) => this.emitRuntimeEvent(input, event),
+    };
+    const controls = this.activeRuntimes.get(input.taskId) ?? new Set();
+    const control = { provider, runId };
+    controls.add(control);
+    this.activeRuntimes.set(input.taskId, controls);
+    let result;
+    try {
+      result = recovery && provider.resume
+        ? await provider.resume(runtimeInput, recovery.threadId)
+        : await provider.execute(runtimeInput);
+    } finally {
+      controls.delete(control);
+      if (controls.size === 0) this.activeRuntimes.delete(input.taskId);
+    }
+    const runtime = {
+      providerId: provider.id,
+      runId: result.runId,
+      ...(result.threadId ? { threadId: result.threadId } : {}),
+      status: result.status,
+      ...(result.metadata ? { metadata: result.metadata } : {}),
+    } as const;
+    if (result.status !== "completed") {
+      return {
+        agentId: agent.descriptor.id,
+        runtime,
+        hypotheses: [],
+        suspects: [],
+        confidence: 0,
+        evidenceRefs: [`runtime:${result.runId}`, `runtime:${result.errorCode ?? result.status}`],
+      };
+    }
+    try {
+      const parsed = parseResult(agent.descriptor.id, result.finalResponse);
+      return {
+        ...parsed,
+        runtime,
+        evidenceRefs: [...parsed.evidenceRefs, `runtime:${result.runId}`],
+      };
+    } catch (error) {
+      log.warn({ agentId: agent.descriptor.id, runId: result.runId, error }, "Codex Runtime 未返回合法 AgentResult");
+      return {
+        agentId: agent.descriptor.id,
+        runtime: { ...runtime, status: "failed" },
+        hypotheses: [],
+        suspects: [],
+        confidence: 0,
+        evidenceRefs: [`runtime:${result.runId}`, "runtime:invalid-agent-result"],
+      };
+    }
+  }
+
   private async analyzeWithToolLoop(
     agent: Agent,
     context: AgentContext,
@@ -929,12 +1060,18 @@ export class AgentService implements AgentExecutionService {
 
   cancelTask(taskId: string): void {
     const control = this.activeToolLoops.get(taskId);
-    if (!control) return;
-    control.cancelled = true;
-    try {
-      control.executor.cancel?.({ runId: control.runId, taskId });
-    } catch {
-      // The running Tool Loop observes cancellation and records interruption; never widen cleanup.
+    if (control) {
+      control.cancelled = true;
+      try {
+        control.executor.cancel?.({ runId: control.runId, taskId });
+      } catch {
+        // The running Tool Loop observes cancellation and records interruption; never widen cleanup.
+      }
+    }
+    for (const { provider, runId } of this.activeRuntimes.get(taskId) ?? []) {
+      void provider.cancel(runId).catch((error) => {
+        log.warn({ taskId, runId, error }, "Agent Runtime 取消失败");
+      });
     }
   }
 
@@ -946,6 +1083,7 @@ export class AgentService implements AgentExecutionService {
     const agents = this.registry.resolve(agentIds);
     return Promise.all(
       agents.map(async (agent) => {
+        if (agent.descriptor.runtime) return this.analyzeWithRuntime(agent, context, input);
         if (this.options.toolLoop) return this.analyzeWithToolLoop(agent, context, input);
         const skill = await this.skillFor(agent, input);
         const local = await agent.analyze(skill ? { ...context, skills: [skill] } : context);
