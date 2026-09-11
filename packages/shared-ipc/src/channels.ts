@@ -109,6 +109,15 @@ export const CHANNELS = {
     prepareEnvironment: "applicationSkill.prepareEnvironment",
     testTool: "applicationSkill.testTool",
   },
+  localAgent: {
+    discover: "local-agent.discover",
+    previewImport: "local-agent.preview-import",
+    import: "local-agent.import",
+    refresh: "local-agent.refresh",
+    remove: "local-agent.remove",
+    test: "local-agent.test",
+    list: "local-agent.list",
+  },
   agent: {
     list: "agent.list",
     save: "agent.save",

@@ -8,6 +8,7 @@ import { registerSkillRootIpcHandlers } from "./skill-root-ipc";
 import { registerApplicationSkillActivationIpcHandlers } from "./application-skill-activation-ipc";
 import { registerApplicationSkillRuntimeIpcHandlers } from "./application-skill-runtime-ipc";
 import { registerApplicationSkillToolIpcHandlers } from "./application-skill-tool-ipc";
+import { registerLocalAgentIpcHandlers } from "./local-agent-ipc";
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -115,6 +116,13 @@ void app.whenReady().then(() => {
   });
   const appPaths = workspacePaths(agentHome());
   registerSkillRootIpcHandlers(ipcMain, appPaths.userConfigFile, broadcast);
+  registerLocalAgentIpcHandlers(ipcMain, {
+    storageFile: path.join(appPaths.root, "local-agents.json"),
+    isTrustedSender: (event) => {
+      const senderId = (event as { sender?: { id?: unknown } } | undefined)?.sender?.id;
+      return typeof senderId === "number" && BrowserWindow.getAllWindows().some((win) => win.webContents.id === senderId);
+    },
+  });
   registerApplicationSkillActivationIpcHandlers(ipcMain, appPaths.userConfigFile, appPaths.workspaces);
   registerApplicationSkillRuntimeIpcHandlers(
     ipcMain,

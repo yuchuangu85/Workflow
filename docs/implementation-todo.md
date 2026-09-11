@@ -255,14 +255,16 @@
 
 #### 4. 本地 Codex / Claude 配置自动发现、解析与导入
 
-- [ ] 自动发现 PATH、Homebrew 和环境变量 `CODEX_HOME`/`CLAUDE_CONFIG_DIR` 指向的 Codex/Claude 可执行文件与配置文件。
-- [ ] 解析 Codex 用户/项目配置和 Claude managed/user/project/local 配置的优先级，生成脱敏的有效配置预览，不把原始配置全文注入 Agent Prompt。
-- [ ] 支持“引用本地配置”“导入安全字段”“创建任务级隔离快照”三种模式；默认采用“发现 + 脱敏预览 + 用户确认 + 任务快照”。
-- [ ] 可导入模型、Provider、Base URL、Sandbox、Approval Policy、Profile 名称及 MCP/Plugin/Skill 名称等非敏感元数据；API Key、OAuth/Session、Bearer Token、Vault 内容和明文环境变量不得复制。
-- [ ] Hooks、Plugins、MCP 命令、MCP 环境变量、项目 trust、危险权限和本地 `permissions.allow` 默认不导入；仅允许脱敏展示并逐项确认，且不能绕过 Workflow 权限策略。
-- [ ] 导入结果保存来源路径、真实路径、文件 Hash、修改时间、运行时版本、凭证状态和用户确认记录；检测符号链接、配置权限过宽、文件损坏和来源变化。
-- [ ] 监听或按任务启动时检查外部配置 Hash；配置变化不影响运行中任务，并为下一次任务提供刷新/重新确认提示。
-- [ ] 增加 `local-agent.discover`、`preview-import`、`import`、`refresh`、`remove`、`test` 等主进程 IPC，Renderer 只接收脱敏 DTO。
+- [x] 自动发现 PATH、Homebrew 和环境变量 `CODEX_HOME`/`CLAUDE_CONFIG_DIR` 指向的 Codex/Claude 可执行文件与配置文件。
+- [x] 解析 Codex 用户/项目配置和 Claude managed/user/project/local 配置的优先级，生成脱敏的有效配置预览，不把原始配置全文注入 Agent Prompt。
+- [x] 支持“引用本地配置”“导入安全字段”“创建任务级隔离快照”三种模式；默认采用“发现 + 脱敏预览 + 用户确认 + 任务快照”。
+- [x] 可导入模型、Provider、Base URL、Sandbox、Approval Policy、Profile 名称及 MCP/Plugin/Skill 名称等非敏感元数据；API Key、OAuth/Session、Bearer Token、Vault 内容和明文环境变量不得复制。
+- [x] Hooks、Plugins、MCP 命令、MCP 环境变量、项目 trust、危险权限和本地 `permissions.allow` 默认不导入；仅允许脱敏展示并逐项确认，且不能绕过 Workflow 权限策略。
+- [x] 导入结果保存来源路径、真实路径、文件 Hash、修改时间、运行时版本、凭证状态和用户确认记录；检测符号链接、配置权限过宽、文件损坏和来源变化。
+- [ ] 监听或按任务启动时检查外部配置 Hash；当前已提供显式 `refresh`、`test` 和导入时的来源检查，运行中快照不变；TaskRunner 自动刷新提示仍待接线。
+- [x] 增加 `local-agent.discover`、`local-agent.preview-import`、`local-agent.import`、`local-agent.refresh`、`local-agent.remove`、`local-agent.test`、`local-agent.list` 主进程 IPC，Renderer 只接收脱敏 DTO。
+
+> **阶段进度（2026-09-11）：** 已完成本地 Codex/Claude 可执行文件与配置发现、TOML/JSON 脱敏解析、配置优先级合并、三种导入模式、来源完整性检查、独立持久化和七个类型化 IPC；TaskRunner 自动 Hash 监听/刷新提示仍属于后续接线，不会影响已经创建的任务快照。
 
 **完成条件：** 用户可在 Workflow 中发现本机 Codex/Claude，经过脱敏预览和明确确认后引用或导入安全配置；可选择 Codex SDK 或 Claude Agent SDK 运行只读 Agent，安全调用 Workflow Skill/Python/MCP Tool，并完成任务级快照、取消、恢复、审计和权限拒绝 E2E；不复制凭证、不静默激活本地 Hook/Plugin/MCP、不继承危险权限，外部配置变化不影响进行中的任务。
 
