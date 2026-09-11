@@ -1,8 +1,9 @@
 import * as fs from "fs";
 import { randomUUID } from "crypto";
 import * as path from "path";
-import { TypedError, type ApplicationSkillCapability } from "@jira/shared-ipc";
-import { createLogger } from "@jira/shared-telemetry";
+import { TypedError, type ApplicationSkillCapability } from "@mx/shared-ipc";
+import type { ProviderProfileSnapshot } from "@mx/core-config";
+import { createLogger } from "@mx/shared-telemetry";
 import {
   AgentRegistry,
   Router,
@@ -14,7 +15,7 @@ import {
   AgentRuntimeRegistry,
   CodexSdkRuntime,
   ClaudeAgentSdkRuntime,
-} from "@jira/agent-runtime";
+} from "@mx/agent-runtime";
 import type {
   Agent,
   AgentContext,
@@ -32,8 +33,8 @@ import type {
   AgentRuntimeEvent,
   AgentRuntimeRecovery,
   WorkflowToolGateway,
-} from "@jira/agent-runtime";
-import type { DeclarativeManifest } from "@jira/agent-runtime";
+} from "@mx/agent-runtime";
+import type { DeclarativeManifest } from "@mx/agent-runtime";
 import {
   rankCatalogSkills,
   selectCatalogSkill,
@@ -114,6 +115,8 @@ export interface AgentExecutionInput {
   runtimeRecovery?: AgentRuntimeRecovery;
   /** Runtime events are emitted for UI/audit/checkpoint integration. */
   onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
+  /** Immutable Provider/Profile identity captured by TaskRunner before execution. */
+  providerProfileSnapshot?: ProviderProfileSnapshot;
 }
 
 export interface AgentExecutionService {
@@ -136,7 +139,6 @@ export interface AgentSkillActivationEvent {
   repairAction?: AgentSkillRepairAction;
   errorCode?: string;
 }
-
 
 export type AgentSkillRepairAction =
   "grant_trust" | "prepare_environment" | "configure_python" | "rescan_or_fix_root";
@@ -182,6 +184,8 @@ export class AgentSkillBlockedError extends Error {
 export interface AgentToolLoopOptions {
   /** Provider requests Turns only; it never receives the local executor. */
   provider: ToolLoopProvider;
+  /** Logical Model Transport provider id; distinct from Agent Runtime provider ids. */
+  providerId?: string;
   /** Legacy static host-owned executor, retained for isolated tests and compatibility. */
   executor?: ToolLoopExecutor;
   /** Creates a host-owned executor bound to this run's advertised Skill ids. */
@@ -197,7 +201,8 @@ export interface AgentServiceOptions {
   onSkillActivation?: (event: AgentSkillActivationEvent) => void;
   toolLoop?: AgentToolLoopOptions;
   runtimeRegistry?: AgentRuntimeRegistry;
-  workflowGateway?: WorkflowToolGateway | ((input: AgentExecutionInput) => WorkflowToolGateway | undefined);
+  workflowGateway?:
+    WorkflowToolGateway | ((input: AgentExecutionInput) => WorkflowToolGateway | undefined);
   onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }
 
@@ -327,7 +332,10 @@ export class AgentService implements AgentExecutionService {
   private readonly analyzer = createLocalAnalyzer();
   private readonly router = new Router();
   private readonly runtimeRegistry: AgentRuntimeRegistry;
-  private readonly activeRuntimes = new Map<string, Set<{ provider: AgentRuntimeProvider; runId: string }>>();
+  private readonly activeRuntimes = new Map<
+    string,
+    Set<{ provider: AgentRuntimeProvider; runId: string }>
+  >();
   private readonly activeToolLoops = new Map<
     string,
     { executor: ToolLoopExecutor; cancelled: boolean; runId: string }
@@ -736,7 +744,7 @@ export class AgentService implements AgentExecutionService {
                 matchedTerms: ["pinned"],
               }
             : undefined
-          : selectCatalogSkill(entries, this.selectionInput(agent, input)) ?? undefined;
+          : (selectCatalogSkill(entries, this.selectionInput(agent, input)) ?? undefined);
       if (!selected) {
         if (binding.mode === "pinned" && binding.pinnedSkillId) {
           const plan: AgentSkillSelectionPlan = {
@@ -822,12 +830,20 @@ export class AgentService implements AgentExecutionService {
     agent: Agent,
     input: AgentExecutionInput,
   ): { agentAllowList: ApplicationSkillCapability[]; taskGate: ApplicationSkillCapability[] } {
-    const known = new Set<ApplicationSkillCapability>(["python", "network", "secrets", "externalProcess"]);
+    const known = new Set<ApplicationSkillCapability>([
+      "python",
+      "network",
+      "secrets",
+      "externalProcess",
+    ]);
     const declared = agent.descriptor.tools?.capabilities;
-    const agentAllowList = (declared ?? ["python"])
-      .filter((capability): capability is ApplicationSkillCapability => known.has(capability as ApplicationSkillCapability));
-    const taskGate = (input.applicationSkillTaskCapabilities ?? ["python"])
-      .filter((capability): capability is ApplicationSkillCapability => known.has(capability));
+    const agentAllowList = (declared ?? ["python"]).filter(
+      (capability): capability is ApplicationSkillCapability =>
+        known.has(capability as ApplicationSkillCapability),
+    );
+    const taskGate = (input.applicationSkillTaskCapabilities ?? ["python"]).filter(
+      (capability): capability is ApplicationSkillCapability => known.has(capability),
+    );
     return {
       agentAllowList: [...new Set(agentAllowList)].sort(),
       taskGate: [...new Set(taskGate)].sort(),
@@ -839,11 +855,25 @@ export class AgentService implements AgentExecutionService {
     return typeof gateway === "function" ? gateway(input) : gateway;
   }
 
-  private async emitRuntimeEvent(input: AgentExecutionInput, event: AgentRuntimeEvent): Promise<void> {
-    await Promise.all([
-      this.options.onRuntimeEvent?.(event),
-      input.onRuntimeEvent?.(event),
-    ]);
+  private runtimeProfileSnapshot(
+    input: AgentExecutionInput,
+    providerId: string,
+  ): AgentExecutionInput["providerProfileSnapshot"] {
+    const runtime = providerId.toLowerCase().includes("claude")
+      ? "claude-agent-sdk"
+      : providerId.toLowerCase().includes("codex")
+        ? "codex-sdk"
+        : undefined;
+    return runtime && input.providerProfileSnapshot?.runtime === runtime
+      ? input.providerProfileSnapshot
+      : undefined;
+  }
+
+  private async emitRuntimeEvent(
+    input: AgentExecutionInput,
+    event: AgentRuntimeEvent,
+  ): Promise<void> {
+    await Promise.all([this.options.onRuntimeEvent?.(event), input.onRuntimeEvent?.(event)]);
   }
 
   private async analyzeWithRuntime(
@@ -857,6 +887,7 @@ export class AgentService implements AgentExecutionService {
     if (!provider) {
       throw new TypedError("E_NOT_FOUND", `Agent Runtime 不可用: ${runtimeConfig.provider}`);
     }
+    const runtimeProfileSnapshot = this.runtimeProfileSnapshot(input, provider.id);
     const recovery = input.runtimeRecovery;
     const runId = recovery?.runId ?? `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
     const runtimeInput = {
@@ -885,17 +916,67 @@ export class AgentService implements AgentExecutionService {
         required: ["agentId", "hypotheses", "suspects", "confidence", "evidenceRefs"],
       },
       workflowGateway: this.runtimeGatewayFor(input),
+      ...(runtimeProfileSnapshot ? { providerProfileSnapshot: runtimeProfileSnapshot } : {}),
       onEvent: (event: AgentRuntimeEvent) => this.emitRuntimeEvent(input, event),
     };
     const controls = this.activeRuntimes.get(input.taskId) ?? new Set();
     const control = { provider, runId };
     controls.add(control);
     this.activeRuntimes.set(input.taskId, controls);
+    const egressBoundary: "provider.run" | "provider.resume" =
+      recovery && provider.resume ? "provider.resume" : "provider.run";
+    const destinationClass: "codex" | "claude" | "model-transport" = provider.id.includes("claude")
+      ? "claude"
+      : provider.id.includes("codex")
+        ? "codex"
+        : "model-transport";
+    const egressBase = {
+      taskId: input.taskId,
+      runId,
+      providerId: provider.id,
+      ...(runtimeProfileSnapshot
+        ? {
+            profileId: runtimeProfileSnapshot.profileId,
+            snapshotId: runtimeProfileSnapshot.snapshotId,
+          }
+        : {}),
+      boundary: egressBoundary,
+      destinationClass,
+      dataClasses: [
+        "ticket-metadata",
+        "evidence-summary",
+        "source-metadata",
+        "tool-input",
+      ] as Array<"ticket-metadata" | "evidence-summary" | "source-metadata" | "tool-input">,
+    };
+    await this.emitRuntimeEvent(input, {
+      type: "egress.requested",
+      ...egressBase,
+      at: new Date().toISOString(),
+    });
     let result;
     try {
-      result = recovery && provider.resume
-        ? await provider.resume(runtimeInput, recovery.threadId)
-        : await provider.execute(runtimeInput);
+      await this.emitRuntimeEvent(input, {
+        type: "egress.sent",
+        ...egressBase,
+        at: new Date().toISOString(),
+      });
+      result =
+        recovery && provider.resume
+          ? await provider.resume(runtimeInput, recovery.threadId)
+          : await provider.execute(runtimeInput);
+      await this.emitRuntimeEvent(input, {
+        type: "egress.completed",
+        ...egressBase,
+        at: new Date().toISOString(),
+      });
+    } catch (error) {
+      await this.emitRuntimeEvent(input, {
+        type: "egress.failed",
+        ...egressBase,
+        at: new Date().toISOString(),
+      });
+      throw error;
     } finally {
       controls.delete(control);
       if (controls.size === 0) this.activeRuntimes.delete(input.taskId);
@@ -925,7 +1006,10 @@ export class AgentService implements AgentExecutionService {
         evidenceRefs: [...parsed.evidenceRefs, `runtime:${result.runId}`],
       };
     } catch (error) {
-      log.warn({ agentId: agent.descriptor.id, runId: result.runId, error }, "Agent Runtime 未返回合法 AgentResult");
+      log.warn(
+        { agentId: agent.descriptor.id, runId: result.runId, error },
+        "Agent Runtime 未返回合法 AgentResult",
+      );
       return {
         agentId: agent.descriptor.id,
         runtime: { ...runtime, status: "failed" },
@@ -1003,6 +1087,37 @@ export class AgentService implements AgentExecutionService {
         isCancelled: () => control.cancelled,
         persistence: {
           append: async (event, privateEvent) => input.onToolLoopEvent?.(event, privateEvent),
+        },
+        onProviderTurn: async ({ phase, turn, providerId, fallbackUsed }) => {
+          const destinationClass: "codex" | "claude" | "model-transport" =
+            toolLoop.provider.constructor?.name?.toLowerCase().includes("claude")
+              ? "claude"
+              : "model-transport";
+          await this.emitRuntimeEvent(input, {
+            type:
+              phase === "requested"
+                ? "egress.requested"
+                : phase === "sent"
+                  ? "egress.sent"
+                  : phase === "completed"
+                    ? "egress.completed"
+                    : "egress.failed",
+            taskId: input.taskId,
+            runId,
+            providerId: providerId ?? toolLoop.providerId ?? "tool-loop",
+            ...(fallbackUsed ? { fallbackUsed: [...fallbackUsed] } : {}),
+            ...(input.providerProfileSnapshot
+              ? {
+                  profileId: input.providerProfileSnapshot.profileId,
+                  snapshotId: input.providerProfileSnapshot.snapshotId,
+                }
+              : {}),
+            boundary: "tool-loop.turn",
+            destinationClass,
+            dataClasses: ["ticket-metadata", "evidence-summary", "source-metadata", "tool-input"],
+            at: new Date().toISOString(),
+          });
+          void turn;
         },
         initialMessages: [
           {

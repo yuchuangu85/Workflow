@@ -1,4 +1,5 @@
 // LlmClient：Provider 注册表 + 调用 + 重试 + 超时 + 降级链 + 合规开关（主设计 §10.4）。
+import { isIP } from "node:net";
 import { TypedError } from "@mx/shared-ipc";
 import { createLogger } from "@mx/shared-telemetry";
 import type { LlmProvider } from "./types";
@@ -23,11 +24,19 @@ import { callCli, callCliToolTurn } from "./cli";
 
 const log = createLogger("llm.client");
 
+export interface LlmFallbackPolicy {
+  enabled: boolean;
+  providerIds: string[];
+  requireExplicitApproval: true;
+}
+
 export interface LlmClientOptions {
   providers: LlmProvider[];
   defaultProviderId?: string;
   allowExternalApi?: boolean;
   resolveVault?: (ref: string) => Promise<string>;
+  /** Fallback is disabled unless the caller explicitly supplies providerIds. */
+  fallback?: LlmFallbackPolicy;
 }
 
 interface ProviderRuntime {
@@ -36,15 +45,39 @@ interface ProviderRuntime {
   timeoutMs: number;
 }
 
-const EXTERNAL_HOSTS = ["api.openai.com", "api.anthropic.com"];
+function isLoopbackOrPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost") return true;
+  const version = isIP(host);
+  if (version === 4) {
+    const octets = host.split(".").map(Number);
+    return (
+      octets[0] === 127 ||
+      octets[0] === 10 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168)
+    );
+  }
+  if (version === 6) {
+    return (
+      host === "::1" ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe8") ||
+      host.startsWith("fe9") ||
+      host.startsWith("fea") ||
+      host.startsWith("feb")
+    );
+  }
+  return false;
+}
 
 function isExternal(baseUrl?: string): boolean {
-  if (!baseUrl) return true; // 官方默认域名
+  if (!baseUrl) return true; // 默认官方端点，必须显式允许公网外发。
   try {
-    const host = new URL(baseUrl).hostname;
-    return EXTERNAL_HOSTS.some((h) => host === h || host.endsWith("." + h));
+    return !isLoopbackOrPrivateHost(new URL(baseUrl).hostname);
   } catch {
-    return false;
+    return true; // 非法/不可解析端点 fail-closed。
   }
 }
 
@@ -65,6 +98,15 @@ export class LlmClient implements LlmToolTurnClient {
     if (options.defaultProviderId && !this.byId.has(options.defaultProviderId)) {
       throw new TypedError("E_VALIDATION", "默认 provider 不存在: " + options.defaultProviderId);
     }
+    if (options.fallback?.enabled) {
+      if (options.fallback.providerIds.length === 0) {
+        throw new TypedError("E_VALIDATION", "启用 fallback 时必须显式列出 providerIds");
+      }
+      for (const id of options.fallback.providerIds) {
+        if (!this.byId.has(id))
+          throw new TypedError("E_VALIDATION", "fallback provider 不存在: " + id);
+      }
+    }
   }
 
   async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResult> {
@@ -79,13 +121,6 @@ export class LlmClient implements LlmToolTurnClient {
           env: runtime.env,
           messages,
           timeoutMs: runtime.timeoutMs,
-        });
-      } else if (provider.kind === "sdk" && provider.sdk === "@anthropic-ai/sdk") {
-        out = await callAnthropic({
-          provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-          messages,
-          temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? provider.maxTokens,
         });
       } else if (provider.protocol === "anthropic") {
         out = await callAnthropic({
@@ -104,7 +139,11 @@ export class LlmClient implements LlmToolTurnClient {
       }
       return { ...out, latencyMs: Date.now() - start };
     });
-    return { ...response.value, providerId: response.providerId, fallbackUsed: response.fallbackUsed };
+    return {
+      ...response.value,
+      providerId: response.providerId,
+      fallbackUsed: response.fallbackUsed,
+    };
   }
 
   async nextToolTurn(
@@ -127,14 +166,6 @@ export class LlmClient implements LlmToolTurnClient {
           tools,
           timeoutMs: runtime.timeoutMs,
         });
-      } else if (provider.kind === "sdk" && provider.sdk === "@anthropic-ai/sdk") {
-        out = await callAnthropicToolTurn({
-          provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-          messages,
-          tools,
-          temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? provider.maxTokens,
-        });
       } else if (provider.protocol === "anthropic") {
         out = await callAnthropicToolTurn({
           provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
@@ -154,7 +185,11 @@ export class LlmClient implements LlmToolTurnClient {
       }
       return { ...out, latencyMs: Date.now() - start };
     });
-    return { ...response.value, providerId: response.providerId, fallbackUsed: response.fallbackUsed };
+    return {
+      ...response.value,
+      providerId: response.providerId,
+      fallbackUsed: response.fallbackUsed,
+    };
   }
 
   private async callWithFallback<T>(
@@ -163,7 +198,9 @@ export class LlmClient implements LlmToolTurnClient {
   ): Promise<{ value: T; providerId: string; fallbackUsed: string[] }> {
     const primaryId = opts.providerId ?? this.options.defaultProviderId ?? this.order[0];
     if (!primaryId) throw new TypedError("E_VALIDATION", "未配置任何 LLM provider");
-    const chain = [primaryId, ...this.order.filter((id) => id !== primaryId)];
+    const configuredFallback = this.options.fallback;
+    const fallbackIds = configuredFallback?.enabled ? configuredFallback.providerIds : [];
+    const chain = [primaryId, ...fallbackIds.filter((id) => id !== primaryId)];
     const fallbackUsed: string[] = [];
     let lastErr: Error | null = null;
     for (const id of chain) {
@@ -175,7 +212,9 @@ export class LlmClient implements LlmToolTurnClient {
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
         fallbackUsed.push(id);
-        log.warn({ id, err }, "provider 失败，尝试降级链下一级");
+        if (fallbackUsed.length < chain.length) {
+          log.warn({ id, err }, "provider 失败，尝试降级链下一级");
+        }
       }
     }
     throw new TypedError("E_SERVER", "全部 provider 失败: " + (lastErr?.message ?? "unknown"));
@@ -189,7 +228,7 @@ export class LlmClient implements LlmToolTurnClient {
     // 合规开关：allowExternalApi=false 拒绝官方外发（主设计 §10.4）。
     if (
       provider.kind !== "cli" &&
-      this.options.allowExternalApi === false &&
+      this.options.allowExternalApi !== true &&
       isExternal(provider.baseUrl)
     ) {
       throw new TypedError("E_PERMISSION", "官方 API 直连未开启（allowExternalApi=false）");

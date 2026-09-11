@@ -53,11 +53,15 @@ function toAgentTurn(result: {
   assistantText: string;
   toolCalls: readonly { callId: string; name: string; input: unknown }[];
   finishReason: string;
+  providerId?: string;
+  fallbackUsed?: readonly string[];
 }): AgentTurn {
   return {
     assistantText: result.assistantText,
     toolCalls: result.toolCalls.map(toToolCall),
     finishReason: result.finishReason,
+    ...(result.providerId ? { providerId: result.providerId } : {}),
+    ...(result.fallbackUsed ? { fallbackUsed: [...result.fallbackUsed] } : {}),
   };
 }
 
@@ -67,6 +71,7 @@ function toAgentTurn(result: {
  */
 export function createLlmToolLoopProvider(options: LlmToolLoopProviderOptions): ToolLoopProvider {
   return {
+    ...(options.providerId ? { providerId: options.providerId } : {}),
     async nextTurn(input: ToolLoopProviderInput): Promise<AgentTurn> {
       const result = await options.client.nextToolTurn(
         input.messages.map(toProviderMessage),

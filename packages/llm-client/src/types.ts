@@ -89,4 +89,4 @@ export interface LlmToolTurnClient {
   ): Promise<LlmToolTurnResult>;
 }
 
-export type ProviderKind = "api" | "sdk" | "cli";
+export type ProviderKind = "api" | "cli";

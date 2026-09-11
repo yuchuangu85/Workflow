@@ -161,11 +161,21 @@ const appMainSource = fs
   .map((file) => read(`packages/app-main/src/${file}`))
   .join("\n");
 // onEvent 有可选（onEvent?.(...)）和必填（deps.onEvent(...)）两种调用形态，都算生产发送点。
-const emittedCandidates = new Set(
-  [...appMainSource.matchAll(/(?:broadcast|onEvent\??\.?|this\.emit)\("([^"]+)"/g)].map(
+const topicExportBlock =
+  channelSource
+    .split("export const TOPICS", 2)[1]
+    ?.split("export const CHANNEL_NAME_PATTERN", 1)[0] ?? "";
+const topicNamesByKey = new Map(
+  [...topicExportBlock.matchAll(/(\w+):\s*"([^"]+)"/g)].map((match) => [match[1], match[2]]),
+);
+const emittedCandidates = new Set([
+  ...[...appMainSource.matchAll(/(?:broadcast|onEvent\??\.?|this\.emit)\("([^"]+)"/g)].map(
     (match) => match[1],
   ),
-);
+  ...[...appMainSource.matchAll(/(?:broadcast|onEvent\??\.?|this\.emit)\(TOPICS\.(\w+)/g)]
+    .map((match) => topicNamesByKey.get(match[1]))
+    .filter((topic) => topic !== undefined),
+]);
 const emittedTopics = new Set([...emittedCandidates].filter((topic) => topics.has(topic)));
 
 function sortedDifference(left, right) {
@@ -222,7 +232,9 @@ let variableScope;
 for (const line of variableDoc.split(/\r?\n/)) {
   const heading = /^## (?:[2-9]|10)\..*scope=(all|commit|transition)/.exec(line);
   if (heading) variableScope = heading[1];
-  const row = /^\|\s+\$([a-zA-Z][a-zA-Z0-9.]*)\s+\|\s+(string\[\]|string|number|boolean)\s+\|/.exec(line);
+  const row = /^\|\s+\$([a-zA-Z][a-zA-Z0-9.]*)\s+\|\s+(string\[\]|string|number|boolean)\s+\|/.exec(
+    line,
+  );
   if (row) documentedVariables.set(row[1], { type: row[2], scope: variableScope });
 }
 
@@ -245,9 +257,11 @@ for (const name of documentedVariables.keys()) {
 
 const testCatalog = read("docs/test-case-catalog.md");
 const testCounts = {
-  unit: new Set([...testCatalog.matchAll(/\|\s+(U-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1])).size,
-  integration: new Set([...testCatalog.matchAll(/\|\s+(I-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1]))
+  unit: new Set([...testCatalog.matchAll(/\|\s+(U-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1]))
     .size,
+  integration: new Set(
+    [...testCatalog.matchAll(/\|\s+(I-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1]),
+  ).size,
   e2e: new Set([...testCatalog.matchAll(/\|\s+(E2E-\d+)\s+\|/g)].map((match) => match[1])).size,
 };
 for (const [kind, count] of Object.entries(testCounts)) {

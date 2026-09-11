@@ -1,8 +1,15 @@
 /** Production assembly for the LLM-backed, host-owned Application Skill Tool Loop. */
 import * as fs from "fs";
 import * as path from "path";
-import { FileVault, isVaultRef, SkillRootStore } from "@mx/core-config";
-import type { AppConfig, Vault } from "@mx/core-config";
+import {
+  FileVault,
+  isVaultRef,
+  llmProviderFromProfile,
+  nativeProviderProfiles,
+  ProviderProfileStore,
+  SkillRootStore,
+} from "@mx/core-config";
+import type { AppConfig, LlmConfig, Vault } from "@mx/core-config";
 import { createLlmToolLoopProvider } from "@mx/agent-runtime";
 import { LlmClient } from "@mx/llm-client";
 import {
@@ -22,12 +29,30 @@ import {
   APPLICATION_SKILL_TOOL_DEFINITIONS,
 } from "./application-skill-tool-loop";
 
-function configuredLlm(config: AppConfig): NonNullable<AppConfig["llm"]> | undefined {
+function configuredLlm(config: AppConfig, configFile: string): LlmConfig | undefined {
   const llm = config.llm;
-  if (!llm?.default?.trim() || !Array.isArray(llm.providers) || llm.providers.length === 0) {
-    return undefined;
-  }
-  return llm.providers.some((provider) => provider.id === llm.default) ? llm : undefined;
+  if (!llm?.default?.trim() || !Array.isArray(llm.providers)) return undefined;
+  const profileStore = new ProviderProfileStore(
+    path.join(path.dirname(configFile), "provider-profiles.json"),
+    nativeProviderProfiles(llm),
+  );
+  const nativeIds = new Set(llm.providers.map((provider) => provider.id));
+  const importedProviders = profileStore
+    .list()
+    .filter(
+      (profile) => !nativeIds.has(profile.id) && profile.enabled && profile.runtime === "none",
+    )
+    .flatMap((profile) => {
+      try {
+        return [llmProviderFromProfile(profile)];
+      } catch {
+        return [];
+      }
+    });
+  const providers = [...llm.providers, ...importedProviders];
+  return providers.some((provider) => provider.id === llm.default)
+    ? { ...llm, providers }
+    : undefined;
 }
 
 function resolveVault(vault: Vault, ref: string): Promise<string> {
@@ -95,14 +120,15 @@ export function createConfiguredAgentToolLoop(
   vault: Vault,
   snapshotsRoot: string,
 ): AgentToolLoopOptions | undefined {
-  const llm = configuredLlm(config);
+  const llm = configuredLlm(config, configFile);
   if (!llm) return undefined;
   try {
     const client = new LlmClient({
       providers: llm.providers,
       defaultProviderId: llm.default,
-      allowExternalApi: llm.allowExternalApi,
+      allowExternalApi: llm.allowExternalApi ?? false,
       resolveVault: (ref) => resolveVault(vault, ref),
+      ...(llm.fallback ? { fallback: llm.fallback } : {}),
     });
     const root = path.dirname(configFile);
     const roots = new SkillRootStore(configFile);
@@ -120,6 +146,7 @@ export function createConfiguredAgentToolLoop(
         tools: APPLICATION_SKILL_TOOL_DEFINITIONS,
         providerId: llm.default,
       }),
+      providerId: llm.default,
       executorFactory: (scope) =>
         new ApplicationSkillScopedToolExecutor(activation, runner, {
           allowedSkillIds: scope.allowedSkillIds,
@@ -158,7 +185,12 @@ export function createConfiguredAgentToolLoopFromFile(
     if (!fs.existsSync(configFile)) return undefined;
     const parsed = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    return createConfiguredAgentToolLoop(parsed as AppConfig, configFile, vault, snapshotsRoot);
+    return createConfiguredAgentToolLoop(
+      parsed as AppConfig,
+      configFile,
+      vault,
+      snapshotsRoot,
+    );
   } catch {
     return undefined;
   }
@@ -170,5 +202,9 @@ export function createConfiguredAgentToolLoopFromWorkspace(
   vaultDir: string,
   snapshotsRoot: string,
 ): AgentToolLoopOptions | undefined {
-  return createConfiguredAgentToolLoopFromFile(configFile, new FileVault(vaultDir), snapshotsRoot);
+  return createConfiguredAgentToolLoopFromFile(
+    configFile,
+    new FileVault(vaultDir),
+    snapshotsRoot,
+  );
 }

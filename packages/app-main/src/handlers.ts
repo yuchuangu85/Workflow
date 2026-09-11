@@ -10,6 +10,8 @@ import {
   SkillRootStore,
   workspacePaths,
 } from "@mx/core-config";
+import { nativeProviderProfiles, ProviderProfileStore } from "@mx/core-config";
+import type { AppConfig, ProviderProfileSnapshotService } from "@mx/core-config";
 import type { RepositoryConfig } from "@mx/core-config";
 import {
   AuditWriter,
@@ -2529,6 +2531,34 @@ function readConfiguredMcpSkillCatalogServerId(configFile: string): string | und
   }
 }
 
+function createProviderProfileSnapshotService(
+  configFile: string,
+  profilesFile: string,
+): ProviderProfileSnapshotService | undefined {
+  try {
+    if (!fs.existsSync(configFile)) return undefined;
+    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as AppConfig;
+    const llm = config.llm;
+    if (!llm?.default || !Array.isArray(llm.providers)) return undefined;
+    const store = new ProviderProfileStore(profilesFile, nativeProviderProfiles(llm));
+    if (!store.get(llm.default)) return undefined;
+    return {
+      capture: () =>
+        store.createSnapshot(llm.default, {
+          permissions: ["read"],
+          // The task starts with the host's read-only Gateway surface. Dynamic Skills
+          // remain separately snapshotted by ApplicationSkillActivationService.
+          mcpTools: ["source.read", "source.search", "source.list", "jira.getIssue", "jira.search", "jira.getAttachment"],
+          skillIds: [],
+          externalDataBoundary: { jira: true, logs: true, source: true, network: false },
+          fallback: llm.fallback,
+        }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function readMaxConcurrentTasks(configFile: string): number {
   try {
     const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
@@ -2636,6 +2666,10 @@ export function registerIpcHandlers(
     store: skillStore,
     selectDirectory: options.selectSkillDirectory,
   });
+  const providerProfile = createProviderProfileSnapshotService(
+    configFile,
+    path.join(paths.root, "provider-profiles.json"),
+  );
   const configuredToolLoop = createConfiguredAgentToolLoopFromFile(
     configFile,
     mcpVault,
@@ -2680,6 +2714,7 @@ export function registerIpcHandlers(
       downloadRootResolver,
       sourceRepositories: () => readConfiguredSourceRepositories(configFile),
       agentExecution: agents,
+      ...(providerProfile ? { providerProfile } : {}),
       onEvent: broadcast,
       upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
       skillStore,

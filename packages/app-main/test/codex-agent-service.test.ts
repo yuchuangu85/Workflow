@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { AgentRuntimeRegistry, type AgentRuntimeProvider } from "@jira/agent-runtime";
+import { AgentRuntimeRegistry, type AgentRuntimeProvider } from "@mx/agent-runtime";
 import { AgentService } from "../src/agent-service";
 
 function service(registry: AgentRuntimeRegistry): AgentService {
@@ -54,12 +54,30 @@ describe("AgentService Codex Runtime integration", () => {
     const agents = service(registry);
     agents.save(manifest);
 
+    const runtimeEvents: string[] = [];
     const [analysis] = await agents.analyze(
       {
         taskId: "task-1",
         ticket: { key: "MX-1", title: "ANR" },
         evidence: { summary: "main thread blocked", keywords: ["ANR"] },
         sourceRepository: { id: "repo", path: "/repo" },
+        providerProfileSnapshot: {
+          snapshotId: "snapshot-1",
+          profileId: "codex-profile",
+          profileRevision: 2,
+          source: "native-config",
+          transport: "none",
+          runtime: "codex-sdk",
+          providerName: "codex-local",
+          configHash: "a".repeat(64),
+          permissions: ["read"],
+          mcpTools: ["source.read"],
+          skillIds: [],
+          externalDataBoundary: { jira: true, logs: true, source: true, network: false },
+          fallback: { enabled: false, providerIds: [], requireExplicitApproval: true },
+          capturedAt: "2026-09-11T00:00:00.000Z",
+        },
+        onRuntimeEvent: (event) => { runtimeEvents.push(event.type); },
       },
       [manifest.id],
     );
@@ -71,7 +89,9 @@ describe("AgentService Codex Runtime integration", () => {
       workingDirectory: "/repo",
       workflowGateway: expect.objectContaining({ allowedTools: ["jira.getIssue", "skill.load", "python.run", "source.read"] }),
       outputSchema: expect.objectContaining({ type: "object" }),
+      providerProfileSnapshot: expect.objectContaining({ snapshotId: "snapshot-1", profileRevision: 2 }),
     }));
+    expect(runtimeEvents).toEqual(["egress.requested", "egress.sent", "egress.completed"]);
     expect(analysis).toMatchObject({
       agentId: manifest.id,
       runtime: { providerId: "codex-test", threadId: "thread-1", status: "completed" },

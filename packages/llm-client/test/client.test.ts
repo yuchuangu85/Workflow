@@ -96,11 +96,33 @@ describe("LlmClient（S10）", () => {
         },
       ],
       defaultProviderId: "dead",
+      fallback: { enabled: true, providerIds: ["gw"], requireExplicitApproval: true },
     });
     const r = await client.chat(msgs, { retries: 0 });
     expect(r.ok === undefined && r.content).toBe("openai-ok");
     expect(r.providerId).toBe("gw");
     expect(r.fallbackUsed).toContain("dead");
+  });
+
+  it("默认只调用显式 provider，不静默跨厂商 fallback", async () => {
+    const client = new LlmClient({
+      providers: [
+        {
+          id: "dead-default",
+          kind: "api",
+          protocol: "openai-compatible",
+          baseUrl: "http://127.0.0.1:1/v1",
+        },
+        {
+          id: "working-but-not-selected",
+          kind: "api",
+          protocol: "openai-compatible",
+          baseUrl: base + "/v1",
+        },
+      ],
+      defaultProviderId: "dead-default",
+    });
+    await expect(client.chat(msgs, { retries: 0 })).rejects.toThrow("全部 provider 失败");
   });
 
   it("重试：首次 500 第二次成功", async () => {
@@ -118,6 +140,20 @@ describe("LlmClient（S10）", () => {
       allowExternalApi: false,
     });
     await expect(client.chat(msgs)).rejects.toThrow();
+  });
+
+  it("默认拒绝未明确允许的未知公网端点", async () => {
+    const client = new LlmClient({
+      providers: [
+        {
+          id: "unknown-public",
+          kind: "api",
+          protocol: "openai-compatible",
+          baseUrl: "https://unknown-public.example/v1",
+        },
+      ],
+    });
+    await expect(client.chat(msgs, { retries: 0 })).rejects.toThrow("直连未开启");
   });
 
   it("CLI provider：node 脚本输出 JSON 解析", async () => {

@@ -164,6 +164,16 @@
       "properties": {
         "default": { "type": "string" },
         "allowExternalApi": { "type": "boolean", "default": false },
+        "fallback": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "providerIds": { "type": "array", "items": { "type": "string" } },
+            "requireExplicitApproval": { "const": true }
+          },
+          "required": ["enabled", "providerIds", "requireExplicitApproval"]
+        },
         "providers": {
           "type": "array",
           "items": {
@@ -171,9 +181,10 @@
             "additionalProperties": false,
             "properties": {
               "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
-              "kind": { "enum": ["api", "sdk", "cli"] },
+              "kind": { "enum": ["api", "cli"] },
               "protocol": { "enum": ["openai-compatible", "anthropic"] },
-              "sdk": { "enum": ["@anthropic-ai/sdk", "@openai/codex", "openai"] },
+              "sdkVersion": { "type": "string" },
+              "cliVersion": { "type": "string" },
               "baseUrl": { "type": "string", "format": "uri" },
               "apiKey": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
               "provider": { "type": "string" },
@@ -200,10 +211,6 @@
                     }
                   ]
                 }
-              },
-              {
-                "if": { "properties": { "kind": { "const": "sdk" } }, "required": ["kind"] },
-                "then": { "properties": { "sdk": {}, "apiKey": {} }, "required": ["sdk", "apiKey"] }
               },
               {
                 "if": { "properties": { "kind": { "const": "cli" } }, "required": ["kind"] },

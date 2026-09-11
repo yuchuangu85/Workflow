@@ -16,6 +16,41 @@ const tools: LlmToolDefinition[] = [
 ];
 
 describe("LlmToolLoopProvider", () => {
+  it("forwards actual fallback provider metadata into the public turn event", async () => {
+    const events: Array<{ phase: string; providerId?: string; fallbackUsed?: string[] }> = [];
+    const client: LlmToolTurnClient = {
+      async nextToolTurn() {
+        return {
+          providerId: "provider-b",
+          model: "mock",
+          assistantText: JSON.stringify({ agentId: "general" }),
+          toolCalls: [],
+          finishReason: "stop",
+          usage: { promptTokens: 1, completionTokens: 1 },
+          latencyMs: 1,
+          fallbackUsed: ["provider-a"],
+        };
+      },
+    };
+    await runToolLoop({
+      runId: "run-fallback",
+      provider: createLlmToolLoopProvider({ client, tools, providerId: "provider-a" }),
+      executor: {
+        async execute() {
+          throw new Error("not called");
+        },
+      },
+      onProviderTurn: (event) => events.push(event),
+    });
+    expect(events[0]).toMatchObject({ phase: "requested", providerId: "provider-a" });
+    expect(events[1]).toMatchObject({ phase: "sent", providerId: "provider-a" });
+    expect(events[2]).toMatchObject({
+      phase: "completed",
+      providerId: "provider-b",
+      fallbackUsed: ["provider-a"],
+    });
+  });
+
   it("retains assistant tool_calls and host Tool Results in the next provider turn", async () => {
     const histories: ToolChatMessage[][] = [];
     const client: LlmToolTurnClient = {

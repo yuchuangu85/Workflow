@@ -75,6 +75,19 @@ export type AgentRuntimeEvent =
       at: string;
     }
   | {
+      type: "egress.requested" | "egress.sent" | "egress.completed" | "egress.failed";
+      taskId: string;
+      runId: string;
+      providerId: string;
+      profileId?: string;
+      snapshotId?: string;
+      boundary: "provider.run" | "provider.resume" | "tool-loop.turn";
+      destinationClass: "codex" | "claude" | "model-transport";
+      fallbackUsed?: string[];
+      dataClasses: Array<"ticket-metadata" | "evidence-summary" | "source-metadata" | "tool-input">;
+      at: string;
+    }
+  | {
       type: "completed" | "failed" | "cancelled";
       taskId: string;
       runId: string;
@@ -89,6 +102,17 @@ export interface AgentRuntimeUsage {
   reasoningOutputTokens?: number;
 }
 
+export interface AgentRuntimeProfileSnapshot {
+  snapshotId: string;
+  profileId: string;
+  profileRevision: number;
+  providerName: string;
+  model?: string;
+  transport: string;
+  runtime: string;
+  configHash: string;
+}
+
 export interface AgentRuntimeInput {
   taskId: string;
   runId: string;
@@ -100,6 +124,8 @@ export interface AgentRuntimeInput {
   workingDirectory?: string;
   outputSchema?: unknown;
   workflowGateway?: WorkflowToolGateway;
+  /** Host-frozen, non-secret Provider/Profile identity for execute and resume. */
+  providerProfileSnapshot?: AgentRuntimeProfileSnapshot;
   timeoutMs?: number;
   onEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }

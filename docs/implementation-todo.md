@@ -245,11 +245,13 @@
 
 #### 3. Provider/Profile 与 CC Switch 风格接入
 
-- [ ] 将 `Model Transport` 与 `Agent Runtime` 分离：HTTP/OpenAI-compatible、Anthropic、CLI、Codex SDK、Claude Agent SDK 不得继续共用含义不清的万能 `sdk` Provider。
-- [ ] 新增 Workflow 自有 Provider/Profile 模型，支持 `native-config`、`imported-profile` 和 `local-proxy` 三种来源，并记录来源、版本、配置 Hash 和有效期。
-- [ ] 优先通过 CC Switch Local Proxy、官方导出或公开配置接口接入；禁止直接读写 CC Switch 私有 SQLite 作为稳定集成契约。
-- [ ] 任务启动时冻结 Provider、模型、SDK/CLI 版本、Profile revision、权限、MCP/Skill 清单和配置快照；外部配置变化只影响后续任务，不能静默改变运行中的任务。
-- [ ] Provider 默认单一且显式；跨厂商自动 fallback 必须是显式配置，并在发送 Jira/日志/源码证据前展示外发边界和审计记录。
+- [x] 将 `Model Transport` 与 `Agent Runtime` 分离：HTTP/OpenAI-compatible、Anthropic、CLI 仅由 `llm-client` 处理；Codex SDK、Claude Agent SDK 和 in-process Agent 由独立 `AgentRuntimeRegistry` 管理，`kind: sdk` 已从 LLM 配置契约移除。
+- [x] 新增 Workflow 自有 `ProviderProfileStore`，支持 `native-config`、`imported-profile` 和 `local-proxy`，记录来源、版本、revision、稳定配置 Hash 和有效期；凭证只保留 `vault://` 引用。
+- [ ] 优先通过 CC Switch Local Proxy、官方导出或公开配置接口接入；当前已支持用户确认后的 Local Proxy Profile 与安全 Profile 导入，并明确禁止直接读写 CC Switch 私有 SQLite；官方导出/公开 API 适配仍待补齐。
+- [x] 任务创建时冻结 Provider、模型、SDK/CLI 版本、Profile revision、权限、MCP/Skill 清单、外发边界和配置 Hash 快照；快照进入现有 `output_json` 检查点，恢复任务不重新读取当前 Profile。
+- [x] Provider 默认单一且显式；跨厂商 fallback 仅在 `llm.fallback.enabled=true` 且列出 `providerIds` 时启用。任务创建广播并审计外发边界，Agent Runtime/Tool Loop 在请求前后记录 `egress.*` 事件。
+
+> **阶段进度（2026-09-11）：** 已完成 Transport/Runtime 契约拆分、Workflow ProviderProfileStore、脱敏 Hash、Local Proxy 回环地址校验、显式 fallback、任务级快照和 egress 审计事件；CC Switch 官方导出/公开接口发现仍属于下一阶段，不读取其私有 SQLite。
 
 #### 4. 本地 Codex / Claude 配置自动发现、解析与导入
 

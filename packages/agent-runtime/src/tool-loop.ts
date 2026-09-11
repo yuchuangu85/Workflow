@@ -30,6 +30,10 @@ export interface AgentTurn {
   assistantText: string;
   toolCalls: AgentToolCall[];
   finishReason: AgentTurnFinishReason;
+  /** Actual transport selected after an explicit fallback chain. */
+  providerId?: string;
+  /** Providers attempted before the actual provider, without request contents. */
+  fallbackUsed?: string[];
 }
 
 /** The normalized result that is returned to the Provider on the next Turn. */
@@ -76,6 +80,8 @@ export interface ToolLoopProviderInput {
  * makes direct local-tool execution impossible at this boundary.
  */
 export interface ToolLoopProvider {
+  /** Configured primary provider, used for preflight audit events. */
+  providerId?: string;
   nextTurn(input: ToolLoopProviderInput): Promise<AgentTurn>;
 }
 
@@ -237,10 +243,21 @@ export interface ToolLoopRecoveryPlan {
   };
 }
 
+export interface ToolLoopProviderTurnEvent {
+  phase: "requested" | "sent" | "completed" | "failed";
+  turn: number;
+  /** Present when the adapter knows the configured or actual provider. */
+  providerId?: string;
+  /** Present on completed turns when the client used the explicit fallback chain. */
+  fallbackUsed?: string[];
+}
+
 export interface ToolLoopRunOptions {
   runId: string;
   taskId?: string;
   provider: ToolLoopProvider;
+  /** Host hook for egress audit; it receives no tool executor or secret payload. */
+  onProviderTurn?: (event: ToolLoopProviderTurnEvent) => void | Promise<void>;
   executor: ToolLoopExecutor;
   persistence?: ToolLoopPersistence;
   initialMessages?: readonly ToolLoopMessage[];
@@ -840,14 +857,32 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
   while (turns < maxTurns) {
     if (cancelled()) return stop("partial", "cancelled");
     let turn: AgentTurn;
+    const providerTurn = turns + 1;
     try {
+      await options.onProviderTurn?.({
+        phase: "requested",
+        turn: providerTurn,
+        ...(options.provider.providerId ? { providerId: options.provider.providerId } : {}),
+      });
+      await options.onProviderTurn?.({
+        phase: "sent",
+        turn: providerTurn,
+        ...(options.provider.providerId ? { providerId: options.provider.providerId } : {}),
+      });
       turn = await options.provider.nextTurn({
         runId: options.runId,
-        turn: turns + 1,
+        turn: providerTurn,
         messages,
         toolResults: nextTurnResults,
       });
+      await options.onProviderTurn?.({
+        phase: "completed",
+        turn: providerTurn,
+        ...(turn.providerId ? { providerId: turn.providerId } : {}),
+        ...(turn.fallbackUsed ? { fallbackUsed: [...turn.fallbackUsed] } : {}),
+      });
     } catch (error) {
+      await options.onProviderTurn?.({ phase: "failed", turn: providerTurn });
       return stop("failed", "provider_error", {
         message: error instanceof Error ? error.message : String(error),
       });

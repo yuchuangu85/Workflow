@@ -295,6 +295,7 @@ describe("LlmClient Tool Call protocol", () => {
         { id: "working", kind: "api", protocol: "openai-compatible", baseUrl: base + "/openai/v1" },
       ],
       defaultProviderId: "slow",
+      fallback: { enabled: true, providerIds: ["working"], requireExplicitApproval: true },
     });
     const fallback = await timed.nextToolTurn(initialMessages(), tools, {
       runId: "run-timeout",
@@ -375,6 +376,7 @@ describe("LlmClient Tool Call protocol", () => {
         },
       ],
       defaultProviderId: "offline",
+      fallback: { enabled: true, providerIds: ["working"], requireExplicitApproval: true },
     });
     const result = await client.nextToolTurn(initialMessages(), tools, {
       runId: "run-fallback",

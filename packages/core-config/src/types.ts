@@ -1,6 +1,6 @@
 // 与 schema/config.schema.json 对齐的配置类型（契约 config-schema-spec §2）。
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
-export type ProviderKind = "api" | "sdk" | "cli";
+export type ProviderKind = "api" | "cli";
 export type RepositoryKind = "local" | "remote";
 export type CloneMode = "none" | "shallow";
 export type SyncMode = "on-task" | "manual" | "schedule";
@@ -14,7 +14,9 @@ export interface LlmProvider {
   id: string;
   kind: ProviderKind;
   protocol?: "openai-compatible" | "anthropic";
-  sdk?: string;
+  /** SDK version is metadata only; Agent SDK runtimes are not LLM providers. */
+  sdkVersion?: string;
+  cliVersion?: string;
   baseUrl?: string;
   apiKey?: string;
   provider?: string;
@@ -31,6 +33,11 @@ export interface LlmConfig {
   default: string;
   allowExternalApi?: boolean;
   providers: LlmProvider[];
+  fallback?: {
+    enabled: boolean;
+    providerIds: string[];
+    requireExplicitApproval: true;
+  };
 }
 
 export interface RepositoryConfig {

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FileVault, SkillRootStore } from "@mx/core-config";
+import { FileVault, ProviderProfileStore, SkillRootStore } from "@mx/core-config";
 import { AgentService } from "../src/agent-service";
 import { createConfiguredAgentToolLoop } from "../src/configured-agent-tool-loop";
 import { LocalSkillRootProvider } from "../src/agent-skill-catalog";
@@ -160,12 +160,13 @@ describe("configured Agent Tool Loop", () => {
     ]);
     expect(received).toHaveLength(2);
     expect(received[0]).toMatchObject({
-      tools: [
+      tools: expect.arrayContaining([
         expect.objectContaining({ function: expect.objectContaining({ name: "list_skills" }) }),
         expect.objectContaining({ function: expect.objectContaining({ name: "load_skill" }) }),
         expect.objectContaining({ function: expect.objectContaining({ name: "read_skill_resource" }) }),
         expect.objectContaining({ function: expect.objectContaining({ name: "run_skill_script" }) }),
-      ],
+        expect.objectContaining({ function: expect.objectContaining({ name: "download_jira_logs" }) }),
+      ]),
     });
     const history = received[1]!.messages as Array<Record<string, unknown>>;
     const toolResult = history.find((message) => message.role === "tool");
@@ -173,6 +174,33 @@ describe("configured Agent Tool Loop", () => {
     expect(JSON.stringify(toolResult)).toContain("workspace/log-analysis");
     expect(JSON.stringify(toolResult)).not.toContain(root);
     expect(JSON.stringify(received)).not.toContain("stderr");
+  });
+
+  it("loads a user-confirmed local-proxy Profile without reading a CC Switch database", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configured-agent-profile-"));
+    const configFile = path.join(directory, "config.json");
+    const profiles = new ProviderProfileStore(path.join(directory, "provider-profiles.json"));
+    profiles.import({
+      id: "cc-switch-proxy",
+      name: "CC Switch Local Proxy",
+      source: "local-proxy",
+      transport: "openai-compatible",
+      runtime: "none",
+      providerName: "cc-switch",
+      endpoint: base + "/v1",
+      model: "proxy-model",
+      enabled: true,
+    });
+    fs.writeFileSync(configFile, JSON.stringify({
+      version: 1,
+      llm: { default: "cc-switch-proxy", providers: [] },
+    }));
+    expect(createConfiguredAgentToolLoop(
+      JSON.parse(fs.readFileSync(configFile, "utf8")),
+      configFile,
+      new FileVault(path.join(directory, "vault")),
+      path.join(directory, "snapshots"),
+    )).toBeDefined();
   });
 
   it("does not create a Tool Loop when no usable LLM is configured", () => {

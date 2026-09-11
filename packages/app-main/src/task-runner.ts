@@ -3,11 +3,12 @@
 // 人工门禁 G1~G4 经 GateManager + task.waiting_human 事件 + task.approve 驱动续跑。
 import * as fs from "fs";
 import * as path from "path";
-import { TypedError } from "@jira/shared-ipc";
-import { createLogger } from "@jira/shared-telemetry";
-import type { AuditWriter, TaskDao, TaskSessionRow, TicketDao } from "@jira/core-storage";
-import type { JiraAttachment, JiraRestClient, JiraTicket } from "@jira/jira-client";
-import { analyzeLogs, createTask, downloadLogs, Pipeline, TaskFSM } from "@jira/task-core";
+import { TOPICS, TypedError } from "@mx/shared-ipc";
+import type { ProviderProfileSnapshot, ProviderProfileSnapshotService } from "@mx/core-config";
+import { createLogger } from "@mx/shared-telemetry";
+import type { AuditWriter, TaskDao, TaskSessionRow, TicketDao } from "@mx/core-storage";
+import type { JiraAttachment, JiraRestClient, JiraTicket } from "@mx/jira-client";
+import { analyzeLogs, createTask, downloadLogs, Pipeline, TaskFSM } from "@mx/task-core";
 import type {
   GateKind,
   GateManager,
@@ -16,10 +17,10 @@ import type {
   TaskPhase,
   TaskState,
   WalkOrderRequest,
-} from "@jira/task-core";
-import { renderAndValidate, renderCommentTemplate } from "@jira/skill-engine";
-import type { RenderContext, SkillStore } from "@jira/skill-engine";
-import type { AgentResult, AgentRuntimeEvent, EvidenceBundle } from "@jira/agent-runtime";
+} from "@mx/task-core";
+import { renderAndValidate, renderCommentTemplate } from "@mx/skill-engine";
+import type { RenderContext, SkillStore } from "@mx/skill-engine";
+import type { AgentResult, AgentRuntimeEvent, EvidenceBundle } from "@mx/agent-runtime";
 import type { AgentExecutionInput, AgentExecutionService } from "./agent-service";
 import type { JiraTicketSource } from "./jira-mcp-source";
 
@@ -135,6 +136,8 @@ export interface TaskRuntimeDeps {
   skillStore?: SkillStore;
   /** 已启用 Agent 的路由与只读分析服务；未注入时保持原有流程兼容。 */
   agentExecution?: AgentExecutionService;
+  /** Captures one immutable Provider/Profile boundary for each task generation. */
+  providerProfile?: ProviderProfileSnapshotService;
   /** 调度器回调：任务从暂停/排队变为可调度时触发。 */
   onQueueStateChanged?: (taskId: string) => void;
   /** 调度器回调：一次 pipeline 运行轮结束后触发，用于补位。 */
@@ -318,6 +321,11 @@ export class TaskRunner {
       sourceRepository,
       history,
       ...(runtimeRecovery ? { runtimeRecovery } : {}),
+      ...(this.output.providerProfileSnapshot
+        ? {
+            providerProfileSnapshot: this.output.providerProfileSnapshot as ProviderProfileSnapshot,
+          }
+        : {}),
       onRuntimeEvent: async (event: AgentRuntimeEvent) => {
         const previous = (this.output.agentRuntime as Record<string, unknown> | undefined) ?? {};
         this.output.agentRuntime = {
@@ -335,7 +343,7 @@ export class TaskRunner {
         this.persist();
         this.deps.audit.append({
           actor: "system",
-          action: "agent.runtime.event",
+          action: event.type.startsWith("egress.") ? event.type : "agent.runtime.event",
           taskId: this.state.id,
           payload: event,
         });
@@ -1332,6 +1340,7 @@ export class TaskRunner {
       status: this.state.status,
       lastError: this.state.lastError,
     };
+    const providerProfileSnapshot = this.deps.providerProfile?.capture();
     // 中止时可能正停在人工门禁；作废旧凭证，避免重试后误操作上一轮审批。
     const pending = this.pending;
     if (pending && pending.gate !== "VERIFY") {
@@ -1343,6 +1352,9 @@ export class TaskRunner {
     }
     this.pending = null;
     this.walkOrder = null;
+    // Retry starts a new execution generation; never resume a previous provider Thread.
+    delete this.output.agentRuntime;
+    if (providerProfileSnapshot) this.output.providerProfileSnapshot = providerProfileSnapshot;
     this.runGeneration += 1;
     // 写入新一轮分析分界；审计和流程记录流均保留此前轮次，方便完整追溯。
     this.deps.audit.append({
@@ -1351,6 +1363,26 @@ export class TaskRunner {
       taskId: this.state.id,
       payload: previous,
     });
+    if (providerProfileSnapshot) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "provider.snapshot.captured",
+        taskId: this.state.id,
+        payload: {
+          snapshotId: providerProfileSnapshot.snapshotId,
+          profileId: providerProfileSnapshot.profileId,
+          profileRevision: providerProfileSnapshot.profileRevision,
+          providerName: providerProfileSnapshot.providerName,
+          model: providerProfileSnapshot.model,
+          transport: providerProfileSnapshot.transport,
+          runtime: providerProfileSnapshot.runtime,
+          configHash: providerProfileSnapshot.configHash,
+          externalDataBoundary: providerProfileSnapshot.externalDataBoundary,
+          fallback: providerProfileSnapshot.fallback,
+          generation: this.runGeneration,
+        },
+      });
+    }
     this.state.phase = "QUERYING";
     this.state.nodeIndex = 0;
     this.state.status = "RUNNING";
@@ -1542,13 +1574,44 @@ export class TaskRegistry {
       this.deps.upsertTicket(t);
     }
     const existing = this.byTicket(ticketKey);
-    if (existing && existing.state.phase !== "FAILED" && existing.state.phase !== "DONE" && existing.state.status !== "ABORTED") {
+    if (
+      existing &&
+      existing.state.phase !== "FAILED" &&
+      existing.state.phase !== "DONE" &&
+      existing.state.status !== "ABORTED"
+    ) {
       throw new TypedError("E_CONFLICT", "工单已有任务在队列或运行中: " + existing.state.id);
     }
     if (existing) this.runners.delete(existing.state.id);
     const state = createTask(ticketKey);
-    const runner = new TaskRunner(this.runnerDeps, state, { queueState: "QUEUED" });
+    const providerProfileSnapshot = this.runnerDeps.providerProfile?.capture();
+    const runner = new TaskRunner(this.runnerDeps, state, {
+      queueState: "QUEUED",
+      ...(providerProfileSnapshot ? { output: { providerProfileSnapshot } } : {}),
+    });
     this.runners.set(state.id, runner);
+    if (providerProfileSnapshot) {
+      const auditPayload = {
+        taskId: state.id,
+        snapshotId: providerProfileSnapshot.snapshotId,
+        profileId: providerProfileSnapshot.profileId,
+        profileRevision: providerProfileSnapshot.profileRevision,
+        providerName: providerProfileSnapshot.providerName,
+        model: providerProfileSnapshot.model,
+        transport: providerProfileSnapshot.transport,
+        runtime: providerProfileSnapshot.runtime,
+        configHash: providerProfileSnapshot.configHash,
+        externalDataBoundary: providerProfileSnapshot.externalDataBoundary,
+        fallback: providerProfileSnapshot.fallback,
+      };
+      this.deps.audit.append({
+        actor: "system",
+        action: "provider.snapshot.captured",
+        taskId: state.id,
+        payload: auditPayload,
+      });
+      this.deps.onEvent(TOPICS.taskProviderProfileBoundary, auditPayload);
+    }
     runner.persist();
     this.enqueue(runner);
     this.schedule();

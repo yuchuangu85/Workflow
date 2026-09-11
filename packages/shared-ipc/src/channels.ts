@@ -160,6 +160,7 @@ export const TOPICS = {
   logsEntry: "logs.entry",
   filterApplied: "filter.applied",
   applicationSkillCatalogChanged: "applicationSkill.catalogChanged",
+  taskProviderProfileBoundary: "task.provider_profile.boundary",
 } as const;
 
 export const CHANNEL_NAME_PATTERN = /^[a-z][a-zA-Z0-9_]*\.[a-zA-Z0-9_.]+$/;
