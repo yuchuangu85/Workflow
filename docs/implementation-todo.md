@@ -196,6 +196,74 @@
 
 **关联：** `ui-design.md`、`ipc-protocol-spec.md`
 
+### TODO-P1-10 实现 Application Skill Runtime v1
+
+- [ ] 新增 `skill-runtime` 深模块，定义 LocalSkillCatalog、标准/Legacy 校验、候选解析、Bundle Hash 和原子 Snapshot。
+- [ ] 在 `config.json` 增加显式 `skills.roots`，实现 user/workspace scope、priority、冲突和 Root 不可用状态。
+- [ ] 保持 Application Skill 与现有 N2/N3/N8/N12/N16 Node Skill 的类型、持久化和 UI 语义分离。
+- [ ] 实现 `list_skills`、`load_skill`、`read_skill_resource`、`run_skill_script` 渐进式工具。
+- [ ] 实现 `skill.json`、Trust Grant、Prepared Environment、trusted-local Python JSON Runner 和 Container Runner。
+- [ ] 扩展 `llm-client` 与 `agent-runtime` 的 Provider-neutral Tool Call/Tool Result，多轮限制和 Turn 持久化。
+- [ ] 在生产 `AgentService` 注入真实 Tool Loop Analyzer；本地 Analyzer 仅作为明确标注的离线降级。
+- [ ] 实现 Pinned Skill 与自动候选的不同失败语义、环境准备、授权失效、取消和崩溃恢复。
+- [ ] 扩展 Skill 管理 UI：Sources、Discovered Skills、Trust & Permissions、Runtime、Agent Binding。
+- [ ] 增加 Catalog/路径安全/Python Runner/Tool Loop/Electron IPC/三平台 E2E 与真实 Provider Tool Call 验证。
+
+**完成条件：** 用户只配置自有 Skill Root 即可完成 `Task → Agent Run → Skill Activation → Python Tool Call → Tool Result → AgentResult`，全链路可审计且不依赖 Codex、Claude 或外部 MCP Loader。
+
+**关联：** `application-skill-runtime-design.md`、`agent-routing-orchestration-design.md`、`threat-model.md`
+
+### TODO-P1-11 接入本地 Codex / Claude Agent SDK 与安全配置导入
+
+目标：在保留 Workflow 自有 Agent Runtime、Skill Runtime、任务状态机、权限、审计和 G1~G4 门禁的前提下，接入本地 Codex SDK 与 Claude Agent SDK；Provider/Profile 管理采用 CC Switch 类似的可切换方式，但不直接依赖或写入 CC Switch 内部数据库。
+
+#### 1. Codex SDK Runtime（优先实现）
+
+- [x] 新增独立的 `codex-sdk` Agent Runtime 插件/Provider，使用官方 Codex SDK 程序化启动、继续和恢复本地 Thread。
+- [x] 将 Codex Runtime 接入 `AgentRuntimeRegistry`/`AgentService`，动态 Agent 可通过配置选择 `codex-local`，而不是把 Codex 当作普通 HTTP LLM Provider。
+- [x] 支持任务级 `runId`、Thread ID、取消、超时、恢复和异常终止；已记录 SDK 版本、Provider、Sandbox 和配置 Hash，并将 Runtime 事件写入任务检查点和审计。
+- [ ] 补齐模型、实际 Codex CLI 版本和工作区 Git HEAD 的任务级持久化。
+- [x] 默认使用只读 Sandbox，并在 Host Runtime 层拒绝未授权的 `workspace-write`。
+- [ ] 将 `workspace-write`、命令执行、网络和其他高风险能力完整映射到 Workflow Capability、人工审批和 G1~G4 门禁。
+- [x] 接入任务级 Workflow Tool/MCP Gateway 配置边界和工具 allow-list；Codex SDK 不直接读取 Workflow Vault、数据库或任意 Skill Root。
+- [ ] 实现独立 Gateway Server 进程及其 Jira、Skill、Python、源码工具 RPC 路由。
+- [x] 增加 Codex SDK 本地契约、Provider 路由、取消、恢复、只读 Sandbox 和 Gateway 配置测试。
+- [ ] 增加真实 Tool/MCP 调用和只读工作区 E2E。
+
+> **阶段进度（2026-09-11）：** Codex SDK Runtime、Registry/AgentService 接线、runId/Thread 恢复、取消/超时、默认只读策略、任务审计和测试已完成；真实 MCP Gateway Server、完整高风险权限映射、模型/CLI/Git 元数据持久化和真实 E2E 保留为后续工作。
+
+#### 2. Claude Agent SDK Runtime
+
+- [ ] 新增独立的 `claude-agent-sdk` Agent Runtime 插件/Provider，使用 Claude Agent SDK 的 Agent Loop、Session、MCP、权限、Hook 和 Skill 能力。
+- [ ] 明确 Claude SDK 的 `settingSources` 策略，默认只加载项目级配置；用户级配置、Hooks、Plugins、MCP 和危险权限不得静默继承。
+- [ ] 使用 API Key、企业 Provider 或受控本地 Proxy；不默认复用消费者登录态、OAuth Session 或其他不可审计凭证。
+- [ ] 将 Claude Session、MCP Tool、权限请求、取消、恢复和最终 `AgentResult` 映射到 Workflow 的统一 Agent Runtime 事件与审计模型。
+- [ ] 默认只开放只读工具和 Workflow 任务级 Gateway；写文件、Bash、网络、Jira 写操作和外部进程必须单独声明、授权和验收。
+- [ ] 增加 Claude Agent SDK 的版本、认证、Session 恢复、MCP 调用和权限拒绝契约测试；不以 SDK 安装成功替代真实 Agent E2E。
+
+#### 3. Provider/Profile 与 CC Switch 风格接入
+
+- [ ] 将 `Model Transport` 与 `Agent Runtime` 分离：HTTP/OpenAI-compatible、Anthropic、CLI、Codex SDK、Claude Agent SDK 不得继续共用含义不清的万能 `sdk` Provider。
+- [ ] 新增 Workflow 自有 Provider/Profile 模型，支持 `native-config`、`imported-profile` 和 `local-proxy` 三种来源，并记录来源、版本、配置 Hash 和有效期。
+- [ ] 优先通过 CC Switch Local Proxy、官方导出或公开配置接口接入；禁止直接读写 CC Switch 私有 SQLite 作为稳定集成契约。
+- [ ] 任务启动时冻结 Provider、模型、SDK/CLI 版本、Profile revision、权限、MCP/Skill 清单和配置快照；外部配置变化只影响后续任务，不能静默改变运行中的任务。
+- [ ] Provider 默认单一且显式；跨厂商自动 fallback 必须是显式配置，并在发送 Jira/日志/源码证据前展示外发边界和审计记录。
+
+#### 4. 本地 Codex / Claude 配置自动发现、解析与导入
+
+- [ ] 自动发现 PATH、Homebrew 和环境变量 `CODEX_HOME`/`CLAUDE_CONFIG_DIR` 指向的 Codex/Claude 可执行文件与配置文件。
+- [ ] 解析 Codex 用户/项目配置和 Claude managed/user/project/local 配置的优先级，生成脱敏的有效配置预览，不把原始配置全文注入 Agent Prompt。
+- [ ] 支持“引用本地配置”“导入安全字段”“创建任务级隔离快照”三种模式；默认采用“发现 + 脱敏预览 + 用户确认 + 任务快照”。
+- [ ] 可导入模型、Provider、Base URL、Sandbox、Approval Policy、Profile 名称及 MCP/Plugin/Skill 名称等非敏感元数据；API Key、OAuth/Session、Bearer Token、Vault 内容和明文环境变量不得复制。
+- [ ] Hooks、Plugins、MCP 命令、MCP 环境变量、项目 trust、危险权限和本地 `permissions.allow` 默认不导入；仅允许脱敏展示并逐项确认，且不能绕过 Workflow 权限策略。
+- [ ] 导入结果保存来源路径、真实路径、文件 Hash、修改时间、运行时版本、凭证状态和用户确认记录；检测符号链接、配置权限过宽、文件损坏和来源变化。
+- [ ] 监听或按任务启动时检查外部配置 Hash；配置变化不影响运行中任务，并为下一次任务提供刷新/重新确认提示。
+- [ ] 增加 `local-agent.discover`、`preview-import`、`import`、`refresh`、`remove`、`test` 等主进程 IPC，Renderer 只接收脱敏 DTO。
+
+**完成条件：** 用户可在 Workflow 中发现本机 Codex/Claude，经过脱敏预览和明确确认后引用或导入安全配置；可选择 Codex SDK 或 Claude Agent SDK 运行只读 Agent，安全调用 Workflow Skill/Python/MCP Tool，并完成任务级快照、取消、恢复、审计和权限拒绝 E2E；不复制凭证、不静默激活本地 Hook/Plugin/MCP、不继承危险权限，外部配置变化不影响进行中的任务。
+
+**关联：** `agent-routing-orchestration-design.md`、`application-skill-runtime-design.md`、`threat-model.md`、`config-schema-spec.md`
+
 ---
 
 ## 4. P2：规模化、治理和可观测性
@@ -297,16 +365,27 @@
 
 **关联：** `rest-api-endpoints.md`
 
-### TODO-P3-06 完成 Application Skill Runtime v1 跨平台发布门禁
+### TODO-P3-06 Application Skill Runtime v1 延期项
 
-- [x] 真实 trusted-local Python Tool 通过 Electron 主进程 IPC 覆盖 Root 发现、Activation、Trust、环境准备、Artifact、授权失效、取消与重新调用。
-- [x] CI 定义 macOS、Windows、Linux 的真实 trusted-local Provider 矩阵，并在 Linux 解析 Docker RepoDigest 后验证真实 Container Tool。
-- [x] Tool Call 审计关联 Task / Agent Run / Activation / Tool / Artifact，且仅持久化 opaque Artifact handle 与字节数。
-- [x] 对 Root 变更、环境 Secret 不继承、输出/Artifact 约束、Container 不回退和进程取消维持回归覆盖。
-- [ ] 发布前在有 Engine 的 macOS 环境保留 Docker 或 Podman 真实 Provider 成功记录；未提供该记录时不得宣称 macOS Container 已验收。
-- [ ] 建立 renderer UI 自动化 harness；现有用例是 Electron 主进程 IPC 集成，不得误标为完整 GUI E2E。
+以下能力不属于 v1 验收；进入实现前必须重新评估安全、分发和兼容成本：
 
-**关联：** `application-skill-runtime-validation.md`、`threat-model.md`、`config-schema-spec.md`、`ipc-protocol-spec.md`
+- [ ] Skill Marketplace、Git 自动同步和远程安装。
+- [ ] Bash、PowerShell、JavaScript、原生可执行文件等 Python 之外的 Script Runtime。
+- [ ] 内置 Python Runtime 和完全离线的依赖分发。
+- [ ] `uv.lock`、Conda 等额外 Python 环境管理器。
+- [ ] Windows Container Sandbox Backend；v1 缺少强隔离 Backend 时保持 fail closed。
+- [ ] 文本模型之外的图片、音频等多模态 Skill Asset 理解。
+
+以下是持续安全边界，不是等待补齐的功能；除非由新 ADR 明确废弃，否则禁止实现：
+
+- 隐式扫描 Codex、Claude 或插件缓存目录。
+- 在 Agent Run 中自动联网安装依赖。
+- 自动授予网络、Vault Secret、外部进程或任意工作区访问权限。
+- 对未声明脚本进行自然语言命令推断或 shell 执行。
+- 在同一 Agent Run 中读取源目录的实时变化，绕过不可变 Snapshot。
+- 将全部 Skill、Python 源码或大型二进制一次性注入 LLM Prompt。
+
+**关联：** `application-skill-runtime-design.md`、`adr/0016-native-application-skill-catalog.md`、`adr/0017-trust-tiered-python-tool-runtime.md`
 
 ---
 
@@ -314,7 +393,7 @@
 
 1. `TODO-P0-02`、`TODO-P0-03`、`TODO-P0-04`：先封闭审批、文件和 IPC 安全边界。
 2. `TODO-P0-05`：消除并发重入和重复副作用。
-3. `TODO-P1-01`~`TODO-P1-05`：打通 Agent、LLM、源码、Jira、MCP。
+3. `TODO-P1-01`~`TODO-P1-05`、`TODO-P1-10`、`TODO-P1-11`：持续打通 Agent、LLM、Application Skill、源码、Jira、MCP；`TODO-P1-11` 已完成 Codex Runtime 第一阶段，真实 Gateway、Claude SDK 和安全配置导入仍按子项推进。
 4. `TODO-P0-01`：用上述能力替换占位代码，形成真实修复闭环。
 5. `TODO-P1-06`~`TODO-P1-09`：补齐队列、恢复、Scheduler 和 UI。
 6. `TODO-P2-*`：完成 Toolbox、案例、评测、可观测性和治理。
