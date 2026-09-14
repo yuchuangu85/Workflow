@@ -1,5 +1,5 @@
 // 协议适配：OpenAI 兼容 / Anthropic Messages（HTTP，与官方 SDK 语义等价）。
-import { createLogger } from "@mx/shared-telemetry";
+import { LlmTransportError, throwIfAborted } from "./errors";
 import type {
   ChatMessage,
   ChatUsage,
@@ -9,13 +9,19 @@ import type {
   ToolChatMessage,
 } from "./types";
 
-const log = createLogger("llm.provider");
+function responseModel(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.length > 1024)
+    throw new LlmTransportError("E_VALIDATION", "LLM model metadata invalid");
+  return value;
+}
 
 export interface ProviderCallInput {
   provider: { baseUrl?: string; apiKey?: string; model?: string; timeoutMs?: number };
   messages: ChatMessage[];
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
 }
 
 export interface ProviderCallOutput {
@@ -30,6 +36,7 @@ export interface ProviderToolCallInput {
   tools: readonly LlmToolDefinition[];
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
 }
 
 export interface ProviderToolCallOutput {
@@ -52,15 +59,24 @@ function stringField(value: Record<string, unknown>, field: string, message: str
 }
 
 function usageFrom(value: unknown, promptField: string, completionField: string): ChatUsage {
-  const record = value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+  const record =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
   const prompt = record[promptField];
   const completion = record[completionField];
-  return {
-    promptTokens: typeof prompt === "number" && Number.isFinite(prompt) ? prompt : 0,
-    completionTokens: typeof completion === "number" && Number.isFinite(completion) ? completion : 0,
-  };
+  if (prompt === undefined && completion === undefined)
+    return { promptTokens: 0, completionTokens: 0, usageKnown: false };
+  if (
+    typeof prompt !== "number" ||
+    !Number.isFinite(prompt) ||
+    prompt < 0 ||
+    typeof completion !== "number" ||
+    !Number.isFinite(completion) ||
+    completion < 0
+  )
+    throw new LlmTransportError("E_VALIDATION", "LLM usage invalid");
+  return { promptTokens: prompt, completionTokens: completion };
 }
 
 function json(value: unknown, message: string): string {
@@ -110,7 +126,11 @@ function openAiToolCalls(raw: unknown): LlmToolCall[] {
       const callId = stringField(call, "id", "OpenAI Tool Call 缺少 id").trim();
       const functionCall = object(call.function, "OpenAI Tool Call 缺少 function");
       const name = stringField(functionCall, "name", "OpenAI Tool Call 缺少 function.name").trim();
-      const argumentsText = stringField(functionCall, "arguments", "OpenAI Tool Call 缺少 function.arguments");
+      const argumentsText = stringField(
+        functionCall,
+        "arguments",
+        "OpenAI Tool Call 缺少 function.arguments",
+      );
       if (!callId || !name) throw new Error("OpenAI Tool Call 格式无效");
       let input: unknown;
       try {
@@ -144,9 +164,10 @@ function textFromAnthropicBlocks(blocks: unknown): string {
   if (!Array.isArray(blocks)) return "";
   return blocks
     .map((raw) => {
-      const block = raw && typeof raw === "object" && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>)
-        : {};
+      const block =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
       return block.type === "text" && typeof block.text === "string" ? block.text : "";
     })
     .join("");
@@ -173,7 +194,10 @@ function openAiMessages(messages: readonly ToolChatMessage[]): Array<Record<stri
                 return {
                   id: normalized.callId,
                   type: "function",
-                  function: { name: normalized.name, arguments: json(normalized.input, "OpenAI Tool Call 参数无法序列化") },
+                  function: {
+                    name: normalized.name,
+                    arguments: json(normalized.input, "OpenAI Tool Call 参数无法序列化"),
+                  },
                 };
               }),
             }
@@ -227,23 +251,74 @@ async function postJson(
   headers: Record<string, string>,
   body: unknown,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<unknown> {
+  throwIfAborted(signal);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
   try {
+    const serialized = JSON.stringify(body);
+    if (Buffer.byteLength(serialized) > 10 * 1024 * 1024)
+      throw new LlmTransportError("E_VALIDATION", "LLM request exceeds size limit");
     const resp = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify(body),
+      body: serialized,
       signal: controller.signal,
+      redirect: "manual",
     });
     if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
-      throw new Error("HTTP " + resp.status + " " + text.slice(0, 200));
+      await resp.body?.cancel();
+      // Never include remote error text: servers may echo secrets or the full prompt.
+      const retry = resp.status === 429 || resp.status >= 500;
+      const retryAfter = resp.headers.get("retry-after");
+      const parsedDelay =
+        retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter)
+          ? Number(retryAfter) * 1000
+          : retryAfter
+            ? Date.parse(retryAfter) - Date.now()
+            : undefined;
+      throw new LlmTransportError("E_SERVER", `LLM HTTP ${resp.status}`, {
+        retryable: retry,
+        ...(parsedDelay !== undefined && Number.isFinite(parsedDelay)
+          ? { retryAfterMs: Math.max(0, parsedDelay) }
+          : {}),
+      });
     }
-    return (await resp.json()) as unknown;
+    const reader = resp.body?.getReader();
+    if (!reader) throw new LlmTransportError("E_VALIDATION", "LLM response has no body");
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.length;
+      if (size > 8 * 1024 * 1024) {
+        await reader.cancel();
+        throw new LlmTransportError("E_VALIDATION", "LLM response exceeds size limit");
+      }
+      chunks.push(next.value);
+    }
+    try {
+      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    } catch {
+      throw new LlmTransportError("E_VALIDATION", "LLM response is not valid JSON");
+    }
+  } catch (error) {
+    throwIfAborted(signal);
+    if (timedOut)
+      throw new LlmTransportError("E_TIMEOUT", "LLM HTTP timed out", { retryable: true });
+    if (error instanceof LlmTransportError) throw error;
+    throw new LlmTransportError("E_SERVER", "LLM HTTP transport failed", { retryable: true });
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -260,20 +335,19 @@ export async function callOpenAiCompatible(input: ProviderCallInput): Promise<Pr
       ...(input.maxTokens ? { max_tokens: input.maxTokens } : {}),
     },
     input.provider.timeoutMs ?? 60000,
+    input.signal,
   )) as {
     choices?: Array<{ message?: { content?: string } }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number };
     model?: string;
   };
-  const content = resp.choices?.[0]?.message?.content ?? "";
-  log.debug({ model: resp.model }, "openai chat ok");
+  if (!resp || typeof resp !== "object" || typeof resp.choices?.[0]?.message?.content !== "string")
+    throw new LlmTransportError("E_VALIDATION", "OpenAI response missing message content");
+  const content = resp.choices[0].message!.content!;
   return {
     content,
-    model: resp.model ?? null,
-    usage: {
-      promptTokens: resp.usage?.prompt_tokens ?? 0,
-      completionTokens: resp.usage?.completion_tokens ?? 0,
-    },
+    model: responseModel(resp.model),
+    usage: usageFrom(resp.usage, "prompt_tokens", "completion_tokens"),
   };
 }
 
@@ -296,10 +370,12 @@ export async function callOpenAiCompatibleToolTurn(
       ...(input.maxTokens ? { max_tokens: input.maxTokens } : {}),
     },
     input.provider.timeoutMs ?? 60000,
+    input.signal,
   );
   const response = object(raw, "OpenAI Tool Turn 响应格式无效");
   const choices = response.choices;
-  if (!Array.isArray(choices) || choices.length === 0) throw new Error("OpenAI Tool Turn 缺少 choices");
+  if (!Array.isArray(choices) || choices.length === 0)
+    throw new Error("OpenAI Tool Turn 缺少 choices");
   const choice = object(choices[0], "OpenAI Tool Turn choice 格式无效");
   const message = object(choice.message, "OpenAI Tool Turn 缺少 message");
   const content = message.content;
@@ -310,12 +386,11 @@ export async function callOpenAiCompatibleToolTurn(
   if (typeof finishReason !== "string" || !finishReason) {
     throw new Error("OpenAI Tool Turn 缺少 finish_reason");
   }
-  log.debug({ model: response.model }, "openai tool turn ok");
   return {
     assistantText: typeof content === "string" ? content : "",
     toolCalls: openAiToolCalls(message.tool_calls),
     finishReason,
-    model: typeof response.model === "string" ? response.model : null,
+    model: responseModel(response.model),
     usage: usageFrom(response.usage, "prompt_tokens", "completion_tokens"),
   };
 }
@@ -339,20 +414,27 @@ export async function callAnthropic(input: ProviderCallInput): Promise<ProviderC
       messages: others.map((m) => ({ role: m.role, content: m.content })),
     },
     input.provider.timeoutMs ?? 60000,
+    input.signal,
   )) as {
     content?: Array<{ type: string; text?: string }>;
     usage?: { input_tokens?: number; output_tokens?: number };
     model?: string;
   };
-  const content = (resp.content ?? []).map((c) => c.text ?? "").join("");
-  log.debug({ model: resp.model }, "anthropic chat ok");
+  if (
+    !resp ||
+    !Array.isArray(resp.content) ||
+    !resp.content.every((c) => c && typeof c === "object") ||
+    !resp.content.some((c) => c.type === "text" && typeof c.text === "string")
+  )
+    throw new LlmTransportError("E_VALIDATION", "Anthropic response missing text content");
+  const content = resp.content
+    .filter((c) => c.type === "text")
+    .map((c) => c.text ?? "")
+    .join("");
   return {
     content,
-    model: resp.model ?? null,
-    usage: {
-      promptTokens: resp.usage?.input_tokens ?? 0,
-      completionTokens: resp.usage?.output_tokens ?? 0,
-    },
+    model: responseModel(resp.model),
+    usage: usageFrom(resp.usage, "input_tokens", "output_tokens"),
   };
 }
 
@@ -382,6 +464,7 @@ export async function callAnthropicToolTurn(
       })),
     },
     input.provider.timeoutMs ?? 60000,
+    input.signal,
   );
   const response = object(raw, "Anthropic Tool Turn 响应格式无效");
   const stopReason = response.stop_reason;
@@ -389,12 +472,11 @@ export async function callAnthropicToolTurn(
     throw new Error("Anthropic Tool Turn 缺少 stop_reason");
   }
   const toolCalls = anthropicToolCalls(response.content);
-  log.debug({ model: response.model }, "anthropic tool turn ok");
   return {
     assistantText: textFromAnthropicBlocks(response.content),
     toolCalls,
     finishReason: stopReason === "tool_use" ? "tool_calls" : stopReason,
-    model: typeof response.model === "string" ? response.model : null,
+    model: responseModel(response.model),
     usage: usageFrom(response.usage, "input_tokens", "output_tokens"),
   };
 }

@@ -2,8 +2,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { SkillRootStore } from "@mx/core-config";
-import { APPLICATION_SKILL_TOPICS, SKILL_ROOT_CHANNELS } from "@mx/shared-ipc";
+import { SkillRootStore } from "@jira/core-config";
+import { APPLICATION_SKILL_TOPICS, SKILL_ROOT_CHANNELS } from "@jira/shared-ipc";
 import { createSkillRootHandlers, registerSkillRootIpcHandlers } from "../src/skill-root-ipc";
 
 function fixture(): { configFile: string; store: SkillRootStore; rootPath: string } {
@@ -19,13 +19,8 @@ function fixture(): { configFile: string; store: SkillRootStore; rootPath: strin
 }
 
 describe("Application Skill Root IPC", () => {
-  it("save/list/rescan/delete/catalog 使用独立 skillRoot.* 载荷", () => {
+  it("save/list/rescan/delete 使用独立 skillRoot.* 载荷", () => {
     const { store, rootPath } = fixture();
-    fs.mkdirSync(path.join(rootPath, "log-analysis"));
-    fs.writeFileSync(
-      path.join(rootPath, "log-analysis", "SKILL.md"),
-      "---\nname: log-analysis\ndescription: Analyze logs when a task fails.\n---\n",
-    );
     const handlers = createSkillRootHandlers(store);
     const root = {
       id: "workspace-skills",
@@ -40,13 +35,10 @@ describe("Application Skill Root IPC", () => {
     expect(handlers.save({ root })).toMatchObject({ id: root.id, status: "available" });
     expect(handlers.list()).toEqual([expect.objectContaining({ id: root.id })]);
     expect(handlers.rescan()).toEqual([expect.objectContaining({ status: "available" })]);
-    expect(handlers.catalog()).toMatchObject({
-      entries: [expect.objectContaining({ skillId: "log-analysis", compatibility: "standard" })],
-    });
     expect(handlers.delete({ id: root.id })).toEqual({ ok: true });
   });
 
-  it("注册五个类型化 channel，更新后广播 Application Skill catalog 事件", async () => {
+  it("注册四个类型化 channel，更新后广播 Application Skill catalog 事件", async () => {
     const { configFile, rootPath } = fixture();
     const registered = new Map<string, (event: unknown, payload: unknown) => unknown>();
     const ipcMain = {

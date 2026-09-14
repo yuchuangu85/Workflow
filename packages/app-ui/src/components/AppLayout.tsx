@@ -4,6 +4,7 @@ import { taskApi } from "../bridge";
 import type { IpcBridge, QueueCounts } from "../bridge";
 import { GlobalSearch } from "./GlobalSearch";
 import { StatusBadge } from "./StatusBadge";
+import type { BadgeTone } from "./StatusBadge";
 import { useTranslation } from "react-i18next";
 
 interface Props {
@@ -36,6 +37,7 @@ export function AppLayout({
 }: Props): JSX.Element {
   const { t } = useTranslation();
   const counts = useQueueCounts(bridge);
+  const mcpStatus = useMcpStatus(bridge);
   // 角标显示等待人工的任务数（UI §14 N1）；没有待人工时退回显示运行数。
   const waiting = counts?.waitingHuman ?? 0;
   const running = counts?.running ?? 0;
@@ -62,7 +64,7 @@ export function AppLayout({
             <span aria-hidden="true">⏳</span>
             {waiting > 0 ? waiting : running}
           </button>
-          <StatusBadge text="MCP" tone="gray" />
+          <StatusBadge text={mcpStatus.text} tone={mcpStatus.tone} />
         </span>
       </header>
       <div className="app-body">
@@ -88,6 +90,64 @@ export function AppLayout({
     </div>
   );
 }
+
+
+interface McpServerStatus {
+  state?: unknown;
+}
+
+interface McpStatusSummary {
+  text: string;
+  tone: BadgeTone;
+}
+
+function summarizeMcpStatus(servers: McpServerStatus[]): McpStatusSummary {
+  if (servers.length === 0) return { text: "MCP 未配置", tone: "gray" };
+
+  const states = servers.map((server) =>
+    typeof server.state === "string" ? server.state.toUpperCase() : "UNKNOWN",
+  );
+  const count = (state: string): number => states.filter((value) => value === state).length;
+  const ready = count("READY");
+  const failed = count("FAILED");
+  const degraded = count("DEGRADED");
+
+  if (failed > 0) return { text: `MCP 异常 ${failed}/${servers.length}`, tone: "red" };
+  if (degraded > 0) return { text: `MCP 降级 ${degraded}/${servers.length}`, tone: "yellow" };
+  if (ready === servers.length) return { text: `MCP 就绪 ${ready}/${servers.length}`, tone: "green" };
+  if (count("DISABLED") === servers.length) return { text: "MCP 已禁用", tone: "gray" };
+  return { text: `MCP 连接中 ${ready}/${servers.length}`, tone: "yellow" };
+}
+
+/**
+ * 顶栏 MCP 状态灯：初始读取完整连接快照，后续只在主进程广播状态变化时刷新。
+ * 广播内容可能只含单台服务，故不能据其片段直接判定全局健康度。
+ */
+function useMcpStatus(bridge: IpcBridge): McpStatusSummary {
+  const [status, setStatus] = useState<McpStatusSummary>({ text: "MCP 状态未知", tone: "gray" });
+
+  const refresh = useCallback(async () => {
+    try {
+      const result = await bridge.invoke("mcp.list", {});
+      if (!result.ok || !Array.isArray(result.data)) {
+        setStatus({ text: "MCP 状态未知", tone: "gray" });
+        return;
+      }
+      setStatus(summarizeMcpStatus(result.data as McpServerStatus[]));
+    } catch {
+      setStatus({ text: "MCP 状态未知", tone: "gray" });
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  useEffect(() => bridge.on("mcp.status_changed", () => void refresh()), [bridge, refresh]);
+
+  return status;
+}
+
 
 /**
  * 队列计数：挂载时取一次快照，之后靠 queue.changed 事件增量更新（§8.2 推送优先，不轮询）。

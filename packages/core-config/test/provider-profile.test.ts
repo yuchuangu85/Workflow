@@ -6,6 +6,7 @@ import {
   ProviderProfileStore,
   nativeProviderProfiles,
   providerProfileFromLlmProvider,
+  llmProviderFromProfile,
   stableConfigHash,
 } from "../src/provider-profile";
 
@@ -44,6 +45,24 @@ describe("Provider/Profile model", () => {
         apiKey: "not-a-vault-ref",
       }),
     ).toThrow("apiKey 必须是 vault:// 引用");
+  });
+
+  it("preserves configured CLI transport fields through profile conversion", () => {
+    const provider = {
+      id: "cli",
+      kind: "cli" as const,
+      command: "/usr/local/bin/claude",
+      args: ["--model", "sonnet"],
+      model: "sonnet",
+      cliVersion: "1.0.0",
+      cliInputFormat: "messages-json" as const,
+      cliOutputFormat: "claude-json" as const,
+      cliPromptArgument: false,
+    };
+    const profile = providerProfileFromLlmProvider(provider);
+    expect(
+      llmProviderFromProfile({ ...profile, revision: 1, configHash: "a".repeat(64) }),
+    ).toMatchObject(provider);
   });
 
   it("hashes public configuration deterministically without secret values", () => {

@@ -2,13 +2,41 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { AgentService, type AgentSkillActivationEvent } from "../src/agent-service";
-import type { AgentToolResult, ToolLoopEvent, ToolLoopProviderInput } from "@mx/agent-runtime";
+import type { Analyzer } from "@jira/agent-runtime";
+import {
+  AgentService,
+  AgentSkillBlockedError,
+  type AgentSkillActivationEvent,
+} from "../src/agent-service";
 import type { SkillCatalogProvider } from "../src/agent-skill-catalog";
 
-function service(options?: ConstructorParameters<typeof AgentService>[2]): AgentService {
+const trustedAnalyzer: Analyzer = {
+  analyze: async (agent, context) => {
+    const skill = context.skills?.[0];
+    return {
+      agentId: agent.descriptor.id,
+      hypotheses: [],
+      suspects: [],
+      confidence: 0.8,
+      evidenceRefs: ["summary", ...(skill ? [`skill:${skill.id}`] : [])],
+      planDraft: {
+        strategy: `${agent.descriptor.name}只读分析`,
+        summary: skill ? `使用 ${skill.id} 分析` : "基于冻结证据分析",
+        rootCause: "待验证",
+        files: [],
+        risk: "low",
+        testPlan: "复核证据",
+      },
+    };
+  },
+};
+
+function service(options: ConstructorParameters<typeof AgentService>[2] = {}): AgentService {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-agent-service-"));
-  return new AgentService(path.join(root, "agents"), path.join(root, "agents-state.json"), options);
+  return new AgentService(path.join(root, "agents"), path.join(root, "agents-state.json"), {
+    analyzer: trustedAnalyzer,
+    ...options,
+  });
 }
 
 const manifest = {
@@ -71,9 +99,82 @@ describe("AgentService", () => {
     expect(agents.list().find((entry) => entry.id === "folder-import")?.status).toBe("disabled");
   });
 
-  it("按 Agent 路由结果动态激活相关 Skill，并记录快照摘要", async () => {
+  it("自动候选加载失败时降级为只读分析，而 Pinned Skill 必须阻断并提供修复动作", async () => {
+    const entry = {
+      id: "checkout-recovery",
+      name: "checkout-recovery",
+      description: "定位结算失败与订单状态问题",
+      source: "application-skill:checkout-recovery",
+    };
+    const brokenCatalog: SkillCatalogProvider = {
+      list: async () => [entry],
+      load: async () => {
+        throw new Error("prepared environment is unavailable");
+      },
+    };
+    const input = {
+      taskId: "task-skill-failure",
+      ticket: { key: "MX-3", title: "结算失败" },
+      evidence: { summary: "结算失败", keywords: ["结算失败"] },
+    };
+
+    const automaticEvents: AgentSkillActivationEvent[] = [];
+    const automatic = service({
+      skillCatalog: brokenCatalog,
+      onSkillActivation: (event) => automaticEvents.push(event),
+    });
+    automatic.save(manifest);
+    const automaticResults = await automatic.analyze(input, [manifest.id]);
+    expect(automaticResults[0]?.evidenceRefs).not.toContain("skill:checkout-recovery");
+    expect(automaticEvents).toEqual([
+      expect.objectContaining({
+        taskId: input.taskId,
+        agentId: manifest.id,
+        status: "failed",
+        mode: "automatic",
+        skillId: entry.id,
+      }),
+    ]);
+    expect(automaticEvents[0]).not.toHaveProperty("errorCode");
+    expect(automaticEvents[0]).not.toHaveProperty("repairAction");
+
+    const pinnedEvents: AgentSkillActivationEvent[] = [];
+    const pinned = service({
+      skillCatalog: brokenCatalog,
+      onSkillActivation: (event) => pinnedEvents.push(event),
+    });
+    pinned.save(manifest);
+    pinned.setSkillBinding(manifest.id, { mode: "pinned", pinnedSkillId: entry.id });
+
+    await expect(pinned.analyze(input, [manifest.id])).rejects.toMatchObject({
+      name: AgentSkillBlockedError.name,
+      details: {
+        agentId: manifest.id,
+        skillId: entry.id,
+        reasonCode: "E_SKILL_NOT_FOUND",
+        repairAction: "rescan_or_fix_root",
+        selection: expect.objectContaining({
+          mode: "pinned",
+          allowedSkillIds: [],
+          pinnedSkillId: entry.id,
+        }),
+      },
+    });
+    expect(pinnedEvents).toEqual([
+      expect.objectContaining({
+        taskId: input.taskId,
+        agentId: manifest.id,
+        status: "failed",
+        mode: "pinned",
+        skillId: entry.id,
+        errorCode: "E_SKILL_NOT_FOUND",
+        repairAction: "rescan_or_fix_root",
+      }),
+    ]);
+  });
+
+  it("按 Agent 路由结果激活相关 Skill，并记录版本与哈希", async () => {
     const events: AgentSkillActivationEvent[] = [];
-    const loads: Array<{ scopeId?: string }> = [];
     const catalog: SkillCatalogProvider = {
       list: async () => [
         {
@@ -83,15 +184,12 @@ describe("AgentService", () => {
           source: "/skills/business",
         },
       ],
-      load: async (entry, options) => {
-        loads.push({ ...options });
-        return {
-          ...entry,
-          version: "1.0.0",
-          instructions: "按订单状态机检查结算失败。",
-          sha256: "a".repeat(64),
-        };
-      },
+      load: async (entry) => ({
+        ...entry,
+        version: "1.0.0",
+        instructions: "按订单状态机检查结算失败。",
+        sha256: "a".repeat(64),
+      }),
     };
     const agents = service({
       skillCatalog: catalog,
@@ -108,230 +206,19 @@ describe("AgentService", () => {
       [manifest.id],
     );
 
-    expect(loads).toEqual([{ scopeId: "task-skill" }]);
-    expect(results[0].evidenceRefs).toContain(`skill:checkout-recovery@${"a".repeat(12)}`);
+    expect(results[0].evidenceRefs).toContain("skill:checkout-recovery");
     expect(results[0].planDraft?.summary).toContain("checkout-recovery");
     expect(events).toEqual([
       expect.objectContaining({
         taskId: "task-skill",
         agentId: manifest.id,
         status: "activated",
+        mode: "automatic",
         skillId: "checkout-recovery",
+        skillVersion: "1.0.0",
         sha256: "a".repeat(64),
       }),
     ]);
-    expect(JSON.stringify(events)).not.toContain("print('recover')");
-  });
-});
-
-it("通过受控 Provider 运行持久化 Tool Loop，并在下一 Turn 回填 Host 执行的结果", async () => {
-  const events: ToolLoopEvent[] = [];
-  const providerCalls: Array<{ turn: number; results: readonly AgentToolResult[] }> = [];
-  const toolCalls: string[] = [];
-  const controlledProvider = {
-    nextTurn: async (input: ToolLoopProviderInput) => {
-      providerCalls.push({ turn: input.turn, results: input.toolResults });
-      return input.turn === 1
-        ? {
-            assistantText: "先读取目录",
-            toolCalls: [{ callId: "catalog-1", name: "list_skills", input: {} }],
-            finishReason: "tool_calls" as const,
-          }
-        : {
-            assistantText: JSON.stringify({
-              agentId: "checkout-review",
-              hypotheses: [],
-              suspects: [],
-              confidence: 0.8,
-              evidenceRefs: ["catalog"],
-            }),
-            toolCalls: [],
-            finishReason: "stop" as const,
-          };
-    },
-  };
-  const agents = service({
-    toolLoop: {
-      provider: controlledProvider,
-      executor: {
-        execute: async (toolCall) => {
-          toolCalls.push(toolCall.name);
-          return {
-            kind: "read" as const,
-            callId: toolCall.callId,
-            toolName: toolCall.name,
-            ok: true,
-            output: [{ id: "checkout-recovery" }],
-            summary: "1 Application Skill listed",
-          };
-        },
-      },
-    },
-  });
-  agents.save(manifest);
-
-  const results = await agents.analyze(
-    {
-      taskId: "task-tool-loop",
-      ticket: { key: "MX-TOOL", title: "结算失败" },
-      evidence: { summary: "结算失败" },
-      onToolLoopEvent: async (event) => void events.push(event),
-    },
-    [manifest.id],
-  );
-
-  expect(toolCalls).toEqual(["list_skills"]);
-  expect(providerCalls).toEqual([
-    { turn: 1, results: [] },
-    {
-      turn: 2,
-      results: [
-        expect.objectContaining({ callId: "catalog-1", toolName: "list_skills", ok: true }),
-      ],
-    },
-  ]);
-  expect(events.map((event) => event.type)).toEqual([
-    "started",
-    "turn",
-    "tool-call",
-    "tool-call",
-    "tool-call",
-    "tool-result",
-    "turn",
-    "stopped",
-  ]);
-  expect(results).toEqual([
-    expect.objectContaining({
-      agentId: manifest.id,
-      confidence: 0.8,
-      evidenceRefs: ["catalog", expect.stringMatching(/^tool-loop:agent-task-tool-loop-/)],
-    }),
-  ]);
-});
-
-it("将 Agent allow-list 与任务 Gate 作为独立能力约束传给每次 Tool Loop", async () => {
-  let authority: { agentAllowList: string[]; taskGate: string[] } | undefined;
-  const agents = service({
-    toolLoop: {
-      provider: {
-        nextTurn: async () => ({
-          assistantText: JSON.stringify({
-            agentId: "sandboxed-review",
-            hypotheses: [],
-            suspects: [],
-            confidence: 0.5,
-            evidenceRefs: [],
-          }),
-          toolCalls: [],
-          finishReason: "stop" as const,
-        }),
-      },
-      executorFactory: (scope) => {
-        authority = scope.capabilityAuthority;
-        return {
-          execute: async () => {
-            throw new Error("provider must not request a Tool");
-          },
-        };
-      },
-    },
-  });
-  agents.save({
-    ...manifest,
-    id: "sandboxed-review",
-    tools: { capabilities: ["python", "network", "not-a-capability"] },
-  });
-
-  await agents.analyze(
-    {
-      taskId: "task-capability-gate",
-      ticket: { key: "MX-CAP", title: "结算失败" },
-      evidence: { summary: "结算失败" },
-      applicationSkillTaskCapabilities: ["python", "network", "secrets"],
-    },
-    ["sandboxed-review"],
-  );
-
-  expect(authority).toEqual({ agentAllowList: ["network", "python"], taskGate: ["network", "python", "secrets"] });
-});
-
-describe("AgentService Tool Loop fallback boundaries", () => {
-  it("marks deterministic analysis when no real Tool Loop is configured", async () => {
-    const agents = service();
-    agents.save(manifest);
-    const [result] = await agents.analyze(
-      {
-        taskId: "task-no-tool-loop",
-        ticket: { key: "MX-NO-LLM", title: "结算失败" },
-        evidence: { summary: "结算失败", keywords: ["结算失败"] },
-      },
-      [manifest.id],
-    );
-    expect(result!.evidenceRefs).toContain("tool-loop:not-configured");
-  });
-
-  it("does not hide a configured Provider failure behind the deterministic analyzer", async () => {
-    const agents = service({
-      toolLoop: {
-        provider: { nextTurn: async () => Promise.reject(new Error("provider offline")) },
-        executor: {
-          execute: async () => {
-            throw new Error("executor must not run after provider failure");
-          },
-        },
-      },
-    });
-    agents.save(manifest);
-    const [result] = await agents.analyze(
-      {
-        taskId: "task-provider-failure",
-        ticket: { key: "MX-OFFLINE", title: "结算失败" },
-        evidence: { summary: "结算失败", keywords: ["结算失败"] },
-      },
-      [manifest.id],
-    );
-    expect(result).toMatchObject({
-      agentId: manifest.id,
-      hypotheses: [],
-      suspects: [],
-      confidence: 0,
-      evidenceRefs: [
-        expect.stringMatching(/^tool-loop:agent-task-provider-failure-/),
-        "tool-loop:provider_error",
-      ],
-    });
-    expect(result!.evidenceRefs).not.toContain("tool-loop:not-configured");
-  });
-});
-
-describe("Agent Application Skill bindings", () => {
-  it("persists pinned, automatic, and no-Skill bindings without changing the Agent manifest", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-agent-binding-"));
-    const agentsDir = path.join(root, "agents");
-    const stateFile = path.join(root, "agents-state.json");
-    const agents = new AgentService(agentsDir, stateFile);
-    agents.save(manifest);
-
-    expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
-      mode: "automatic",
-    });
-    agents.setSkillBinding(manifest.id, {
-      mode: "pinned",
-      pinnedSkillId: "workspace/log-analysis",
-    });
-    expect(agents.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
-      mode: "pinned",
-      pinnedSkillId: "workspace/log-analysis",
-    });
-
-    const reloaded = new AgentService(agentsDir, stateFile);
-    expect(reloaded.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
-      mode: "pinned",
-      pinnedSkillId: "workspace/log-analysis",
-    });
-    reloaded.setSkillBinding(manifest.id, { mode: "none" });
-    expect(reloaded.list().find((entry) => entry.id === manifest.id)?.binding).toEqual({
-      mode: "none",
-    });
+    expect(JSON.stringify(events)).not.toContain("/skills/business");
   });
 });

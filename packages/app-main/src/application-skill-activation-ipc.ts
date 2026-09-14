@@ -1,11 +1,11 @@
-import { SkillRootStore } from "@mx/core-config";
+import { SkillRootStore } from "@jira/core-config";
 import {
   APPLICATION_SKILL_CHANNELS,
   TypedError,
   type LoadApplicationSkillDto,
   type ReadApplicationSkillResourceDto,
-} from "@mx/shared-ipc";
-import { ApplicationSkillActivationService } from "./application-skill-activation";
+} from "@jira/shared-ipc";
+import { ApplicationSkillActivationService } from "@jira/skill-runtime";
 
 export interface ApplicationSkillActivationIpcMain {
   handle(

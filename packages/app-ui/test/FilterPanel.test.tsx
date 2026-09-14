@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
+import type { FilterCondition, FilterLogic } from "@jira/shared-ipc";
 import { FilterPanel, JIRA_STATUS_OPTIONS } from "../src/components/FilterPanel";
 
 // 受控包装：持有条件 state，模拟列表页真实交互。

@@ -1,4 +1,4 @@
-import { SkillRootStore } from "@mx/core-config";
+import { SkillRootStore } from "@jira/core-config";
 import {
   APPLICATION_SKILL_CHANNELS,
   TypedError,
@@ -8,7 +8,7 @@ import {
   type PrepareApplicationSkillEnvironmentDto,
   type ReviewApplicationSkillTrustDto,
   type RevokeApplicationSkillTrustDto,
-} from "@mx/shared-ipc";
+} from "@jira/shared-ipc";
 import { ApplicationSkillRuntimeService } from "./application-skill-runtime";
 
 export interface ApplicationSkillRuntimeIpcMain {

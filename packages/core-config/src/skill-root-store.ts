@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 import { validateConfig } from "./schema";
 import type {
   AppConfig,

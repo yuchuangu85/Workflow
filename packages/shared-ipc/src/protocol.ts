@@ -43,6 +43,63 @@ export type IpcErrorCode =
   | "E_SKILL_TOOL_ARTIFACT_INVALID"
   | "E_SKILL_TOOL_RUNTIME_UNAVAILABLE";
 
+export const SKILL_LEVELS = ["builtin", "user", "project"] as const;
+export type SkillLevel = (typeof SKILL_LEVELS)[number];
+
+export const SKILL_BIND_TO_VALUES = [
+  "n2.log-download",
+  "n3.log-analysis",
+  "n8.code-fix",
+  "n12.commit",
+  "n16.transition",
+] as const;
+export type SkillBindTo = (typeof SKILL_BIND_TO_VALUES)[number];
+
+export interface SkillIdentityPayload {
+  id: string;
+  level: SkillLevel;
+}
+
+export interface SkillSavePayload {
+  manifest: unknown;
+  level: SkillLevel;
+}
+
+export interface SkillRebindPayload extends SkillIdentityPayload {
+  bindTo: SkillBindTo;
+}
+
+export interface SkillSetDefaultPayload extends SkillIdentityPayload {
+  bindTo: SkillBindTo;
+}
+
+export interface SkillSetEnabledPayload extends SkillIdentityPayload {
+  enabled: boolean;
+}
+
+export interface SkillChannelPayloads {
+  "skill.save": SkillSavePayload;
+  "skill.rebind": SkillRebindPayload;
+  "skill.delete": SkillIdentityPayload;
+  "skill.restore": SkillIdentityPayload;
+  "skill.purge": SkillIdentityPayload;
+  "skill.setDefault": SkillSetDefaultPayload;
+  "skill.setEnabled": SkillSetEnabledPayload;
+  "skill.export": SkillIdentityPayload;
+}
+
+export function isSkillLevel(value: unknown): value is SkillLevel {
+  return typeof value === "string" && (SKILL_LEVELS as readonly string[]).includes(value);
+}
+
+export function isSkillIdentityPayload(value: unknown): value is SkillIdentityPayload {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const payload = value as Record<string, unknown>;
+  return (
+    typeof payload.id === "string" && payload.id.trim().length > 0 && isSkillLevel(payload.level)
+  );
+}
+
 export interface IpcMeta {
   taskId?: string;
   traceId?: string;
@@ -112,21 +169,47 @@ export function isIpcErrorCode(v: unknown): v is IpcErrorCode {
 export function isIpcEnvelope(v: unknown): v is IpcEnvelope {
   if (typeof v !== "object" || v === null) return false;
   const o = v as Record<string, unknown>;
-  if (typeof o.kind !== "string") return false;
-  if (typeof o.meta !== "object" || o.meta === null) return false;
+  if (typeof o.kind !== "string" || !o.meta || typeof o.meta !== "object") return false;
   const meta = o.meta as Record<string, unknown>;
-  if (typeof meta.ts !== "number") return false;
+  if (typeof meta.ts !== "number" || !Number.isFinite(meta.ts)) return false;
+  const has = (key: string): boolean => Object.prototype.hasOwnProperty.call(o, key);
   if (o.kind === "req") {
-    return typeof o.requestId === "string" && typeof o.channel === "string";
+    return (
+      typeof o.requestId === "string" &&
+      o.requestId.trim().length > 0 &&
+      typeof o.channel === "string" &&
+      o.channel.trim().length > 0 &&
+      has("payload")
+    );
   }
-  if (o.kind === "res") return o.ok === true && typeof o.requestId === "string";
+  if (o.kind === "res") {
+    return (
+      o.ok === true &&
+      typeof o.requestId === "string" &&
+      o.requestId.trim().length > 0 &&
+      has("data")
+    );
+  }
   if (o.kind === "err") {
+    const error = o.error;
     return (
       o.ok === false &&
       typeof o.requestId === "string" &&
-      isIpcErrorCode((o.error as IpcError | undefined)?.code)
+      o.requestId.trim().length > 0 &&
+      !!error &&
+      typeof error === "object" &&
+      isIpcErrorCode((error as IpcError).code) &&
+      typeof (error as IpcError).message === "string"
     );
   }
-  if (o.kind === "evt") return typeof o.eventId === "string" && typeof o.topic === "string";
+  if (o.kind === "evt") {
+    return (
+      typeof o.eventId === "string" &&
+      o.eventId.trim().length > 0 &&
+      typeof o.topic === "string" &&
+      o.topic.trim().length > 0 &&
+      has("payload")
+    );
+  }
   return false;
 }

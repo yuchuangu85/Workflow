@@ -1,7 +1,7 @@
 // 工单详情页富文本描述渲染：Jira HTML 按渲染结果展示，可切原文，纯文本仍按原样。
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { IpcBridge } from "../src/bridge";
+import type { IpcBridge, TaskView } from "../src/bridge";
 import { TicketDetailPage } from "../src/pages/TicketDetailPage";
 
 const JIRA_HTML =
@@ -33,21 +33,21 @@ function detail(descriptionMd: string, comments: unknown[] = []) {
   };
 }
 
-function bridge(ticketDetail: unknown): IpcBridge {
+function bridge(ticketDetail: unknown, tasks: TaskView[] = []): IpcBridge {
   return {
     invoke: vi.fn(async (channel: string) => {
       if (channel === "ticket.get") return { ok: true, data: ticketDetail };
-      if (channel === "task.list") return { ok: true, data: [] };
+      if (channel === "task.list") return { ok: true, data: tasks };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     }),
     on: vi.fn(() => () => undefined),
   };
 }
 
-function renderPage(ticketDetail: unknown): void {
+function renderPage(ticketDetail: unknown, tasks: TaskView[] = []): void {
   render(
     <TicketDetailPage
-      bridge={bridge(ticketDetail)}
+      bridge={bridge(ticketDetail, tasks)}
       ticketKey="MX-1"
       onBack={() => undefined}
       onOpenFlow={() => undefined}
@@ -105,4 +105,157 @@ describe("工单详情页描述渲染", () => {
     const comment = await screen.findByLabelText("评论内容");
     expect(comment.querySelector("b")?.textContent).toBe("已复现");
   });
+  it("恢复转人工后提示新建任务且不显示重试", async () => {
+    renderPage(detail("纯文本描述"), [
+      {
+        taskId: "task-manual",
+        ticketKey: "MX-1",
+        phase: "FAILED",
+        status: "PAUSED",
+        nodeIndex: 4,
+        updatedAt: "2026-09-14T00:00:00.000Z",
+        output: { recovery: { state: "manual_required" } },
+        pending: null,
+        group: "failed",
+        live: true,
+      },
+    ]);
+
+    expect(await screen.findByText("需人工核对后新建任务")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+  });
+
+  it("创建任务失败时展示明确错误，不静默吞掉 rejected Promise", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "ticket.get") return { ok: true, data: detail("纯文本描述") };
+      if (channel === "task.list") return { ok: true, data: [] };
+      if (channel === "task.create") {
+        return { ok: false, error: { code: "E_CONFLICT", message: "该工单已有运行中的任务" } };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    render(
+      <TicketDetailPage
+        bridge={{ invoke, on: () => () => undefined }}
+        ticketKey="MX-1"
+        onBack={vi.fn()}
+        onOpenFlow={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "开始分析" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("该工单已有运行中的任务");
+  });
+
+  it("重试失败时展示明确错误并保留任务卡", async () => {
+    const failedTask: TaskView = {
+      taskId: "task-failed-error",
+      ticketKey: "MX-1",
+      phase: "FAILED",
+      status: "RUNNING",
+      nodeIndex: 4,
+      updatedAt: "2026-09-14T00:00:00.000Z",
+      output: {},
+      pending: null,
+      group: "failed",
+      live: true,
+    };
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "ticket.get") return { ok: true, data: detail("纯文本描述") };
+      if (channel === "task.list") return { ok: true, data: [failedTask] };
+      if (channel === "task.retry") {
+        return { ok: false, error: { code: "E_TASK_STATE", message: "任务仍在收尾，暂不能重试" } };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    render(
+      <TicketDetailPage
+        bridge={{ invoke, on: () => () => undefined }}
+        ticketKey="MX-1"
+        onBack={vi.fn()}
+        onOpenFlow={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "重试" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("任务仍在收尾，暂不能重试");
+    expect(screen.getByText("当前: FAILED（RUNNING）")).toBeTruthy();
+  });
+
+  it("刷新会真实回查 Jira 状态并重新读取详情", async () => {
+    let refreshed = false;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "ticket.get") {
+        return {
+          ok: true,
+          data: { ...detail("纯文本描述"), status: refreshed ? "Resolved" : "Open" },
+        };
+      }
+      if (channel === "task.list") return { ok: true, data: [] };
+      if (channel === "ticket.refreshStatus") {
+        refreshed = true;
+        return { ok: true, data: { key: "MX-1", status: "Resolved" } };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    render(
+      <TicketDetailPage
+        bridge={{ invoke, on: () => () => undefined }}
+        ticketKey="MX-1"
+        onBack={vi.fn()}
+        onOpenFlow={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Open")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("Resolved")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("ticket.refreshStatus", { key: "MX-1" });
+  });
+
+  it("Jira 状态刷新失败时保留详情并明确提示缓存可能过期", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "ticket.get") return { ok: true, data: detail("纯文本描述") };
+      if (channel === "task.list") return { ok: true, data: [] };
+      if (channel === "ticket.refreshStatus") {
+        return { ok: false, error: { code: "E_SERVER", message: "Jira 网络不可用" } };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    render(
+      <TicketDetailPage
+        bridge={{ invoke, on: () => () => undefined }}
+        ticketKey="MX-1"
+        onBack={vi.fn()}
+        onOpenFlow={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Open")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    const warning = await screen.findByRole("alert");
+    expect(warning.textContent).toContain("Jira 状态刷新失败：Jira 网络不可用");
+    expect(warning.textContent).toContain("本地缓存数据，可能已过期");
+    expect(screen.getByText("Open")).toBeTruthy();
+  });
+
+  it("普通失败任务仍显示重试", async () => {
+    renderPage(detail("纯文本描述"), [
+      {
+        taskId: "task-failed",
+        ticketKey: "MX-1",
+        phase: "FAILED",
+        status: "RUNNING",
+        nodeIndex: 4,
+        updatedAt: "2026-09-14T00:00:00.000Z",
+        output: {},
+        pending: null,
+        group: "failed",
+        live: true,
+      },
+    ]);
+
+    expect(await screen.findByRole("button", { name: "重试" })).toBeTruthy();
+  });
+
 });

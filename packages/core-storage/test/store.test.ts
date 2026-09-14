@@ -77,13 +77,22 @@ describe("core-storage（S2）", () => {
     approvals.upsert({
       id: "ap-1",
       task_id: "task-1",
-      kind: "fixplan",
-      status: "pending",
+      kind: "G4",
+      status: "approved",
       approver_note: null,
-      created_at: now,
-      decided_at: null,
+      created_at: "1000",
+      decided_at: "1001",
+      payload_json: JSON.stringify({ key: "MX-1234" }),
+      payload_hash: "hash-1",
+      ticket_key: "MX-1234",
+      transition_id: "21",
+      expires_at: "9999999999999",
     });
-    expect(approvals.get("ap-1")?.kind).toBe("fixplan");
+    expect(approvals.get("ap-1")?.kind).toBe("G4");
+    const expected = { taskId: "task-1", kind: "G4", ticketKey: "MX-1234", transitionId: "21", payloadHash: "hash-1" };
+    expect(approvals.consume("ap-1", expected, 2000)).toBe(true);
+    expect(approvals.consume("ap-1", expected, 2000)).toBe(false);
+    expect(approvals.get("ap-1")?.status).toBe("consumed");
   });
 
   it("审计只增不改且脱敏", () => {
@@ -101,6 +110,27 @@ describe("core-storage（S2）", () => {
     expect(last.payload).toContain("[REDACTED]");
     expect(last.payload).not.toContain("sk-secret");
     expect(audit.export({ taskId: "task-1" }).split("\n").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("审计 timeline 以持久化 id 为游标，并只在成功写入后通知监听器", () => {
+    const audit = new AuditWriter(db);
+    const seen: number[] = [];
+    audit.onAppended((row) => seen.push(row.id));
+    const first = audit.append({ actor: "system", action: "timeline.first", taskId: "timeline-task" });
+    const second = audit.append({ actor: "system", action: "timeline.second", taskId: "timeline-task" });
+    audit.append({ actor: "system", action: "timeline.other", taskId: "other-task" });
+
+    const initial = audit.timeline("timeline-task", { limit: 1 });
+    expect(initial.rows.map((row) => row.id)).toEqual([second.id]);
+    expect(initial.highWatermark).toBe(second.id);
+    expect(initial.nextCursor).toBe(second.id);
+    expect(seen).toEqual(expect.arrayContaining([first.id, second.id]));
+
+    const third = audit.append({ actor: "system", action: "timeline.third", taskId: "timeline-task" });
+    const replay = audit.timeline("timeline-task", { afterId: initial.highWatermark, limit: 10 });
+    expect(replay.rows.map((row) => row.id)).toEqual([third.id]);
+    expect(replay.rows[0].action).toBe("timeline.third");
+    expect(replay.nextCursor).toBe(third.id);
   });
 
   it("本地搜索：标题命中", () => {

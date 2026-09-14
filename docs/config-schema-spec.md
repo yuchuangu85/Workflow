@@ -16,7 +16,7 @@
 | 方言       | JSON Schema draft 2020-12（ajv 实现）                                                                                                                       |
 | 严格度     | 固定字段对象使用 `additionalProperties: false`；显式 map（如 `projectRepoMapping`、`logging.levels`）使用 `additionalProperties: <value schema>` 允许动态键 |
 | vault 引用 | 凭证类字段 pattern: ^vault://[A-Za-z0-9][A-Za-z0-9._-]*$                                                                                                    |
-| 敏感键告警 | env/headers/auth/apiKey 出现**明文**值（非 vault:// 前缀）→ Schema 校验后语义告警，UI 红标                                                                  |
+| MCP 凭证   | `auth` 必须是精确 `vault://`；credential-like `env` / `headers` 也必须用 Vault，普通非敏感字面量允许。严格 load/watch 对旧明文配置 fail-closed；仅原始 user 文件的内置 header 可走受控启动迁移，`envFile` 禁止 |
 | 版本       | 每文件 version: const 1；变更走 §7 迁移表                                                                                                                   |
 | fail-safe  | 任一文件校验失败 → 拒绝生效并保留上次可用配置（主设计约定）                                                                                                 |
 | 合并       | 用户级 ~/.mx-jira-agent/ + 项目级 <workspace>/.mx-jira-agent/，project > user 深度合并                                                                      |
@@ -25,27 +25,28 @@
 
 ## 2. Schema 1：config.json（主配置）
 
+Jira 部署类型：`jira.deployment` 可选 `auto`（生产默认）、`cloud`、`server`。`auto` 使用同实例 `/rest/api/2/serverInfo` 明确识别部署类型，不根据域名或错误状态猜测。Server 当前开放有界 v2 读取，写入需另行验收；认证方式仍由 `jira.auth` 显式指定，凭据不写入该字段。
+
 完整、可执行的 Schema 位于 `packages/core-config/schema/config.schema.json`。该文件内联定义
 `$defs.llm` 与 `$defs.repository`；本文不再复制一份容易漂移的 Schema，也不再使用无效的
 `$defs` 自引用写法。以下只列根级字段，字段细节以源码文件为准：
 
 | 根级字段                                    | v1 状态                                |
 | ------------------------------------------- | -------------------------------------- |
-| `version`、`jira`                           | 已实现；均为必需字段                   |
+| `version`                                   | 已实现；必需字段                          |
+| `jira`                                      | 已实现；可选的 REST Jira 配置           |
 | `llm`、`repositories`、`projectRepoMapping` | 已实现                                 |
-| `logging`、`routing`、`gate`、`taskQueue`、`workspace`、`skills` | 已实现                         |
+| `logging`、`routing`、`gate`、`taskQueue`、`workspace`、`security` | 已实现                         |
+| `skills`                                    | 已实现；Application Skill Root 与发现限制 |
 | `budgets`、`dataLifecycle`                  | **planned / 未实现**；不得写入当前配置 |
 
 当前根对象设置 `additionalProperties: false`。因此向 `config.json` 写入 `budgets`、
-`dataLifecycle` 或其他未声明根字段会校验失败，而不是被忽略或自动生效。
+`dataLifecycle` 或其他未声明根字段会校验失败，而不是被忽略或自动生效。`security.mcp.allowStdio` 默认关闭；仅显式设为 `true` 才允许 MCP stdio 启动本地子进程。
 
-### 2.1 Application Skill Root 与可选 MCP Catalog
-
-- `skills.roots[]` 是 Application Skill 的唯一可执行来源；Root 必须显式配置、启用，并在激活时复制为不可变 Snapshot。
-- `skills.catalogProviders.mcpSkillLoader.serverId` 是**可选**的只读 MCP Catalog 配置。未配置时应用只使用本地 Root；该 serverId 没有隐式默认值。
-- MCP Catalog 仅允许 `list_skills` 与 `read_skill`，并使用逻辑来源标识；不会读取 `source_root`、本地 `.py` 文件，也不会授予脚本执行权限。其失败不得改变本地 Root 的状态。
-- Node Skill `skillManifest` 与 Application Skill 是不同契约：前者只承载固定流水线模板、变量和规则；`runtime`、`scripts`、`entry`、`tools`、`capabilities` 等旧实验字段会给出迁移错误，必须迁移到 Application Skill Root 中声明的 Tool。
-- Runtime v1 的跨平台验证不增加新的产品配置字段：真实 Container Provider 仅在验收环境显式提供不可变 image digest 时运行。支持范围、真实/Mock 证据和发布门禁见 [`application-skill-runtime-validation.md`](./application-skill-runtime-validation.md)。
+`jira` 保留为可选的 REST 接入；仅使用 Jira MCP 或仅配置 Application Skill
+时，`config.json` 可只包含 `version` 及相关可选域。现有包含 `jira` 的 version 1
+配置无需迁移。`skills.roots` 仅持久化用户显式配置的 Application Skill Root，
+不复用 Node Skill Manifest，也不表示对 Codex、Claude 或插件目录的隐式扫描。
 
 ---
 
@@ -62,6 +63,16 @@
   "properties": {
     "default": { "type": "string" },
     "allowExternalApi": { "type": "boolean", "default": false },
+    "fallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "providerIds": { "type": "array", "items": { "type": "string" } },
+        "requireExplicitApproval": { "const": true }
+      },
+      "required": ["enabled", "providerIds", "requireExplicitApproval"]
+    },
     "providers": {
       "type": "array",
       "items": {
@@ -69,9 +80,10 @@
         "additionalProperties": false,
         "properties": {
           "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
-          "kind": { "enum": ["api", "sdk", "cli"] },
+          "kind": { "enum": ["api", "cli"] },
           "protocol": { "enum": ["openai-compatible", "anthropic"] },
-          "sdk": { "enum": ["@anthropic-ai/sdk", "@openai/codex", "openai"] },
+          "sdkVersion": { "type": "string" },
+          "cliVersion": { "type": "string" },
           "baseUrl": { "type": "string", "format": "uri" },
           "apiKey": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
           "provider": { "type": "string" },
@@ -99,10 +111,6 @@
             }
           },
           {
-            "if": { "properties": { "kind": { "const": "sdk" } }, "required": ["kind"] },
-            "then": { "required": ["sdk", "apiKey"] }
-          },
-          {
             "if": { "properties": { "kind": { "const": "cli" } }, "required": ["kind"] },
             "then": { "required": ["command"] }
           }
@@ -114,7 +122,8 @@
 }
 ```
 
-- 语义校验（Schema 之外）：llm.default ∈ providers[].id；providers[].id 唯一；api 形态 protocol=anthropic 且无 baseUrl 时仅当 allowExternalApi=true 允许（合规开关，主设计 §10.4）。
+- 语义校验（Schema 之外）：llm.default ∈ providers[].id；providers[].id 唯一；fallback 仅在 enabled=true 且显式列出 providerIds 时生效，并要求这些 id 存在；api 形态 protocol=anthropic 且无 baseUrl 时仅当 allowExternalApi=true 允许（合规开关，主设计 §10.4）。
+- `kind` 只表示 Model Transport（`api` 或 `cli`）；Codex SDK、Claude Agent SDK 和 in-process Agent 属于独立 Agent Runtime，不得写入 `llm.providers` 的万能 `sdk` 字段。
 
 ---
 
@@ -162,127 +171,66 @@
 
 ## 5. Schema 4：mcp-servers.json
 
+完整 Schema 位于 `packages/mcp-client/schema/mcp-servers.schema.json`。以下示例通过当前
+`validateMcpConfig` 校验，并覆盖 P1-05 新增的 routing、审批和配额字段：
+
 ```json
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://mx.example.com/schemas/mcp-servers.schema.json",
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "version": { "const": 1 },
-    "defaults": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "timeout": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "connectMs": { "type": "integer", "minimum": 500, "default": 10000 },
-            "requestMs": { "type": "integer", "minimum": 500, "default": 60000 }
-          }
-        },
-        "retry": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "max": { "type": "integer", "minimum": 0, "default": 3 },
-            "backoffMs": { "type": "integer", "minimum": 100, "default": 500 }
-          }
-        },
-        "healthCheck": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": { "type": "boolean", "default": true },
-            "intervalMs": { "type": "integer", "minimum": 5000, "default": 30000 }
-          }
-        }
-      }
-    },
-    "servers": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
-          "name": { "type": "string" },
-          "enabled": { "type": "boolean", "default": true },
-          "transport": { "enum": ["stdio", "http", "sse"] },
-          "command": { "type": "string" },
-          "args": { "type": "array", "items": { "type": "string" } },
-          "env": { "type": "object", "additionalProperties": { "type": "string" } },
-          "envFile": { "type": "string" },
-          "url": { "type": "string", "format": "uri" },
-          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-          "auth": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
-          "namespace": { "type": "string", "pattern": "^[a-z][a-z0-9._-]*$" },
-          "toolPolicy": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "mode": { "enum": ["allow", "deny"] },
-              "list": { "type": "array", "items": { "type": "string" } }
-            },
-            "required": ["mode"]
-          },
-          "status": { "enum": ["active", "inspect"], "default": "inspect" },
-          "timeout": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "connectMs": { "type": "integer", "minimum": 500 },
-              "requestMs": { "type": "integer", "minimum": 500 }
-            }
-          },
-          "retry": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "max": { "type": "integer", "minimum": 0 },
-              "backoffMs": { "type": "integer", "minimum": 100 }
-            }
-          },
-          "healthCheck": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "enabled": { "type": "boolean" },
-              "intervalMs": { "type": "integer", "minimum": 5000 }
-            }
-          },
-          "priority": { "type": "integer", "minimum": 0, "default": 100 },
-          "fallbackFor": { "type": "array", "items": { "type": "string" } },
-          "tags": { "type": "array", "items": { "type": "string" } }
-        },
-        "required": ["id", "enabled", "transport"],
-        "allOf": [
-          {
-            "if": {
-              "properties": { "transport": { "const": "stdio" } },
-              "required": ["transport"]
-            },
-            "then": { "required": ["command"] }
-          },
-          {
-            "if": { "properties": { "transport": { "const": "http" } }, "required": ["transport"] },
-            "then": { "required": ["url"] }
-          },
-          {
-            "if": { "properties": { "transport": { "const": "sse" } }, "required": ["transport"] },
-            "then": { "required": ["url"] }
-          }
-        ]
+  "version": 1,
+  "defaults": {
+    "timeout": { "connectMs": 10000, "requestMs": 60000 },
+    "retry": { "max": 3, "backoffMs": 500 },
+    "healthCheck": { "enabled": true, "intervalMs": 30000 }
+  },
+  "routing": {
+    "capabilities": {
+      "jira.getIssue": {
+        "providers": ["mcp:jira-prod", "rest:jira-rest"]
       }
     }
   },
-  "required": ["version", "servers"]
+  "servers": [
+    {
+      "id": "jira-prod",
+      "enabled": true,
+      "transport": "http",
+      "url": "https://mcp.example.com/jira",
+      "headers": { "X-Team": "workflow", "X-Token": "vault://jira-mcp-token" },
+      "auth": "vault://jira-mcp-bearer",
+      "namespace": "jira",
+      "status": "active",
+      "toolPolicy": {
+        "mode": "deny",
+        "list": ["delete_issue"],
+        "requiresApproval": ["add_comment"]
+      },
+      "quota": { "qps": 10, "maxConcurrent": 4, "dailyLimit": 5000 },
+      "priority": 10
+    }
+  ]
 }
 ```
 
-- 语义校验：servers[].id 唯一；http/sse 的 url 默认仅 https（http://localhost 例外需显式标记 allowInsecureHttp，v2 扩展）；status 默认 inspect（新服务器工具全禁用）。
-- 持久化文件始终使用上述规范化的 `version: 1` / `servers` 契约。MCP 管理页从本地选择 JSON 文件并只读预览；导入层可兼容常见 `{ "mcpServers": { ... } }`、服务器数组和单服务器对象，并在写入前转换到本 Schema；兼容输入不是新的持久化 Schema。
+> `auth` 与显式 `Authorization` header 不能同时配置；示例使用不同的 `X-Token`，因此可同时展示 header vault 引用和 `auth` Bearer 注入。
+
+### 5.1 字段与关闭策略
+
+| 范围 | 当前契约 |
+| ---- | -------- |
+| 根对象 | 必需 `version: 1`、`servers`；可选 `defaults`、`removedBuiltins`、`routing.capabilities`；固定结构拒绝未知字段 |
+| transport | `stdio` 必须有 `command`；`http` / `sse` 必须有 `url` |
+| URL | 公网仅允许 HTTPS；HTTP 仅允许严格回环 host。URL 内嵌凭证、fragment、跨源 legacy endpoint 与重定向均被拒绝；没有 `allowInsecureHttp` 绕过字段 |
+| 凭证 | `auth` 始终必须是精确 `vault://` 引用；`headers` / `env` 中名称命中 authorization、cookie、token、password、secret、credential、PAT/JWT/bearer、各类 key 等 credential-like 规则的字段也必须是精确 Vault 引用。普通 `PATH`、`HOME`、`JIRA_URL`、`X-Team` 等非敏感字面量允许。引用在建连前解析，`auth` 注入 Bearer header；resolver/条目缺失、空值、畸形引用均 fail-closed |
+| `envFile` | **不受支持**。即使旧类型或旧 Schema artifact 产生该字段，当前语义校验和运行时都会拒绝；使用逐项 `env` + vault 引用 |
+| 工具策略 | `toolPolicy.mode` 为 `allow` / `deny`；`list` 与 `requiresApproval` 均去重、最多 256 项。工具只接受受预算约束的安全 Schema 子集：任意层级出现 `$ref`、`pattern` 或 `patternProperties` 都拒绝，避免递归/外部引用和正则 CPU 风险；非法 Schema 不注册为可调用工具 |
+| 配额 | `qps` `(0, 1000]`、`maxConcurrent` `[1, 100]`、`dailyLimit` `[1, 1000000]`；前两者进程内执行，每日额度由主进程 SQLite 原子计数，持久化 store 不可用时拒绝 |
+| routing | capability provider 必须匹配 `mcp:<id>` 或 `rest:<id>`；主进程可动态注册 `rest:jira-rest` 只读目录，显式配置可覆盖默认 provider 顺序 |
+| fail-safe | 重复 server id、非法结构、credential-like 明文、明文/畸形 `auth`、quota 越界、外部明文 HTTP 等阻断整个新快照；save 不写盘也不发 change，load/watch 保留上次可用配置，没有历史快照时回退为空配置。旧明文凭证文件因此不会通过普通 load/watch；受控启动迁移是独立 host-only 路径 |
+
+- 持久化文件始终使用规范化的 `version: 1` / `servers` 契约。MCP 管理页导入可兼容常见 `{ "mcpServers": { ... } }`、服务器数组和单服务器对象，但写入前必须转换并通过本 Schema；兼容输入不是新的持久化 Schema。
+- 同 id 的有效配置内容发生变化时，manager 会先同步撤销旧连接与工具注册，再在旧连接关闭后建立替代连接；旧注册无法穿过审批或配额等待继续派发。
+- 严格加载与遗留迁移分离：`ConfigStore.migrateLegacySecrets` 只读取原始 user 文件，不读取 fail-safe fallback；先将凭证位置替换为占位值以验证旧结构中的所有非凭证字段，再只接受 credential literal → 有效 `vault://` 的替换。转换后的完整配置必须通过当前校验；写临时文件后重新逐字节确认原文件未变，才原子 rename。配置 project overlay 时拒绝该迁移。主进程启动仅用它迁移内置 preset 声明的 header；自定义 header/env/auth 需要独立显式迁移。
+- `mcp.test` 草稿只要引用 Vault，就必须匹配已保存的同 id binding：`transport`、`url`、`command`、`args`、`env`、`headers`、`auth` 全部相同；测试使用 stored snapshot 的 clone，不允许 endpoint/命令重绑定。
 
 ---
 
@@ -299,7 +247,7 @@
     "id": { "type": "string", "pattern": "^[a-z][a-z0-9._-]*$" },
     "name": { "type": "string" },
     "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
-    "bindTo": { "enum": ["n3.log-analysis", "n8.code-fix", "n12.commit", "n16.transition"] },
+    "bindTo": { "enum": ["n2.log-download", "n3.log-analysis", "n8.code-fix", "n12.commit", "n16.transition"] },
     "prompt": { "type": "string" },
     "variables": {
       "type": "object",
@@ -340,14 +288,31 @@
         "provider": { "type": "string" }
       }
     },
+    "scripts": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+\\.py$" },
+          "language": { "const": "python" },
+          "content": { "type": "string", "maxLength": 262144 },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "size": { "type": "integer", "minimum": 0, "maximum": 262144 }
+        },
+        "required": ["path", "language", "content", "sha256", "size"]
+      }
+    },
     "requiresApproval": { "type": "boolean", "default": true }
   },
   "required": ["skillManifest", "id", "name", "version", "bindTo"]
 }
 ```
 
-- 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。
-- `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root` 与 `workspace.reports.root` 已属于当前 v1 Schema。
+- 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。文件夹导入可把 Skill 根目录或子目录内的 `.py` 规范化为 `scripts`；最多 32 个、单文件 256 KiB、总计 1 MiB，拒绝符号链接和越界路径。脚本只作为 Agent 上下文资产，不自动执行。
+- 当前 `skillManifest.scripts` 是文件夹导入实验字段，只表示内联只读源码，不构成 Script Tool 授权。目标 Application Skill Runtime 将使用标准 Skill Package + `skill.json` + Snapshot，并在迁移后从 Node Skill Manifest 删除该实验字段；见 [`application-skill-runtime-design.md`](./application-skill-runtime-design.md)。
+- `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root`、`workspace.reports.root` 与 `workspace.validation.commands` 已属于当前 v1 Schema；验证命令使用固定 argv，不经 shell 拼接。
 
 ---
 
@@ -367,10 +332,24 @@
 
 - [ ] 2 个 JSON Schema 文件与 1 个 Skill 内联校验器可编译，并通过基准样例与反例
 - [ ] 固定结构拒绝未知字段；显式 map 接受合法动态键并校验其值
-- [ ] 凭证明文值触发语义告警（vault 引用通过）
+- [x] `auth` 与 credential-like env/header 明文值阻断配置生效；精确 vault 引用通过，普通非敏感字面量允许
 - [ ] 语义校验清单（id 唯一/引用完整/条件必填）全部落地
 - [ ] 非法配置 fail-safe 回退旧配置
 
 ---
 
 _契约 v1。当前载体为 5 个逻辑面、2 个 JSON Schema 文件与 1 个 Skill 内联校验器；严格度规则见 §1。_
+
+### P1-02 CLI 外发与输出适配补充（2026-09-11）
+
+`llm` 增加以下可选字段，Schema 与运行时语义校验均生效：
+
+| 字段 | 类型 | 语义 |
+| --- | --- | --- |
+| `allowedCliCommands` | `string[]` | 显式信任的绝对可执行路径；不会从 providers 自动生成 |
+| `allowedExternalOrigins` | `string[]` | 可选、规范化 HTTP(S) 公网 origin；配置后精确匹配，不支持通配符 |
+| `pricingUsdPerMillionTokens` | model → `{prompt, completion}` | 有限、非负的每百万 token USD 单价；不配置则不生成本地成本估算 |
+
+每个 CLI provider 可选 `cliInputFormat: text | messages-json`、`cliOutputFormat: auto | text | json | claude-json | codex-jsonl`、`cliPromptArgument: boolean`。默认 stdin + text 角色消息；promptArgument 只追加一个 argv 参数，不经过 shell。
+
+迁移旧 CLI 配置时需**另行显式**加入 `allowedCliCommands` 并启用 `allowExternalApi`，否则拒绝执行。命令 allow-list 不代表限制了其网络能力；CLI 无法证明满足 `allowedExternalOrigins`，因此设置 origin 限制时禁止 CLI。API 的公网外发仍需 `allowExternalApi: true`；缺少 origins 列表表示允许显式配置的公网端点，而非自动尝试任意 Provider。

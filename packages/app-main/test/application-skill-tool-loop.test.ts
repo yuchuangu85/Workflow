@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { SkillRootStore } from "@mx/core-config";
+import { SkillRootStore } from "@jira/core-config";
 import { ApplicationSkillActivationService } from "../src/application-skill-activation";
 import {
   ApplicationSkillReadOnlyToolExecutor,
@@ -209,4 +209,71 @@ describe("ApplicationSkillScopedToolExecutor", () => {
     expect(JSON.stringify(result)).not.toContain(setup.root);
     expect(JSON.stringify(result)).not.toContain("stderr");
   });
+
+
+it("binds jira-log-downloader to the fixed host-native interface only after activation", async () => {
+  const setup = fixture();
+  const skill = path.join(setup.root, "jira-log-downloader");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(
+    path.join(skill, "SKILL.md"),
+    "---\nname: jira-log-downloader\ndescription: Download Jira logs.\n---\n\nRun the bundled Python script.\n",
+  );
+  const calls: unknown[] = [];
+  const executor = new ApplicationSkillScopedToolExecutor(
+    setup.activation,
+    { run: async () => { throw new Error("Python runner must not be called"); } } as never,
+    {
+      allowedSkillIds: ["workspace/jira-log-downloader", "workspace/log-analysis"],
+      jiraLogDownloader: {
+        run: async (input) => {
+          calls.push(input);
+          return { defectId: input.defectId.toUpperCase(), directory: "/downloads/0910_MX-9" };
+        },
+      },
+    },
+  );
+  const context = { runId: "run-native", taskId: "task-native" };
+
+  await expect(executor.execute({
+    callId: "forged",
+    name: "download_jira_logs",
+    input: { activationId: "forged", defectId: "MX-9" },
+  }, context)).resolves.toMatchObject({ ok: false, errorCode: "E_SKILL_ACTIVATION_REQUIRED" });
+
+  const wrong = await executor.execute({
+    callId: "load-wrong",
+    name: "load_skill",
+    input: { skillId: "workspace/log-analysis" },
+  }, context);
+  await expect(executor.execute({
+    callId: "wrong-skill",
+    name: "download_jira_logs",
+    input: { activationId: (wrong.output as { activationId: string }).activationId, defectId: "MX-9" },
+  }, context)).resolves.toMatchObject({ ok: false, errorCode: "E_SKILL_NATIVE_TOOL_DENIED" });
+
+  const loaded = await executor.execute({
+    callId: "load-native",
+    name: "load_skill",
+    input: { skillId: "workspace/jira-log-downloader" },
+  }, context);
+  expect(loaded).toMatchObject({
+    ok: true,
+    output: expect.objectContaining({
+      hostTools: ["download_jira_logs"],
+      instructions: expect.stringContaining("do not execute bundled Python"),
+    }),
+  });
+  const activationId = (loaded.output as { activationId: string }).activationId;
+  await expect(executor.execute({
+    callId: "native",
+    name: "download_jira_logs",
+    input: { activationId, defectId: "mx-9", listOnly: true, extractArchives: false },
+  }, context)).resolves.toMatchObject({
+    kind: "script",
+    ok: true,
+    output: { defectId: "MX-9", directory: "/downloads/0910_MX-9" },
+  });
+  expect(calls).toEqual([{ defectId: "mx-9", listOnly: true, extractArchives: false }]);
+});
 });

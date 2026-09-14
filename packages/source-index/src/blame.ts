@@ -1,6 +1,8 @@
 // git blame 元数据（主设计 §11.3 回归关联）：porcelain 解析 + ticketRefs 提取。
-import { createLogger } from "@mx/shared-telemetry";
-import { execGit } from "./git";
+import { TypedError } from "@jira/shared-ipc";
+import { createLogger } from "@jira/shared-telemetry";
+import { execGit, validateGitRef } from "./git";
+import { validateRepoRelativePath } from "./path-security";
 
 const log = createLogger("source.blame");
 
@@ -12,8 +14,20 @@ export interface BlameLine {
   ticketRefs: string[];
 }
 
-export async function blameLine(repoDir: string, file: string, line: number): Promise<BlameLine> {
-  const out = await execGit(repoDir, ["blame", "--porcelain", "-L", line + "," + line, "--", file]);
+export async function blameLine(
+  repoDir: string,
+  file: string,
+  line: number,
+  ref?: string,
+): Promise<BlameLine> {
+  if (!Number.isSafeInteger(line) || line <= 0) {
+    throw new TypedError("E_VALIDATION", "blame 行号必须是正整数");
+  }
+  const safeFile = validateRepoRelativePath(file);
+  const args = ["blame", "--porcelain", "-L", line + "," + line];
+  if (ref !== undefined) args.push(validateGitRef(ref));
+  args.push("--", safeFile);
+  const out = await execGit(repoDir, args);
   const lines = out.split("\n");
   const first = lines[0]?.split(" ") ?? [];
   const hash = first[0] ?? "";
@@ -24,7 +38,7 @@ export async function blameLine(repoDir: string, file: string, line: number): Pr
   }
   const summary = meta["summary"] ?? "";
   const ticketRefs = [...summary.matchAll(/[A-Z][A-Z0-9]+-\d+/g)].map((m) => m[0]);
-  log.debug({ file, line, hash }, "blame");
+  log.debug({ file: safeFile, line, hash, ref }, "blame");
   return {
     hash,
     author: meta["author"] ?? "",

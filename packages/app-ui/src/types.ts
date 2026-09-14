@@ -1,5 +1,5 @@
 // UI 视图模型（S15/S16）：IPC 响应的渲染层类型 + 详情/拉取结果。
-import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
+import type { FilterCondition, FilterLogic } from "@jira/shared-ipc";
 
 export type { FilterCondition, FilterLogic };
 
@@ -11,7 +11,12 @@ export interface SearchResult {
   type?: string | null;
   priority?: string | null;
   assignee?: string | null;
-  localStatus?: string | null;
+  /** 供列表筛选的规范任务分组。 */
+  localStatus?: "active" | "human" | "done" | "failed" | null;
+  /** 供第二枚状态徽标展示的精确任务状态。 */
+  localPhase?: string;
+  localTaskStatus?: string;
+  localQueueState?: string;
   updatedAt?: string;
 }
 

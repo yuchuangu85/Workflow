@@ -46,16 +46,20 @@ describe("Jira HTML 净化", () => {
     expect(html).toContain("x");
   });
 
-  it("图片转成外链（Jira 图片需登录态，应用内直接渲染是破图）", () => {
-    const { html } = sanitizeJiraHtml(
-      '<p><img src="https://jira.example.invalid/x.jpg?imgId=1&amp;fileName=a.jpg" alt=""></p>' +
-        '<p><img src="https://jira.example.invalid/y.jpg" alt="截图说明"></p>',
+  it("图片保留受控占位，原始地址仅作为待主进程解析的数据属性", () => {
+    const { html, images } = sanitizeJiraHtml(
+      '<p><img src="https://jira.example.invalid/plugins/servlet/jeditor_file_provider?imgId=1&amp;fileName=a.jpg" alt="截图说明"></p>',
     );
-    expect(html).not.toContain("<img");
-    expect(html).toContain('href="https://jira.example.invalid/x.jpg?imgId=1&amp;fileName=a.jpg"');
-    expect(html).toContain("在浏览器中打开图片");
-    // alt 有内容时用 alt 作为链接文案。
-    expect(html).toContain("🖼 截图说明");
+    expect(html).toContain("<img");
+    expect(html).toContain('src="data:image/gif;base64,');
+    expect(html).toContain('data-mx-image-url="https://jira.example.invalid/plugins/servlet/jeditor_file_provider?imgId=1&amp;fileName=a.jpg"');
+    expect(html).not.toContain('src="https://jira.example.invalid');
+    expect(images).toEqual([
+      expect.objectContaining({
+        url: "https://jira.example.invalid/plugins/servlet/jeditor_file_provider?imgId=1&fileName=a.jpg",
+        alt: "截图说明",
+      }),
+    ]);
   });
 
   it("外链补 target/rel，mailto 保留", () => {
@@ -109,10 +113,9 @@ describe("Jira HTML 净化", () => {
     expect(html).toContain("点击Home settings");
     // 转义实体正常还原为可读文本。
     expect(html).toContain("-&gt;");
-    // 内嵌截图变成可点外链，地址保持完整。
-    expect(html).toContain("https://jira.example.invalid/plugins/servlet/jeditor_file_provider");
-    expect(html).toContain("在浏览器中打开图片");
-    expect(html).not.toContain("<img");
+    // 内嵌截图保留受控占位，真实图片必须经主进程鉴权替换。
+    expect(html).toContain('data-mx-image-url="https://jira.example.invalid/plugins/servlet/jeditor_file_provider');
+    expect(html).toContain("<img");
     expect(html).not.toContain("style=");
     expect(html).not.toContain("box-sizing");
   });

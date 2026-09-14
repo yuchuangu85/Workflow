@@ -1,5 +1,5 @@
 {
-  "name": "@mx/core-config",
+  "name": "@jira/core-config",
   "version": "0.1.0",
   "private": true,
   "main": "dist/index.js",
@@ -11,8 +11,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@mx/shared-ipc": "workspace:*",
-    "@mx/shared-telemetry": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
+    "@jira/shared-telemetry": "workspace:*",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
     "chokidar": "^4.0.0"

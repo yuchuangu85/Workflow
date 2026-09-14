@@ -8,8 +8,11 @@ const workspaceSource = (packageName: string) =>
 export default defineConfig({
   resolve: {
     alias: {
-      "@mx/core-config": workspaceSource("core-config"),
-      "@mx/shared-ipc": workspaceSource("shared-ipc"),
+      "@jira/core-config": workspaceSource("core-config"),
+      "@jira/task-core": workspaceSource("task-core"),
+      "@jira/core-storage": workspaceSource("core-storage"),
+      "@jira/jira-client": workspaceSource("jira-client"),
+      "@jira/shared-ipc": workspaceSource("shared-ipc"),
     },
   },
   test: {

@@ -1,5 +1,5 @@
 {
-  "name": "@mx/source-index",
+  "name": "@jira/source-index",
   "version": "0.1.0",
   "private": true,
   "main": "dist/index.js",
@@ -11,9 +11,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@mx/core-config": "workspace:*",
-    "@mx/shared-ipc": "workspace:*",
-    "@mx/shared-telemetry": "workspace:*"
+    "@jira/core-config": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
+    "@jira/shared-telemetry": "workspace:*"
   },
   "devDependencies": {
     "vitest": "^3.0.0"

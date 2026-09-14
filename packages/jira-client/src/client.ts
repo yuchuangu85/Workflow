@@ -1,6 +1,9 @@
 // Jira REST 客户端（docs/rest-api-endpoints.md §2 端点落地，MCP 通道的能力兜底）。
-import { TypedError } from "@mx/shared-ipc";
-import { createLogger } from "@mx/shared-telemetry";
+import { adfToText, toAdf, type JiraRichText } from "./adf";
+import { JiraTransport, type JiraTransportOptions, type JiraRequestOptions } from "./transport";
+import { JiraMutationJournal } from "./mutations";
+import { TypedError } from "@jira/shared-ipc";
+import { createLogger } from "@jira/shared-telemetry";
 import type {
   CloneIssueOverrides,
   CreateIssueInput,
@@ -11,93 +14,257 @@ import type {
   JiraTransition,
   SearchPage,
   TransitionOutcome,
+  JiraProjectPage, JiraStatus, JiraUser, JiraProject,
 } from "./types";
 
 const log = createLogger("jira.rest");
 
-const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal?.reason instanceof TypedError ? signal.reason : new TypedError("E_ABORTED", "Jira 操作已取消")); return; }
+    const abort = (): void => { clearTimeout(timer); reject(signal?.reason instanceof TypedError ? signal.reason : new TypedError("E_ABORTED", "Jira 操作已取消")); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+function segment(value: string): string {
+  if (typeof value !== "string" || !value.trim() || value === "." || value === ".." || [...value].some((character) => character.charCodeAt(0) < 32)) throw new TypedError("E_VALIDATION", "无效 Jira 资源标识");
+  return encodeURIComponent(value);
+}
+function pageNumber(value: number | undefined, fallback: number, min: number, max: number): number {
+  const number = value ?? fallback;
+  if (!Number.isSafeInteger(number) || number < min || number > max) throw new TypedError("E_VALIDATION", "分页或轮询参数超出范围");
+  return number;
+}
+export interface JiraOperationOptions extends JiraRequestOptions { idempotencyKey?: string }
 
-export interface JiraRestOptions {
-  baseUrl: string;
-  tokenProvider: () => Promise<string>;
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const IMAGE_PATHS = [
+  "/plugins/servlet/jeditor_file_provider",
+  "/secure/attachment",
+  "/rest/api/3/attachment/content",
+  "/rest/api/3/attachment/thumbnail",
+];
+
+function isAllowedImagePath(pathname: string, basePathname: string): boolean {
+  const basePath = basePathname.replace(/\/$/, "");
+  return IMAGE_PATHS.some((path) => {
+    const allowedPath = `${basePath}${path}`;
+    return pathname === allowedPath || pathname.startsWith(allowedPath + "/");
+  });
 }
 
-export class JiraRestClient {
-  constructor(private readonly options: JiraRestOptions) {}
-
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const token = await this.options.tokenProvider();
-    const resp = await fetch(this.options.baseUrl + path, {
-      method,
-      headers: {
-        authorization: "Bearer " + token,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (resp.status === 401 || resp.status === 403) {
-      throw new TypedError("E_AUTH", "Jira 凭证失效（" + resp.status + "）");
+function resolveAllowedImageUrl(rawUrl: string, resolutionBase: URL, configuredBase: URL): URL | null {
+  const candidates: URL[] = [];
+  try {
+    candidates.push(new URL(rawUrl, resolutionBase));
+    const basePath = configuredBase.pathname.replace(/\/$/, "");
+    if (rawUrl.startsWith("/") && basePath) {
+      candidates.push(new URL(configuredBase.origin + basePath + rawUrl));
     }
-    if (resp.status === 404) throw new TypedError("E_NOT_FOUND", "Jira 资源不存在");
-    if (resp.status === 409) throw new TypedError("E_CONFLICT", "Jira 状态冲突");
-    if (!resp.ok) throw new TypedError("E_SERVER", "Jira 返回 " + resp.status);
-    const text = await resp.text();
-    return (text ? JSON.parse(text) : undefined) as T;
+  } catch {
+    return null;
+  }
+  return (
+    candidates.find(
+      (url) =>
+        (url.protocol === "http:" || url.protocol === "https:") &&
+        !url.username &&
+        !url.password &&
+        !url.hash &&
+        url.origin === configuredBase.origin &&
+        isAllowedImagePath(url.pathname, configuredBase.pathname),
+    ) ?? null
+  );
+}
+
+function imageMimeFromSignature(bytes: Buffer): string | null {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.length >= 6) {
+    const header = bytes.subarray(0, 6).toString();
+    if (header === "GIF87a" || header === "GIF89a") return "image/gif";
+  }
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP") {
+    return "image/webp";
+  }
+  return null;
+}
+
+
+async function readLimitedResponseBody(resp: Response, maxBytes: number): Promise<Buffer> {
+  const contentLength = Number(resp.headers.get("content-length") ?? "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new TypedError("E_PAYLOAD_TOO_LARGE", "图片超过 10 MB 限制");
+  }
+  if (!resp.body) {
+    const bytes = Buffer.from(await resp.arrayBuffer());
+    if (bytes.length > maxBytes) throw new TypedError("E_PAYLOAD_TOO_LARGE", "图片超过 10 MB 限制");
+    return bytes;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new TypedError("E_PAYLOAD_TOO_LARGE", "图片超过 10 MB 限制");
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export type JiraDeployment = "cloud" | "server" | "auto";
+export interface JiraRestOptions extends JiraTransportOptions { idempotencyDir?: string; deployment?: JiraDeployment }
+
+export class JiraRestClient {
+  private readonly transport: JiraTransport;
+  private readonly mutations: JiraMutationJournal;
+  private resolvedDeployment?: Exclude<JiraDeployment, "auto">;
+  constructor(private readonly options: JiraRestOptions) {
+    if (options.deployment !== undefined && !["cloud", "server", "auto"].includes(options.deployment)) {
+      throw new TypedError("E_VALIDATION", "Unsupported Jira deployment mode");
+    }
+    this.options = { ...options, baseUrl: options.baseUrl.replace(/\/$/, ""), deployment: options.deployment ?? "cloud" };
+    this.transport = new JiraTransport(this.options);
+    this.mutations = new JiraMutationJournal(this.options.baseUrl, options.idempotencyDir);
+  }
+  private request<T>(method: string, path: string, body?: unknown, options?: JiraRequestOptions): Promise<T> {
+    return this.transport.request<T>(method, path, body, options);
   }
 
-  async getIssue(key: string): Promise<JiraTicket> {
-    const raw = await this.request<Record<string, unknown>>(
-      "GET",
-      "/rest/api/3/issue/" +
-        key +
-        "?fields=summary,issuetype,status,priority,assignee,reporter,project,components,labels,fixVersions,versions,description,attachment,comment,created",
+  private async deployment(options: JiraRequestOptions = {}): Promise<Exclude<JiraDeployment, "auto">> {
+    const configured = this.options.deployment ?? "cloud";
+    if (configured !== "auto") return configured;
+    if (this.resolvedDeployment) return this.resolvedDeployment;
+    const info = await this.request<{ deploymentType?: unknown }>("GET", "/rest/api/2/serverInfo", undefined, options);
+    if (info.deploymentType === "Cloud") this.resolvedDeployment = "cloud";
+    else if (info.deploymentType === "Server" || info.deploymentType === "Data Center") this.resolvedDeployment = "server";
+    else throw new TypedError("E_SERVER", "Jira serverInfo returned an unsupported deploymentType");
+    return this.resolvedDeployment;
+  }
+
+  private read<T>(cloudPath: string, serverPath: string, options: JiraOperationOptions = {}): Promise<T> {
+    if ((this.options.deployment ?? "cloud") === "cloud") return this.request<T>("GET", cloudPath, undefined, options);
+    if (this.options.deployment === "server") return this.request<T>("GET", serverPath, undefined, options);
+    return this.withDeadline(options, async (scoped) => {
+      const deployment = await this.deployment(scoped);
+      return this.request<T>("GET", deployment === "cloud" ? cloudPath : serverPath, undefined, scoped);
+    });
+  }
+
+  private async rejectServerMutation(options: JiraOperationOptions): Promise<void> {
+    if (await this.deployment(options) === "server") {
+      throw new TypedError("E_VALIDATION", "Jira Server write operations are unsupported until mutation contracts are accepted");
+    }
+  }
+
+  private async withDeadline<T>(opts: JiraOperationOptions, operation: (scoped: JiraOperationOptions) => Promise<T>): Promise<T> {
+    const timeout = pageNumber(opts.timeoutMs ?? this.options.requestTimeoutMs, 60_000, 1, 2_147_483_647);
+    const controller = new AbortController();
+    const abort = (): void => controller.abort(new TypedError("E_ABORTED", "Jira 操作已取消"));
+    if (opts.signal?.aborted) abort(); else opts.signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => controller.abort(new TypedError("E_TIMEOUT", "Jira 操作总超时，结果未确认")), timeout);
+    let onAbort: (() => void) | undefined;
+    try {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      const cancelled = new Promise<never>((_, reject) => {
+        onAbort = () => reject(controller.signal.reason);
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+      });
+      return await Promise.race([operation({ ...opts, signal: controller.signal }), cancelled]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+      opts.signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  private mutate<T>(opts: JiraOperationOptions, intent: unknown, operation: (scoped: JiraOperationOptions) => Promise<T>): Promise<T> {
+    return this.withDeadline(opts, async (scoped) => {
+      await this.rejectServerMutation(scoped);
+      return this.mutations.run(opts.idempotencyKey, intent, () => operation(scoped));
+    });
+  }
+
+  async getIssue(key: string, options?: JiraOperationOptions & { textareaFieldIds?: string[] }): Promise<JiraTicket> {
+    const textareaIds = options?.textareaFieldIds ?? [];
+    if (textareaIds.length > 100 || textareaIds.some((id) => !/^customfield_[0-9]+$/.test(id))) throw new TypedError("E_VALIDATION", "多行自定义字段选择无效");
+    const suffix = segment(key) +
+      "?fields=summary,issuetype,status,priority,assignee,reporter,project,components,labels,fixVersions,versions,description,environment,attachment,comment,created,updated" + (textareaIds.length ? "," + textareaIds.join(",") : "");
+    const raw = await this.read<Record<string, unknown>>(
+      "/rest/api/3/issue/" + suffix,
+      "/rest/api/2/issue/" + suffix,
+      options,
     );
-    return this.mapTicket(raw);
+    const ticket = this.mapTicket(raw);
+    if (textareaIds.length) {
+      const fields = raw.fields as Record<string, unknown> | undefined;
+      ticket.textareaFields = Object.fromEntries(textareaIds.map((id) => [id, fields?.[id] == null ? null : toAdf(fields[id] as JiraRichText)]));
+    }
+    return ticket;
   }
 
-  async search(jql: string, maxResults = 50): Promise<JiraTicket[]> {
-    const page = await this.searchPage(jql, { startAt: 0, maxResults });
+  async search(jql: string, maxResults = 50, opts?: JiraOperationOptions): Promise<JiraTicket[]> {
+    const page = await this.searchPage(jql, { ...opts, startAt: 0, maxResults });
     return page.issues;
   }
 
-  // 分页搜索（契约 rest-api §1：startAt/maxResults ≤50，游标增量拉取）。
-  async searchPage(
-    jql: string,
-    opts: { startAt?: number; maxResults?: number } = {},
-  ): Promise<SearchPage> {
-    const startAt = opts.startAt ?? 0;
-    const maxResults = Math.min(opts.maxResults ?? 50, 50);
-    const raw = await this.request<{
-      issues?: Array<Record<string, unknown>>;
-      total?: number;
-      startAt?: number;
-    }>(
-      "GET",
-      "/rest/api/3/search?jql=" +
-        encodeURIComponent(jql) +
-        "&startAt=" +
-        startAt +
-        "&maxResults=" +
-        maxResults,
-    );
-    const issues = (raw.issues ?? []).map((i) => this.mapTicket(i));
-    const total = Number(raw.total ?? issues.length);
-    return { issues, total, startAt, isLast: startAt + issues.length >= total };
+  // Cloud enhanced search has cursor tokens, not a reliable exact total.
+  async searchPage(jql: string, opts: { startAt?: number; maxResults?: number; nextPageToken?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<SearchPage> {
+    const startAt = pageNumber(opts.startAt, 0, 0, 5000);
+    const maxResults = pageNumber(opts.maxResults, 50, 1, 50);
+    const deployment = await this.deployment(opts);
+    if (deployment === "server") {
+      if (opts.nextPageToken) throw new TypedError("E_VALIDATION", "Jira Server search uses startAt rather than cursor tokens");
+      const query = new URLSearchParams({ jql, startAt: String(startAt), maxResults: String(maxResults), fields: "summary,issuetype,status,priority,assignee,reporter,project,components,labels,fixVersions,versions,description,environment,created,updated" });
+      const raw = await this.request<{ issues?: Array<Record<string, unknown>>; total?: number; startAt?: number }>("GET", "/rest/api/2/search?" + query, undefined, opts);
+      if (!Array.isArray(raw.issues) || !Number.isSafeInteger(raw.total) || (raw.total ?? -1) < 0) throw new TypedError("E_SERVER", "Jira Server search pagination response is invalid");
+      const total = raw.total as number;
+      const issues = raw.issues.map((item) => this.mapTicket(item));
+      return { issues, startAt, total, totalExact: true, isLast: startAt + issues.length >= total };
+    }
+    let token = opts.nextPageToken; let skipped = token ? startAt : 0;
+    const seen = new Set<string>(token ? [token] : []);
+    for (let page = 0; page < 101; page++) {
+      const limit = skipped < startAt ? Math.min(50, startAt - skipped) : maxResults;
+      const query = new URLSearchParams({ jql, maxResults: String(limit), fields: "summary,issuetype,status,priority,assignee,reporter,project,components,labels,fixVersions,versions,description,environment,created,updated" });
+      if (token) query.set("nextPageToken", token);
+      const raw = await this.request<{ issues?: Array<Record<string, unknown>>; nextPageToken?: string; isLast?: boolean }>("GET", "/rest/api/3/search/jql?" + query, undefined, opts);
+      if (!Array.isArray(raw.issues) || typeof raw.isLast !== "boolean" || (!raw.isLast && (typeof raw.nextPageToken !== "string" || !raw.nextPageToken || seen.has(raw.nextPageToken)))) throw new TypedError("E_SERVER", "Jira 搜索分页回执无效");
+      if (raw.nextPageToken) seen.add(raw.nextPageToken);
+      if (skipped < startAt) {
+        skipped += raw.issues.length;
+        if (raw.isLast) return { issues: [], total: skipped, startAt, isLast: true, totalExact: true };
+        if (!raw.issues.length || skipped > startAt) throw new TypedError("E_SERVER", "Jira 搜索游标无法定位，请使用 nextPageToken");
+        token = raw.nextPageToken; continue;
+      }
+      const issues = raw.issues.map((item) => this.mapTicket(item));
+      return { issues, startAt, total: startAt + issues.length + (raw.isLast ? 0 : 1), totalExact: raw.isLast, isLast: raw.isLast, ...(raw.nextPageToken ? { nextPageToken: raw.nextPageToken } : {}) };
+    }
+    throw new TypedError("E_VALIDATION", "Jira 搜索分页预算耗尽，请使用 nextPageToken");
   }
 
   async listComments(
     key: string,
-    opts: { startAt?: number; maxResults?: number } = {},
+    opts: { startAt?: number; maxResults?: number; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<JiraComment[]> {
-    const raw = await this.request<{ comments?: Array<Record<string, unknown>> }>(
-      "GET",
-      "/rest/api/3/issue/" +
-        key +
-        "/comment?startAt=" +
-        (opts.startAt ?? 0) +
-        "&maxResults=" +
-        (opts.maxResults ?? 50),
+    const suffix = segment(key) + "/comment?startAt=" + pageNumber(opts.startAt, 0, 0, 100000) + "&maxResults=" + pageNumber(opts.maxResults, 50, 1, 100);
+    const raw = await this.read<{ comments?: Array<Record<string, unknown>> }>(
+      "/rest/api/3/issue/" + suffix, "/rest/api/2/issue/" + suffix, opts,
     );
     return (raw.comments ?? []).map((c) => ({
       id: String(c.id ?? ""),
@@ -105,14 +272,15 @@ export class JiraRestClient {
         ((c.author as Record<string, unknown> | undefined)?.displayName as string | undefined) ??
         "",
       created: String(c.created ?? ""),
-      body: String(c.body ?? ""),
+      body: adfToText(c.body),
+      ...(c.body && typeof c.body === "object" ? { bodyAdf: toAdf(c.body as JiraRichText) } : {}),
     }));
   }
 
-  async listAttachments(key: string): Promise<JiraAttachment[]> {
-    const raw = await this.request<{ fields?: { attachment?: Array<Record<string, unknown>> } }>(
-      "GET",
-      "/rest/api/3/issue/" + key + "?fields=attachment",
+  async listAttachments(key: string, options?: JiraOperationOptions): Promise<JiraAttachment[]> {
+    const suffix = segment(key) + "?fields=attachment";
+    const raw = await this.read<{ fields?: { attachment?: Array<Record<string, unknown>> } }>(
+      "/rest/api/3/issue/" + suffix, "/rest/api/2/issue/" + suffix, options,
     );
     return (raw.fields?.attachment ?? []).map((a) => ({
       id: String(a.id ?? ""),
@@ -123,13 +291,79 @@ export class JiraRestClient {
     }));
   }
 
-  async downloadAttachment(id: string): Promise<Buffer> {
-    const token = await this.options.tokenProvider();
-    const resp = await fetch(this.options.baseUrl + "/rest/api/3/attachment/content/" + id, {
-      headers: { authorization: "Bearer " + token },
+  private async serverAttachmentUrl(id: string, options: JiraOperationOptions): Promise<URL> {
+    const metadata = await this.request<{ content?: unknown }>("GET", "/rest/api/2/attachment/" + segment(id), undefined, options);
+    if (typeof metadata.content !== "string") throw new TypedError("E_SERVER", "Jira Server attachment metadata is missing content URL");
+    let url: URL;
+    let base: URL;
+    try { url = new URL(metadata.content); base = new URL(this.options.baseUrl + "/"); }
+    catch { throw new TypedError("E_PERMISSION", "Jira Server attachment content URL is invalid"); }
+    const basePath = base.pathname.replace(/\/$/, "");
+    const prefixes = [`${basePath}/secure/attachment/`, `${basePath}/secure/thumbnail/`];
+    const prefix = prefixes.find((candidate) => url.pathname.startsWith(candidate));
+    const encodedId = prefix ? url.pathname.slice(prefix.length).split("/", 1)[0] : "";
+    let pathId = "";
+    try { pathId = decodeURIComponent(encodedId); } catch { /* rejected below */ }
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== base.origin || url.username || url.password || url.hash || !prefix || pathId !== id) {
+      throw new TypedError("E_PERMISSION", "Jira Server attachment content URL is outside the permitted attachment path");
+    }
+    return url;
+  }
+
+  private serverAttachmentRedirect(id: string, next: URL): boolean {
+    try {
+      const base = new URL(this.options.baseUrl + "/");
+      const basePath = base.pathname.replace(/\/$/, "");
+      const prefixes = [`${basePath}/secure/attachment/`, `${basePath}/secure/thumbnail/`];
+      const prefix = prefixes.find((candidate) => next.pathname.startsWith(candidate));
+      const encodedId = prefix ? next.pathname.slice(prefix.length).split("/", 1)[0] : "";
+      return next.origin === base.origin && !next.username && !next.password && !next.hash && Boolean(prefix) && decodeURIComponent(encodedId) === id;
+    } catch { return false; }
+  }
+
+  async downloadAttachmentStream(id: string, options: JiraOperationOptions & { maxBytes?: number } = {}): Promise<Response> {
+    const deployment = await this.deployment(options);
+    if (deployment === "cloud") return this.transport.stream("/rest/api/3/attachment/content/" + segment(id) + "?redirect=false", options);
+    const url = await this.serverAttachmentUrl(id, options);
+    return this.transport.stream(url.href, { ...options, maxRedirects: 5, allowRedirect: (next) => this.serverAttachmentRedirect(id, next) });
+  }
+
+  async downloadAttachment(id: string, options: JiraOperationOptions & { maxBytes?: number } = {}): Promise<Buffer> {
+    // Compatibility buffer API has a deliberately smaller ceiling; large consumers stream to disk.
+    const maxBytes = Math.min(options.maxBytes ?? 64 * 1024 * 1024, 64 * 1024 * 1024);
+    const resp = await this.downloadAttachmentStream(id, { ...options, maxBytes });
+    const chunks: Buffer[] = []; const reader = resp.body!.getReader();
+    try { for (;;) { const item = await reader.read(); if (item.done) break; chunks.push(Buffer.from(item.value)); } }
+    finally { reader.releaseLock(); }
+    return Buffer.concat(chunks);
+  }
+
+  async fetchImage(rawUrl: string, options: JiraOperationOptions = {}): Promise<{ mimeType: string; bytes: Buffer }> {
+    let base: URL;
+    try {
+      base = new URL(this.options.baseUrl + "/");
+    } catch {
+      throw new TypedError("E_VALIDATION", "图片地址格式非法");
+    }
+    const initialUrl = resolveAllowedImageUrl(rawUrl, base, base);
+    if (!initialUrl) throw new TypedError("E_PERMISSION", "只允许读取 Jira 实例中的图片");
+
+    const resp = await this.transport.stream(initialUrl.href, { ...options, maxBytes: IMAGE_MAX_BYTES,
+      accept: "image/png,image/jpeg,image/gif,image/webp,application/octet-stream",
+      maxRedirects: 5, allowRedirect: (url) => Boolean(resolveAllowedImageUrl(url.href, base, base)),
     });
-    if (!resp.ok) throw new TypedError("E_SERVER", "附件下载失败 " + resp.status);
-    return Buffer.from(await resp.arrayBuffer());
+
+    const declaredMimeType = (resp.headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+    if (declaredMimeType !== "application/octet-stream" && !IMAGE_MIME_TYPES.has(declaredMimeType)) {
+      await resp.body?.cancel();
+      throw new TypedError("E_SERVER", "Jira 返回的内容不是支持的图片类型");
+    }
+    const bytes = await readLimitedResponseBody(resp, IMAGE_MAX_BYTES);
+    const detectedMimeType = imageMimeFromSignature(bytes);
+    if (!detectedMimeType || (declaredMimeType !== "application/octet-stream" && detectedMimeType !== declaredMimeType)) {
+      throw new TypedError("E_SERVER", "Jira 返回的图片内容无效");
+    }
+    return { mimeType: detectedMimeType, bytes };
   }
 
   /**
@@ -138,134 +372,119 @@ export class JiraRestClient {
    * 交给下载器的 headers 只在主进程内使用，不回传渲染进程。
    */
   async attachmentDownloadDescriptor(
-    id: string,
+    id: string, options: JiraOperationOptions = {},
   ): Promise<{ url: string; headers: Record<string, string> }> {
-    const token = await this.options.tokenProvider();
-    return {
-      url: this.options.baseUrl + "/rest/api/3/attachment/content/" + id,
-      headers: { authorization: "Bearer " + token },
-    };
+    const deployment = await this.deployment(options);
+    const url = deployment === "cloud"
+      ? this.options.baseUrl + "/rest/api/3/attachment/content/" + segment(id) + "?redirect=false"
+      : (await this.serverAttachmentUrl(id, options)).href;
+    const authorization = await this.transport.authorization(options);
+    return { url, headers: { authorization } };
   }
 
-  async getTransitions(key: string): Promise<JiraTransition[]> {
-    const raw = await this.request<{ transitions?: Array<Record<string, unknown>> }>(
-      "GET",
-      "/rest/api/3/issue/" + key + "/transitions",
-    );
-    return (raw.transitions ?? []).map((t) => ({
-      id: String(t.id ?? ""),
-      name: String(t.name ?? ""),
-      requiredFields: (t.fields as Record<string, unknown> | undefined)
-        ? Object.keys(t.fields as object)
-        : [],
+  async getTransitions(key: string, options?: JiraOperationOptions): Promise<JiraTransition[]> {
+    const suffix = segment(key) + "/transitions?expand=transitions.fields";
+    const raw = await this.read<{ transitions?: Array<Record<string, unknown>> }>("/rest/api/3/issue/" + suffix, "/rest/api/2/issue/" + suffix, options);
+    return (raw.transitions ?? []).map((t) => {
+      const to = t.to as { id?: string; name?: string } | undefined;
+      return { id: String(t.id ?? ""), name: String(t.name ?? ""),
+        ...(to?.id ? { to: { id: to.id, name: to.name ?? "" } } : {}),
+        requiredFields: Object.entries((t.fields ?? {}) as Record<string, { required?: boolean }>).filter(([, field]) => field.required === true).map(([id]) => id) };
+    });
+  }
+
+  async transition(key: string, transitionId: string, fields: { resolution?: string; comment?: JiraRichText; fixVersions?: string[] },
+    opts: JiraOperationOptions & { approvalId?: string; pollAttempts?: number; pollIntervalMs?: number } = {}): Promise<TransitionOutcome> {
+    const attempts = pageNumber(opts.pollAttempts, 3, 0, 30);
+    const interval = pageNumber(opts.pollIntervalMs, 300, 0, 60000);
+    if (opts.signal?.aborted) throw new TypedError("E_ABORTED", "Jira 操作已取消");
+    const body = { transition: { id: transitionId }, fields: {
+      ...(fields.resolution ? { resolution: { name: fields.resolution } } : {}),
+      ...(fields.fixVersions ? { fixVersions: fields.fixVersions.map((name) => ({ name })) } : {}),
+    }, ...(fields.comment !== undefined ? { update: { comment: [{ add: { body: toAdf(fields.comment) } }] } } : {}) };
+    return this.withDeadline(opts, async (scoped) => {
+      await this.rejectServerMutation(scoped);
+      return this.mutations.run(opts.idempotencyKey, { action: "transition", key, body }, async () => {
+      const target = (await this.getTransitions(key, scoped)).find((transition) => transition.id === transitionId);
+      if (!target) throw new TypedError("E_CONFLICT", "目标流转不可达（当前状态不允许该 transition）");
+      if (!target.to?.id) throw new TypedError("E_SERVER", "Jira transition 缺少目标状态 ID，拒绝未确认写入");
+      const before = await this.getIssue(key, scoped);
+      if (!before.statusId || before.statusId === target.to.id) throw new TypedError("E_CONFLICT", "无法可靠确认当前状态或同状态 transition，拒绝写入");
+      try { await this.request("POST", "/rest/api/3/issue/" + segment(key) + "/transitions", body, scoped); }
+      catch (error) {
+        if (error instanceof TypedError && error.code === "E_ABORTED") throw new TypedError("E_ABORTED", "Jira 走单已取消，远端结果未知；不会自动重试");
+        if (error instanceof TypedError && ["E_AUTH", "E_NOT_FOUND", "E_VALIDATION", "E_CONFLICT", "E_PERMISSION"].includes(error.code)) throw new TypedError(error.code, "Jira 走单失败；写操作未自动重试，请复核");
+        throw new TypedError("E_TIMEOUT", "Jira 走单响应未确认，远端结果未知；不会自动重试");
+      }
+      for (let i = 0; i <= attempts; i++) {
+        if (i > 0) await delay(interval, scoped.signal);
+        const current = await this.getIssue(key, scoped);
+        if (current.statusId === target.to.id) return { confirmed: true, status: current.status ?? target.to.name, statusId: target.to.id, previousStatus: before.status, previousStatusId: before.statusId };
+      }
+      throw new TypedError("E_TIMEOUT", "Jira transition 轮询耗尽，目标状态未确认；不会自动重试写入");
+      });
+    });
+  }
+
+  async addComment(key: string, body: JiraRichText, opts: JiraOperationOptions = {}): Promise<{ commentId: string }> {
+    const payload = { body: toAdf(body) };
+    return this.mutate(opts, { action: "comment", key, payload }, async (scoped) => {
+      const raw = await this.request<{ id?: string }>("POST", "/rest/api/3/issue/" + segment(key) + "/comment", payload, scoped);
+      if (!raw?.id) throw new TypedError("E_SERVER", "Jira 评论回执缺少 ID，写入结果未知");
+      return { commentId: raw.id };
+    });
+  }
+
+  async updateComment(key: string, commentId: string, body: JiraRichText, opts: JiraOperationOptions = {}): Promise<{ commentId: string }> {
+    const payload = { body: toAdf(body) };
+    return this.mutate(opts, { action: "updateComment", key, commentId, payload }, async (scoped) => {
+      const result = await this.request<{ id?: string }>("PUT", `/rest/api/3/issue/${segment(key)}/comment/${segment(commentId)}`, payload, scoped);
+      if (result?.id !== commentId) throw new TypedError("E_SERVER", "Jira 评论更新回执无效");
+      return { commentId };
+    });
+  }
+
+  private textareaFields(fields: Record<string, JiraRichText | null> = {}): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(fields).map(([id, value]) => {
+      if (!/^customfield_[0-9]+$/.test(id)) throw new TypedError("E_VALIDATION", "多行自定义字段 ID 无效");
+      return [id, value === null ? null : toAdf(value)];
     }));
   }
 
-  // 走单闭环（主设计 N16/N17）：① 可达性校验 → ② POST（409 冲突重拉工作流重试一次）
-  // → ③ 轮询回查确认状态已变更。approvalId/幂等键在编排层 Gate/幂等表中处理。
-  async transition(
-    key: string,
-    transitionId: string,
-    fields: { resolution?: string; comment?: string; fixVersions?: string[] },
-    opts?: {
-      approvalId?: string;
-      idempotencyKey?: string;
-      pollAttempts?: number;
-      pollIntervalMs?: number;
-    },
-  ): Promise<TransitionOutcome> {
-    log.debug({ key, transitionId, gated: Boolean(opts?.approvalId) }, "jira.transition");
-    void opts?.approvalId;
-    void opts?.idempotencyKey;
-
-    // ① 可达性校验：目标 transition 必须在当前状态可用列表（N16 防误走）。
-    const reachable = await this.getTransitions(key);
-    if (!reachable.some((t) => t.id === transitionId)) {
-      throw new TypedError("E_CONFLICT", "目标流转不可达（当前状态不允许该 transition）");
-    }
-
-    const before = await this.getIssue(key);
-    await this.postTransition(key, transitionId, fields);
-
-    // ③ 轮询回查：状态变更即返回；未变更重查 pollAttempts 次（N17 ④）。
-    const attempts = opts?.pollAttempts ?? 3;
-    const interval = opts?.pollIntervalMs ?? 300;
-    const beforeStatus = before.status ?? "unknown";
-    let status = beforeStatus;
-    for (let i = 0; i <= attempts; i++) {
-      if (i > 0) await delay(interval);
-      const current = await this.getIssue(key);
-      status = current.status ?? "unknown";
-      if (status !== beforeStatus) break;
-    }
-    return { status, previousStatus: before.status };
-  }
-
-  private async postTransition(
-    key: string,
-    transitionId: string,
-    fields: { resolution?: string; comment?: string; fixVersions?: string[] },
-  ): Promise<void> {
-    const body = {
-      transition: { id: transitionId },
-      fields: {
-        ...(fields.resolution ? { resolution: { name: fields.resolution } } : {}),
-        ...(fields.comment ? { comment: [{ add: { body: fields.comment } }] } : {}),
-        ...(fields.fixVersions
-          ? { fixVersions: [{ add: fields.fixVersions.map((name) => ({ name })) }] }
-          : {}),
-      },
-    };
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await this.request<unknown>("POST", "/rest/api/3/issue/" + key + "/transitions", body);
-        return;
-      } catch (err) {
-        // 乐观锁冲突（rest-api §2 异常表）：重新拉取工作流，目标仍可达则重试一次。
-        if (err instanceof TypedError && err.code === "E_CONFLICT" && attempt === 0) {
-          const again = await this.getTransitions(key);
-          if (!again.some((t) => t.id === transitionId)) {
-            throw new TypedError("E_CONFLICT", "目标流转已不可达（状态已变化）");
-          }
-          continue;
-        }
-        throw err;
-      }
-    }
-  }
-
-  async addComment(key: string, body: string): Promise<{ commentId: string }> {
-    const raw = await this.request<{ id?: string }>(
-      "POST",
-      "/rest/api/3/issue/" + key + "/comment",
-      { body },
-    );
-    return { commentId: raw.id ?? "" };
-  }
-
-  async createIssue(input: CreateIssueInput): Promise<{ key: string }> {
-    const raw = await this.request<{ key?: string }>("POST", "/rest/api/3/issue", {
-      fields: {
-        project: { key: input.projectKey },
-        issuetype: { name: input.issueType },
-        summary: input.summary,
-        ...(input.description ? { description: input.description } : {}),
-        ...(input.priority ? { priority: { name: input.priority } } : {}),
-        ...(input.components ? { components: input.components.map((name) => ({ name })) } : {}),
-        ...(input.fixVersions ? { fixVersions: input.fixVersions.map((name) => ({ name })) } : {}),
-        ...(input.labels ? { labels: input.labels } : {}),
-        ...(input.environment ? { environment: input.environment } : {}),
-      },
+  async updateIssue(key: string, fields: { description?: JiraRichText | null; environment?: JiraRichText | null; textareaFields?: Record<string, JiraRichText | null> }, opts: JiraOperationOptions = {}): Promise<{ ok: true }> {
+    const payload = { fields: { ...this.textareaFields(fields.textareaFields),
+      ...(fields.description !== undefined ? { description: fields.description === null ? null : toAdf(fields.description) } : {}),
+      ...(fields.environment !== undefined ? { environment: fields.environment === null ? null : toAdf(fields.environment) } : {}),
+    } };
+    return this.mutate(opts, { action: "updateIssue", key, payload }, async (scoped) => {
+      await this.request("PUT", "/rest/api/3/issue/" + segment(key), payload, scoped); return { ok: true as const };
     });
-    return { key: raw.key ?? "" };
+  }
+
+  async createIssue(input: CreateIssueInput, opts: JiraOperationOptions = {}): Promise<{ key: string }> {
+    const payload = { fields: { ...this.textareaFields(input.textareaFields),
+      project: { key: input.projectKey }, issuetype: { name: input.issueType }, summary: input.summary,
+      ...(input.description !== undefined ? { description: toAdf(input.description) } : {}),
+      ...(input.priority ? { priority: { name: input.priority } } : {}),
+      ...(input.components ? { components: input.components.map((name) => ({ name })) } : {}),
+      ...(input.fixVersions ? { fixVersions: input.fixVersions.map((name) => ({ name })) } : {}),
+      ...(input.labels ? { labels: input.labels } : {}),
+      ...(input.environment !== undefined ? { environment: toAdf(input.environment) } : {}),
+    } };
+    return this.mutate(opts, { action: "createIssue", payload }, async (scoped) => {
+      const raw = await this.request<{ key?: string }>("POST", "/rest/api/3/issue", payload, scoped);
+      if (!raw?.key) throw new TypedError("E_SERVER", "Jira 创建回执缺少 key，写入结果未知");
+      return { key: raw.key };
+    });
   }
 
   // 克隆创建新单（create_issue 兜底）：复制源单字段，overrides 可覆盖。
   async cloneIssue(
     sourceKey: string,
-    overrides: CloneIssueOverrides = {},
+    overrides: CloneIssueOverrides = {}, opts: JiraOperationOptions = {},
   ): Promise<{ key: string; sourceKey: string }> {
-    const src = await this.getIssue(sourceKey);
+    await this.rejectServerMutation(opts);
+    const src = await this.getIssue(sourceKey, opts);
     if (!src.project) {
       throw new TypedError("E_VALIDATION", "源工单缺少 project 信息，无法克隆");
     }
@@ -273,70 +492,82 @@ export class JiraRestClient {
       projectKey: src.project,
       issueType: src.type ?? "Bug",
       summary: overrides.summary ?? src.title,
-      description: overrides.description ?? src.descriptionMd,
+      description: overrides.description ?? src.descriptionAdf ?? src.descriptionMd,
       priority: overrides.priority ?? src.priority ?? undefined,
       components: overrides.components ?? src.components,
       fixVersions: overrides.fixVersions ?? src.fixVersions,
       labels: overrides.labels ?? src.labels,
-      environment: overrides.environment ?? src.environment ?? undefined,
-    });
+      environment: overrides.environment ?? src.environmentAdf ?? src.environment ?? undefined,
+    }, opts);
     log.info({ sourceKey, key: created.key }, "jira.clone");
     return { key: created.key, sourceKey };
   }
 
   // 重复链接：fromKey duplicates toKey（outward 指向方=from，inward 被指向方=to）。
-  async markDuplicate(fromKey: string, toKey: string): Promise<{ ok: true }> {
-    return this.createIssueLink("Duplicate", toKey, fromKey);
+  async markDuplicate(fromKey: string, toKey: string, opts?: JiraOperationOptions): Promise<{ ok: true }> {
+    return this.createIssueLink("Duplicate", toKey, fromKey, opts);
   }
 
   // 关联链接：aKey relates to bKey（关系对称，方向不影响展示）。
-  async relateIssues(aKey: string, bKey: string): Promise<{ ok: true }> {
-    return this.createIssueLink("Relates", bKey, aKey);
+  async relateIssues(aKey: string, bKey: string, opts?: JiraOperationOptions): Promise<{ ok: true }> {
+    return this.createIssueLink("Relates", bKey, aKey, opts);
   }
 
-  // 克隆表单元数据（rest-api §2：createmeta 动态字段，UI §5.3 N20）。
-  async getCreateMeta(projectKey: string, issueType: string): Promise<CreateMeta> {
-    const raw = await this.request<{
-      projects?: Array<{
-        issuetypes?: Array<{
-          name?: string;
-          fields?: Record<
-            string,
-            { required?: boolean; name?: string; allowedValues?: Array<{ name?: string }> }
-          >;
-        }>;
-      }>;
-    }>(
-      "GET",
-      "/rest/api/3/issue/createmeta?projectKeys=" +
-        encodeURIComponent(projectKey) +
-        "&issuetypeNames=" +
-        encodeURIComponent(issueType) +
-        "&expand=projects.issuetypes.fields",
-    );
-    const issueTypes = raw.projects?.[0]?.issuetypes ?? [];
-    const target = issueTypes.find((t) => t.name === issueType) ?? issueTypes[0];
-    const fields = target?.fields ?? {};
-    const metaFields = Object.entries(fields).map(([id, f]) => ({
-      id,
-      name: f.name ?? id,
-      required: Boolean(f.required),
-      allowedValues: (f.allowedValues ?? []).map((v) => v.name ?? "").filter(Boolean),
+  async getCreateMeta(projectKey: string, issueType: string, opts: JiraOperationOptions = {}): Promise<CreateMeta> {
+    if (await this.deployment(opts) === "server") throw new TypedError("E_VALIDATION", "Jira Server create metadata is unsupported until its contract is accepted");
+    const types: Array<{ id: string; name: string }> = [];
+    for (let startAt = 0; ; ) {
+      const page = await this.request<{ values?: Array<{ id: string; name: string }>; isLast?: boolean; total?: number }>("GET", `/rest/api/3/issue/createmeta/${segment(projectKey)}/issuetypes?startAt=${startAt}&maxResults=50`, undefined, opts);
+      if (!Array.isArray(page.values)) throw new TypedError("E_SERVER", "Jira 创建类型元数据无效");
+      types.push(...page.values); startAt += page.values.length;
+      if (page.isLast === true || (page.total !== undefined && startAt >= page.total)) break;
+      if (!page.values.length || startAt > 5000) throw new TypedError("E_SERVER", "Jira 创建类型分页无进展");
+    }
+    const target = types.find((type) => type.name === issueType || type.id === issueType);
+    if (!target) throw new TypedError("E_NOT_FOUND", "项目中不存在指定工单类型");
+    const fields: CreateMeta["fields"] = [];
+    for (let startAt = 0; ; ) {
+      const page = await this.request<{ values?: Array<{ fieldId: string; name?: string; required?: boolean; allowedValues?: Array<{ name?: string; value?: string }> }>; isLast?: boolean; total?: number }>("GET", `/rest/api/3/issue/createmeta/${segment(projectKey)}/issuetypes/${segment(target.id)}?startAt=${startAt}&maxResults=50`, undefined, opts);
+      if (!Array.isArray(page.values)) throw new TypedError("E_SERVER", "Jira 创建字段元数据无效");
+      fields.push(...page.values.map((f) => ({ id: f.fieldId, name: f.name ?? f.fieldId, required: f.required === true, allowedValues: (f.allowedValues ?? []).map((value) => value.name ?? value.value ?? "").filter(Boolean) })));
+      startAt += page.values.length;
+      if (page.isLast === true || (page.total !== undefined && startAt >= page.total)) break;
+      if (!page.values.length || startAt > 5000) throw new TypedError("E_SERVER", "Jira 创建字段分页无进展");
+    }
+    return { projectKey, issueType, fields };
+  }
+
+  async listProjects(opts: JiraOperationOptions & { startAt?: number; maxResults?: number } = {}): Promise<JiraProjectPage> {
+    const startAt = pageNumber(opts.startAt, 0, 0, 100000); const maxResults = pageNumber(opts.maxResults, 50, 1, 100);
+    const deployment = await this.deployment(opts);
+    if (deployment === "cloud") return this.request<JiraProjectPage>("GET", `/rest/api/3/project/search?startAt=${startAt}&maxResults=${maxResults}`, undefined, opts);
+    const projects = await this.request<JiraProject[]>("GET", "/rest/api/2/project", undefined, opts);
+    if (!Array.isArray(projects)) throw new TypedError("E_SERVER", "Jira Server project response is invalid");
+    return { values: projects.slice(startAt, startAt + maxResults), startAt, maxResults, total: projects.length, isLast: startAt + maxResults >= projects.length };
+  }
+  async getProject(id: string, opts: JiraOperationOptions = {}): Promise<JiraProject> {
+    return this.read<JiraProject>("/rest/api/3/project/" + segment(id), "/rest/api/2/project/" + segment(id), opts);
+  }
+  async listStatuses(opts: JiraOperationOptions = {}): Promise<JiraStatus[]> {
+    return this.read<JiraStatus[]>("/rest/api/3/status", "/rest/api/2/status", opts);
+  }
+  async searchUsers(query: string, opts: JiraOperationOptions & { startAt?: number; maxResults?: number } = {}): Promise<JiraUser[]> {
+    const startAt = pageNumber(opts.startAt, 0, 0, 999); const maxResults = pageNumber(opts.maxResults, 50, 1, 100);
+    const deployment = await this.deployment(opts);
+    const users = await this.request<Array<JiraUser & { name?: string; key?: string }>>("GET", deployment === "cloud"
+      ? `/rest/api/3/user/search?query=${encodeURIComponent(query)}&startAt=${startAt}&maxResults=${maxResults}`
+      : `/rest/api/2/user/search?username=${encodeURIComponent(query)}&startAt=${startAt}&maxResults=${maxResults}`, undefined, opts);
+    return deployment === "cloud" ? users : users.map((user) => ({
+      accountId: user.accountId || user.name || user.key || "", displayName: user.displayName, active: user.active,
+      ...(user.emailAddress ? { emailAddress: user.emailAddress } : {}),
     }));
-    return { projectKey, issueType, fields: metaFields };
   }
 
-  async createIssueLink(
-    type: string,
-    inwardKey: string,
-    outwardKey: string,
-  ): Promise<{ ok: true }> {
-    await this.request<unknown>("POST", "/rest/api/3/issueLink", {
-      type: { name: type },
-      inwardIssue: { key: inwardKey },
-      outwardIssue: { key: outwardKey },
+  async createIssueLink(type: string, inwardKey: string, outwardKey: string, opts: JiraOperationOptions = {}): Promise<{ ok: true }> {
+    const payload = { type: { name: type }, inwardIssue: { key: inwardKey }, outwardIssue: { key: outwardKey } };
+    return this.mutate(opts, { action: "link", payload }, async (scoped) => {
+      await this.request("POST", "/rest/api/3/issueLink", payload, scoped); return { ok: true as const };
     });
-    return { ok: true };
   }
 
   private mapTicket(raw: Record<string, unknown>): JiraTicket {
@@ -351,31 +582,12 @@ export class JiraRestClient {
             .map((i) => ((i as Record<string, unknown>).name as string | undefined) ?? "")
             .filter(Boolean)
         : [];
-    const text = (v: unknown): string => {
-      if (typeof v === "string") return v;
-      if (typeof v === "object" && v !== null) {
-        const t = v as Record<string, unknown>;
-        if (Array.isArray(t.content)) {
-          return (t.content as Array<Record<string, unknown>>)
-            .map((c) =>
-              c.type === "text"
-                ? ((c.text as string | undefined) ?? "")
-                : c.type === "paragraph"
-                  ? ((c.content as Array<Record<string, unknown>> | undefined)
-                      ?.map((x) => (x.text as string | undefined) ?? "")
-                      .join("") ?? "")
-                  : "",
-            )
-            .join("");
-        }
-      }
-      return String(v ?? "");
-    };
     return {
       key: String(raw.key ?? ""),
       title: String(f.summary ?? ""),
       type: name(f.issuetype),
       status: name(f.status),
+      statusId: typeof (f.status as { id?: unknown } | undefined)?.id === "string" ? (f.status as { id: string }).id : null,
       priority: name(f.priority),
       assignee: displayName(f.assignee),
       reporter: displayName(f.reporter),
@@ -384,9 +596,11 @@ export class JiraRestClient {
       labels: Array.isArray(f.labels) ? (f.labels as string[]) : [],
       fixVersions: strArr(f.fixVersions),
       affectsVersions: strArr(f.versions),
-      descriptionMd: text(f.description),
-      environment: typeof f.environment === "string" ? f.environment : null,
-      url: String(raw.self ?? "").replace("/rest/api/3/issue/", "/browse/"),
+      descriptionMd: adfToText(f.description),
+      ...(f.description && typeof f.description === "object" ? { descriptionAdf: toAdf(f.description as JiraRichText) } : {}),
+      ...(f.environment && typeof f.environment === "object" ? { environmentAdf: toAdf(f.environment as JiraRichText) } : {}),
+      environment: f.environment == null ? null : adfToText(f.environment),
+      url: this.options.baseUrl + "/browse/" + segment(String(raw.key ?? "")),
       createdAt: typeof f.created === "string" ? f.created : null,
       updatedAt: String(f.updated ?? ""),
     };
@@ -401,6 +615,7 @@ export class JiraRestClient {
       "jira.listComments",
       "jira.listAttachments",
       "jira.getTransitions",
+      "jira.listProjects", "jira.getProject", "jira.listStatuses", "jira.searchUsers",
     ].includes(tool);
   }
 
@@ -415,6 +630,7 @@ export class JiraRestClient {
         return this.searchPage(String(a.jql), {
           startAt: Number(a.startAt ?? 0),
           maxResults: Number(a.maxResults ?? 50),
+          nextPageToken: typeof a.nextPageToken === "string" ? a.nextPageToken : undefined,
         });
       case "jira.listComments":
         return this.listComments(String(a.key));
@@ -422,6 +638,10 @@ export class JiraRestClient {
         return this.listAttachments(String(a.key));
       case "jira.getTransitions":
         return this.getTransitions(String(a.key));
+      case "jira.listProjects": return this.listProjects({ startAt: Number(a.startAt ?? 0), maxResults: Number(a.maxResults ?? 50) });
+      case "jira.getProject": return this.getProject(String(a.key));
+      case "jira.listStatuses": return this.listStatuses();
+      case "jira.searchUsers": return this.searchUsers(String(a.query ?? ""), { startAt: Number(a.startAt ?? 0), maxResults: Number(a.maxResults ?? 50) });
       default:
         throw new TypedError("E_NOT_FOUND", "REST 不提供工具: " + tool);
     }

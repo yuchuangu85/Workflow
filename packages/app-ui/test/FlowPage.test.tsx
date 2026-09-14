@@ -18,6 +18,9 @@ function makeBridge(
       const custom = extra?.(channel, payload);
       if (custom !== undefined) return custom;
       if (channel === "task.get") return { ok: true, data: view };
+      if (channel === "task.timeline.get") {
+        return { ok: true, data: { items: [], nextCursor: 0, highWatermark: 0 } };
+      }
       return { ok: true, data: {} };
     },
     on: () => () => undefined,
@@ -91,13 +94,17 @@ describe("FlowPage（S17）", () => {
 
   it("重新进入流程页时恢复已持久化的记录流", async () => {
     const { bridge } = makeBridge(baseView, (channel) =>
-      channel === "task.records"
+      channel === "task.timeline.get"
         ? {
             ok: true,
-            data: [
-              { id: 11, ts: "2026-08-26T01:00:00.000Z", actor: "system", text: "N1 拉取工单 完成" },
-              { id: 12, ts: "2026-08-26T01:00:01.000Z", actor: "human", text: "等待审批：G1" },
-            ],
+            data: {
+              items: [
+                { id: 11, ts: "2026-08-26T01:00:00.000Z", actor: "system", text: "N1 拉取工单 完成" },
+                { id: 12, ts: "2026-08-26T01:00:01.000Z", actor: "human", text: "等待审批：G1" },
+              ],
+              nextCursor: 12,
+              highWatermark: 12,
+            },
           }
         : undefined,
     );
@@ -108,6 +115,66 @@ describe("FlowPage（S17）", () => {
     const recordsContent = screen.getByLabelText("记录流内容");
     expect(recordsContent.className).toContain("flow-records-content");
     expect(recordsContent.getAttribute("tabindex")).toBe("0");
+  });
+
+  it("首次 timeline 加载期间到达的事件会与 cursor replay 去重，且忽略其他任务", async () => {
+    let resolveInitial: ((value: BridgeInvokeResult) => void) | undefined;
+    const initial = new Promise<BridgeInvokeResult>((resolve) => {
+      resolveInitial = resolve;
+    });
+    const listeners = new Map<string, (payload: unknown) => void>();
+    const bridge: IpcBridge = {
+      invoke: async (channel, payload) => {
+        if (channel === "task.get") return { ok: true, data: baseView };
+        if (channel === "task.timeline.get") {
+          const afterId = (payload as { afterId?: number }).afterId;
+          if (afterId === undefined) return initial;
+          if (afterId === 10) {
+            return {
+              ok: true,
+              data: {
+                items: [{ id: 11, ts: "11:00:00", actor: "system", text: "加载中的记录" }],
+                nextCursor: 11,
+                highWatermark: 11,
+              },
+            };
+          }
+          return { ok: true, data: { items: [], nextCursor: afterId, highWatermark: afterId } };
+        }
+        return { ok: true, data: {} };
+      },
+      on: (topic, handler) => {
+        listeners.set(topic, handler);
+        return () => listeners.delete(topic);
+      },
+    };
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    await act(async () => {});
+
+    listeners.get("task.timeline")?.({
+      taskId: "other-task",
+      record: { id: 99, ts: "11:00:00", actor: "system", text: "不应出现" },
+      cursor: 99,
+    });
+    listeners.get("task.timeline")?.({
+      taskId: "t1",
+      record: { id: 11, ts: "11:00:00", actor: "system", text: "加载中的记录" },
+      cursor: 11,
+    });
+    await act(async () => {
+      resolveInitial?.({
+        ok: true,
+        data: {
+          items: [{ id: 10, ts: "10:00:00", actor: "system", text: "已持久化记录" }],
+          nextCursor: 10,
+          highWatermark: 10,
+        },
+      });
+    });
+
+    expect(await screen.findByText("已持久化记录")).toBeTruthy();
+    expect(screen.getAllByText("加载中的记录")).toHaveLength(1);
+    expect(screen.queryByText("不应出现")).toBeNull();
   });
 
   it("等待人工处理时在流程页内展示确认卡，不用遮罩弹窗阻断流程查看", async () => {
@@ -292,7 +359,9 @@ describe("FlowPage（S17）", () => {
       invoke: async (channel, payload) => {
         calls.push({ channel, payload });
         if (channel === "task.get") return { ok: true, data: view };
-        if (channel === "task.records") return { ok: true, data: [] };
+        if (channel === "task.timeline.get") {
+          return { ok: true, data: { items: [], nextCursor: 0, highWatermark: 0 } };
+        }
         if (channel === "download.start") return { ok: true, data: { jobId: "download-zip" } };
         return { ok: true, data: {} };
       },
@@ -694,6 +763,47 @@ describe("FlowPage（S17）", () => {
     });
   });
 
+  it("恢复转人工后提示新建任务且不显示重试", async () => {
+    const view: TaskView = {
+      ...baseView,
+      pending: null,
+      phase: "FAILED",
+      status: "PAUSED",
+      output: { recovery: { state: "manual_required" } },
+    };
+    const { bridge } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("需人工核对后新建任务")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+  });
+
+  it("恢复核对中不显示继续或审批操作", async () => {
+    const checkingView: TaskView = {
+      ...baseView,
+      pending: null,
+      phase: "ANALYZING",
+      status: "PAUSED",
+      output: { recovery: { state: "checking" } },
+    };
+    const { bridge } = makeBridge(checkingView);
+    const { rerender } = render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("正在核对任务恢复状态，暂不可继续或审批")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /继续执行/ })).toBeNull();
+
+    const pendingCheckingView: TaskView = {
+      ...checkingView,
+      pending: baseView.pending,
+    };
+    const { bridge: pendingBridge } = makeBridge(pendingCheckingView);
+    rerender(<FlowPage bridge={pendingBridge} taskId="t1" onBack={vi.fn()} />);
+
+    await screen.findByText("正在核对任务恢复状态，暂不可继续或审批");
+    expect(screen.queryByRole("region", { name: "流程人工处理" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "已处理，继续下一步" })).toBeNull();
+  });
+
   it("排队中的任务不显示继续执行按钮", async () => {
     const view: TaskView = {
       ...baseView,
@@ -736,15 +846,28 @@ describe("FlowPage（S17）", () => {
           return { ok: true, data: { ok: true } };
         }
         if (channel === "task.get") return { ok: true, data: restarted ? restartedView : abortedView };
-        if (channel === "task.records") {
+        if (channel === "task.timeline.get") {
+          const afterId = (payload as { afterId?: number }).afterId;
+          const initial = { id: 10, ts: "10:00:00", actor: "system", text: "上一轮记录" };
+          const retried = {
+            id: 20,
+            ts: "10:01:00",
+            actor: "human",
+            text: "重新开始分析（保留此前记录）",
+          };
+          const items = restarted
+            ? afterId === undefined
+              ? [initial, retried]
+              : afterId < retried.id
+                ? [retried]
+                : []
+            : afterId === undefined
+              ? [initial]
+              : [];
+          const highWatermark = restarted ? retried.id : initial.id;
           return {
             ok: true,
-            data: restarted
-              ? [
-                  { id: 10, ts: "10:00:00", actor: "system", text: "上一轮记录" },
-                  { id: 20, ts: "10:01:00", actor: "human", text: "重新开始分析（保留此前记录）" },
-                ]
-              : [{ id: 10, ts: "10:00:00", actor: "system", text: "上一轮记录" }],
+            data: { items, nextCursor: items.at(-1)?.id ?? afterId ?? highWatermark, highWatermark },
           };
         }
         return { ok: true, data: {} };

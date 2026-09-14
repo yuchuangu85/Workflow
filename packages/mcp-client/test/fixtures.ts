@@ -14,7 +14,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "tools/list") {
-    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_issue", description: "mock 工具" }] } }));
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_issue", description: "mock 工具", inputSchema: { type: "object", properties: {}, additionalProperties: true } }] } }));
     return;
   }
   if (msg.method === "tools/call") {
@@ -25,6 +25,7 @@ rl.on("line", (line) => {
     console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "mcp-ok " + msg.params.name }] } }));
     return;
   }
+  if (!("id" in msg)) return;
   console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
 });
 `;

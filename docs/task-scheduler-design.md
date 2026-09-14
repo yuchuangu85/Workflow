@@ -2,9 +2,9 @@
 
 > 统一调度框架：单实例（主进程内）Scheduler，承载全部周期性任务——MCP 健康检查、Jira 状态刷新、增量拉取、仓库同步、索引增量、日志轮转清理、磁盘水位等。任务不重叠、失败可重试、错峰执行、睡眠唤醒补偿。
 >
-> 状态：目标设计 v1（planned，统一 Scheduler 尚未实现）　关联：MCP 分册 §4.3、UI 分册 §5.2/§8.2、主设计 §11.1/§11.2、日志分册 §7、P1-6 §5
+> 状态：实现中 v1（核心与主进程装配已完成）　关联：MCP 分册 §4.3、UI 分册 §5.2/§8.2、主设计 §11.1/§11.2、日志分册 §7、P1-6 §5
 >
-> **当前实现状态（截至 2026-08-24）**：仓库中没有统一 `Scheduler`/`JobRegistry`。`McpManager.startHealth()` 提供独立 30s timer 方法，但当前应用装配未启动它；增量拉取游标已持久化。下表所列 9 个 job、互斥/重试/catch-up、睡眠唤醒补偿、设置页控制和 watchdog 尚未由统一框架承载。以下均为目标行为。
+> **当前实现状态（2026-09-14）**：`packages/app-main/src/scheduler.ts` 提供主进程单例 `Scheduler` 与 `JobRegistry`，`scheduler-runtime.ts` 注册下表 9 个 job，`handlers.ts` 负责启动/关闭，`main.ts` 将 Electron `powerMonitor` suspend/resume 转接到 Scheduler。MCP 健康检查已从应用装配中的独立 `McpManager.startHealth()` timer 改为 Scheduler 的单轮 `runHealthCheck()`；状态通过 `scheduler.status` / `scheduler.setEnabled` 与 `scheduler.status_changed` / `scheduler.alert` 暴露到设置页。运行态与“临时停用”均为会话级，不在退出后恢复。
 
 ---
 
@@ -36,6 +36,14 @@
 | scheduler.watchdog     | 30s                    | 检查各任务 lastDurationMs 超 3× 预算 → 转储堆栈告警                                                     | 日志分册 §9.1 |
 
 - 非定时（事件驱动，不进本框架）：case.distill（任务 DONE 时蒸馏）、index.build（手动/仓库导入时）。
+
+### 已实现边界（2026-09-14）
+
+- `ticket.pullIncremental` 默认关闭；启用后以 `jira.defaultProject` 调用既有 `ticket.pull()`，复用 `PullStateDao` 已持久化的 fingerprint/cursor。未配置默认项目时记录 `skipped`，不伪造拉取成功。
+- `jira.statusRefresh` 已注册，但目前没有“当前打开工单 key 集合”的主进程状态源，因而会记录 `no_open_ticket_keys` 的 `skipped`，不会做无目标的远端请求。
+- `repo.sync` 与 `index.incremental` 仅调用 `sync="schedule"` 仓库的 Scheduler 专用 service port；用户任务运行时会 defer，满并发时 repo/ticket job 按 2× 周期延后。索引仍由 `SourceIndexService.build()` 负责它自己的增量/原子发布语义。
+- `logs.rotation` 清理受管工单下载目录中超期或超容量的日志；目前主进程没有全局 `FileSink` 实例，因此不会声称可轮转未装配的 FileSink。`case.distill` 是事件驱动工作，仓库没有独立的 case-retention 存储/删除契约，未被虚构成周期删除任务。
+
 
 ---
 
@@ -81,15 +89,15 @@
 
 ---
 
-## 7. 验收标准
+## 7. 验收与证据（2026-09-14）
 
-- [ ] 9 个定时任务按默认周期触发且互不重叠
-- [ ] 任务超时未完成 → 本轮跳过并计数；连续失败告警
-- [ ] 睡眠唤醒后：低频任务补跑一次、高频任务跳过、时钟跳变重算
-- [ ] RUNNING 任务期间 index.incremental 延后至节点边界
-- [ ] 设置页可禁用/恢复单个任务并生效
-- [ ] 增量拉取游标跨重启持久化
+- [x] `scheduler.test.ts` 覆盖 JobRegistry 校验、job single-flight/skip、3 次指数退避、禁用 blind retry、连续 3 轮失败告警、唤醒 catch-up/跳过与大时钟跳变重算。
+- [x] `scheduler-runtime.test.ts` 覆盖 9 个 job 注册、Scheduler config 覆盖、会话级开关、Jira 默认项目拉取、队列 busy/saturated 的 defer。
+- [x] `scheduler-ipc.test.ts`、`main-preload.test.ts` 与 `SettingsPage.test.tsx` 覆盖 IPC 白名单、会话级开关和设置页可观测性；`main.ts` mock 验证 powerMonitor 注册。
+- [x] `source-index-handlers.test.ts` 与 `log-download-handlers.test.ts` 覆盖 schedule-only 仓库入口和安全下载日志保留清理。
+- [x] 增量拉取继续使用 `PullStateDao` 的 cursor/fingerprint，因此 Scheduler 重启不会重置它。
+- [ ] 没有“当前打开页工单集合”或 case-retention 存储契约，故 Jira 状态刷新和 case 清理不能被表述为已完成远端/删除行为；它们目前分别是可观测 skip 与事件驱动边界。
 
 ---
 
-_目标设计 v1。本文定义统一调度框架的验收目标；清单存在不代表对应 job 已实现。_
+_本文同时记录目标与已实现边界；未具备真实 service owner 的目标不得因 job 名称已注册而视为完成。_

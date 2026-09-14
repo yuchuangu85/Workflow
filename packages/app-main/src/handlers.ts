@@ -1,5 +1,8 @@
+import { createJiraRestProvider, createMcpToolAuthorizer, JIRA_REST_READ_TOOLS, SqliteMcpQuotaStore, type ConfirmMcpTool } from "./mcp-runtime";
 // IPC handlers（S15/S14）：ticket.searchLocal / ticket.searchJira / app.getState + ticket 业务闭环。
 // electron 注册为薄封装；纯函数 create*Handlers 供单测。
+import { createHash } from "crypto";
+import type { IpcMainHandlePort } from "./ipc-security";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -9,12 +12,18 @@ import {
   FileVault,
   SkillRootStore,
   workspacePaths,
-} from "@mx/core-config";
-import { nativeProviderProfiles, ProviderProfileStore } from "@mx/core-config";
-import type { AppConfig, ProviderProfileSnapshotService } from "@mx/core-config";
-import type { RepositoryConfig } from "@mx/core-config";
+  nativeProviderProfiles,
+  ProviderProfileStore,
+} from "@jira/core-config";
+import type {
+  AppConfig,
+  ProviderProfileSnapshotService,
+  RepositoryConfig,
+} from "@jira/core-config";
 import {
+  ApprovalDao,
   AuditWriter,
+  CaseDao,
   decodeJson,
   encodeJson,
   FilterDao,
@@ -22,13 +31,14 @@ import {
   openDatabase,
   PullStateDao,
   TaskDao,
+  TaskLogDao,
   TicketDao,
   TicketSearch,
-} from "@mx/core-storage";
-import type { AuditRow, FilterPresetRow, TaskSessionRow, TicketRow } from "@mx/core-storage";
-import { JiraRestClient } from "@mx/jira-client";
-import { compileJql } from "@mx/jira-client";
-import type { JiraAttachment, JiraComment, JiraTicket } from "@mx/jira-client";
+} from "@jira/core-storage";
+import type { AuditRow, FilterPresetRow, TaskSessionRow, TicketRow } from "@jira/core-storage";
+import { JiraRestClient } from "@jira/jira-client";
+import { compileJql } from "@jira/jira-client";
+import type { JiraAttachment, JiraComment, JiraTicket } from "@jira/jira-client";
 import {
   BUILTIN_SERVER_PRESETS,
   builtinPreset,
@@ -40,7 +50,7 @@ import {
   missingEndpoints,
   parseVaultRef,
   vaultEntriesOf,
-} from "@mx/mcp-client";
+} from "@jira/mcp-client";
 import type {
   BuiltinEndpointField,
   BuiltinSecretField,
@@ -48,41 +58,68 @@ import type {
   McpMessageLogItem,
   McpServerConfig,
   TestConnectionResult,
-} from "@mx/mcp-client";
-import { filterFingerprint, TypedError } from "@mx/shared-ipc";
-import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
-import { GateManager, JiraWorkflowService } from "@mx/task-core";
-import type { PullPageResult, WalkOrderRequest, WalkOrderResult } from "@mx/task-core";
+} from "@jira/mcp-client";
+import { filterFingerprint, toIpcError, TOPICS, TypedError } from "@jira/shared-ipc";
+import type {
+  FilterCondition,
+  FilterLogic,
+  TaskQueueResponse,
+  TaskQueueSnapshot,
+} from "@jira/shared-ipc";
+import { GateManager, JiraWorkflowService } from "@jira/task-core";
+import type {
+  ApprovalRecord,
+  ApprovalStore,
+  GateAuditRecord,
+  PullPageResult,
+  WalkOrderResult,
+} from "@jira/task-core";
 import { phaseIndexOf, TaskRegistry } from "./task-runner";
+import { RuntimeTaskRecoveryValidator } from "./task-recovery";
 import { createLogDownloadHandlers, readConfiguredDownloadRoot } from "./log-download-handlers";
 import { createDataBackupHandlers } from "./data-backup-handlers";
+import {
+  createSourceIndexHandlers,
+  registerSourceIndexIpcHandlers,
+  type SourceIndexHandlers,
+} from "./source-index-handlers";
+import { RepoManager, SourceIndexService } from "@jira/source-index";
+import { createToolboxSourceAndGitPorts } from "./toolbox-source-port";
+import {
+  createCaseToolboxStore,
+  createTaskLogToolboxStore,
+  createToolboxRuntime,
+} from "./toolbox-runtime";
+import { createApplicationScheduler } from "./scheduler-runtime";
+import { createSchedulerIpcHandlers } from "./scheduler-ipc";
 import { Aria2Downloader } from "./aria2-downloader";
 import type { QueueCounts, QueueState, TaskRunner } from "./task-runner";
-import { renderHtml, renderMarkdown } from "@mx/report-engine";
-import { defaultReportFileName } from "@mx/report-engine";
-import type { ReportData } from "@mx/report-engine";
+import { renderHtml, renderMarkdown } from "@jira/report-engine";
+import { defaultReportFileName } from "@jira/report-engine";
+import type { ReportData } from "@jira/report-engine";
 import {
   defaultEmbedding,
   extractFeature,
   findDuplicates,
   findDuplicatesBatch,
-} from "@mx/duplicate-detector";
-import type { FindResult, TicketFeature } from "@mx/duplicate-detector";
-import { redactObject } from "@mx/shared-telemetry";
+} from "@jira/duplicate-detector";
+import type { FindResult, TicketFeature } from "@jira/duplicate-detector";
+import { redactObject } from "@jira/shared-telemetry";
 import {
   SkillStore,
   assertValidManifest,
   renderAndValidate,
   renderCommentTemplate,
   validateManifest,
-} from "@mx/skill-engine";
+  semanticValidate,
+} from "@jira/skill-engine";
 import type {
   RenderContext,
   SkillBindTo,
   SkillEntry,
   SkillLevel,
   SkillManifest,
-} from "@mx/skill-engine";
+} from "@jira/skill-engine";
 import {
   JiraMcpConfigStore,
   JiraMcpTicketSource,
@@ -96,6 +133,11 @@ import {
   LocalSkillRootProvider,
 } from "./agent-skill-catalog";
 import { createConfiguredAgentToolLoopFromFile } from "./configured-agent-tool-loop";
+import { JiraLogDownloader } from "./jira-log-downloader";
+import { ensureBuiltinApplicationSkills } from "./builtin-application-skills";
+import { ExecValidationRunner, GitRepairWorkspace } from "./repair-runtime";
+import type { AgentExecutionService } from "./agent-service";
+import type { RepairWorkspace, ValidationCommand, ValidationRunner } from "./repair-runtime";
 
 export interface SearchResult {
   key: string;
@@ -105,14 +147,28 @@ export interface SearchResult {
   type?: string | null;
   priority?: string | null;
   assignee?: string | null;
-  localStatus?: string | null;
+  /** 供列表分组的规范本地任务分组，不承载展示文字。 */
+  localStatus?: "active" | "human" | "done" | "failed" | null;
+  /** 供本地状态徽标展示的精确任务相位/控制状态。 */
+  localPhase?: string;
+  localTaskStatus?: string;
+  localQueueState?: string;
   updatedAt?: string;
+}
+
+export interface TicketTaskProjection {
+  phase: string;
+  status: string;
+  queueState?: string;
+  group: "active" | "human" | "done" | "failed";
 }
 
 export interface SearchHandlersDeps {
   search: TicketSearch;
   tickets: TicketDao;
   jiraMcp?: JiraTicketSource;
+  /** 运行时/持久化任务状态的只读投影；工单查询不得改变队列或任务。 */
+  taskByTicket?: (ticketKey: string) => TicketTaskProjection | undefined;
 }
 
 function quoteJqlValue(value: string): string {
@@ -162,6 +218,21 @@ function appendJqlClause(jql: string, clause: string): string {
   return order ? `${next} ${order}` : next;
 }
 
+function withLocalTaskStatus<T extends Omit<SearchResult, "localStatus" | "localPhase" | "localTaskStatus" | "localQueueState">>(
+  result: T,
+  deps: SearchHandlersDeps,
+): SearchResult {
+  const task = deps.taskByTicket?.(result.key);
+  if (!task) return result;
+  return {
+    ...result,
+    localStatus: task.group,
+    localPhase: task.phase,
+    localTaskStatus: task.status,
+    ...(task.queueState ? { localQueueState: task.queueState } : {}),
+  };
+}
+
 export function createSearchHandlers(deps: SearchHandlersDeps) {
   return {
     /** 本地查询（IPC 契约 §5.3）：FTS 关键词 + 结构化条件过滤（S16 多条件筛选）。 */
@@ -184,16 +255,21 @@ export function createSearchHandlers(deps: SearchHandlersDeps) {
       }
       return rows
         .filter((r) => (keys ? keys.has(r.key) : true))
-        .map((r) => ({
-          key: r.key,
-          title: r.title,
-          status: r.status,
-          source: "local" as const,
-          type: r.type,
-          priority: r.priority,
-          assignee: r.assignee,
-          updatedAt: r.updated_at,
-        }));
+        .map((r) =>
+          withLocalTaskStatus(
+            {
+              key: r.key,
+              title: r.title,
+              status: r.status,
+              source: "local" as const,
+              type: r.type,
+              priority: r.priority,
+              assignee: r.assignee,
+              updatedAt: r.updated_at,
+            },
+            deps,
+          ),
+        );
     },
     async searchNaturalLanguage(payload: unknown): Promise<SearchResult[]> {
       const p = (payload ?? {}) as { query?: string; projectName?: string };
@@ -203,16 +279,21 @@ export function createSearchHandlers(deps: SearchHandlersDeps) {
       const tickets = await deps.jiraMcp.searchNaturalLanguage(query, {
         projectKey: optionalProjectName(p.projectName) ?? undefined,
       });
-      return tickets.map((t) => ({
-        key: t.key,
-        title: t.title,
-        status: t.status,
-        source: "jira" as const,
-        type: t.type,
-        priority: t.priority,
-        assignee: t.assignee,
-        updatedAt: t.updatedAt,
-      }));
+      return tickets.map((t) =>
+        withLocalTaskStatus(
+          {
+            key: t.key,
+            title: t.title,
+            status: t.status,
+            source: "jira" as const,
+            type: t.type,
+            priority: t.priority,
+            assignee: t.assignee,
+            updatedAt: t.updatedAt,
+          },
+          deps,
+        ),
+      );
     },
     async searchJira(payload: unknown): Promise<SearchResult[]> {
       const p = (payload ?? {}) as {
@@ -230,16 +311,21 @@ export function createSearchHandlers(deps: SearchHandlersDeps) {
         const text = p.conditions?.text ?? "";
         tickets = await deps.jiraMcp.search('text ~ "' + text + '" ORDER BY updated DESC');
       }
-      return tickets.map((t) => ({
-        key: t.key,
-        title: t.title,
-        status: t.status,
-        source: "jira" as const,
-        type: t.type,
-        priority: t.priority,
-        assignee: t.assignee,
-        updatedAt: t.updatedAt,
-      }));
+      return tickets.map((t) =>
+        withLocalTaskStatus(
+          {
+            key: t.key,
+            title: t.title,
+            status: t.status,
+            source: "jira" as const,
+            type: t.type,
+            priority: t.priority,
+            assignee: t.assignee,
+            updatedAt: t.updatedAt,
+          },
+          deps,
+        ),
+      );
     },
   };
 }
@@ -270,9 +356,13 @@ function ticketToRow(t: JiraTicket): TicketRow {
 
 export interface TicketHandlersDeps {
   tickets: TicketDao;
+  /** 直接写操作拒绝也必须进入审计。 */
+  audit?: AuditWriter;
   jiraMcp?: JiraTicketSource;
   jira?: JiraRestClient;
   workflow?: JiraWorkflowService;
+  /** 读取 Jira 图片并返回给渲染进程的 data URI。 */
+  imageFetch?: (url: string) => Promise<{ mimeType: string; bytes: Buffer }>;
   /** S16：增量拉取状态（条件指纹 → 游标/进度）。 */
   pullState?: PullStateDao;
   /** S16：收藏筛选器存储。 */
@@ -430,12 +520,29 @@ export interface PullResult extends PullPageResult {
   };
 }
 
+function requireMutationKey(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || value.length > 512) throw new TypedError("E_VALIDATION", "Jira 写操作必须提供持久化的 idempotencyKey");
+  return value;
+}
+
 export function createTicketHandlers(deps: TicketHandlersDeps) {
   const requireWorkflow = (): JiraWorkflowService => {
     if (!deps.workflow) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
     return deps.workflow;
   };
   return {
+    async imageFetch(payload: unknown): Promise<{ mimeType: string; dataUri: string }> {
+      const p = (payload ?? {}) as { url?: unknown };
+      if (typeof p.url !== "string" || !p.url.trim()) {
+        throw new TypedError("E_VALIDATION", "缺少图片地址");
+      }
+      if (!deps.imageFetch) throw new TypedError("E_AUTH", "未配置 Jira 图片访问");
+      const image = await deps.imageFetch(p.url.trim());
+      return {
+        mimeType: image.mimeType,
+        dataUri: `data:${image.mimeType};base64,${image.bytes.toString("base64")}`,
+      };
+    },
     /** 工单详情（IPC 契约 §5.3）：本地字段 + 远程附件元数据/评论 enrich。 */
     async get(payload: unknown): Promise<TicketDetail> {
       const p = (payload ?? {}) as { key?: string };
@@ -645,23 +752,32 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       deps.tickets.upsert(ticketToRow(remote));
       return remote;
     },
-    /** 走单闭环（N16/N17）：G4 凭证校验在 workflow 内。 */
+    /**
+     * 走单只能由 TaskRunner 的 N16 在当前任务上下文中执行。
+     * 保留 channel 仅为兼容旧 Renderer，任何直接 IPC 调用均 fail-closed。
+     */
     async transition(payload: unknown): Promise<WalkOrderResult> {
-      return requireWorkflow().transition(payload as WalkOrderRequest);
+      void payload;
+      deps.audit?.append({
+        actor: "ipc",
+        action: "approval.failed",
+        payload: { reason: "direct_transition_ipc_bypass" },
+      });
+      throw new TypedError("E_GATE_REQUIRED", "Jira transition 必须通过任务审批门禁执行");
     },
     /** 评论回写（只增）。 */
     async comment(payload: unknown): Promise<{ commentId: string }> {
-      const p = (payload ?? {}) as { key?: string; body?: string };
+      const p = (payload ?? {}) as { key?: string; body?: string; idempotencyKey?: string };
       if (!p.key || typeof p.body !== "string") {
         throw new TypedError("E_VALIDATION", "缺少工单 key 或评论内容");
       }
-      return requireWorkflow().comment(p.key, p.body);
+      return requireWorkflow().comment(p.key, p.body, { idempotencyKey: requireMutationKey(p.idempotencyKey) });
     },
     /** 克隆创建新单（create_issue 兜底）。 */
     async clone(payload: unknown): Promise<{ key: string; sourceKey: string }> {
-      const p = (payload ?? {}) as { sourceKey?: string; overrides?: Record<string, unknown> };
+      const p = (payload ?? {}) as { sourceKey?: string; overrides?: Record<string, unknown>; idempotencyKey?: string };
       if (!p.sourceKey) throw new TypedError("E_VALIDATION", "缺少源工单 key");
-      return requireWorkflow().clone(p.sourceKey, p.overrides ?? {});
+      return requireWorkflow().clone(p.sourceKey, p.overrides ?? {}, { idempotencyKey: requireMutationKey(p.idempotencyKey) });
     },
     /** 重复确认/关联：relation=duplicate 时 fromKey duplicates toKey。 */
     async duplicateConfirm(payload: unknown): Promise<{ ok: true }> {
@@ -669,13 +785,15 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
         fromKey?: string;
         toKey?: string;
         relation?: string;
+        idempotencyKey?: string;
       };
       if (!p.fromKey || !p.toKey) throw new TypedError("E_VALIDATION", "缺少链接两端工单 key");
       const wf = requireWorkflow();
-      if (p.relation === "relates") return wf.relate(p.fromKey, p.toKey);
-      if (p.relation === "duplicate") return wf.markDuplicate(p.fromKey, p.toKey);
+      const opts = { idempotencyKey: requireMutationKey(p.idempotencyKey) };
+      if (p.relation === "relates") return wf.relate(p.fromKey, p.toKey, opts);
+      if (p.relation === "duplicate") return wf.markDuplicate(p.fromKey, p.toKey, opts);
       // 默认重复（渠道契约 duplicateConfirm 主语义）。
-      return wf.markDuplicate(p.fromKey, p.toKey);
+      return wf.markDuplicate(p.fromKey, p.toKey, opts);
     },
   };
 }
@@ -806,6 +924,13 @@ export interface TaskRecordView {
   text: string;
 }
 
+/** Durable audit-event page used by the task detail timeline. */
+export interface TaskTimelinePage {
+  items: TaskRecordView[];
+  nextCursor: number;
+  highWatermark: number;
+}
+
 export interface TaskView {
   taskId: string;
   ticketKey: string;
@@ -873,12 +998,44 @@ function auditRecordText(row: AuditRow): string {
   return row.action;
 }
 
+export function taskRecordView(row: AuditRow): TaskRecordView {
+  return { id: row.id, ts: row.ts, actor: row.actor, text: auditRecordText(row) };
+}
+
 function taskRecords(audit: AuditWriter, taskId: string): TaskRecordView[] {
-  // 记录流完整保留每一轮分析；task.retry.started 是新一轮的可读分界记录。
+  // Compatibility endpoint: records remain chronological while the cursor API powers live replay.
   return audit
     .query({ taskId, limit: 500 })
     .reverse()
-    .map((row) => ({ id: row.id, ts: row.ts, actor: row.actor, text: auditRecordText(row) }));
+    .map(taskRecordView);
+}
+
+export function taskTimeline(
+  audit: AuditWriter,
+  taskId: string,
+  options: { afterId?: number; limit?: number } = {},
+): TaskTimelinePage {
+  const page = audit.timeline(taskId, options);
+  return {
+    items: page.rows.map(taskRecordView),
+    nextCursor: page.nextCursor,
+    highWatermark: page.highWatermark,
+  };
+}
+
+/** Broadcast only rows that are already durable, preserving audit id as the replay cursor. */
+export function publishTaskTimeline(
+  audit: AuditWriter,
+  broadcast: (topic: string, payload: unknown) => void,
+): () => void {
+  return audit.onAppended((row) => {
+    if (!row.task_id) return;
+    broadcast(TOPICS.taskTimeline, {
+      taskId: row.task_id,
+      record: taskRecordView(row),
+      cursor: row.id,
+    });
+  });
 }
 
 function publicTaskOutput(output: Record<string, unknown>): Record<string, unknown> {
@@ -1031,13 +1188,14 @@ export function readConfiguredSourceRepositories(configFile: string): SourceRepo
 export function createRepoHandlers(deps: {
   configFile: string;
   selectDirectory?: () => Promise<string | null>;
+  sourceIndex?: Pick<SourceIndexHandlers, "list">;
 }) {
   return {
     async selectDirectory(): Promise<string | null> {
       return deps.selectDirectory ? await deps.selectDirectory() : null;
     },
-    list(): SourceRepositoryView[] {
-      return readConfiguredSourceRepositories(deps.configFile);
+    list() {
+      return deps.sourceIndex?.list() ?? readConfiguredSourceRepositories(deps.configFile);
     },
     add(payload: unknown): SourceRepositoryView {
       const p = (payload ?? {}) as { path?: unknown; name?: unknown };
@@ -1070,6 +1228,7 @@ export function createRepoHandlers(deps: {
         ? repositories.map((repo) => (repo.id === existing.id ? repository : repo))
         : [...repositories, repository];
       writeRepositoryConfig(deps.configFile, next);
+      deps.sourceIndex?.list();
       return { id: repository.id, name: repository.name, path: sourcePath, enabled: true };
     },
     remove(payload: unknown): { ok: true } {
@@ -1082,12 +1241,23 @@ export function createRepoHandlers(deps: {
         deps.configFile,
         repositories.filter((repo) => repo.id !== id),
       );
+      deps.sourceIndex?.list();
       return { ok: true };
     },
   };
 }
 
+type TaskQueueRegistry = TaskRegistry & {
+  moveToFront(taskId: string): void;
+  removeQueued(taskId: string): void;
+  pauseInQueue(taskId: string): void;
+  pauseQueue(): void;
+  resumeQueue(): void;
+  queueSnapshot(): TaskQueueSnapshot;
+};
+
 export function createTaskHandlers(deps: TaskHandlersDeps) {
+  const queueRegistry = deps.registry as TaskQueueRegistry;
   const requireRunner = (taskId: string): TaskRunner => {
     const r = deps.registry.get(taskId);
     if (!r) throw new TypedError("E_NOT_FOUND", "任务不存在: " + taskId);
@@ -1107,21 +1277,67 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       });
       return { taskId: runner.state.id };
     },
-    /** 批量入队（逐个创建，进入任务队列）。 */
-    async queue(payload: unknown): Promise<{ queued: string[] }> {
-      const p = (payload ?? {}) as { keys?: string[] };
-      const keys = Array.isArray(p.keys)
-        ? p.keys.filter((k): k is string => typeof k === "string")
-        : [];
+    /** 批量入队：逐项返回结果，保留输入顺序与重复项。 */
+    async queue(payload: unknown): Promise<TaskQueueResponse> {
+      const value = payload as { keys?: unknown } | null | undefined;
+      if (!Array.isArray(value?.keys) || value.keys.length === 0 || value.keys.length > 100) {
+        throw new TypedError("E_VALIDATION", "工单 key 列表必须包含 1 到 100 项");
+      }
+      const keys = value.keys.map((key) => {
+        if (typeof key !== "string" || !key.trim() || key.length > 256) {
+          throw new TypedError("E_VALIDATION", "工单 key 必须是 1 到 256 字符的字符串");
+        }
+        return key;
+      });
       const queued: string[] = [];
+      const results: TaskQueueResponse["results"] = [];
       for (const key of keys) {
         try {
-          queued.push((await deps.registry.create(key)).state.id);
-        } catch {
-          // 已有进行中任务等冲突：跳过（契约冲突语义由 create 单独抛出）。
+          const taskId = (await deps.registry.create(key)).state.id;
+          queued.push(taskId);
+          results.push({ key, ok: true, taskId });
+        } catch (error) {
+          const ipcError = toIpcError(error);
+          results.push({
+            key,
+            ok: false,
+            error: { code: ipcError.code, message: ipcError.message },
+          });
         }
       }
-      return { queued };
+      return { queued, results };
+    },
+    moveToFront(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: unknown };
+      if (typeof p.taskId !== "string" || !p.taskId)
+        throw new TypedError("E_VALIDATION", "缺少任务 id");
+      queueRegistry.moveToFront(p.taskId);
+      return { ok: true };
+    },
+    removeFromQueue(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: unknown };
+      if (typeof p.taskId !== "string" || !p.taskId)
+        throw new TypedError("E_VALIDATION", "缺少任务 id");
+      queueRegistry.removeQueued(p.taskId);
+      return { ok: true };
+    },
+    pauseInQueue(payload: unknown): { ok: true } {
+      const p = (payload ?? {}) as { taskId?: unknown };
+      if (typeof p.taskId !== "string" || !p.taskId)
+        throw new TypedError("E_VALIDATION", "缺少任务 id");
+      queueRegistry.pauseInQueue(p.taskId);
+      return { ok: true };
+    },
+    pauseQueue(): { ok: true } {
+      queueRegistry.pauseQueue();
+      return { ok: true };
+    },
+    resumeQueue(): { ok: true } {
+      queueRegistry.resumeQueue();
+      return { ok: true };
+    },
+    queueSnapshot(): TaskQueueSnapshot {
+      return queueRegistry.queueSnapshot();
     },
     /**
      * 任务中心列表（IPC 契约 §5.4 task.list { filter? }）。
@@ -1157,7 +1373,7 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       if (!row) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
       return rowToView(row, deps.tickets);
     },
-    /** 记录流从只增不改的审计表恢复，重新进入流程页或主进程重启后仍可查看。 */
+    /** 兼容记录流：新页面应使用带 durable cursor 的 timeline。 */
     records(payload: unknown): TaskRecordView[] {
       const p = (payload ?? {}) as { taskId?: string };
       if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
@@ -1165,6 +1381,24 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
         throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
       }
       return taskRecords(deps.audit, p.taskId);
+    },
+    /** 首次读取高水位，随后按 audit_event.id 回放；同一 cursor 永不重放旧记录。 */
+    timeline(payload: unknown): TaskTimelinePage {
+      const p = (payload ?? {}) as { taskId?: string; afterId?: unknown; limit?: unknown };
+      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
+      if (!deps.registry.get(p.taskId) && !deps.tasks.get(p.taskId)) {
+        throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
+      }
+      if (p.afterId !== undefined && (!Number.isInteger(p.afterId) || (p.afterId as number) < 0)) {
+        throw new TypedError("E_VALIDATION", "afterId 必须是非负整数");
+      }
+      if (p.limit !== undefined && (!Number.isInteger(p.limit) || (p.limit as number) < 1 || (p.limit as number) > 500)) {
+        throw new TypedError("E_VALIDATION", "limit 必须在 1 到 500 之间");
+      }
+      return taskTimeline(deps.audit, p.taskId, {
+        ...(p.afterId === undefined ? {} : { afterId: p.afterId as number }),
+        ...(p.limit === undefined ? {} : { limit: p.limit as number }),
+      });
     },
     pause(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { taskId?: string };
@@ -1228,6 +1462,7 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
 // —— S18 Skill handlers（IPC 契约 §5.6 skill.*，UI §10 管理页）——
 export interface SkillHandlersDeps {
   store: SkillStore;
+  providerIds?: () => readonly string[];
   /** 由 Electron 主进程提供；目录路径不会暴露给渲染进程。 */
   selectDirectory?: () => Promise<string | null>;
 }
@@ -1237,6 +1472,7 @@ const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 
 function asSkillBindTo(value: unknown): SkillBindTo {
   if (
+    value === "n2.log-download" ||
     value === "n3.log-analysis" ||
     value === "n8.code-fix" ||
     value === "n12.commit" ||
@@ -1266,6 +1502,36 @@ function folderSkillId(directory: string): string {
   return `folder.${normalized || "imported-skill"}`;
 }
 
+function collectPythonSkillScripts(directory: string): NonNullable<SkillManifest["scripts"]> {
+  const scripts: NonNullable<SkillManifest["scripts"]> = [];
+  const visit = (current: string): void => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const candidate = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        visit(candidate);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".py")) continue;
+      if (scripts.length >= 32)
+        throw new TypedError("E_VALIDATION", "Skill 文件夹最多保留 32 个 Python 脚本");
+      const relative = path.relative(directory, candidate).split(path.sep).join("/");
+      const content = readSmallTextFile(candidate);
+      const size = Buffer.byteLength(content, "utf8");
+      if (size > 256 * 1024) throw new TypedError("E_VALIDATION", `${relative} 不能超过 256 KB`);
+      scripts.push({
+        path: relative,
+        language: "python",
+        content,
+        sha256: createHash("sha256").update(content).digest("hex"),
+        size,
+      });
+    }
+  };
+  visit(directory);
+  return scripts.sort((a, b) => a.path.localeCompare(b.path));
+}
+
 function markdownSkillManifest(
   content: string,
   directory: string,
@@ -1285,6 +1551,7 @@ function markdownSkillManifest(
   if (!prompt) throw new TypedError("E_VALIDATION", "SKILL.md 没有可导入的内容");
   const directoryName = path.basename(path.resolve(directory));
   const name = metadata.get("name") || directoryName;
+  const scripts = collectPythonSkillScripts(directory);
   return {
     skillManifest: 1,
     id: folderSkillId(directory),
@@ -1292,6 +1559,7 @@ function markdownSkillManifest(
     version: metadata.get("version") || "1.0.0",
     bindTo,
     prompt,
+    ...(scripts.length > 0 ? { scripts } : {}),
     ...(bindTo === "n16.transition"
       ? {
           defaults: { targetStatus: metadata.get("targetStatus") || "Done" },
@@ -1334,6 +1602,20 @@ function readSkillDirectoryManifest(directory: string, fallbackBindTo: SkillBind
   return markdownSkillManifest(readSmallTextFile(skillMarkdown), directory, fallbackBindTo);
 }
 
+export function readConfiguredSkillProviderIds(configFile: string): string[] {
+  try {
+    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { llm?: { providers?: Array<{ id?: unknown }> } };
+    return (config.llm?.providers ?? []).flatMap(provider => typeof provider.id === "string" ? [provider.id] : []);
+  } catch { return []; }
+}
+
+function optionalSkillLevel(payload: unknown): SkillLevel | undefined {
+  const level = payload && typeof payload === "object" ? (payload as { level?: unknown }).level : undefined;
+  if (level === undefined) return undefined;
+  if (level !== "builtin" && level !== "user" && level !== "project") throw new TypedError("E_VALIDATION", "无效 Skill level");
+  return level;
+}
+
 export function createSkillHandlers(deps: SkillHandlersDeps) {
   return {
     list(): SkillEntry[] {
@@ -1347,30 +1629,30 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
     rebind(payload: unknown): { id: string; bindTo: SkillBindTo } {
       const p = (payload ?? {}) as { id?: string; bindTo?: unknown };
       if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
-      return deps.store.rebind(p.id, asSkillBindTo(p.bindTo));
+      return deps.store.rebind(p.id, asSkillBindTo(p.bindTo), optionalSkillLevel(payload));
     },
     delete(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { id?: string };
       if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
-      deps.store.delete(p.id);
+      deps.store.delete(p.id, optionalSkillLevel(payload));
       return { ok: true };
     },
     restore(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { id?: string };
       if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
-      deps.store.restore(p.id);
+      deps.store.restore(p.id, optionalSkillLevel(payload));
       return { ok: true };
     },
     purge(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { id?: string };
       if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
-      deps.store.purge(p.id);
+      deps.store.purge(p.id, optionalSkillLevel(payload));
       return { ok: true };
     },
     setDefault(payload: unknown): { ok: true } {
       const p = (payload ?? {}) as { bindTo?: string; id?: string };
       if (!p.bindTo || !p.id) throw new TypedError("E_VALIDATION", "缺少节点或 skill id");
-      deps.store.setDefault(p.bindTo, p.id);
+      deps.store.setDefault(p.bindTo, p.id, optionalSkillLevel(payload));
       return { ok: true };
     },
     setEnabled(payload: unknown): { ok: true } {
@@ -1378,13 +1660,13 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       if (!p.id || typeof p.enabled !== "boolean") {
         throw new TypedError("E_VALIDATION", "缺少 skill id 或启用状态");
       }
-      deps.store.setEnabled(p.id, p.enabled);
+      deps.store.setEnabled(p.id, p.enabled, optionalSkillLevel(payload));
       return { ok: true };
     },
     export(payload: unknown): string {
       const p = (payload ?? {}) as { id?: string };
       if (!p.id) throw new TypedError("E_VALIDATION", "缺少 skill id");
-      return deps.store.export(p.id);
+      return deps.store.export(p.id, optionalSkillLevel(payload));
     },
     import(payload: unknown): { imported: number; conflicts: Array<{ id: string }> } {
       const p = (payload ?? {}) as { content?: string };
@@ -1398,6 +1680,7 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       sourcePath?: string;
       id?: string;
       bindTo?: SkillBindTo;
+      scriptCount?: number;
     }> {
       const p = (payload ?? {}) as { bindTo?: unknown };
       const bindTo = asSkillBindTo(p.bindTo);
@@ -1414,6 +1697,7 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
         sourcePath: directory,
         id: manifest.id,
         bindTo: manifest.bindTo,
+        scriptCount: manifest.scripts?.length ?? 0,
       };
     },
     /** 测试渲染（UI §10.2）：样例上下文渲染 prompt + rules + 走单评论，逐字段定位。 */
@@ -1428,6 +1712,8 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       const p = (payload ?? {}) as { manifest?: SkillManifest; context?: RenderContext };
       if (!p.manifest) throw new TypedError("E_VALIDATION", "缺少 manifest");
       const schemaIssues = validateManifest(p.manifest);
+      if (schemaIssues.length === 0) schemaIssues.push(...semanticValidate(p.manifest, { providerIds: deps.providerIds ? [...deps.providerIds()] : [] }));
+      if (schemaIssues.length) return { schemaIssues, output: "", warnings: [], ruleResults: [], ok: false };
       const ctx = p.context ?? {};
       const rendered = renderAndValidate(p.manifest, ctx);
       const comment = p.manifest.commentTemplate
@@ -1609,6 +1895,79 @@ function sanitizeFileName(name: string, fallback: string): string {
   return base;
 }
 
+function isContainedPath(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative))
+  );
+}
+
+function assertReportPathComponents(root: string, candidate: string): void {
+  const relative = path.relative(root, candidate);
+  if (!isContainedPath(root, candidate)) {
+    throw new TypedError("E_VALIDATION", "报告导出路径超出允许目录");
+  }
+  let current = root;
+  for (const segment of relative ? relative.split(path.sep) : []) {
+    current = path.join(current, segment);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) throw new TypedError("E_VALIDATION", "报告路径不能经过符号链接");
+    if (!isContainedPath(root, fs.realpathSync(current))) {
+      throw new TypedError("E_VALIDATION", "报告路径符号链接越界");
+    }
+  }
+}
+
+function assertReportCreationParent(root: string, candidate: string): void {
+  const realRoot = fs.realpathSync(root);
+  let current = candidate;
+  while (!fs.lstatSync(current, { throwIfNoEntry: false })) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  const existing = fs.realpathSync(current);
+  if (!isContainedPath(realRoot, existing)) {
+    throw new TypedError("E_VALIDATION", "报告导出目录的现有父级越界");
+  }
+}
+
+function atomicWriteReport(file: string, content: string, root: string): void {
+  assertReportPathComponents(root, path.dirname(file));
+  if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
+    throw new TypedError("E_VALIDATION", "禁止覆盖符号链接报告");
+  }
+  const temporary = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  try {
+    const fd = fs.openSync(
+      temporary,
+      fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      fs.writeFileSync(fd, content, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    assertReportPathComponents(root, path.dirname(file));
+    if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
+      throw new TypedError("E_VALIDATION", "禁止覆盖符号链接报告");
+    }
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 // —— S22 诊断包（IPC 契约 §5.6 diag.export；日志分册 §9 崩溃诊断联调）——
 export interface DiagHandlersDeps {
   audit: AuditWriter;
@@ -1734,19 +2093,46 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
         p.fileName ?? "",
         defaultReportFileName(runner.state.ticketKey, format),
       );
-      const destDir = p.destDir ?? path.join(resolveReportRoot(deps), runner.state.ticketKey);
-      fs.mkdirSync(destDir, { recursive: true });
+      const configuredRoot = resolveReportRoot(deps);
+      const lexicalRoot = path.resolve(configuredRoot);
+      let allowedRoot = lexicalRoot;
+      try {
+        allowedRoot = fs.realpathSync(lexicalRoot);
+      } catch {
+        // 默认 reports 目录可以在首次导出时创建；父目录仍会经过边界检查。
+      }
+      const requestedDir =
+        p.destDir === undefined
+          ? path.join(lexicalRoot, runner.state.ticketKey)
+          : (() => {
+              if (typeof p.destDir !== "string" || !p.destDir.trim()) {
+                throw new TypedError("E_VALIDATION", "报告导出目录无效");
+              }
+              return path.resolve(p.destDir.trim());
+            })();
+      if (!isContainedPath(lexicalRoot, requestedDir)) {
+        throw new TypedError("E_VALIDATION", "报告导出目录必须位于允许的报告根目录内");
+      }
+      if (fs.existsSync(lexicalRoot)) assertReportCreationParent(lexicalRoot, requestedDir);
+      fs.mkdirSync(requestedDir, { recursive: true });
+      const realAllowedRoot = fs.realpathSync(allowedRoot);
+      const realDestDir = fs.realpathSync(requestedDir);
+      if (!isContainedPath(realAllowedRoot, realDestDir)) {
+        throw new TypedError("E_VALIDATION", "报告导出目录符号链接越界");
+      }
+      assertReportPathComponents(realAllowedRoot, realDestDir);
       const data = buildReportData(runner, deps.audit);
       const content = format === "html" ? renderHtml(data) : renderMarkdown(data);
-      const full = path.join(destDir, fileName);
-      fs.writeFileSync(full, content);
+      const full = path.join(realDestDir, fileName);
+      const reportedPath = path.join(requestedDir, fileName);
+      atomicWriteReport(full, content, realAllowedRoot);
       deps.audit.append({
         actor: "human",
         action: "report.exported",
         taskId: runner.state.id,
-        payload: { format, path: full },
+        payload: { format, path: reportedPath },
       });
-      return { path: full, fileName };
+      return { path: reportedPath, fileName };
     },
   };
 }
@@ -1985,6 +2371,7 @@ export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
     async confirm(payload: unknown): Promise<{ ok: true; newKey?: string }> {
       const p = (payload ?? {}) as {
         groupId?: string;
+        idempotencyKey?: string;
         action?: string;
         params?: { sourceKey?: string; overrides?: Record<string, unknown> };
       };
@@ -1992,10 +2379,11 @@ export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
       const wf = requireWorkflow();
       const members = p.groupId.split("_").slice(1);
       if (p.action === "link") {
+        const operationKey = requireMutationKey(p.idempotencyKey);
         // 成员 duplicates 代表单（重复链接方向，S14 markDuplicate）。
         const rep = members[0];
         for (const m of members.slice(1)) {
-          await wf.markDuplicate(m, rep);
+          await wf.markDuplicate(m, rep, { idempotencyKey: operationKey + ":" + createHash("sha256").update(JSON.stringify([m, rep])).digest("hex") });
         }
         deps.audit.append({
           actor: "human",
@@ -2015,7 +2403,7 @@ export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
       }
       if (p.action === "clone") {
         if (!p.params?.sourceKey) throw new TypedError("E_VALIDATION", "克隆缺少源单号");
-        const res = await wf.clone(p.params.sourceKey, p.params.overrides ?? {});
+        const res = await wf.clone(p.params.sourceKey, p.params.overrides ?? {}, { idempotencyKey: requireMutationKey(p.idempotencyKey) });
         deps.audit.append({
           actor: "human",
           action: "dup.clone",
@@ -2035,6 +2423,8 @@ export interface McpHandlersDeps {
   exportRoot: string;
   selectExportPath?: (suggestedFileName: string) => Promise<string | null>;
   /** 凭证保管：headers 的 vault:// 引用只在此读写，配置文件与 IPC 响应都不带明文。 */
+  /** Stdio MCP starts child processes and must be explicitly enabled by the host. */
+  allowStdio?: boolean;
   vault?: {
     set(entry: string, value: string): Promise<void>;
     get(entry: string): Promise<string>;
@@ -2087,7 +2477,7 @@ async function listVaultEntries(vault: McpHandlersDeps["vault"]): Promise<string
 /**
  * 启动时迁移内置服务器 headers 里的遗留明文 Token：搬进 vault，配置换成 vault:// 引用。
  * 旧版本与手工编辑会把 Token 直接写在 headers 里，此时编辑弹窗只看 vault 会误显示「未配置」。
- * 失败不抛：迁移只是修数据，不该挡住应用启动。返回被迁移的条目名（无值），供日志使用。
+ * 受控读取原文件并原子替换；失败由装配层报告，不回写空 fallback。返回条目名而非凭证值。
  */
 export async function migrateBuiltinHeaderSecrets(
   store: McpConfigStore,
@@ -2096,26 +2486,25 @@ export async function migrateBuiltinHeaderSecrets(
   if (!vault) return [];
   const entries = await listVaultEntries(vault);
   const done: string[] = [];
-  for (const server of store.load().config.servers) {
-    const preset = builtinPreset(server.id);
-    if (!preset) continue;
-    try {
+  const changed = await store.migrateLegacySecrets(async (raw) => {
+    // The store validates legacy shape and permits only literal-to-Vault substitutions on commit.
+    const snapshot = raw as McpConfig;
+    const servers: McpServerConfig[] = [];
+    for (const server of snapshot.servers) {
+      const preset = builtinPreset(server.id);
+      if (!preset) { servers.push(server); continue; }
       const { config, migrated } = await migrateHeaderSecrets(
-        server,
-        preset.secrets,
-        (entry, value) => vault.set(entry, value),
-        entries,
+        server, preset.secrets, (entry, value) => vault.set(entry, value), entries,
       );
-      if (migrated.length === 0) continue;
-      store.upsertServer(config);
+      servers.push(config);
       for (const item of migrated) {
         entries.push(item.entry);
         done.push(`${item.serverId}:${item.header}→vault://${item.entry}`);
       }
-    } catch {
-      continue;
     }
-  }
+    return { ...snapshot, servers };
+  });
+  if (!changed) return [];
   return done;
 }
 
@@ -2183,6 +2572,22 @@ async function reconnectServersUsingEntry(deps: McpHandlersDeps, entry: string):
 }
 
 export function createMcpHandlers(deps: McpHandlersDeps) {
+  const syncManager = (): void => {
+    const failed = (): void => {
+      deps.manager.emit("syncFailed", new Error("MCP configuration synchronization failed"));
+    };
+    try { void Promise.resolve(deps.manager.sync()).catch(failed); } catch { failed(); }
+  };
+  const assertStdioAllowed = (server: unknown): void => {
+    if (
+      server &&
+      typeof server === "object" &&
+      (server as { transport?: unknown }).transport === "stdio" &&
+      deps.allowStdio === false
+    ) {
+      throw new TypedError("E_PERMISSION", "MCP stdio 子进程未获明确授权");
+    }
+  };
   return {
     list(): McpListItem[] {
       const status = deps.manager.listServers();
@@ -2217,6 +2622,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
     },
     add(payload: unknown): { id: string } {
       const p = payload as McpServerConfig;
+      assertStdioAllowed(p);
       // 内置模板不带地址，用户没填就直接拦下，报出缺哪几项而不是抛 schema 报错。
       const preset = builtinPreset(p.id);
       if (preset) {
@@ -2232,7 +2638,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       deps.store.upsertServer(p);
       // 用户手动加回内置 id：解除删除记录，后续播种恢复正常。
       if (isBuiltinServerId(p.id)) deps.store.clearBuiltinRemoved(p.id);
-      deps.manager.sync();
+      syncManager();
       return { id: p.id };
     },
     /** 单个服务器详情（可视化编辑弹窗数据源；headers 只回引用不回明文）。 */
@@ -2275,6 +2681,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       if (!current) throw new TypedError("E_NOT_FOUND", `MCP 服务器不存在: ${id}`);
       // 内置服务器的 headers 允许改地址类字段，但 vault:// 引用位不能被明文覆盖。
       const next = { ...current, ...p, id } as McpServerConfig;
+      assertStdioAllowed(next);
       const preset = builtinPreset(id);
       if (preset) {
         const headers = { ...(next.headers ?? {}) };
@@ -2308,7 +2715,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
           error instanceof Error ? error.message : "MCP 服务器配置校验失败",
         );
       }
-      deps.manager.sync();
+      syncManager();
       return { id };
     },
     /** 写入服务器凭证到 vault（值只进 vault，不进配置文件，也不回显）。 */
@@ -2320,7 +2727,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       const value = typeof p.value === "string" ? p.value.trim() : "";
       if (!value) {
         await deps.vault.delete(entry).catch(() => undefined);
-        deps.manager.sync();
+        syncManager();
         return { entry, configured: false };
       }
       await deps.vault.set(entry, value);
@@ -2344,6 +2751,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       let imported = 0;
       let updated = 0;
       for (const server of p.servers) {
+        assertStdioAllowed(server);
         if (!server || typeof server.id !== "string" || server.id.length === 0) {
           throw new TypedError("E_VALIDATION", "MCP JSON 配置包含无效服务器 id");
         }
@@ -2365,7 +2773,7 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
           error instanceof Error ? error.message : "MCP JSON 配置校验失败",
         );
       }
-      deps.manager.sync();
+      syncManager();
       return {
         imported,
         updated,
@@ -2414,11 +2822,26 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
       deps.store.removeServer(p.id);
       // 内置服务器被删掉后记账，避免下次启动播种又塞回来。
       if (isBuiltinServerId(p.id)) deps.store.markBuiltinRemoved(p.id);
-      deps.manager.sync();
+      syncManager();
       return { id: p.id };
     },
     async test(payload: unknown): Promise<TestConnectionResult> {
-      return deps.manager.test(payload as McpServerConfig);
+      const server = payload as McpServerConfig;
+      assertStdioAllowed(server);
+      if (vaultEntriesOf(server).length > 0) {
+        // Draft endpoint/command must not rebind an existing Vault capability. Resolve the stored
+        // snapshot only; new endpoints must first be configured through the trusted config path.
+        const stored = deps.store.load().config.servers.find((item) => item.id === server.id);
+        const binding = (item: McpServerConfig): string => JSON.stringify({
+          transport: item.transport, url: item.url, command: item.command,
+          args: item.args ?? [], env: item.env ?? {}, headers: item.headers ?? {}, auth: item.auth,
+        });
+        if (!stored || binding(stored) !== binding(server)) {
+          throw new TypedError("E_PERMISSION", "草稿测试不能将 Vault 凭证绑定到新地址或命令；请使用已保存配置");
+        }
+        return deps.manager.test(structuredClone(stored));
+      }
+      return deps.manager.test(server);
     },
     async reconnect(payload: unknown): Promise<McpListItem> {
       const p = (payload ?? {}) as { id?: string };
@@ -2504,8 +2927,66 @@ export function createJiraMcpHandlers(deps: {
   };
 }
 
+export function createMcpJiraRestClient(
+  configStore: JiraMcpConfigStore,
+  mcpStore: McpConfigStore,
+  vault: FileVault,
+  idempotencyDir: string,
+): JiraRestClient | undefined {
+  const jiraConfig = configStore.load();
+  if (!jiraConfig) return undefined;
+  const server = mcpStore.load().config.servers.find((item) => item.id === jiraConfig.serverId);
+  const baseUrl = server?.headers?.["X-JIRA-URL"]?.trim();
+  const tokenRef = server?.headers?.["X-JIRA-TOKEN"];
+  const entry = tokenRef ? parseVaultRef(tokenRef) : null;
+  if (!baseUrl) return undefined;
+  const clientOptions = {
+    baseUrl: baseUrl.replace(/\/$/, ""),
+    idempotencyDir,
+    deployment: "auto" as const,
+    auth: { type: "bearer" as const },
+    tokenProvider: async () => {
+      try {
+        return await vault.get(entry ?? "mcp-jira-token");
+      } catch {
+        throw new TypedError("E_AUTH", "Jira MCP Token 未配置");
+      }
+    },
+  };
+  return new JiraRestClient(clientOptions);
+}
+
+export function createConfiguredJiraRestClient(
+  configFile: string,
+  vaultDir: string,
+  idempotencyDir: string,
+): JiraRestClient | undefined {
+  if (!fs.existsSync(configFile)) return undefined;
+  const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
+    jira?: { instanceUrl?: string; deployment?: "auto" | "cloud" | "server"; auth?: { type: "bearer" } | { type: "basic"; email: string } };
+  };
+  if (!cfg.jira?.instanceUrl) return undefined;
+  const vault = new FileVault(vaultDir);
+  const clientOptions = {
+    baseUrl: cfg.jira.instanceUrl.replace(/\/$/, ""),
+    idempotencyDir,
+    deployment: cfg.jira.deployment ?? "auto",
+    auth: cfg.jira.auth ?? { type: "bearer" as const },
+    tokenProvider: async () => {
+      try {
+        return await vault.get("jira-pat");
+      } catch {
+        throw new TypedError("E_AUTH", "Jira PAT 未配置（设置页 vault 向导写入条目 jira-pat）");
+      }
+    },
+  };
+  return new JiraRestClient(clientOptions);
+}
+
 // Electron 组装：工作区 DB + 配置里的 Jira 实例（凭证经 vault 解析，S15 无凭证时返回 E_AUTH 提示）。
 export interface IpcRegistrationOptions {
+  /** Host-native approval only; no renderer-supplied confirmation boolean. */
+  confirmMcpTool?: ConfirmMcpTool;
   selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
   selectDataBackupExportDirectory?: (suggestedName: string) => Promise<string | null>;
   selectDataBackupImportDirectory?: () => Promise<string | null>;
@@ -2514,6 +2995,23 @@ export interface IpcRegistrationOptions {
   selectAgentDirectory?: () => Promise<string | null>;
   selectReportDirectory?: () => Promise<string | null>;
   jiraMcpSource?: JiraTicketSource;
+  /** Injectable task runtime boundary for isolated integration tests and controlled hosts. */
+  agentExecution?: AgentExecutionService;
+  repairWorkspace?: RepairWorkspace;
+  validationCommands?: () => readonly ValidationCommand[];
+  validationRunner?: ValidationRunner;
+}
+
+function readAllowMcpStdio(configFile: string): boolean {
+  try {
+    if (!fs.existsSync(configFile)) return false;
+    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
+      security?: { mcp?: { allowStdio?: unknown } };
+    };
+    return config.security?.mcp?.allowStdio === true;
+  } catch {
+    return false;
+  }
 }
 
 function readConfiguredMcpSkillCatalogServerId(configFile: string): string | undefined {
@@ -2548,7 +3046,14 @@ function createProviderProfileSnapshotService(
           permissions: ["read"],
           // The task starts with the host's read-only Gateway surface. Dynamic Skills
           // remain separately snapshotted by ApplicationSkillActivationService.
-          mcpTools: ["source.read", "source.search", "source.list", "jira.getIssue", "jira.search", "jira.getAttachment"],
+          mcpTools: [
+            "source.read",
+            "source.search",
+            "source.list",
+            "jira.getIssue",
+            "jira.search",
+            "jira.getAttachment",
+          ],
           skillIds: [],
           externalDataBoundary: { jira: true, logs: true, source: true, network: false },
           fallback: llm.fallback,
@@ -2556,6 +3061,33 @@ function createProviderProfileSnapshotService(
     };
   } catch {
     return undefined;
+  }
+}
+
+function readConfiguredValidationCommands(configFile: string): ValidationCommand[] {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
+      workspace?: { validation?: { commands?: unknown } };
+    };
+    const commands = cfg.workspace?.validation?.commands;
+    if (!Array.isArray(commands)) return [];
+    return commands.filter((value): value is ValidationCommand => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      const item = value as Record<string, unknown>;
+      return (
+        typeof item.command === "string" &&
+        item.command.trim().length > 0 &&
+        (item.args === undefined ||
+          (Array.isArray(item.args) && item.args.every((arg) => typeof arg === "string"))) &&
+        (item.label === undefined || typeof item.label === "string") &&
+        (item.timeoutMs === undefined ||
+          (typeof item.timeoutMs === "number" &&
+            Number.isInteger(item.timeoutMs) &&
+            item.timeoutMs >= 1000))
+      );
+    });
+  } catch {
+    return [];
   }
 }
 
@@ -2574,29 +3106,44 @@ function readMaxConcurrentTasks(configFile: string): number {
 }
 
 export function registerIpcHandlers(
-  ipcMain: Electron.IpcMain,
+  ipcMain: IpcMainHandlePort,
   broadcast: (topic: string, payload: unknown) => void,
   options: IpcRegistrationOptions = {},
-): void {
+): { close(): Promise<void>; suspend(): void; resume(): void } {
   const home = agentHome();
   const paths = workspacePaths(home);
   ensureWorkspace(paths);
+  ensureBuiltinApplicationSkills(paths.root, paths.userConfigFile);
   const db = openDatabase(path.join(paths.root, "storage.db"));
   // MCP 先于工单域初始化：工单数据读取必须通过独立 Jira MCP 配置。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
   // 内置模板不带服务地址，因此不能在启动时播种（http 缺 url 过不了 schema）。
   // 用户在「MCP 管理 > 内置模板」填好地址后由 mcp.add 落盘。
   const mcpVault = new FileVault(paths.vaultDir);
+  const allowStdio = readAllowMcpStdio(paths.userConfigFile);
+  const mcpAudit = new AuditWriter(db);
   const mcpManager = new McpManager(mcpStore, {
     resolveSecret: (entry) => mcpVault.get(entry),
+    allowStdio,
+    quotaStore: new SqliteMcpQuotaStore(db),
+    authorizeToolCall: createMcpToolAuthorizer(options.confirmMcpTool, ({ action, record }) => {
+      mcpAudit.append({ actor: action === "approval.approved" || action === "approval.rejected" ? "human" : "system", action, payload: { approvalId: record?.approvalId, kind: record?.kind, payloadHash: record?.payloadHash, status: record?.status } });
+    }),
   });
+  mcpManager.on("syncFailed", () => {
+    broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" });
+    mcpAudit.append({ actor: "system", action: "mcp.config_sync_failed", payload: {} });
+  });
+  const syncMcp = (): void => { void mcpManager.sync().catch(() => broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" })); };
+  // Health is owned by the unified Scheduler; retain only config watching here.
+  void mcpManager.startWatching().catch(() => broadcast("mcp.status_changed", { state: "FAILED", reason: "config_watch_failed" }));
   // 遗留明文 Token 迁移进 vault（异步不阻塞装配；迁移写盘后 sync 会按 diff 重建受影响连接）。
   void migrateBuiltinHeaderSecrets(mcpStore, mcpVault)
     .then((done) => {
-      if (done.length > 0) mcpManager.sync();
+      if (done.length > 0) syncMcp();
     })
-    .catch(() => undefined);
-  mcpManager.sync();
+    .catch(() => broadcast("mcp.status_changed", { state: "FAILED", reason: "credential_migration_failed" }));
+  syncMcp();
   const jiraMcpStore = new JiraMcpConfigStore(path.join(paths.root, "jira-mcp.json"));
   const jiraMcpSource = options.jiraMcpSource ?? new JiraMcpTicketSource(jiraMcpStore, mcpManager);
   const deps: SearchHandlersDeps = {
@@ -2604,29 +3151,49 @@ export function registerIpcHandlers(
     tickets: new TicketDao(db),
     jiraMcp: jiraMcpSource,
   };
-  let jira: JiraRestClient | undefined;
-  // Jira 客户端：读配置 jira.instanceUrl；PAT 从 vault 条目 jira-pat 解析（凭证不入配置）。
   const configFile = paths.userConfigFile;
-  if (fs.existsSync(configFile)) {
-    const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
-      jira?: { instanceUrl?: string };
-    };
-    if (cfg.jira?.instanceUrl) {
-      const vault = new FileVault(paths.vaultDir);
-      jira = new JiraRestClient({
-        baseUrl: cfg.jira.instanceUrl.replace(/\/$/, ""),
-        tokenProvider: async () => {
-          try {
-            return await vault.get("jira-pat");
-          } catch {
-            throw new TypedError("E_AUTH", "Jira PAT 未配置（设置页 vault 向导写入条目 jira-pat）");
-          }
-        },
-      });
-    }
-  }
-  const handlers = createSearchHandlers(deps);
-  const repo = createRepoHandlers({ configFile, selectDirectory: options.selectSourceDirectory });
+  const jiraEffectsDir = path.join(paths.root, "jira-effects");
+  // 优先使用显式 REST 配置；否则复用 Jira MCP 选中的站点地址和 vault Token。
+  const jira = createConfiguredJiraRestClient(configFile, paths.vaultDir, jiraEffectsDir);
+  const effectiveJira =
+    jira ?? createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir);
+  // Resolve configuration afresh at dispatch: rotated/removed endpoints never keep a stale credential route.
+  mcpManager.registerRestProvider(createJiraRestProvider(() =>
+    createConfiguredJiraRestClient(configFile, paths.vaultDir, jiraEffectsDir) ??
+    createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir)), JIRA_REST_READ_TOOLS);
+  const imageFetch = async (url: string): Promise<{ mimeType: string; bytes: Buffer }> => {
+    if (!effectiveJira) throw new TypedError("E_AUTH", "未配置 Jira 图片访问");
+    return effectiveJira.fetchImage(url);
+  };
+  // One source manager/index generation is shared by Settings IPC and Agent Toolbox reads.
+  // This prevents a Toolbox call from observing a different repository snapshot than the UI.
+  const sourceManager = new RepoManager({ reposRoot: paths.repos });
+  const sourceService = new SourceIndexService({
+    manager: sourceManager,
+    indexRoot: path.join(paths.root, "index"),
+  });
+  const sourceIndex = createSourceIndexHandlers({
+    configFile,
+    reposRoot: paths.repos,
+    indexRoot: path.join(paths.root, "index"),
+    manager: sourceManager,
+    service: sourceService,
+  });
+  const sourceAndGit = createToolboxSourceAndGitPorts({
+    manager: sourceManager,
+    service: sourceService,
+    // status() refreshes config and rejects a disabled/unconfigured repository before every read.
+    allowRepository: (repoId) => {
+      sourceIndex.status({ repoId });
+    },
+    // Registry carries this host-only scope; direct port calls remain denied by default.
+    canReadDiff: (_input, context) => context.approvedTools?.includes("git.diff") === true,
+  });
+  const repo = createRepoHandlers({
+    configFile,
+    selectDirectory: options.selectSourceDirectory,
+    sourceIndex,
+  });
   const defaultDownloadRoot = path.join(os.homedir(), "Downloads");
   const logDownload = createLogDownloadHandlers({ configFile, defaultRoot: defaultDownloadRoot });
   const downloadRootResolver = () => readConfiguredDownloadRoot(configFile, defaultDownloadRoot);
@@ -2634,20 +3201,104 @@ export function registerIpcHandlers(
   const aria2 = new Aria2Downloader();
 
   // S14 业务闭环：GateManager（G4）+ 审计写入（先脱敏）+ workflow 装配。
-  const gate = new GateManager();
   const audit = new AuditWriter(db);
-  const workflow = jira
+  const taskLogs = new TaskLogDao(db);
+  const cases = new CaseDao(db);
+  const toolbox = createToolboxRuntime({
+    jiraMcp: jiraMcpSource,
+    jira: effectiveJira,
+    sourceAndGit,
+    logs: createTaskLogToolboxStore(taskLogs),
+    cases: createCaseToolboxStore(cases),
+    audit,
+    resultRoot: paths.root,
+  });
+  publishTaskTimeline(audit, broadcast);
+  const approvalDao = new ApprovalDao(db);
+  const approvalStore: ApprovalStore = {
+    upsert(record: ApprovalRecord): void {
+      approvalDao.upsert({
+        id: record.approvalId,
+        task_id: record.taskId,
+        kind: record.kind,
+        status: record.status,
+        approver_note: record.approverNote ?? null,
+        created_at: String(record.createdAt),
+        decided_at: record.decidedAt === undefined ? null : String(record.decidedAt),
+        payload_json: JSON.stringify(record.payload),
+        payload_hash: record.payloadHash,
+        ticket_key: record.ticketKey ?? null,
+        transition_id: record.transitionId ?? null,
+        expires_at: String(record.expiresAt),
+        consumed_at: record.consumedAt === undefined ? null : String(record.consumedAt),
+      });
+    },
+    get(approvalId: string): ApprovalRecord | undefined {
+      const row = approvalDao.get(approvalId);
+      if (!row) return undefined;
+      let payload: unknown = {};
+      try {
+        payload = row.payload_json ? JSON.parse(row.payload_json) : {};
+      } catch {
+        payload = {};
+      }
+      return {
+        approvalId: row.id,
+        taskId: row.task_id,
+        kind: row.kind as ApprovalRecord["kind"],
+        payload,
+        status: row.status as ApprovalRecord["status"],
+        approverNote: row.approver_note ?? undefined,
+        createdAt: Number(row.created_at),
+        decidedAt: row.decided_at ? Number(row.decided_at) : undefined,
+        expiresAt: row.expires_at ? Number(row.expires_at) : 0,
+        consumedAt: row.consumed_at ? Number(row.consumed_at) : undefined,
+        payloadHash: row.payload_hash ?? "",
+        ticketKey: row.ticket_key ?? undefined,
+        transitionId: row.transition_id ?? undefined,
+      };
+    },
+    consume(approvalId, expected, now): boolean {
+      return approvalDao.consume(approvalId, expected, now);
+    },
+  };
+  const gate = new GateManager({
+    store: approvalStore,
+    audit: ({ action, record, detail }: GateAuditRecord) =>
+      audit.append({
+        actor:
+          action === "approval.approved" || action === "approval.rejected" ? "human" : "system",
+        action,
+        taskId: record?.taskId,
+        payload: {
+          approvalId: record?.approvalId,
+          kind: record?.kind,
+          ticketKey: record?.ticketKey,
+          transitionId: record?.transitionId,
+          payloadHash: record?.payloadHash,
+          status: record?.status,
+          expiresAt: record?.expiresAt,
+          decidedAt: record?.decidedAt,
+          consumedAt: record?.consumedAt,
+          ...detail,
+        },
+      }),
+  });
+  const workflow = effectiveJira
     ? new JiraWorkflowService({
-        jira,
+        jira: effectiveJira,
         gate,
         audit: (event, payload) => audit.append({ actor: "ui", action: event, payload }),
       })
     : undefined;
   const ticket = createTicketHandlers({
     tickets: deps.tickets,
+    audit,
     jiraMcp: jiraMcpSource,
-    jira,
+    // 附件详情与手动下载也复用 MCP fallback，避免 UI 与任务流水线对 Jira 能力判断不一致。
+    jira: effectiveJira,
     workflow,
+    imageFetch,
     pullState: new PullStateDao(db),
     filters: new FilterDao(db),
     downloadRoot: defaultDownloadRoot,
@@ -2661,8 +3312,10 @@ export function registerIpcHandlers(
   const skillStore = new SkillStore({
     userDir: paths.skills,
     stateFile: path.join(paths.root, "skills-state.json"),
+    providerIds: () => readConfiguredSkillProviderIds(configFile),
   });
   const skill = createSkillHandlers({
+    providerIds: () => readConfiguredSkillProviderIds(configFile),
     store: skillStore,
     selectDirectory: options.selectSkillDirectory,
   });
@@ -2674,6 +3327,14 @@ export function registerIpcHandlers(
     configFile,
     mcpVault,
     paths.workspaces,
+    {
+      onLlmAudit: event => audit.append({ actor: "system", action: event.type, payload: event }),
+      onLlmUsage: event => audit.append({ actor: "system", action: "llm.usage", payload: event }),
+      jiraLogDownloader: effectiveJira
+        ? new JiraLogDownloader({ jira: effectiveJira, downloadRoot: downloadRootResolver })
+        : undefined,
+      toolbox,
+    },
   );
   const localSkillCatalog = new LocalSkillRootProvider(new SkillRootStore(configFile), {
     snapshotsRoot: paths.workspaces,
@@ -2686,6 +3347,7 @@ export function registerIpcHandlers(
       : [],
   );
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
+    onAgentEvent: event => audit.append({ actor: "system", action: event.type, taskId: "taskId" in event ? event.taskId : undefined, payload: event }),
     // Local Roots always work independently; an MCP catalog is explicit and read-only.
     skillCatalog,
     onSkillActivation: (event) =>
@@ -2700,20 +3362,36 @@ export function registerIpcHandlers(
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
+  const repairWorkspace = options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
   const registry = new TaskRegistry(
     {
       tickets: deps.tickets,
       tasks: taskDao,
+      taskLogs,
       audit,
       gate,
-      jira,
-      // 未配置 REST 实例时用 Jira MCP 取单兜底（工单中心的列表也来自这个源）。
+      // 显式 REST 优先；没有 REST 时复用 Jira MCP 的站点和 Vault Token，
+      // 让 N1 取单与 N2 日志附件下载使用同一个有效 Jira 客户端。
+      jira: effectiveJira,
+      // 仍保留 Jira MCP 取单兜底（例如 MCP 提供了非 REST 的取单能力）。
       ticketSource: jiraMcpSource,
       workflow,
       downloadRoot: defaultDownloadRoot,
       downloadRootResolver,
       sourceRepositories: () => readConfiguredSourceRepositories(configFile),
-      agentExecution: agents,
+      agentExecution: options.agentExecution ?? agents,
+      repairWorkspace,
+      validationCommands:
+        options.validationCommands ?? (() => readConfiguredValidationCommands(configFile)),
+      validationRunner: options.validationRunner ?? new ExecValidationRunner(),
+      validationLogRoot: path.join(paths.workspaces, "validation-logs"),
+      repositoryLockRoot: path.join(paths.root, "repository-locks"),
+      recoveryValidator: new RuntimeTaskRecoveryValidator({
+        tasks: taskDao,
+        ticketSource: effectiveJira ?? jiraMcpSource,
+        repairWorkspace,
+        workflow,
+      }),
       ...(providerProfile ? { providerProfile } : {}),
       onEvent: broadcast,
       upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
@@ -2729,6 +3407,43 @@ export function registerIpcHandlers(
     audit,
     tickets: deps.tickets,
   });
+  const handlers = createSearchHandlers({
+    ...deps,
+    taskByTicket: (ticketKey) => {
+      const live = registry.byTicket(ticketKey);
+      if (live) {
+        return {
+          phase: live.state.phase,
+          status: live.state.status,
+          queueState: live.queueState,
+          group: taskGroupOf(live.state.phase, live.state.status, live.pending !== null),
+        };
+      }
+      const persisted = taskDao.latestByTicket(ticketKey);
+      if (!persisted) return undefined;
+      const view = rowToView(persisted, deps.tickets);
+      return {
+        phase: view.phase,
+        status: view.status,
+        queueState: view.queueState,
+        group: view.group,
+      };
+    },
+  });
+
+  // P1-08: one main-process periodic scheduler; individual services keep their own state ownership.
+  const scheduler = createApplicationScheduler({
+    configFile,
+    workspaceRoot: paths.root,
+    mcpManager,
+    ticket,
+    sourceIndex,
+    logDownload,
+    registry,
+    broadcast,
+  });
+  scheduler.start();
+  const schedulerIpc = createSchedulerIpcHandlers(scheduler);
 
   // S19 报告导出（默认目录 reports/<key>/，UI §7.5）。
   const report = createReportHandlers({
@@ -2762,6 +3477,7 @@ export function registerIpcHandlers(
     exportRoot: paths.backups,
     selectExportPath: options.selectMcpExportPath,
     vault: mcpVault,
+    allowStdio,
   });
   mcpManager.on("serverStateChanged", (e: { id: string; to: string }) => {
     broadcast("mcp.status_changed", { serverId: e.id, state: e.to });
@@ -2777,7 +3493,7 @@ export function registerIpcHandlers(
     db,
     selectExportDirectory: options.selectDataBackupExportDirectory,
     selectImportDirectory: options.selectDataBackupImportDirectory,
-    onImported: () => mcpManager.sync(),
+    onImported: syncMcp,
   });
 
   ipcMain.handle("ticket.searchLocal", (_e, payload: unknown) => handlers.searchLocal(payload));
@@ -2791,6 +3507,7 @@ export function registerIpcHandlers(
   ipcMain.handle("ticket.attachment.download", (_e, payload: unknown) =>
     ticket.attachmentDownload(payload),
   );
+  ipcMain.handle("ticket.image.fetch", (_e, payload: unknown) => ticket.imageFetch(payload));
   ipcMain.handle("ticket.refreshStatus", (_e, payload: unknown) => ticket.refreshStatus(payload));
   ipcMain.handle("ticket.transition", (_e, payload: unknown) => ticket.transition(payload));
   ipcMain.handle("ticket.comment", (_e, payload: unknown) => ticket.comment(payload));
@@ -2805,9 +3522,16 @@ export function registerIpcHandlers(
   ipcMain.handle("filter.import", (_e, payload: unknown) => filter.import(payload));
   ipcMain.handle("task.create", (_e, payload: unknown) => task.create(payload));
   ipcMain.handle("task.queue", (_e, payload: unknown) => task.queue(payload));
+  ipcMain.handle("task.moveToFront", (_e, payload: unknown) => task.moveToFront(payload));
+  ipcMain.handle("task.removeFromQueue", (_e, payload: unknown) => task.removeFromQueue(payload));
+  ipcMain.handle("task.pauseInQueue", (_e, payload: unknown) => task.pauseInQueue(payload));
+  ipcMain.handle("task.pauseQueue", () => task.pauseQueue());
+  ipcMain.handle("task.resumeQueue", () => task.resumeQueue());
+  ipcMain.handle("task.queueSnapshot", () => task.queueSnapshot());
   ipcMain.handle("task.list", (_e, payload: unknown) => task.list(payload));
   ipcMain.handle("task.get", (_e, payload: unknown) => task.get(payload));
   ipcMain.handle("task.records", (_e, payload: unknown) => task.records(payload));
+  ipcMain.handle("task.timeline.get", (_e, payload: unknown) => task.timeline(payload));
   ipcMain.handle("task.pause", (_e, payload: unknown) => task.pause(payload));
   ipcMain.handle("task.abort", (_e, payload: unknown) => task.abort(payload));
   ipcMain.handle("task.resume", (_e, payload: unknown) => task.resume(payload));
@@ -2819,6 +3543,10 @@ export function registerIpcHandlers(
   ipcMain.handle("repo.selectDirectory", () => repo.selectDirectory());
   ipcMain.handle("repo.add", (_e, payload: unknown) => repo.add(payload));
   ipcMain.handle("repo.remove", (_e, payload: unknown) => repo.remove(payload));
+  registerSourceIndexIpcHandlers(ipcMain, sourceIndex);
+  // Keep literal registrations here so the repository IPC contract audit can verify production wiring.
+  ipcMain.handle("scheduler.status", () => schedulerIpc.status());
+  ipcMain.handle("scheduler.setEnabled", (_e, payload: unknown) => schedulerIpc.setEnabled(payload));
   const download = createDownloadHandlers({
     aria2,
     downloadRootResolver,
@@ -2896,6 +3624,8 @@ export function registerIpcHandlers(
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
+  ipcMain.handle("mcp.callTool", (_e, payload: unknown) => mcp.callTool(payload));
+  ipcMain.handle("mcp.messages", () => mcp.messages());
   ipcMain.handle("mcp.add", (_e, payload: unknown) => mcp.add(payload));
   ipcMain.handle("mcp.get", (_e, payload: unknown) => mcp.get(payload));
   ipcMain.handle("mcp.builtins", () => mcp.builtins());
@@ -2911,4 +3641,12 @@ export function registerIpcHandlers(
   ipcMain.handle("jiraMcp.getConfig", () => jiraMcp.getConfig());
   ipcMain.handle("jiraMcp.saveConfig", (_e, payload: unknown) => jiraMcp.saveConfig(payload));
   ipcMain.handle("jiraMcp.test", () => jiraMcp.test());
+  return {
+    suspend: () => scheduler.suspend(),
+    resume: () => scheduler.resume(),
+    close: async () => {
+      await scheduler.stop();
+      await mcpManager.closeAll();
+    },
+  };
 }

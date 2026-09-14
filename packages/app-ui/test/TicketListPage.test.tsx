@@ -140,6 +140,115 @@ describe("工单中心 Jira MCP 必填门禁", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+
+  it("批量开始展示按输入顺序返回的部分失败", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "ticket.searchNaturalLanguage") {
+        return {
+          ok: true,
+          data: [
+            { key: "MX-10", title: "登录失败", status: "Open", source: "jira" },
+            { key: "MX-11", title: "登录超时", status: "Open", source: "jira" },
+          ],
+        };
+      }
+      if (channel === "task.queue") {
+        return {
+          ok: true,
+          data: {
+            queued: ["task-10"],
+            results: [
+              { key: "MX-10", ok: true, taskId: "task-10" },
+              { key: "MX-11", ok: false, error: { code: "E_CONFLICT", message: "已有任务" } },
+            ],
+          },
+        };
+      }
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<TicketListPage bridge={bridge} onOpen={vi.fn()} onStartTask={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText("自然语言查询"), { target: { value: "登录问题" } });
+    await waitFor(() =>
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name: "MCP 自然语言查询" }).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "MCP 自然语言查询" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "选择 MX-10" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择 MX-11" }));
+    fireEvent.click(screen.getByRole("button", { name: "批量开始" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("task.queue", { keys: ["MX-10", "MX-11"] }),
+    );
+    expect(await screen.findByRole("status")).toHaveProperty(
+      "textContent",
+      "已排队 1 条，1 条失败：MX-11：已有任务",
+    );
+    expect(screen.getByText("排队中")).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "选择 MX-10" }).checked).toBe(
+      false,
+    );
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "选择 MX-11" }).checked).toBe(
+      true,
+    );
+  });
+
+  it("展示 Jira 与本地双徽标，并按本地任务分组筛选", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "ticket.searchNaturalLanguage") {
+        return {
+          ok: true,
+          data: [
+            {
+              key: "MX-20",
+              title: "正在分析的工单",
+              status: "Open",
+              source: "jira",
+              localStatus: "active",
+              localPhase: "ANALYZING",
+              localTaskStatus: "RUNNING",
+            },
+            {
+              key: "MX-21",
+              title: "失败的工单",
+              status: "Open",
+              source: "jira",
+              localStatus: "failed",
+              localPhase: "FAILED",
+              localTaskStatus: "FAILED",
+            },
+          ],
+        };
+      }
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<TicketListPage bridge={bridge} onOpen={vi.fn()} onStartTask={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText("自然语言查询"), { target: { value: "任务状态" } });
+    await waitFor(() =>
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name: "MCP 自然语言查询" }).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "MCP 自然语言查询" }));
+
+    const activeRow = (await screen.findByRole("button", { name: "MX-20" })).closest("tr");
+    expect(activeRow?.textContent).toContain("Open");
+    expect(activeRow?.textContent).toContain("分析中");
+
+    fireEvent.change(screen.getByLabelText("分组"), { target: { value: "failed" } });
+    expect(screen.queryByRole("button", { name: "MX-20" })).toBeNull();
+    const failedRow = screen.getByRole("button", { name: "MX-21" }).closest("tr");
+    expect(failedRow?.textContent).toContain("Open");
+    expect(failedRow?.textContent).toContain("失败");
+  });
+
   it("默认显示 MCP 查询，并可切换至 Jira 条件查询", async () => {
     const bridge: IpcBridge = {
       invoke: async (channel) =>
@@ -397,6 +506,44 @@ describe("工单中心 Jira MCP 必填门禁", () => {
         expect.objectContaining({ projectName: "MX" }),
       ),
     );
+  });
+
+  it("增量拉取中途失败时保留已拉取结果并明确显示部分成功", async () => {
+    let pullCalls = 0;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "ticket.pull") {
+        pullCalls += 1;
+        if (pullCalls === 1) {
+          return {
+            ok: true,
+            data: {
+              issues: [{ key: "MX-801", title: "第一页工单", status: "Open" }],
+              nextCursor: 1,
+              total: 2,
+              stats: { fingerprint: "MX:all", totalFetched: 1, finished: false },
+            },
+          };
+        }
+        return { ok: false, error: { code: "E_SERVER", message: "远端分页断开" } };
+      }
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<TicketListPage bridge={bridge} onOpen={vi.fn()} onStartTask={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Jira 条件查询" }));
+    fireEvent.change(screen.getByLabelText("模块名称"), { target: { value: "MX" } });
+    await waitFor(() =>
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "增量拉取" }).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "增量拉取" }));
+    const error = await screen.findByRole("alert");
+    expect(error.textContent).toContain("已拉取 1 条，后续拉取失败：远端分页断开");
+    expect(error.textContent).toContain("已保留已拉取结果，可再次点击增量拉取继续");
+    expect(screen.getByText("MX-801")).toBeTruthy();
   });
 
   it("停止拉取时保留当前页，后续从主进程保存的游标续拉", async () => {

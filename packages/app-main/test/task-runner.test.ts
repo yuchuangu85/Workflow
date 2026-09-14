@@ -3,13 +3,14 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
-import type { JiraRestClient } from "@mx/jira-client";
-import { GateManager } from "@mx/task-core";
-import type { JiraWorkflowService } from "@mx/task-core";
-import type { JiraTicket } from "@mx/jira-client";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import type { JiraRestClient } from "@jira/jira-client";
+import { GateManager } from "@jira/task-core";
+import type { JiraWorkflowService } from "@jira/task-core";
+import type { JiraTicket } from "@jira/jira-client";
 import { findLogDownloadSources, TaskRegistry, type TaskRunner } from "../src/task-runner";
-import { AgentSkillBlockedError } from "../src/agent-service";
+import type { AgentExecutionService } from "../src/agent-service";
+import type { RepairWorkspace, ValidationRunner } from "../src/repair-runtime";
 
 function fakeTicket(key: string): JiraTicket {
   return {
@@ -34,6 +35,8 @@ function fakeTicket(key: string): JiraTicket {
 }
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-runner-"));
+fs.writeFileSync(path.join(dir, "Main.kt"), "fun main() {}\n");
+fs.writeFileSync(path.join(dir, "CheckoutViewModel.kt"), "class CheckoutViewModel {}\n");
 const db = openDatabase(path.join(dir, "t.db"));
 const tickets = new TicketDao(db);
 const tasks = new TaskDao(db);
@@ -55,32 +58,60 @@ const workflow = {
   },
 } as unknown as JiraWorkflowService;
 
-const registry = new TaskRegistry(
-  {
-    tickets,
-    tasks,
-    audit,
-    gate,
-    jira: fakeJira,
-    workflow,
-    downloadRoot: path.join(dir, "downloads"),
-    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-    onEvent: (topic, payload) =>
-      events.push({ topic, payload: payload as Record<string, unknown> }),
-    upsertTicket: (t) =>
-      tickets.upsert({
-        ...t,
-        components: JSON.stringify(t.components),
-        labels: JSON.stringify(t.labels),
-        fix_versions: JSON.stringify(t.fixVersions),
-        affects_versions: JSON.stringify(t.affectsVersions),
-        description_md: t.descriptionMd,
-        created_at: t.createdAt,
-        updated_at: t.updatedAt,
-      }),
+const testAgentExecution: AgentExecutionService = {
+  async route() {
+    return { primary: ["test-agent"], confidence: 0.9, reason: "测试路由", source: "l1", evidenceRefs: ["summary"] };
   },
-  { maxConcurrentTasks: 5 },
-);
+  async analyze(input) {
+    const repoId = input.sourceRepository?.id ?? "source-main";
+    const revised = input.history?.some((entry) => entry.note.includes("空指针防护"));
+    return [{
+      agentId: "test-agent",
+      hypotheses: [{ id: "H1", statement: "测试根因", confidence: 0.9, evidenceRefs: ["summary"], excluded: false }],
+      suspects: [{ repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 0.9, evidence: "Main.main" }],
+      planDraft: { strategy: "测试修复", summary: revised ? "测试方案：空指针防护" : "测试方案", rootCause: "测试根因", files: ["Main.kt"], risk: "低", testPlan: "测试", patch: "real test patch" },
+      confidence: 0.9,
+      evidenceRefs: ["summary"],
+    }];
+  },
+};
+const testRepairWorkspace: RepairWorkspace = {
+  async prepare(input) { return { repositoryId: input.repository.id, sourcePath: input.repository.path, workspace: input.repository.path, branch: "fix/test", baseHead: "a".repeat(40), remote: "origin", remoteUrl: "file:///test-origin.git" }; },
+  async applyPatch() { return { patch: "real test patch", stat: " Main.kt | 1 +", files: ["Main.kt"], nameStatus: "M\tMain.kt", sha256: "b".repeat(64) }; },
+  async diff() { return { patch: "real test patch", stat: " Main.kt | 1 +", files: ["Main.kt"], nameStatus: "M\tMain.kt", sha256: "b".repeat(64) }; },
+  async commit(input) { return { hash: "c".repeat(40), shortHash: "c".repeat(8), subject: input.message.split("\n")[0]!, message: input.message, branch: "fix/test" }; },
+  async push(input) { return { remote: input.remote, branch: input.branch, commitHash: input.commitHash, pushedAt: new Date().toISOString() }; },
+};
+const testValidationRunner: ValidationRunner = {
+  async run(input) { return { passed: true, commands: [{ command: "test", args: [], cwd: input.cwd, exitCode: 0, durationMs: 1, stdout: "ok", stderr: "", logFile: path.join(input.logRoot, "test.log"), passed: true }] }; },
+};
+
+const registry = new TaskRegistry({
+  tickets,
+  tasks,
+  audit,
+  gate,
+  jira: fakeJira,
+  workflow,
+  downloadRoot: path.join(dir, "downloads"),
+  sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+  agentExecution: testAgentExecution,
+  repairWorkspace: testRepairWorkspace,
+  validationCommands: () => [{ command: "test" }],
+  validationRunner: testValidationRunner,
+  onEvent: (topic, payload) => events.push({ topic, payload: payload as Record<string, unknown> }),
+  upsertTicket: (t) =>
+    tickets.upsert({
+      ...t,
+      components: JSON.stringify(t.components),
+      labels: JSON.stringify(t.labels),
+      fix_versions: JSON.stringify(t.fixVersions),
+      affects_versions: JSON.stringify(t.affectsVersions),
+      description_md: t.descriptionMd,
+      created_at: t.createdAt,
+      updated_at: t.updatedAt,
+    }),
+}, { maxConcurrentTasks: 5 });
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -114,32 +145,33 @@ function createBlockingN1Registry(ticketKey: string) {
     created_at: "2026-02-03T00:00:00.000Z",
     updated_at: "2026-02-04T00:00:00.000Z",
   });
-  const blockingRegistry = new TaskRegistry(
-    {
-      tickets,
-      tasks,
-      audit,
-      gate: new GateManager(),
-      jira: undefined,
-      ticketSource: source,
-      workflow,
-      downloadRoot: path.join(dir, `downloads-${ticketKey}`),
-      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-      onEvent: () => undefined,
-      upsertTicket: (t) =>
-        tickets.upsert({
-          ...t,
-          components: JSON.stringify(t.components),
-          labels: JSON.stringify(t.labels),
-          fix_versions: JSON.stringify(t.fixVersions),
-          affects_versions: JSON.stringify(t.affectsVersions),
-          description_md: t.descriptionMd,
-          created_at: t.createdAt,
-          updated_at: t.updatedAt,
-        }),
-    },
-    { maxConcurrentTasks: 1 },
-  );
+  const blockingRegistry = new TaskRegistry({
+    tickets,
+    tasks,
+    audit,
+    gate: new GateManager(),
+    jira: undefined,
+    ticketSource: source,
+    workflow,
+    downloadRoot: path.join(dir, `downloads-${ticketKey}`),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      agentExecution: testAgentExecution,
+      repairWorkspace: testRepairWorkspace,
+      validationCommands: () => [{ command: "test" }],
+      validationRunner: testValidationRunner,
+    onEvent: () => undefined,
+    upsertTicket: (t) =>
+      tickets.upsert({
+        ...t,
+        components: JSON.stringify(t.components),
+        labels: JSON.stringify(t.labels),
+        fix_versions: JSON.stringify(t.fixVersions),
+        affects_versions: JSON.stringify(t.affectsVersions),
+        description_md: t.descriptionMd,
+        created_at: t.createdAt,
+        updated_at: t.updatedAt,
+      }),
+  }, { maxConcurrentTasks: 1 });
   return { registry: blockingRegistry, calls: () => calls, resolveFirst };
 }
 
@@ -206,8 +238,7 @@ describe("日志下载来源扫描", () => {
   it("N2 把扫描结果持久化到日志下载确认检查点", async () => {
     const ticket = {
       ...fakeTicket("MX-LOG-SOURCES"),
-      descriptionMd:
-        "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
+      descriptionMd: "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
     };
     const sourceRegistry = new TaskRegistry({
       tickets,
@@ -229,6 +260,10 @@ describe("日志下载来源扫描", () => {
       workflow,
       downloadRoot: path.join(dir, "downloads-source-scan"),
       sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      agentExecution: testAgentExecution,
+      repairWorkspace: testRepairWorkspace,
+      validationCommands: () => [{ command: "test" }],
+      validationRunner: testValidationRunner,
       onEvent: () => undefined,
       upsertTicket: (value) =>
         tickets.upsert({
@@ -322,9 +357,7 @@ describe("TaskRunner（S17 全流程）", () => {
     await waitFor(() => runner.state.phase === "VERIFIED" && runner.pending?.gate === "VERIFY");
     // 验证不通过 → 回 ANALYZING（FSM 回退路径）
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
-    await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
-    );
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
@@ -338,61 +371,84 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "方案不可行");
     expect(runner.state.phase).toBe("FAILED");
     runner.retry();
-    await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
-    );
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY");
     expect(runner.state.status).toBe("RUNNING");
   });
 
-  it("暂停 N1 后继续会立即启动新请求，不等待旧请求结束", async () => {
+  it("并发暂停/恢复保留 N1 single-flight，不重发未结束请求", async () => {
     const race = createBlockingN1Registry("MX-PAUSE-RESUME");
     const runner = await race.registry.create("MX-PAUSE-RESUME");
     await waitFor(() => race.calls() === 1);
-
+    const flight = runner.start();
+    expect(runner.start()).toBe(flight);
     runner.pause();
-    await runner.resume();
-    try {
-      await waitFor(() => race.calls() === 2);
-      await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
-      expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
-      expect(runner.queueState).toBe("RUNNING");
-    } finally {
-      race.resolveFirst(fakeTicket("MX-PAUSE-RESUME"));
-    }
-    await delay(20);
+    expect(runner.state.status).toBe("RUNNING");
+    expect(runner.isRunning).toBe(true);
+    await Promise.all([runner.resume(), runner.resume()]);
+    expect(race.calls()).toBe(1);
+    race.resolveFirst(fakeTicket("MX-PAUSE-RESUME"));
+    await flight;
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    expect(race.calls()).toBe(1);
     expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
   });
 
-  it("中止 N1 后重试会立即启动新请求，不等待旧请求结束", async () => {
+  it("暂停等节点完成并保留下一个检查点，恢复不重跑已完成节点", async () => {
+    const race = createBlockingN1Registry("MX-PAUSE-WAIT");
+    const runner = await race.registry.create("MX-PAUSE-WAIT");
+    await waitFor(() => race.calls() === 1);
+    const flight = runner.start(); runner.pause();
+    expect(runner.queueState).toBe("RUNNING");
+    race.resolveFirst(fakeTicket("MX-PAUSE-WAIT")); await flight;
+    expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "PAUSED" });
+    expect(runner.queueState).toBe("PAUSED_BY_USER");
+    await runner.resume();
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    expect(race.calls()).toBe(1);
+  });
+
+  it("中止等待 N1 结束，未结束不能重试；结束后重试单次入队", async () => {
     const race = createBlockingN1Registry("MX-ABORT-RETRY");
     const runner = await race.registry.create("MX-ABORT-RETRY");
     await waitFor(() => race.calls() === 1);
-
-    runner.abort("用户中止");
+    const flight = runner.start(); runner.abort("用户中止");
+    expect(() => runner.retry()).toThrow(/仍在执行/);
+    await expect(runner.resume()).rejects.toThrow(/中止/);
+    expect(race.calls()).toBe(1);
+    race.resolveFirst(fakeTicket("MX-ABORT-RETRY")); await flight;
+    expect(runner.state.status).toBe("ABORTED");
     runner.retry();
-    expect(runner.state).toMatchObject({ phase: "QUERYING", nodeIndex: 0, status: "RUNNING" });
-    // 调度器同步领取刚入队的新代际，因此这里已进入 RUNNING，而非等待旧请求释放槽位。
-    expect(runner.queueState).toBe("RUNNING");
-
-    try {
-      await waitFor(() => race.calls() === 2);
-      await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
-      expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
-      expect(runner.queueState).toBe("RUNNING");
-      expect(tasks.get(runner.state.id)).toMatchObject({
-        phase: "FETCHED",
-        node_index: 1,
-        queue_state: "RUNNING",
-      });
-    } finally {
-      race.resolveFirst(fakeTicket("MX-ABORT-RETRY"));
-    }
-    await delay(20);
-    expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "RUNNING" });
+    expect(() => runner.retry()).toThrow();
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    expect(race.calls()).toBe(2);
   });
+  it("恢复预检期间拒绝继续、审批和调度；人工处理态拒绝通用重试", async () => {
+    const runner = await registry.create("MX-RECOVERY-GUARD");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" && !runner.isRunning);
+    const recoveryGeneration = runner.beginRecoveryValidation();
+    expect(recoveryGeneration).not.toBeNull();
+    expect(runner.isRecoveryChecking).toBe(true);
+    await expect(runner.resume()).rejects.toThrow(/恢复预检尚未完成/);
+    await expect(runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" })).rejects.toThrow(/恢复预检尚未完成/);
+
+    // Defence in depth: an invalid scheduler state cannot start a preflight-held runner.
+    runner.state.status = "RUNNING";
+    runner.queueState = "RUNNING";
+    await runner.start();
+    expect(runner.isRunning).toBe(false);
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
+
+    runner.blockRecovery(new Error("workspace replaced"), recoveryGeneration!);
+    expect(runner.state.phase).toBe("FAILED");
+    expect(runner.output.recovery).toMatchObject({ state: "manual_required" });
+    expect(() => runner.retry()).toThrow(/恢复已转人工处理/);
+    runner.completeRecoveryValidation(recoveryGeneration!);
+    expect(runner.output.recovery).toMatchObject({ state: "manual_required" });
+  });
+
   it("事件与审计可回溯", () => {
     const rows = audit.query({ taskId: registry.list()[0]?.state.id ?? "" });
     expect(rows.length).toBeGreaterThan(0);
@@ -403,8 +459,8 @@ describe("TaskRunner（S17 全流程）", () => {
 });
 
 // —— S18 验收：切换 commit skill 后提交格式变化 ——
-import { SkillStore } from "@mx/skill-engine";
-import type { SkillManifest } from "@mx/skill-engine";
+import { SkillStore } from "@jira/skill-engine";
+import type { SkillManifest } from "@jira/skill-engine";
 
 describe("TaskRunner commit skill 渲染（S18 验收）", () => {
   const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-skill-runner-"));
@@ -421,6 +477,10 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
     workflow,
     downloadRoot: path.join(dir, "downloads"),
     sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+    agentExecution: testAgentExecution,
+    repairWorkspace: testRepairWorkspace,
+    validationCommands: () => [{ command: "test" }],
+    validationRunner: testValidationRunner,
     onEvent: (topic, payload) =>
       events.push({ topic, payload: payload as Record<string, unknown> }),
     upsertTicket: (t) =>
@@ -437,7 +497,7 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
     skillStore,
   });
 
-  async function runToCommit(key: string): Promise<Record<string, unknown>> {
+  async function runToCommit(key: string): Promise<TaskRunner> {
     const runner = await registry2.create(key);
     await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
@@ -446,14 +506,24 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
     // G2 批准后 N11 提交节点执行 commit skill 渲染。
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "RESOLVED_LOCAL" && runner.pending?.gate === "G3");
-    return runner.output.commit as Record<string, unknown>;
+    return runner;
+  }
+
+  async function releaseCommitFixture(runner: TaskRunner): Promise<void> {
+    await waitFor(() => !runner.isRunning);
+    runner.abort("测试 fixture 清理");
   }
 
   it("内置 commit.conventional 默认渲染 fix(JIRA-KEY): 前缀", async () => {
-    const commit = await runToCommit("MX-10");
-    expect(String(commit.message)).toContain("fix(MX-10)");
-    const cs = registry2.byTicket("MX-10")!.output.commitSkill as { id: string; ok: boolean };
-    expect(cs).toMatchObject({ id: "commit.conventional", ok: true });
+    const runner = await runToCommit("MX-10");
+    try {
+      const commit = runner.output.commit as Record<string, unknown>;
+      expect(String(commit.message)).toContain("fix(MX-10)");
+      const cs = runner.output.commitSkill as { id: string; ok: boolean };
+      expect(cs).toMatchObject({ id: "commit.conventional", ok: true });
+    } finally {
+      await releaseCommitFixture(runner);
+    }
   });
 
   it("切换默认 commit skill 后提交格式变化（验收）", async () => {
@@ -471,11 +541,17 @@ describe("TaskRunner commit skill 渲染（S18 验收）", () => {
     skillStore.save(custom, "user");
     skillStore.setEnabled("commit.team", true);
     skillStore.setDefault("n12.commit", "commit.team");
-    const commit = await runToCommit("MX-11");
-    expect(String(commit.message)).toContain("chore:");
-    expect(String(commit.message)).not.toContain("fix(MX-11)");
-    // 回退内置默认，不影响后续任务。
-    skillStore.setDefault("n12.commit", "commit.conventional");
+    let runner: TaskRunner | undefined;
+    try {
+      runner = await runToCommit("MX-11");
+      const commit = runner.output.commit as Record<string, unknown>;
+      expect(String(commit.message)).toContain("chore:");
+      expect(String(commit.message)).not.toContain("fix(MX-11)");
+    } finally {
+      if (runner) await releaseCommitFixture(runner);
+      // 回退内置默认，不影响后续任务。
+      skillStore.setDefault("n12.commit", "commit.conventional");
+    }
   });
 });
 
@@ -492,6 +568,10 @@ describe("TaskRunner N5 源码配置门禁", () => {
       workflow,
       downloadRoot: path.join(dir, "downloads"),
       sourceRepositories: () => sources,
+      agentExecution: testAgentExecution,
+      repairWorkspace: testRepairWorkspace,
+      validationCommands: () => [{ command: "test" }],
+      validationRunner: testValidationRunner,
       onEvent: () => undefined,
       upsertTicket: (t) =>
         tickets.upsert({
@@ -522,11 +602,10 @@ describe("TaskRunner N5 源码配置门禁", () => {
     expect(runner.output.suspects).toBeUndefined();
 
     const sourcePath = fs.mkdtempSync(path.join(dir, "source-configured-"));
+    fs.writeFileSync(path.join(sourcePath, "Main.kt"), "fun main() {}\n");
     sources.push({ id: "configured", name: "已配置源码", path: sourcePath });
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
-    await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
-    );
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -555,6 +634,8 @@ describe("TaskRunner N5 源码配置门禁", () => {
   it("配置多个源码时停在 N5，必须选择有效源码后继续", async () => {
     const sourceA = fs.mkdtempSync(path.join(dir, "source-a-"));
     const sourceB = fs.mkdtempSync(path.join(dir, "source-b-"));
+    fs.writeFileSync(path.join(sourceA, "Main.kt"), "fun main() {}\n");
+    fs.writeFileSync(path.join(sourceB, "Main.kt"), "fun main() {}\n");
     const sourceRegistry = createSourceRegistry([
       { id: "app", name: "主应用", path: sourceA },
       { id: "library", name: "基础库", path: sourceB },
@@ -574,9 +655,7 @@ describe("TaskRunner N5 源码配置门禁", () => {
     expect(runner.pending?.gate).toBe("SOURCE_SELECT");
 
     await runner.decide(runner.pending!.approvalId, "approve", { repositoryId: "library" });
-    await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
-    );
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -616,7 +695,7 @@ describe("TaskRunner G1 修复方案多轮人机确认", () => {
       }),
       expect.objectContaining({ role: "assistant", revision: 2 }),
     ]);
-    expect(tasks.get(runner.state.id)?.output_json ?? "").toContain("空指针防护");
+    expect((tasks.get(runner.state.id)?.output_json ?? "")).toContain("空指针防护");
     expect(
       events.some(
         (event) =>
@@ -676,93 +755,6 @@ describe("TaskRunner Agent 分析集成", () => {
             sourceRepository: input.sourceRepository,
             history: input.history?.map(({ actor, note }) => ({ actor, note })),
           });
-          await input.onSkillActivation?.({
-            taskId: input.taskId,
-            agentId: "checkout-agent",
-            status: "activated",
-            mode: "automatic",
-            skillId: "workspace/log-analysis",
-            activationId: "activation-1",
-            sha256: "a".repeat(64),
-          });
-          await input.onToolLoopEvent?.({
-            type: "tool-result",
-            at: "2026-09-03T00:00:00.250Z",
-            runId: "tool-loop-checkpoint",
-            turn: 1,
-            callId: "activation-1",
-            toolName: "load_skill",
-            ok: true,
-            summary: "Application Skill activated",
-            attempts: 1,
-            snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 1, toolCalls: 1 },
-          }, {
-            type: "tool-result",
-            runId: "tool-loop-checkpoint",
-            turn: 1,
-            callId: "activation-1",
-            result: {
-              callId: "activation-1",
-              toolName: "load_skill",
-              ok: true,
-              summary: "Application Skill activated",
-              output: {
-                activationId: "activation-1",
-                skillId: "workspace/log-analysis",
-                bundleHash: "a".repeat(64),
-                snapshotStatus: "ready",
-                source: "/must-not-persist",
-              },
-              attempts: 1,
-            },
-          });
-          await input.onToolLoopEvent?.({
-            type: "tool-result",
-            at: "2026-09-03T00:00:00.500Z",
-            runId: "tool-loop-checkpoint",
-            turn: 1,
-            callId: "script-1",
-            toolName: "run_skill_script",
-            ok: true,
-            summary: "Application Skill script analyze-log completed with 1 artifact",
-            attempts: 1,
-            scriptRun: {
-              runId: "skill-run-1",
-              skillId: "workspace/log-analysis",
-              toolName: "analyze-log",
-              durationMs: 4,
-              backend: "trusted-local",
-              artifacts: [
-                {
-                  handle: "application-skill-artifact://skill-run-1/report.json",
-                  path: "report.json",
-                  bytes: 8,
-                },
-              ],
-            },
-            snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 1, toolCalls: 1 },
-          });
-          await input.onToolLoopEvent?.({
-            type: "started",
-            at: "2026-09-03T00:00:00.000Z",
-            runId: "tool-loop-checkpoint",
-            snapshot: { runId: "tool-loop-checkpoint", state: "running", turns: 0, toolCalls: 0 },
-          });
-          await input.onToolLoopEvent?.({
-            type: "stopped",
-            at: "2026-09-03T00:00:01.000Z",
-            runId: "tool-loop-checkpoint",
-            stopReason: "max_turns",
-            stopDetail: { maxTurns: 8 },
-            snapshot: {
-              runId: "tool-loop-checkpoint",
-              state: "partial",
-              turns: 8,
-              toolCalls: 8,
-              stopReason: "max_turns",
-              stopDetail: { maxTurns: 8 },
-            },
-          });
           return [
             {
               agentId: "checkout-agent",
@@ -775,7 +767,9 @@ describe("TaskRunner Agent 分析集成", () => {
                   excluded: false,
                 },
               ],
-              suspects: [],
+              suspects: [
+                { repoId: "source-agent", file: "CheckoutViewModel.kt", line: 1, hitBy: "symbol", score: 0.88, evidence: "CheckoutViewModel" },
+              ],
               planDraft: {
                 strategy: "修正结算状态同步",
                 summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
@@ -783,6 +777,7 @@ describe("TaskRunner Agent 分析集成", () => {
                 files: ["CheckoutViewModel.kt"],
                 risk: "需验证重复回调。",
                 testPlan: "覆盖成功与重复回调场景。",
+                patch: "real checkout patch",
               },
               confidence: 0.88,
               evidenceRefs: ["summary"],
@@ -816,47 +811,6 @@ describe("TaskRunner Agent 分析集成", () => {
     });
     expect(runner.output.route).toMatchObject({ agents: ["checkout-agent"] });
     expect(runner.output.agentResult).toMatchObject({ agentId: "checkout-agent" });
-    expect(runner.output.agentToolLoop).toMatchObject({
-      state: "partial",
-      turns: 8,
-      stopReason: "max_turns",
-      stopDetail: { maxTurns: 8 },
-    });
-    expect(JSON.parse(tasks.get(runner.state.id)!.output_json)).toMatchObject({
-      agentToolLoop: { state: "partial", stopReason: "max_turns" },
-      agentSkillActivation: {
-        skillId: "workspace/log-analysis",
-        activationId: "activation-1",
-        snapshotStatus: "ready",
-      },
-      agentSkillRun: {
-        skillId: "workspace/log-analysis",
-        toolName: "analyze-log",
-        artifacts: [{ path: "report.json", bytes: 8 }],
-      },
-    });
-    expect(
-      audit.query({ taskId: runner.state.id, action: "agent.tool_loop", limit: 10 }),
-    ).toHaveLength(4);
-    const activations = audit.query({ taskId: runner.state.id, action: "agent.skill_activation", limit: 10 });
-    expect(activations).toHaveLength(2);
-    expect(JSON.stringify(activations)).not.toContain("/must-not-persist");
-    const toolCalls = audit.query({ taskId: runner.state.id, action: "agent.skill_tool_call", limit: 10 });
-    expect(toolCalls).toHaveLength(2);
-    expect(toolCalls.map((entry) => JSON.parse(entry.payload).toolName).sort()).toEqual([
-      "load_skill",
-      "run_skill_script",
-    ]);
-    const scriptToolAudit = toolCalls
-      .map((entry) => JSON.parse(entry.payload) as Record<string, unknown>)
-      .find((entry) => entry.toolName === "run_skill_script" && entry.phase === "result");
-    expect(scriptToolAudit).toMatchObject({
-      skillId: "workspace/log-analysis",
-      declaredToolName: "analyze-log",
-      artifactCount: 1,
-      artifacts: [{ handle: "application-skill-artifact://skill-run-1/report.json", bytes: 8 }],
-    });
-    expect(JSON.stringify(scriptToolAudit)).not.toContain("/must-not-persist");
     expect(runner.output.hypotheses).toEqual(["结算状态在边界条件下未正确刷新"]);
     expect(runner.output.plan).toMatchObject({
       summary: "Agent 修复方案：补齐结算成功后的状态刷新。",
@@ -888,202 +842,5 @@ describe("TaskRunner Agent 分析集成", () => {
         expect.objectContaining({ role: "human", content: "请增加重复回调和异常回滚的验证。" }),
       ]),
     );
-  });
-});
-
-it("pauses N5 with actionable repair data when a pinned Application Skill is blocked", async () => {
-  const blockedRegistry = new TaskRegistry({
-    tickets,
-    tasks,
-    audit,
-    gate: new GateManager(),
-    jira: fakeJira,
-    workflow,
-    downloadRoot: path.join(dir, "downloads-agent-blocked"),
-    sourceRepositories: () => [{ id: "source-blocked", name: "源码", path: dir }],
-    agentExecution: {
-      async route() {
-        return {
-          primary: ["blocked-agent"],
-          confidence: 1,
-          reason: "test",
-          source: "l1",
-          evidenceRefs: [],
-        };
-      },
-      async analyze() {
-        throw new AgentSkillBlockedError({
-          agentId: "blocked-agent",
-          skillId: "workspace/log-analysis",
-          reasonCode: "E_SKILL_ENVIRONMENT_REQUIRED",
-          repairAction: "prepare_environment",
-          selection: {
-            mode: "pinned",
-            selectionReason: "Pinned by test.",
-            catalogSize: 1,
-            candidates: [
-              { id: "workspace/log-analysis", name: "log-analysis", description: "Analyze logs" },
-            ],
-            allowedSkillIds: ["workspace/log-analysis"],
-            pinnedSkillId: "workspace/log-analysis",
-          },
-        });
-      },
-    },
-    onEvent: () => undefined,
-    upsertTicket: (t) =>
-      tickets.upsert({
-        ...t,
-        components: JSON.stringify(t.components),
-        labels: JSON.stringify(t.labels),
-        fix_versions: JSON.stringify(t.fixVersions),
-        affects_versions: JSON.stringify(t.affectsVersions),
-        description_md: t.descriptionMd,
-        created_at: t.createdAt,
-        updated_at: t.updatedAt,
-      }),
-  });
-
-  const runner = await blockedRegistry.create("MX-AGENT-SKILL-BLOCKED");
-  await skipLogsForSourceLocation(runner, false);
-  await waitFor(() => runner.pending?.gate === "AGENT_SKILL_REPAIR");
-  expect(runner.output.agentSkillBlock).toMatchObject({
-    skillId: "workspace/log-analysis",
-    reasonCode: "E_SKILL_ENVIRONMENT_REQUIRED",
-    repairAction: "prepare_environment",
-  });
-  expect(runner.pending?.payload).toMatchObject({
-    repairAction: "prepare_environment",
-    candidates: [{ id: "workspace/log-analysis" }],
-  });
-  await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
-  await waitFor(() => runner.pending?.gate === "AGENT_SKILL_REPAIR");
-});
-
-describe("Skill Tool Loop recovery", () => {
-  it("restores an interrupted non-idempotent call as a safe confirmation gate without exposing its private input", () => {
-    const taskId = "task-recovery-confirmation";
-    const ticketKey = "MX-RECOVERY-CONFIRM";
-    tickets.upsert({
-      ...fakeTicket(ticketKey),
-      components: "[]",
-      labels: "[]",
-      fix_versions: "[]",
-      affects_versions: "[]",
-      description_md: "",
-      created_at: "2026-09-03T00:00:00.000Z",
-      updated_at: "2026-09-03T00:00:00.000Z",
-    });
-    const runId = "agent-task-recovery-confirmation-agent-1";
-    tasks.upsert({
-      id: taskId,
-      ticket_key: ticketKey,
-      phase: "LOCATING",
-      queue_state: "RUNNING",
-      workspace: null,
-      source_repos: "[]",
-      branch: null,
-      node_index: 5,
-      output_json: JSON.stringify({
-        _agentToolLoopRecovery: {
-          version: 1,
-          runs: {
-            [runId]: {
-              events: [
-                {
-                  type: "started",
-                  at: "2026-09-03T00:00:00.000Z",
-                  runId,
-                  snapshot: { runId, state: "running", turns: 0, toolCalls: 0 },
-                },
-                {
-                  type: "turn",
-                  at: "2026-09-03T00:00:01.000Z",
-                  runId,
-                  turn: 1,
-                  assistantText: "run",
-                  finishReason: "tool_calls",
-                  toolCalls: [
-                    { callId: "write", name: "run_skill_script", inputSummary: "[private]" },
-                  ],
-                  snapshot: { runId, state: "running", turns: 1, toolCalls: 0 },
-                },
-                {
-                  type: "tool-call",
-                  at: "2026-09-03T00:00:02.000Z",
-                  runId,
-                  turn: 1,
-                  callId: "write",
-                  toolName: "run_skill_script",
-                  kind: "script",
-                  idempotent: false,
-                  status: "running",
-                  attempts: 1,
-                  snapshot: { runId, state: "running", turns: 1, toolCalls: 1 },
-                },
-              ],
-              privateEvents: [
-                {
-                  type: "turn",
-                  runId,
-                  turn: 1,
-                  toolCalls: [
-                    {
-                      callId: "write",
-                      name: "run_skill_script",
-                      input: { secret: "never-rendered" },
-                    },
-                  ],
-                },
-              ],
-            },
-          },
-        },
-      }),
-      pending_json: null,
-      last_error: null,
-      created_at: "2026-09-03T00:00:00.000Z",
-      updated_at: "2026-09-03T00:00:00.000Z",
-    });
-    const restored = new TaskRegistry({
-      tickets,
-      tasks,
-      audit,
-      gate: new GateManager(),
-      jira: fakeJira,
-      workflow,
-      downloadRoot: path.join(dir, "downloads-recovery-confirmation"),
-      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-      onEvent: () => undefined,
-      upsertTicket: (t) =>
-        tickets.upsert({
-          ...t,
-          components: JSON.stringify(t.components),
-          labels: JSON.stringify(t.labels),
-          fix_versions: JSON.stringify(t.fixVersions),
-          affects_versions: JSON.stringify(t.affectsVersions),
-          description_md: t.descriptionMd,
-          created_at: t.createdAt,
-          updated_at: t.updatedAt,
-        }),
-    });
-    restored.restorePersisted();
-    const runner = restored.get(taskId)!;
-    expect(runner.pending).toMatchObject({ gate: "AGENT_TOOL_RECOVERY" });
-    expect(runner.output.agentSkillRecovery).toMatchObject({
-      status: "awaiting_confirmation",
-      pendingAction: "retry_or_abandon",
-      calls: [{ callId: "write", idempotent: false }],
-    });
-    expect(JSON.stringify(runner.output.agentSkillRecovery)).not.toContain("never-rendered");
-    const stored = JSON.parse(tasks.get(taskId)!.output_json!);
-    expect(stored.agentSkillRecovery).toMatchObject({ status: "awaiting_confirmation" });
-    // The only durable terminal update created by recovery is interruption; it does not republish success/audit artifacts.
-    expect(
-      stored._agentToolLoopRecovery.runs[runId].events.filter(
-        (event: { type: string; status?: string }) =>
-          event.type === "tool-call" && event.status === "interrupted",
-      ),
-    ).toHaveLength(1);
   });
 });

@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { McpConfigStore, McpManager } from "@mx/mcp-client";
+import { McpConfigStore, McpManager } from "@jira/mcp-client";
 import { createMcpHandlers } from "../src/handlers";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-mcptrial-"));

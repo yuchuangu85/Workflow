@@ -32,6 +32,10 @@ export interface TaskSessionRow {
   output_json?: string;
   pending_json?: string | null;
   last_error?: string | null;
+  /** Durable scheduler metadata; absent on callers that only persist task checkpoints. */
+  queue_order?: number | null;
+  queued_at?: string | null;
+  waiting_resource?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -44,6 +48,12 @@ export interface ApprovalRow {
   approver_note: string | null;
   created_at: string;
   decided_at: string | null;
+  payload_json?: string | null;
+  payload_hash?: string | null;
+  ticket_key?: string | null;
+  transition_id?: string | null;
+  expires_at?: string | null;
+  consumed_at?: string | null;
 }
 
 export interface AuditRow {
@@ -79,4 +89,81 @@ export interface PullStateRow {
   last_updated_at: string | null;
   total_fetched: number;
   finished: number;
+}
+
+
+export interface TaskLogFileInput {
+  sourceFile: string;
+  content: string;
+  updatedAt: string;
+}
+
+export interface TaskLogFileMetadata {
+  sourceFile: string;
+  lineCount: number;
+  updatedAt: string;
+}
+
+export interface TaskLogEvidenceInput {
+  type: string;
+  ref: string;
+  line: number;
+  sourceFile: string;
+  ts: string;
+  excerpt: string;
+  errorCode?: string | null;
+  exceptionType?: string | null;
+}
+
+export interface TaskLogEvidence extends TaskLogEvidenceInput {
+  id: number;
+  taskId: string;
+  errorCode: string | null;
+  exceptionType: string | null;
+}
+
+export interface TaskLogEvidenceQuery {
+  /** Multiple values within one field are ORed; fields are combined with AND. */
+  keyword?: string | string[];
+  errorCode?: string | string[];
+  exceptionType?: string | string[];
+  timeRange?: { from?: string; to?: string };
+  limit?: number;
+  offset?: number;
+}
+
+export interface TaskLogEvidencePage {
+  rows: TaskLogEvidence[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface TaskLogRawLine {
+  line: number;
+  text: string;
+}
+
+export interface TaskLogRawWindow {
+  sourceFile: string;
+  offset: number;
+  limit: number;
+  totalLines: number;
+  lines: TaskLogRawLine[];
+}
+
+export interface CaseSummaryInput {
+  id: string;
+  summary: string;
+  rootCause: string;
+  solution: string;
+  outcome: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt?: string;
+}
+
+/** Redacted, read-only projection; no raw logs, user identity, or host paths are persisted. */
+export interface CaseSummary extends CaseSummaryInput {
+  updatedAt: string;
 }

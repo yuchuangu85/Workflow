@@ -2,9 +2,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { IpcBridge } from "../bridge";
 import { useTranslation } from "react-i18next";
-import { skillApi, taskApi } from "../bridge";
-import type { SkillBindTo, SkillEntryView, TaskView, TestRenderResult } from "../bridge";
+import { skillApi } from "../bridge";
+import type { SkillBindTo, SkillEntryView, SkillLevel, TestRenderResult } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import { ApplicationSkillCatalogPanel } from "../components/ApplicationSkillCatalogPanel";
 import { ApplicationSkillRoots } from "../components/ApplicationSkillRoots";
 
 interface Props {
@@ -12,6 +13,7 @@ interface Props {
 }
 
 const BIND_TO: Array<{ value: SkillBindTo; label: string }> = [
+  { value: "n2.log-download", label: "n2.log-download（日志下载）" },
   { value: "n3.log-analysis", label: "n3.log-analysis（日志分析）" },
   { value: "n8.code-fix", label: "n8.code-fix（代码修复）" },
   { value: "n12.commit", label: "n12.commit（提交）" },
@@ -34,10 +36,9 @@ const EMPTY_MANIFEST = {
 export function SkillPage({ bridge }: Props): JSX.Element {
   const { t } = useTranslation();
   const skills = useMemo(() => skillApi(bridge), [bridge]);
-  const tasks = useMemo(() => taskApi(bridge), [bridge]);
   const [entries, setEntries] = useState<SkillEntryView[]>([]);
-  const [taskRows, setTaskRows] = useState<TaskView[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
+  const [saveLevel, setSaveLevel] = useState<SkillLevel>("user");
   const [draft, setDraft] = useState<Record<string, unknown>>({ ...EMPTY_MANIFEST });
   const [confirmDelete, setConfirmDelete] = useState<SkillEntryView | null>(null);
   const [testResult, setTestResult] = useState<TestRenderResult | null>(null);
@@ -47,14 +48,12 @@ export function SkillPage({ bridge }: Props): JSX.Element {
 
   const load = useCallback(async () => {
     try {
-      const [nextEntries, recentTasks] = await Promise.all([skills.list(), tasks.list()]);
-      setEntries(nextEntries);
-      setTaskRows(Array.isArray(recentTasks) ? recentTasks : []);
+      setEntries(await skills.list());
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [skills, tasks]);
+  }, [skills]);
 
   useEffect(() => {
     void load();
@@ -66,7 +65,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
 
   const saveDraft = async (): Promise<void> => {
     try {
-      await skills.save({ manifest: draft, level: "user" });
+      await skills.save({ manifest: draft, level: saveLevel });
       setEditing(null);
       setTestResult(null);
       await load();
@@ -96,7 +95,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
   const doDelete = async (): Promise<void> => {
     if (!confirmDelete) return;
     try {
-      await skills.delete(confirmDelete.id);
+      await skills.delete(confirmDelete.id, confirmDelete.level);
       setConfirmDelete(null);
       await load();
     } catch (err) {
@@ -112,6 +111,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
           className="primary"
           onClick={() => {
             setEditing("new");
+            setSaveLevel("user");
             setDraft({ ...EMPTY_MANIFEST, rules: [], variables: {} });
             setTestResult(null);
           }}
@@ -123,7 +123,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
       {error && <p className="error-message">{error}</p>}
 
       <ApplicationSkillRoots bridge={bridge} />
-      <ApplicationSkillRunHistory rows={taskRows} />
+      <ApplicationSkillCatalogPanel bridge={bridge} />
 
       <h2>Node Skills</h2>
 
@@ -142,7 +142,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
             </thead>
             <tbody>
               {group(b.value).map((e) => (
-                <tr key={e.id} style={{ borderBottom: "1px solid #eee" }}>
+                <tr key={`${e.level}:${e.id}`} style={{ borderBottom: "1px solid #eee" }}>
                   <td>
                     <strong>{e.name}</strong>
                     <br />
@@ -164,7 +164,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                     ) : (
                       <button
                         disabled={e.status !== "enabled"}
-                        onClick={() => void skills.setDefault(b.value, e.id).then(load)}
+                        onClick={() => void skills.setDefault(b.value, e.id, e.level).then(load)}
                       >
                         设为默认
                       </button>
@@ -174,6 +174,7 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                     <button
                       onClick={() => {
                         setEditing(e.id);
+                        setSaveLevel(e.level === "builtin" ? "user" : e.level);
                         setDraft({
                           ...(e.manifest as unknown as Record<string, unknown>),
                           rules: [...(e.manifest.rules ?? [])],
@@ -193,7 +194,10 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                           onChange={(event) => {
                             const bindTo = event.target.value as SkillBindTo;
                             if (bindTo === e.bindTo) return;
-                            void skills.rebind(e.id, bindTo).then(load).catch((err: Error) => setError(err.message));
+                            void skills
+                              .rebind(e.id, bindTo, e.level)
+                              .then(load)
+                              .catch((err: Error) => setError(err.message));
                           }}
                         >
                           {BIND_TO.map((binding) => (
@@ -206,14 +210,14 @@ export function SkillPage({ bridge }: Props): JSX.Element {
                     )}
                     <button
                       onClick={() =>
-                        void skills.setEnabled(e.id, e.status !== "enabled").then(load)
+                        void skills.setEnabled(e.id, e.status !== "enabled", e.level).then(load)
                       }
                     >
                       {e.status === "enabled" ? "禁用" : "启用"}
                     </button>
                     <button
                       onClick={() => {
-                        void skills.export(e.id).then((json) => {
+                        void skills.export(e.id, e.level).then((json) => {
                           setImportText(json);
                         });
                       }}
@@ -239,19 +243,21 @@ export function SkillPage({ bridge }: Props): JSX.Element {
       <h3>{t("回收站")}</h3>
       {trashed.length === 0 && <p style={{ color: "#888" }}>回收站为空</p>}
       {trashed.map((e) => (
-        <div key={e.id} style={{ display: "flex", gap: 8, marginBottom: 4 }}>
+        <div key={`${e.level}:${e.id}`} style={{ display: "flex", gap: 8, marginBottom: 4 }}>
           <span>
             {e.name}（{e.id} / {e.level}）
           </span>
-          <button onClick={() => void skills.restore(e.id).then(load)}>恢复</button>
+          <button onClick={() => void skills.restore(e.id, e.level).then(load)}>恢复</button>
           {e.level !== "builtin" && (
-            <button onClick={() => void skills.purge(e.id).then(load)}>永久删除</button>
+            <button onClick={() => void skills.purge(e.id, e.level).then(load)}>永久删除</button>
           )}
         </div>
       ))}
 
       <h3>{t("导入")}</h3>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
+      <div
+        style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}
+      >
         <label>
           导入到节点
           <select
@@ -288,7 +294,9 @@ export function SkillPage({ bridge }: Props): JSX.Element {
         </button>
       </div>
       <p className="muted" style={{ marginTop: 0 }}>
-        选择包含 SKILL.md 的目录后，系统将读取正文作为 Skill 内容；走单节点会预填可编辑的 Done 目标状态和评论模板。如目录包含 skill.json 或 skill-manifest.json，则按清单导入并保留其绑定节点。
+        选择包含 SKILL.md 的目录后，系统将读取正文作为 Skill 内容；走单节点会预填可编辑的 Done
+        目标状态和评论模板。如目录包含 skill.json 或
+        skill-manifest.json，则按清单导入并保留其绑定节点。
       </p>
       <textarea
         value={importText}
@@ -577,48 +585,5 @@ function SkillEditor(props: {
         )}
       </div>
     </div>
-  );
-}
-
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-}
-
-function ApplicationSkillRunHistory({ rows }: { rows: TaskView[] }): JSX.Element | null {
-  const history = [...rows]
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .flatMap((task) => {
-      const activation = object(task.output.agentSkillActivation);
-      const runs = Array.isArray(task.output.agentSkillRuns) ? task.output.agentSkillRuns : [];
-      return runs.flatMap((run) => {
-        const item = object(run);
-        return item ? [{ task, activation, run: item }] : [];
-      });
-    })
-    .slice(0, 20);
-  if (history.length === 0) return null;
-  return (
-    <section aria-label="Application Skill 最近运行" className="panel" style={{ marginTop: 12 }}>
-      <h3 style={{ marginTop: 0 }}>Application Skill 最近运行</h3>
-      <p className="muted">只显示 Skill Activation、Tool Call 状态、停止原因和 Artifact handle；不会显示本地路径、命令或 stderr。</p>
-      <ul>
-        {history.map(({ task, activation, run }, index) => {
-          const artifacts = Array.isArray(run.artifacts) ? run.artifacts.flatMap((artifact) => {
-            const item = object(artifact);
-            return item && typeof item.path === "string" && typeof item.bytes === "number" ? [`${item.path} (${item.bytes} B)`] : [];
-          }) : [];
-          return (
-            <li key={`${task.taskId}-${String(run.runId ?? index)}`}>
-              <strong>{task.ticketKey}</strong> · {String(run.skillId ?? "Skill")} · {String(run.toolName ?? "script")}
-              {typeof run.status === "string" ? ` · ${run.status}` : ""}
-              {typeof run.stopReason === "string" ? ` · 停止：${run.stopReason}` : ""}
-              {activation && typeof activation.status === "string" ? ` · 激活：${activation.status}` : ""}
-              {artifacts.length > 0 ? ` · Artifact：${artifacts.join("，")}` : ""}
-            </li>
-          );
-        })}
-      </ul>
-    </section>
   );
 }

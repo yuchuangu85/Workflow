@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 import type {
   LocalAgentBlockedFieldDto,
   LocalAgentCandidateDto,
@@ -31,7 +31,7 @@ import type {
   LocalAgentTaskSnapshotDto,
   LocalAgentTestDto,
   LocalAgentTestRequest,
-} from "@mx/shared-ipc";
+} from "@jira/shared-ipc";
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;

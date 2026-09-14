@@ -1,0 +1,17 @@
+{
+  "name": "@jira/skill-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@jira/core-config": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
+    "ajv": "^8.17.1"
+  }
+}

@@ -1,7 +1,7 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { IpcBridge, TaskRecordView } from "../bridge";
+import type { IpcBridge, TaskRecordView, TaskTimelinePage } from "../bridge";
 import { useTranslation } from "react-i18next";
 import { appApi, reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
@@ -68,6 +68,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function recoveryState(output: Record<string, unknown>): "checking" | "manual_required" | null {
+  const recovery = output.recovery;
+  if (!isRecord(recovery)) return null;
+  return recovery.state === "checking" || recovery.state === "manual_required"
+    ? recovery.state
+    : null;
+}
+
 function inspectorLabel(key: string): string {
   return key
     .replace(/([a-z])([A-Z])/g, "$1 $2")
@@ -81,19 +89,17 @@ function isCodeField(path: string, value: string): boolean {
   return value.includes("\n") && /(?:trace|evidence|filechanges|message|output)/i.test(path);
 }
 
-function InspectorValue({ value, path }: { value: unknown; path: string }): ReactNode {
+function InspectorValue({ value, path, bridge }: { value: unknown; path: string; bridge: IpcBridge }): ReactNode {
   if (value === null || value === undefined || value === "") {
     return <span className="muted">—</span>;
   }
   if (typeof value === "string") {
     const fieldName = path.split(".").at(-1)?.toLowerCase() ?? "";
     if (fieldName === "descriptionmd" || fieldName === "description_md") {
-      return (
-        <RichText value={value} format="markdown" emptyText="—" aria-label={inspectorLabel(path)} />
-      );
+      return <RichText value={value} format="markdown" emptyText="—" aria-label={inspectorLabel(path)} bridge={bridge} />;
     }
     if (looksLikeHtml(value)) {
-      return <RichText value={value} emptyText="—" aria-label={inspectorLabel(path)} />;
+      return <RichText value={value} emptyText="—" aria-label={inspectorLabel(path)} bridge={bridge} />;
     }
     if (isCodeField(path, value)) {
       return (
@@ -115,7 +121,7 @@ function InspectorValue({ value, path }: { value: unknown; path: string }): Reac
         ) : (
           value.map((item, index) => (
             <div className="inspector-list-item" key={`${path}.${index}`}>
-              <InspectorValue value={item} path={`${path}.${index}`} />
+              <InspectorValue value={item} path={`${path}.${index}`} bridge={bridge} />
             </div>
           ))
         )}
@@ -133,7 +139,7 @@ function InspectorValue({ value, path }: { value: unknown; path: string }): Reac
             <div className="inspector-field" key={`${path}.${key}`}>
               <div className="inspector-field-label">{inspectorLabel(key)}</div>
               <div className="inspector-field-value">
-                <InspectorValue value={child} path={`${path}.${key}`} />
+                <InspectorValue value={child} path={`${path}.${key}`} bridge={bridge} />
               </div>
             </div>
           ))
@@ -160,88 +166,121 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const [exportResult, setExportResult] = useState("");
   const [exportedReportPath, setExportedReportPath] = useState("");
   const [copied, setCopied] = useState(false);
-  const seq = useRef(0);
+  /** Highest durable audit_event.id already merged into the record stream. */
+  const timelineCursor = useRef(0);
 
-  const push = useCallback((actor: string, text: string) => {
-    seq.current += 1;
-    const item: RecordItem = { id: seq.current, ts: new Date().toLocaleTimeString(), actor, text };
-    setRecords((prev) => [...prev.slice(-199), item]);
+  const mergeTimelineRecords = useCallback((items: readonly RecordItem[]): void => {
+    if (items.length === 0) return;
+    timelineCursor.current = Math.max(timelineCursor.current, ...items.map((item) => item.id));
+    setRecords((previous) => {
+      const merged = new Map<number, RecordItem>();
+      for (const item of previous) merged.set(item.id, item);
+      for (const item of items) merged.set(item.id, item);
+      return [...merged.values()].sort((a, b) => a.id - b.id).slice(-200);
+    });
   }, []);
 
-  const load = useCallback(async () => {
-    try {
-      const [v, storedRecords] = await Promise.all([tasks.get(taskId), tasks.records(taskId)]);
-      setView(v);
-      if (Array.isArray(storedRecords)) {
-        setRecords((previous) => {
-          const merged = new Map<number, RecordItem>();
-          for (const item of storedRecords) merged.set(item.id, item);
-          // 保留事件刚到达但尚未完成审计查询的实时记录，避免刷新时闪退。
-          for (const item of previous) {
-            if (!merged.has(item.id)) merged.set(item.id, item);
-          }
-          return [...merged.values()].sort((a, b) => a.id - b.id).slice(-200);
-        });
-        seq.current = Math.max(seq.current, ...storedRecords.map((item) => item.id));
+  const readTimeline = useCallback(
+    async (afterId?: number): Promise<{ items: RecordItem[]; cursor: number }> => {
+      const items: RecordItem[] = [];
+      let cursor = afterId;
+      let highWatermark = afterId ?? 0;
+      // Each page has a durable high-watermark. Drain it before returning so a busy task cannot
+      // lose records merely because more than one IPC page arrived during initial rendering.
+      for (let pages = 0; pages < 50; pages += 1) {
+        const page: TaskTimelinePage = await tasks.timeline(
+          taskId,
+          cursor === undefined ? undefined : { afterId: cursor },
+        );
+        items.push(...page.items);
+        highWatermark = Math.max(highWatermark, page.highWatermark);
+        if (page.nextCursor <= (cursor ?? -1) || page.nextCursor >= highWatermark) {
+          return { items, cursor: Math.max(cursor ?? 0, page.nextCursor, highWatermark) };
+        }
+        cursor = page.nextCursor;
       }
+      throw new Error("任务时间线分页未在允许次数内收敛");
+    },
+    [tasks, taskId],
+  );
+
+  const refresh = useCallback(async () => {
+    try {
+      const [v, replay] = await Promise.all([tasks.get(taskId), readTimeline(timelineCursor.current)]);
+      setView(v);
+      mergeTimelineRecords(replay.items);
+      timelineCursor.current = Math.max(timelineCursor.current, replay.cursor);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [tasks, taskId]);
+  }, [tasks, taskId, readTimeline, mergeTimelineRecords]);
 
+  /**
+   * Subscribe before reading the initial high-watermark. Events that land while either initial
+   * page is in flight are buffered, then durable page/replay rows are merged by audit id.
+   */
   useEffect(() => {
-    void load();
-  }, [load]);
+    let active = true;
+    let initialized = false;
+    const buffered = new Map<number, RecordItem>();
+    const acceptTimeline = (payload: unknown): void => {
+      const event = payload as { taskId?: unknown; record?: unknown };
+      if (event.taskId !== taskId) return;
+      const record = event.record as RecordItem | undefined;
+      if (!record || !Number.isInteger(record.id) || typeof record.text !== "string") return;
+      if (initialized) mergeTimelineRecords([record]);
+      else buffered.set(record.id, record);
+    };
+    const offTimeline = bridge.on("task.timeline", acceptTimeline);
 
-  // 控制类操作既走事件推送，也在成功后主动刷新，避免事件延迟让点击看似无效。
-  // IPC 失败必须落到页面错误区，不能把 rejected Promise 丢给浏览器。
+    void (async () => {
+      try {
+        const [v, initial] = await Promise.all([tasks.get(taskId), readTimeline()]);
+        const replay = await readTimeline(initial.cursor);
+        if (!active) return;
+        setView(v);
+        mergeTimelineRecords([...initial.items, ...buffered.values(), ...replay.items]);
+        timelineCursor.current = Math.max(timelineCursor.current, initial.cursor, replay.cursor);
+        initialized = true;
+        setError("");
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+
+    return () => {
+      active = false;
+      offTimeline();
+    };
+  }, [bridge, taskId, tasks, readTimeline, mergeTimelineRecords]);
+
+  // 控制类操作既走事件推送，也在成功后主动回放 durable timeline，避免事件延迟让点击看似无效。
   const runTaskAction = useCallback(
     async (action: () => Promise<unknown>): Promise<void> => {
       setError("");
       try {
         await action();
-        await load();
+        await refresh();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [load],
+    [refresh],
   );
 
-  // 事件订阅：状态/节点/审批，实时刷新（IPC 推送优先，UI §8.2）。
+  // 状态/节点/审批事件只刷新 TaskView；记录流的唯一权威来源是带 audit id 的 task.timeline。
   useEffect(() => {
+    const refreshIfCurrent = (payload: unknown): void => {
+      if ((payload as { taskId?: unknown }).taskId === taskId) void refresh();
+    };
     const offs = [
-      bridge.on("task.state_changed", (p) => {
-        const e = p as { taskId: string; phase: string; status: string };
-        if (e.taskId === taskId) {
-          push("system", "状态 → " + e.phase + "（" + e.status + "）");
-          void load();
-        }
-      }),
-      bridge.on("task.node", (p) => {
-        const e = p as { taskId: string; nodeId: string; state: string; durationMs?: number };
-        if (e.taskId === taskId) {
-          push(
-            "system",
-            e.nodeId +
-              " " +
-              e.state +
-              (e.durationMs !== undefined ? "（" + e.durationMs + "ms）" : ""),
-          );
-          void load();
-        }
-      }),
-      bridge.on("task.waiting_human", (p) => {
-        const e = p as { taskId: string; gate: string };
-        if (e.taskId === taskId) {
-          push("human", "等待审批：" + e.gate);
-          void load();
-        }
-      }),
+      bridge.on("task.state_changed", refreshIfCurrent),
+      bridge.on("task.node", refreshIfCurrent),
+      bridge.on("task.waiting_human", refreshIfCurrent),
     ];
     return () => offs.forEach((off) => off());
-  }, [bridge, taskId, load, push]);
+  }, [bridge, taskId, refresh]);
 
   if (!view) {
     return (
@@ -272,17 +311,18 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
 
   const filtered = source === "全部" ? records : records.filter((r) => r.actor === source);
   const flowStatusLabel = view.status === "ABORTED" ? "中止" : isQueued ? t("排队中") : view.phase;
-  const flowStatusTone = isQueued
-    ? "purple"
-    : view.phase === "FAILED" || view.status === "ABORTED"
-      ? "red"
-      : view.status === "PAUSED"
-        ? "yellow"
-        : "blue";
+  const flowStatusTone =
+    isQueued ? "purple" : view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue";
+  const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
+  const taskRecoveryState = recoveryState(view.output);
   const toolLoopStatus = toolLoopStatusBadge(view.output);
-  const taskFinished =
-    view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
-  const canContinue = view.live && !taskFinished && !view.pending && view.status === "PAUSED";
+  const recoveryActionsBlocked = taskRecoveryState !== null;
+  const canContinue =
+    view.live &&
+    !taskFinished &&
+    !view.pending &&
+    !recoveryActionsBlocked &&
+    view.status === "PAUSED";
   const savedPendingTitle =
     view.pending &&
     typeof view.pending.payload === "object" &&
@@ -363,11 +403,13 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               ⏹ {t("中止")}
             </button>
           )}
-          {view.live && (view.phase === "FAILED" || view.status === "ABORTED") && (
-            <button onClick={() => void runTaskAction(() => tasks.retry(taskId))}>
-              {t("重试")}
-            </button>
-          )}
+          {view.live &&
+            !recoveryActionsBlocked &&
+            (view.phase === "FAILED" || view.status === "ABORTED") && (
+              <button onClick={() => void runTaskAction(() => tasks.retry(taskId))}>
+                {t("重试")}
+              </button>
+            )}
           <button
             onClick={() => {
               setShowExport(true);
@@ -381,6 +423,16 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         </span>
       </div>
       {error && <p className="error-message">{error}</p>}
+      {taskRecoveryState === "checking" && (
+        <p role="status" className="muted">
+          正在核对任务恢复状态，暂不可继续或审批
+        </p>
+      )}
+      {taskRecoveryState === "manual_required" && (
+        <p role="alert" className="error-message">
+          需人工核对后新建任务
+        </p>
+      )}
 
       {/* 流程管道：4 阶段 16 节点 */}
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
@@ -429,13 +481,13 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
       </div>
 
       {/* 任务门禁嵌入流程页：不使用遮罩弹窗，节点/记录/证据始终可查看。 */}
-      {view.pending && view.live && (
+      {view.pending && view.live && !recoveryActionsBlocked && (
         <FlowConfirmationCard
           key={view.pending.approvalId}
           bridge={bridge}
           taskId={taskId}
           pending={view.pending}
-          onDone={() => void load()}
+          onDone={() => void refresh()}
           onConfigureSources={onConfigureSources}
         />
       )}
@@ -487,7 +539,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
                   <strong>{selected}</strong>
                 </p>
                 <div className="inspector-rendered-output">
-                  <InspectorValue value={view.output} path="output" />
+                  <InspectorValue value={view.output} path="output" bridge={bridge} />
                 </div>
               </div>
             )}
@@ -578,7 +630,10 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               <button onClick={() => setShowExport(false)}>关闭</button>
               {exportedReportPath ? (
                 <>
-                  <button className="primary" onClick={() => void openExportedReport()}>
+                  <button
+                    className="primary"
+                    onClick={() => void openExportedReport()}
+                  >
                     打开报告
                   </button>
                   <button onClick={() => void openExportedReport(true)}>打开报告位置</button>
@@ -738,11 +793,8 @@ function LogDownloadSources({
             const active = state?.phase === "queued" || state?.phase === "downloading";
             return (
               <li key={key}>
-                <strong>{sourceLabel(source)}</strong>：
-                {source.name ?? (source.url ? filenameFromUrl(source.url) : "未命名文件")}
-                {source.size !== undefined && (
-                  <span className="muted">（{formatFileSize(source.size)}）</span>
-                )}
+                <strong>{sourceLabel(source)}</strong>：{source.name ?? (source.url ? filenameFromUrl(source.url) : "未命名文件")}
+                {source.size !== undefined && <span className="muted">（{formatFileSize(source.size)}）</span>}
                 {source.url && (
                   <>
                     {" · "}
@@ -772,9 +824,7 @@ function LogDownloadSources({
                     ) : (
                       <span>
                         {state.phase === "queued" ? "等待下载" : `下载中 ${state.percent}%`}
-                        {state.phase === "downloading" && state.message
-                          ? ` · ${state.message}`
-                          : ""}
+                        {state.phase === "downloading" && state.message ? ` · ${state.message}` : ""}
                         <progress
                           aria-label={`下载进度：${source.name ?? filenameFromUrl(source.url ?? "")}`}
                           max={100}
@@ -795,19 +845,14 @@ function LogDownloadSources({
   );
 }
 
-function progressState(
-  event: TaskProgressEvent,
-  current: LogDownloadState | undefined,
-): LogDownloadState {
+function progressState(event: TaskProgressEvent, current: LogDownloadState | undefined): LogDownloadState {
   const previous = current ?? { phase: "queued" as const, percent: 0, message: "等待下载" };
-  const phase =
-    event.phase === "done" || event.phase === "failed" || event.phase === "downloading"
-      ? event.phase
-      : previous.phase;
-  const percent =
-    typeof event.percent === "number" && Number.isFinite(event.percent)
-      ? Math.min(100, Math.max(0, event.percent))
-      : previous.percent;
+  const phase = event.phase === "done" || event.phase === "failed" || event.phase === "downloading"
+    ? event.phase
+    : previous.phase;
+  const percent = typeof event.percent === "number" && Number.isFinite(event.percent)
+    ? Math.min(100, Math.max(0, event.percent))
+    : previous.percent;
   return {
     jobId: previous.jobId,
     phase,
@@ -838,22 +883,8 @@ function FlowConfirmationCard(props: {
     downloadSources?: DownloadSourceView[];
     attachmentScanWarning?: string;
     sourceRepository?: { id?: string; name?: string; path?: string };
-    suspects?: Array<{
-      repoId?: string;
-      file?: string;
-      line?: number;
-      symbol?: string;
-      evidence?: string;
-    }>;
+    suspects?: Array<{ repoId?: string; file?: string; line?: number; symbol?: string; evidence?: string }>;
     agentResult?: { hypotheses?: Array<{ statement?: string; confidence?: number }> } | null;
-    skillId?: string;
-    reasonCode?: string;
-    repairAction?: string;
-    mode?: string;
-    selectionReason?: string;
-    candidates?: Array<{ id?: string; name?: string; description?: string; score?: number }>;
-    pendingAction?: string;
-    calls?: Array<{ callId?: string; toolName?: string; idempotent?: boolean; status?: string }>;
     [k: string]: unknown;
   };
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
@@ -902,14 +933,7 @@ function FlowConfirmationCard(props: {
       aria-label="流程人工处理"
       style={{ marginBottom: 16, border: "1px solid #e2b96a" }}
     >
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          gap: 12,
-          alignItems: "baseline",
-        }}
-      >
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "baseline" }}>
         <h3 style={{ margin: 0 }}>
           {p.title ?? props.pending.gate}（{props.pending.gate}）
         </h3>
@@ -918,379 +942,293 @@ function FlowConfirmationCard(props: {
       <p className="muted" style={{ marginTop: 8 }}>
         当前流程已在此节点暂停。请根据下方信息继续执行；如需线下或手动处理，可先保留此流程页处理上下文，完成后再继续。
       </p>
-      {props.pending.gate === "G1" ? (
-        <div>
-          <p>
-            <strong>第 {typeof p.revision === "number" ? p.revision : 1} 轮待确认方案</strong>
-          </p>
-          <p style={{ whiteSpace: "pre-wrap" }}>{p.plan ?? "待生成修复方案"}</p>
-          {Array.isArray(p.conversation) && p.conversation.length > 0 && (
-            <div aria-label="修复方案对话记录" style={{ maxHeight: 180, overflow: "auto" }}>
-              {p.conversation.map((message, index) => (
-                <p key={index} style={{ whiteSpace: "pre-wrap", margin: "6px 0" }}>
-                  <strong>{message.role === "human" ? "人工" : "系统"}：</strong>
-                  {message.content}
-                </p>
-              ))}
-            </div>
-          )}
-          <label style={{ display: "block", marginTop: 12 }}>
-            对当前修复方案的反馈
-            <textarea
-              aria-label="对当前修复方案的反馈"
-              value={feedback}
-              onChange={(event) => setFeedback(event.target.value)}
-              placeholder="说明需要调整的范围、风险或验证要求；可多轮提交。"
-              rows={4}
-              style={{ display: "block", width: "100%", marginTop: 4 }}
-            />
-          </label>
-        </div>
-      ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
-        <div>
-          <p>{p.reason ?? "请确认当前问题是否需要下载并分析日志。"}</p>
-          <LogDownloadSources
-            bridge={props.bridge}
-            sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
-            attachmentScanWarning={p.attachmentScanWarning}
-          />
-        </div>
-      ) : props.pending.gate === "LOG_DOWNLOAD" ? (
-        <div>
-          <p>{p.reason ?? "未检测到可分析日志。"}</p>
-          <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
-          {p.downloadDir && (
-            <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
-          )}
-          <LogDownloadSources
-            bridge={props.bridge}
-            sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
-            attachmentScanWarning={p.attachmentScanWarning}
-          />
-          <p style={{ color: "#666", fontSize: 12 }}>
-            系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
-          </p>
-        </div>
-      ) : props.pending.gate === "AGENT_TOOL_RECOVERY" ? (
-        <div aria-label="Application Skill 恢复确认">
-          <p>{p.reason ?? "检测到未完成的非幂等 Skill Tool 调用。"}</p>
-          <p>
-            <strong>待处理：</strong>
-            {p.pendingAction ?? "retry_or_abandon"}
-          </p>
-          {Array.isArray(p.calls) && p.calls.length > 0 && (
-            <ul>
-              {p.calls.map((call, index) => (
-                <li key={`${call.callId ?? "call"}-${index}`}>
-                  {call.toolName ?? "script"} · {call.idempotent ? "幂等" : "非幂等"} ·{" "}
-                  {call.status ?? "interrupted"}
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className="muted">
-            重新执行可能重复产生副作用；放弃不会重新执行该调用，并会将放弃结果交回 Agent。
-          </p>
-        </div>
-      ) : props.pending.gate === "AGENT_SKILL_REPAIR" ? (
-        <div aria-label="Pinned Application Skill 修复">
-          <p>{p.reason ?? "Pinned Application Skill 尚未满足执行条件。"}</p>
-          <p>
-            <strong>Skill：</strong>
-            {p.skillId ?? "—"}
-          </p>
-          <p>
-            <strong>停止原因：</strong>
-            {p.reasonCode ?? "—"}
-          </p>
-          <p>
-            <strong>修复动作：</strong>
-            {p.repairAction ?? "rescan_or_fix_root"}
-          </p>
-          {p.selectionReason && <p className="muted">选择依据：{p.selectionReason}</p>}
-          {Array.isArray(p.candidates) && p.candidates.length > 0 && (
-            <ul aria-label="已广告 Skill 候选">
-              {p.candidates.map((candidate, index) => (
-                <li key={candidate.id ?? index}>
-                  {candidate.name ?? candidate.id ?? "Skill"}（{candidate.id ?? "—"}）
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className="muted">
-            请在 Skill 管理页完成 Root、Trust、Python 或环境修复，再返回此处重新检测。
-          </p>
-        </div>
-      ) : props.pending.gate === "SOURCE_CONFIG" ? (
-        <div>
-          <p>{p.reason ?? "未配置可用的本地源码路径。"}</p>
-          <p>请先在“设置 → 源码”中添加本地源码路径，保存后返回本流程重新检测。</p>
-        </div>
-      ) : props.pending.gate === "SOURCE_SELECT" && Array.isArray(p.repositories) ? (
-        <div>
-          <p>{p.reason ?? "请选择本次分析要使用的源码。"}</p>
-          <fieldset style={{ border: 0, margin: 0, padding: 0 }}>
-            <legend className="sr-only">选择源码</legend>
-            {p.repositories.map((repository) => (
-              <label key={repository.id} style={{ display: "block", margin: "8px 0" }}>
-                <input
-                  type="radio"
-                  name="source-repository"
-                  value={repository.id}
-                  checked={repositoryId === repository.id}
-                  onChange={() => setRepositoryId(repository.id)}
-                />{" "}
-                <strong>{repository.name ?? repository.id}</strong>
-                <small style={{ display: "block", marginLeft: 22, overflowWrap: "anywhere" }}>
-                  {repository.path}
-                </small>
-              </label>
-            ))}
-          </fieldset>
-        </div>
-      ) : props.pending.gate === "SOURCE_LOCATE_CONFIRM" ? (
-        <div>
-          <p>{p.reason ?? "源码定位已完成，请确认定位结果后继续。"}</p>
-          {p.sourceRepository && (
-            <p>
-              源码：<strong>{p.sourceRepository.name ?? p.sourceRepository.id ?? "—"}</strong>
-              {p.sourceRepository.path && (
-                <code style={{ marginLeft: 8 }}>{p.sourceRepository.path}</code>
-              )}
-            </p>
-          )}
-          {Array.isArray(p.suspects) && p.suspects.length > 0 ? (
-            <div aria-label="源码定位候选">
-              <strong>候选源码位置</strong>
-              <ul>
-                {p.suspects.map((suspect, index) => (
-                  <li
-                    key={`${suspect.repoId ?? "repo"}-${suspect.file ?? "file"}-${suspect.line ?? index}`}
-                  >
-                    {suspect.file ?? "未知文件"}:{suspect.line ?? "—"}
-                    {suspect.symbol ? ` · ${suspect.symbol}` : ""}
-                    {suspect.evidence ? (
-                      <span className="muted">（{suspect.evidence}）</span>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : (
-            <p className="muted">当前未得到具体文件候选，请确认后让修复方案 Agent 继续分析。</p>
-          )}
-          {p.agentResult?.hypotheses && p.agentResult.hypotheses.length > 0 && (
-            <div>
-              <strong>分析提示</strong>
-              <ul>
-                {p.agentResult.hypotheses.map((hypothesis, index) => (
-                  <li key={index}>{hypothesis.statement ?? "—"}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      ) : props.pending.gate === "G4" && Array.isArray(p.transitions) ? (
-        <div>
-          <p>目标状态（当前可达流转，防误走）：</p>
-          <select
-            value={transitionId}
-            onChange={(e) => setTransitionId(e.target.value)}
-            aria-label="目标流转"
-          >
-            <option value="">请选择</option>
-            {p.transitions.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
-          </select>
-          <p>
-            resolution:
-            <input
-              value={resolution}
-              onChange={(e) => setResolution(e.target.value)}
-              aria-label="resolution"
-            />
-          </p>
-          <p>
-            评论:
-            <textarea
-              value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              style={{ width: "100%" }}
-              aria-label="走单评论"
-            />
-          </p>
-        </div>
-      ) : (
-        <pre style={{ whiteSpace: "pre-wrap", fontSize: 12, maxHeight: 200, overflow: "auto" }}>
-          {JSON.stringify(p, null, 2)}
-        </pre>
-      )}
-      {error && (
-        <p className="error-message" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="modal-actions" style={{ marginTop: 12 }}>
-        <button type="button" disabled={busy} onClick={() => void pauseForManualHandling()}>
-          暂停流程，人工处理
-        </button>
         {props.pending.gate === "G1" ? (
-          <>
-            <button
-              type="button"
-              disabled={busy || !feedback.trim()}
-              onClick={() =>
-                void decide("approve", { action: "revise", feedback: feedback.trim() })
-              }
-            >
-              提交反馈，重新生成方案
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void decide("approve", { action: "confirm" })}
-            >
-              已处理，继续下一步
-            </button>
-          </>
+          <div>
+            <p>
+              <strong>第 {typeof p.revision === "number" ? p.revision : 1} 轮待确认方案</strong>
+            </p>
+            <p style={{ whiteSpace: "pre-wrap" }}>{p.plan ?? "待生成修复方案"}</p>
+            {Array.isArray(p.conversation) && p.conversation.length > 0 && (
+              <div aria-label="修复方案对话记录" style={{ maxHeight: 180, overflow: "auto" }}>
+                {p.conversation.map((message, index) => (
+                  <p key={index} style={{ whiteSpace: "pre-wrap", margin: "6px 0" }}>
+                    <strong>{message.role === "human" ? "人工" : "系统"}：</strong>
+                    {message.content}
+                  </p>
+                ))}
+              </div>
+            )}
+            <label style={{ display: "block", marginTop: 12 }}>
+              对当前修复方案的反馈
+              <textarea
+                aria-label="对当前修复方案的反馈"
+                value={feedback}
+                onChange={(event) => setFeedback(event.target.value)}
+                placeholder="说明需要调整的范围、风险或验证要求；可多轮提交。"
+                rows={4}
+                style={{ display: "block", width: "100%", marginTop: 4 }}
+              />
+            </label>
+          </div>
         ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "download" })}
-            >
-              下载日志并分析
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "skip" })}
-            >
-              已处理，继续下一步
-            </button>
-          </>
+          <div>
+            <p>{p.reason ?? "请确认当前问题是否需要下载并分析日志。"}</p>
+            <LogDownloadSources
+              bridge={props.bridge}
+              sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
+              attachmentScanWarning={p.attachmentScanWarning}
+            />
+          </div>
         ) : props.pending.gate === "LOG_DOWNLOAD" ? (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "manual" })}
-            >
-              已处理，继续下一步
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "skip" })}
-            >
-              不需要日志，直接源码定位
-            </button>
-          </>
-        ) : props.pending.gate === "LOG_ANALYSIS" ? (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "analyze" })}
-            >
-              已处理，继续下一步
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "skip" })}
-            >
-              不分析日志，直接源码定位
-            </button>
-          </>
-        ) : props.pending.gate === "AGENT_TOOL_RECOVERY" ? (
-          <>
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "abandon" })}
-            >
-              放弃调用，继续分析
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "retry" })}
-            >
-              确认重新执行
-            </button>
-          </>
-        ) : props.pending.gate === "AGENT_SKILL_REPAIR" ? (
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            onClick={() => void decide("approve", { mode: "retry" })}
-          >
-            已完成修复，重新检测
-          </button>
+          <div>
+            <p>{p.reason ?? "未检测到可分析日志。"}</p>
+            <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
+            {p.downloadDir && (
+              <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
+            )}
+            <LogDownloadSources
+              bridge={props.bridge}
+              sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
+              attachmentScanWarning={p.attachmentScanWarning}
+            />
+            <p style={{ color: "#666", fontSize: 12 }}>
+              系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
+            </p>
+          </div>
         ) : props.pending.gate === "SOURCE_CONFIG" ? (
-          <>
-            <button type="button" disabled={busy} onClick={props.onConfigureSources}>
-              配置源码
-            </button>
+          <div>
+            <p>{p.reason ?? "未配置可用的本地源码路径。"}</p>
+            <p>请先在“设置 → 源码”中添加本地源码路径，保存后返回本流程重新检测。</p>
+          </div>
+        ) : props.pending.gate === "SOURCE_SELECT" && Array.isArray(p.repositories) ? (
+          <div>
+            <p>{p.reason ?? "请选择本次分析要使用的源码。"}</p>
+            <fieldset style={{ border: 0, margin: 0, padding: 0 }}>
+              <legend className="sr-only">选择源码</legend>
+              {p.repositories.map((repository) => (
+                <label key={repository.id} style={{ display: "block", margin: "8px 0" }}>
+                  <input
+                    type="radio"
+                    name="source-repository"
+                    value={repository.id}
+                    checked={repositoryId === repository.id}
+                    onChange={() => setRepositoryId(repository.id)}
+                  />{" "}
+                  <strong>{repository.name ?? repository.id}</strong>
+                  <small style={{ display: "block", marginLeft: 22, overflowWrap: "anywhere" }}>
+                    {repository.path}
+                  </small>
+                </label>
+              ))}
+            </fieldset>
+          </div>
+        ) : props.pending.gate === "SOURCE_LOCATE_CONFIRM" ? (
+          <div>
+            <p>{p.reason ?? "源码定位已完成，请确认定位结果后继续。"}</p>
+            {p.sourceRepository && (
+              <p>
+                源码：<strong>{p.sourceRepository.name ?? p.sourceRepository.id ?? "—"}</strong>
+                {p.sourceRepository.path && <code style={{ marginLeft: 8 }}>{p.sourceRepository.path}</code>}
+              </p>
+            )}
+            {Array.isArray(p.suspects) && p.suspects.length > 0 ? (
+              <div aria-label="源码定位候选">
+                <strong>候选源码位置</strong>
+                <ul>
+                  {p.suspects.map((suspect, index) => (
+                    <li key={`${suspect.repoId ?? "repo"}-${suspect.file ?? "file"}-${suspect.line ?? index}`}>
+                      {suspect.file ?? "未知文件"}:{suspect.line ?? "—"}
+                      {suspect.symbol ? ` · ${suspect.symbol}` : ""}
+                      {suspect.evidence ? <span className="muted">（{suspect.evidence}）</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="muted">当前未得到具体文件候选，请确认后让修复方案 Agent 继续分析。</p>
+            )}
+            {p.agentResult?.hypotheses && p.agentResult.hypotheses.length > 0 && (
+              <div>
+                <strong>分析提示</strong>
+                <ul>
+                  {p.agentResult.hypotheses.map((hypothesis, index) => (
+                    <li key={index}>{hypothesis.statement ?? "—"}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        ) : props.pending.gate === "G4" && Array.isArray(p.transitions) ? (
+          <div>
+            <p>目标状态（当前可达流转，防误走）：</p>
+            <select
+              value={transitionId}
+              onChange={(e) => setTransitionId(e.target.value)}
+              aria-label="目标流转"
+            >
+              <option value="">请选择</option>
+              {p.transitions.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <p>
+              resolution:
+              <input
+                value={resolution}
+                onChange={(e) => setResolution(e.target.value)}
+                aria-label="resolution"
+              />
+            </p>
+            <p>
+              评论:
+              <textarea
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+                style={{ width: "100%" }}
+                aria-label="走单评论"
+              />
+            </p>
+          </div>
+        ) : (
+          <pre style={{ whiteSpace: "pre-wrap", fontSize: 12, maxHeight: 200, overflow: "auto" }}>
+            {JSON.stringify(p, null, 2)}
+          </pre>
+        )}
+        {error && (
+          <p className="error-message" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="modal-actions" style={{ marginTop: 12 }}>
+          <button type="button" disabled={busy} onClick={() => void pauseForManualHandling()}>
+            暂停流程，人工处理
+          </button>
+          {props.pending.gate === "G1" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy || !feedback.trim()}
+                onClick={() => void decide("approve", { action: "revise", feedback: feedback.trim() })}
+              >
+                提交反馈，重新生成方案
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { action: "confirm" })}
+              >
+                已处理，继续下一步
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "download" })}
+              >
+                下载日志并分析
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                已处理，继续下一步
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_DOWNLOAD" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "manual" })}
+              >
+                已处理，继续下一步
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                不需要日志，直接源码定位
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_ANALYSIS" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "analyze" })}
+              >
+                已处理，继续下一步
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                不分析日志，直接源码定位
+              </button>
+            </>
+          ) : props.pending.gate === "SOURCE_CONFIG" ? (
+            <>
+              <button type="button" disabled={busy} onClick={props.onConfigureSources}>
+                配置源码
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "retry" })}
+              >
+                已处理，继续下一步
+              </button>
+            </>
+          ) : props.pending.gate === "SOURCE_SELECT" ? (
             <button
               type="button"
               className="primary"
-              disabled={busy}
-              onClick={() => void decide("approve", { mode: "retry" })}
+              disabled={busy || !repositoryId}
+              onClick={() => void decide("approve", { repositoryId })}
             >
               已处理，继续下一步
             </button>
-          </>
-        ) : props.pending.gate === "SOURCE_SELECT" ? (
-          <button
-            type="button"
-            className="primary"
-            disabled={busy || !repositoryId}
-            onClick={() => void decide("approve", { repositoryId })}
-          >
-            已处理，继续下一步
-          </button>
-        ) : props.pending.gate === "SOURCE_LOCATE_CONFIRM" ? (
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            onClick={() => void decide("approve")}
-          >
-            定位合理，继续生成修复方案
-          </button>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={() => void decide("reject")}
-            >
-              驳回
-            </button>
+          ) : props.pending.gate === "SOURCE_LOCATE_CONFIRM" ? (
             <button
               type="button"
               className="primary"
-              disabled={busy || (props.pending.gate === "G4" && !transitionId)}
+              disabled={busy}
               onClick={() => void decide("approve")}
             >
-              已处理，继续下一步
+              定位合理，继续生成修复方案
             </button>
-          </>
-        )}
+          ) : (
+            <>
+              <button
+                type="button"
+                className="danger"
+                disabled={busy}
+                onClick={() => void decide("reject")}
+              >
+                驳回
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || (props.pending.gate === "G4" && !transitionId)}
+                onClick={() => void decide("approve")}
+              >
+                已处理，继续下一步
+              </button>
+            </>
+          )}
       </div>
     </section>
   );

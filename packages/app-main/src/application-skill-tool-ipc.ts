@@ -1,9 +1,9 @@
-import { SkillRootStore } from "@mx/core-config";
+import { SkillRootStore } from "@jira/core-config";
 import {
   APPLICATION_SKILL_CHANNELS,
   TypedError,
   type TestApplicationSkillToolDto,
-} from "@mx/shared-ipc";
+} from "@jira/shared-ipc";
 import { ApplicationSkillRuntimeService } from "./application-skill-runtime";
 import { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
 

@@ -1,4 +1,4 @@
-export type { LlmProvider } from "@mx/core-config";
+export type { LlmProvider } from "@jira/core-config";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -11,11 +11,17 @@ export interface ChatOptions {
   timeoutMs?: number;
   retries?: number;
   providerId?: string;
+  signal?: AbortSignal;
+  /** Host correlation id only; never model-authored. */
+  requestId?: string;
 }
 
 export interface ChatUsage {
   promptTokens: number;
   completionTokens: number;
+  estimatedCostUsd?: number;
+  reportedCostUsd?: number;
+  usageKnown?: boolean;
 }
 
 export interface ChatResult {
@@ -66,6 +72,7 @@ export interface ToolChatOptions extends ChatOptions {
   runId: string;
   /** 1-based Tool Loop turn number used by the strict CLI Tool Loop envelope. */
   turn: number;
+  signal?: AbortSignal;
 }
 
 export interface LlmToolTurnResult {

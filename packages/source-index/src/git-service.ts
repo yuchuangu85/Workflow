@@ -1,8 +1,8 @@
 // Git Service（主设计 §12：分支/apply/commit/push）：写操作数组化、禁 --force、禁 reset 远端。
 import * as fs from "fs";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
-import { createLogger } from "@mx/shared-telemetry";
+import { TypedError } from "@jira/shared-ipc";
+import { createLogger } from "@jira/shared-telemetry";
 import { execGit } from "./git";
 
 const log = createLogger("source.git");

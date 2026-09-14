@@ -6,10 +6,12 @@ import type { AddressInfo } from "node:net";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FileVault } from "@mx/core-config";
+import { FileVault } from "@jira/core-config";
 import { registerIpcHandlers } from "../src/handlers";
 import type { JiraTicketSource } from "../src/jira-mcp-source";
-import type { JiraTicket } from "@mx/jira-client";
+import type { AgentExecutionService } from "../src/agent-service";
+import type { RepairWorkspace, ValidationRunner } from "../src/repair-runtime";
+import type { JiraTicket } from "@jira/jira-client";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "mx-e2e-home-"));
 const origHome = process.env.MX_AGENT_HOME;
@@ -25,7 +27,7 @@ function jiraTicket(key: string): Record<string, unknown> {
     fields: {
       summary: "启动时偶发崩溃",
       issuetype: { name: "Bug" },
-      status: { name: jiraState.status },
+      status: { id: jiraState.status, name: jiraState.status },
       priority: { name: "P1" },
       assignee: { displayName: "zhangsan" },
       reporter: { displayName: "lisi" },
@@ -67,6 +69,7 @@ function mcpTicket(key: string): JiraTicket {
 
 beforeAll(async () => {
   process.env.MX_AGENT_HOME = home;
+  fs.writeFileSync(path.join(home, "Main.kt"), "fun main() {}\n");
   fs.writeFileSync(
     path.join(home, "config.json"),
     JSON.stringify({ version: 1, jira: { instanceUrl: "http://127.0.0.1:0" } }),
@@ -77,6 +80,10 @@ beforeAll(async () => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
+    if (url.pathname === "/rest/api/2/serverInfo" && req.method === "GET") {
+      respond(200, { deploymentType: "Cloud" });
+      return;
+    }
     if (url.pathname === "/rest/api/3/issue/MX-1" && req.method === "GET") {
       respond(200, jiraTicket("MX-1"));
       return;
@@ -84,8 +91,8 @@ beforeAll(async () => {
     if (url.pathname === "/rest/api/3/issue/MX-1/transitions" && req.method === "GET") {
       respond(200, {
         transitions: [
-          { id: "21", name: "Resolve" },
-          { id: "31", name: "Close" },
+          { id: "21", name: "Resolve", to: { id: "Resolved", name: "Resolved" } },
+          { id: "31", name: "Close", to: { id: "Closed", name: "Closed" } },
         ],
       });
       return;
@@ -99,8 +106,8 @@ beforeAll(async () => {
       respond(200, { comments: [] });
       return;
     }
-    if (url.pathname === "/rest/api/3/search" && req.method === "GET") {
-      respond(200, { issues: [jiraTicket("MX-1")], total: 1, startAt: 0 });
+    if (url.pathname === "/rest/api/3/search/jql" && req.method === "GET") {
+      respond(200, { issues: [jiraTicket("MX-1")], isLast: true });
       return;
     }
     if (url.pathname.startsWith("/rest/api/3/issue/")) {
@@ -115,13 +122,18 @@ beforeAll(async () => {
     path.join(home, "config.json"),
     JSON.stringify({
       version: 1,
-      jira: { instanceUrl: baseUrl },
+      // This fixture deliberately has no explicit REST Jira config.
       repositories: [{ id: "e2e-source", name: "E2E Source", kind: "local", path: home }],
     }),
   );
   // PAT 入 vault（凭证不入配置，D8）。
   const vault = new FileVault(path.join(home, "vault"));
-  await vault.set("jira-pat", "test-token");
+  await vault.set("mcp-jira-token", "test-token");
+  fs.writeFileSync(path.join(home, "mcp-servers.json"), JSON.stringify({ version: 1, servers: [{
+    id: "e2e-jira", name: "Local Jira MCP", enabled: true, transport: "http", url: baseUrl + "/mcp",
+    headers: { "X-JIRA-URL": baseUrl, "X-JIRA-TOKEN": "vault://mcp-jira-token" },
+  }] }));
+  fs.writeFileSync(path.join(home, "jira-mcp.json"), JSON.stringify({ version: 1, serverId: "e2e-jira" }));
 });
 
 afterAll(() => {
@@ -133,7 +145,7 @@ afterAll(() => {
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 describe("E2E 主路径（S21）", () => {
-  it("双域搜索 → 开始 → G1~G4 审批 → 走单 → 报告导出", async () => {
+  it("MCP-derived REST: 双域搜索 → 开始 → G1~G4 审批 → 走单 → 报告导出", async () => {
     // mock ipcMain 装配真实 handlers
     const handlers = new Map<string, (payload: unknown) => unknown>();
     const ipcMain = {
@@ -148,7 +160,22 @@ describe("E2E 主路径（S21）", () => {
       searchNaturalLanguage: async () => [mcpTicket("MX-1")],
       getIssue: async (key: string) => mcpTicket(key),
     } satisfies JiraTicketSource;
-    registerIpcHandlers(ipcMain, (topic) => events.push({ topic }), { jiraMcpSource });
+    const agentExecution: AgentExecutionService = {
+      async route() { return { primary: ["e2e-agent"], confidence: 1, reason: "e2e", source: "l1", evidenceRefs: ["summary"] }; },
+      async analyze(input) {
+        const repoId = input.sourceRepository?.id ?? "e2e-source";
+        return [{ agentId: "e2e-agent", hypotheses: [{ id: "H1", statement: "E2E 根因", confidence: 1, evidenceRefs: ["summary"], excluded: false }], suspects: [{ repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 1, evidence: "Main" }], planDraft: { strategy: "E2E", summary: "E2E 修复", rootCause: "E2E 根因", files: ["Main.kt"], risk: "低", testPlan: "E2E", patch: "e2e patch" }, confidence: 1, evidenceRefs: ["summary"] }];
+      },
+    };
+    const repairWorkspace: RepairWorkspace = {
+      async prepare(input) { return { repositoryId: input.repository.id, sourcePath: input.repository.path, workspace: home, branch: "fix/e2e", baseHead: "a".repeat(40), remote: "origin", remoteUrl: "file:///test-origin.git" }; },
+      async applyPatch() { return { patch: "e2e patch", stat: " Main.kt | 1 +", files: ["Main.kt"], nameStatus: "M\tMain.kt", sha256: "b".repeat(64) }; },
+      async diff() { return { patch: "e2e patch", stat: " Main.kt | 1 +", files: ["Main.kt"], nameStatus: "M\tMain.kt", sha256: "b".repeat(64) }; },
+      async commit(input) { return { hash: "c".repeat(40), shortHash: "c".repeat(8), subject: input.message.split("\n")[0]!, message: input.message, branch: "fix/e2e" }; },
+      async push(input) { return { remote: input.remote, branch: input.branch, commitHash: input.commitHash, pushedAt: new Date().toISOString() }; },
+    };
+    const validationRunner: ValidationRunner = { async run(input) { return { passed: true, commands: [{ command: "e2e", args: [], cwd: input.cwd, exitCode: 0, durationMs: 1, stdout: "ok", stderr: "", logFile: path.join(home, "e2e.log"), passed: true }] }; } };
+    registerIpcHandlers(ipcMain, (topic) => events.push({ topic }), { jiraMcpSource, agentExecution, repairWorkspace, validationRunner, validationCommands: () => [{ command: "e2e" }] });
     const invoke = async <T>(channel: string, payload: unknown): Promise<T> => {
       const fn = handlers.get(channel);
       if (!fn) throw new Error("channel 未注册: " + channel);

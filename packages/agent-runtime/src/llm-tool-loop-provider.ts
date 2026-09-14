@@ -4,7 +4,7 @@ import type {
   LlmToolResult,
   LlmToolTurnClient,
   ToolChatMessage,
-} from "@mx/llm-client";
+} from "@jira/llm-client";
 import type {
   AgentToolCall,
   AgentToolResult,
@@ -80,6 +80,7 @@ export function createLlmToolLoopProvider(options: LlmToolLoopProviderOptions): 
           runId: input.runId,
           turn: input.turn,
           ...(options.providerId ? { providerId: options.providerId } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
         },
       );
       return toAgentTurn(result);

@@ -1,8 +1,8 @@
 // 本地域筛选 SQL 编译（UI 分册 §5.1 双域执行：本地 SQL + Jira JQL）。
 // 条件契约类型来自 shared-ipc（schema 同源）；参数全部位置绑定防注入。
 import type { SQLInputValue } from "node:sqlite";
-import { isValidCondition } from "@mx/shared-ipc";
-import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
+import { isValidCondition } from "@jira/shared-ipc";
+import type { FilterCondition, FilterLogic } from "@jira/shared-ipc";
 
 // 本地任务状态分组（UI §5 分组 + §8.1 徽标）→ TaskFSM 相位映射（task-core fsm.ts）。
 const ACTIVE_PHASES = [

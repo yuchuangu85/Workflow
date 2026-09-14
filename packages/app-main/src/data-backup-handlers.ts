@@ -2,8 +2,8 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { backup, DatabaseSync } from "node:sqlite";
-import type { Db } from "@mx/core-storage";
-import { TypedError } from "@mx/shared-ipc";
+import type { Db } from "@jira/core-storage";
+import { TypedError } from "@jira/shared-ipc";
 
 const FORMAT = "mx-jira-agent-backup";
 const VERSION = 1;
@@ -260,6 +260,11 @@ function mergeDatabase(db: Db, backupFile: string): void {
         db.exec(
           `INSERT OR REPLACE INTO ${quotedIdentifier(table)} SELECT * FROM imported_backup.${quotedIdentifier(table)}`,
         );
+      }
+      // Operation claims are append-only: import them, but never replace a local send permit/result.
+      if (hasTable(db, "imported_backup", "task_effect")) {
+        db.exec(`INSERT INTO task_effect SELECT * FROM imported_backup.task_effect WHERE true
+          ON CONFLICT(task_id, attempt, kind) DO NOTHING`);
       }
       if (hasTable(db, "imported_backup", "audit_event")) {
         db.exec(

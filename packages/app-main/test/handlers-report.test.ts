@@ -3,8 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
-import { GateManager } from "@mx/task-core";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import { GateManager } from "@jira/task-core";
 import { TaskRegistry } from "../src/task-runner";
 import { createReportHandlers, buildReportData } from "../src/handlers";
 
@@ -149,4 +149,18 @@ describe("report handlers（S19）", () => {
     expect(() => h.export({ format: "md" })).toThrow();
     expect(() => h.export({ taskId: "nope", format: "md" })).toThrow();
   });
+});
+
+it("报告导出拒绝任意目录和目录符号链接", async () => {
+  seedTicket("MX-25");
+  const runner = await registry.create("MX-25");
+  const reportRoot = path.join(dir, "reports-secure");
+  const outside = path.join(dir, "outside-reports");
+  fs.mkdirSync(outside, { recursive: true });
+  const h = createReportHandlers({ registry, audit, reportsRoot: reportRoot });
+  expect(() => h.export({ taskId: runner.state.id, format: "md", destDir: outside })).toThrow();
+  fs.mkdirSync(reportRoot, { recursive: true });
+  fs.symlinkSync(outside, path.join(reportRoot, "escape"), "dir");
+  expect(() => h.export({ taskId: runner.state.id, format: "md", destDir: path.join(reportRoot, "escape") })).toThrow();
+  expect(fs.readdirSync(outside)).toEqual([]);
 });

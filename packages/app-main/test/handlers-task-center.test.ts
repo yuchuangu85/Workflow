@@ -4,11 +4,12 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
-import type { JiraTicket } from "@mx/jira-client";
-import { GateManager } from "@mx/task-core";
-import { createTaskHandlers, taskGroupOf } from "../src/handlers";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import type { JiraTicket } from "@jira/jira-client";
+import { GateManager } from "@jira/task-core";
+import { createTaskHandlers, publishTaskTimeline, taskGroupOf } from "../src/handlers";
 import { TaskRegistry } from "../src/task-runner";
+import type { AgentExecutionService } from "../src/agent-service";
 
 function fakeTicket(key: string): JiraTicket {
   return {
@@ -33,9 +34,32 @@ function fakeTicket(key: string): JiraTicket {
 }
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-taskcenter-"));
+fs.writeFileSync(path.join(dir, "Main.kt"), "fun main() {}\n");
 const db = openDatabase(path.join(dir, "t.db"));
 const tickets = new TicketDao(db);
 const taskDao = new TaskDao(db);
+const taskCenterAgentExecution: AgentExecutionService = {
+  async route() { return { primary: ["task-center-agent"], confidence: 1, reason: "test", source: "l1", evidenceRefs: ["summary"] }; },
+  async analyze(input) {
+    const repoId = input.sourceRepository?.id ?? "source-main";
+    return [{ agentId: "task-center-agent", hypotheses: [{ id: "H1", statement: "任务中心测试根因", confidence: 1, evidenceRefs: ["summary"], excluded: false }], suspects: [{ repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 1, evidence: "Main" }], planDraft: { strategy: "test", summary: "任务中心测试方案", rootCause: "任务中心测试根因", files: ["Main.kt"], risk: "low", testPlan: "test", patch: "test patch" }, confidence: 1, evidenceRefs: ["summary"] }];
+  },
+};
+
+function isolatedTaskStore(taskId: string): TaskDao {
+  return new Proxy(taskDao, {
+    get(target, property) {
+      if (property === "list" || property === "listRecoverable") {
+        return () => {
+          const row = target.get(taskId);
+          return row ? [row] : [];
+        };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 function makeHarness(
   options: { maxConcurrentTasks?: number } = {},
@@ -53,6 +77,7 @@ function makeHarness(
     workflow: undefined,
     downloadRoot: path.join(dir, "downloads"),
     sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+    agentExecution: taskCenterAgentExecution,
     onEvent: (topic, payload) => events.push({ topic, payload }),
     upsertTicket: (t) =>
       tickets.upsert({
@@ -126,6 +151,43 @@ describe("task.list 任务中心列表", () => {
     expect(records.length).toBeGreaterThan(0);
     expect(records.some((record) => record.text.includes("N1 拉取工单"))).toBe(true);
     expect(records.every((record) => record.id > 0 && record.ts && record.actor && record.text)).toBe(true);
+  });
+
+  it("task.timeline 用持久化 audit id 回放，并只广播成功写入后的同一记录", async () => {
+    const { registry, handlers, audit } = makeHarness();
+    const runner = await registry.create("MX-TIMELINE");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    const initial = handlers.timeline({ taskId: runner.state.id });
+    const events: Array<{ topic: string; payload: unknown }> = [];
+    const stop = publishTaskTimeline(audit, (topic, payload) => events.push({ topic, payload }));
+    const appended = audit.append({
+      actor: "human",
+      action: "timeline.replayed",
+      taskId: runner.state.id,
+      payload: { reason: "cursor regression" },
+    });
+    audit.append({ actor: "human", action: "timeline.other", taskId: "unrelated-task" });
+    stop();
+
+    const replay = handlers.timeline({ taskId: runner.state.id, afterId: initial.highWatermark });
+    expect(replay.items).toEqual([
+      expect.objectContaining({ id: appended.id, text: "cursor regression" }),
+    ]);
+    expect(replay.nextCursor).toBe(appended.id);
+    expect(events).toContainEqual({
+      topic: "task.timeline",
+      payload: {
+        taskId: runner.state.id,
+        record: expect.objectContaining({ id: appended.id, text: "cursor regression" }),
+        cursor: appended.id,
+      },
+    });
+    // Publisher is application-wide; task isolation is enforced by the cursor query, not by
+    // suppressing other task events on the shared Electron topic.
+    expect(events).toContainEqual(
+      expect.objectContaining({ payload: expect.objectContaining({ taskId: "unrelated-task" }) }),
+    );
+    expect(replay.items.map((item) => item.text)).not.toContain("timeline.other");
   });
 
   it("用户中止后可重试，记录流保留各轮记录并写入新一轮分界", async () => {
@@ -359,14 +421,7 @@ describe("task.get 任务详情", () => {
       created_at: "2026-08-01T00:00:00.000Z",
       updated_at: "2026-08-01T00:00:00.000Z",
     });
-    const isolatedTasks = {
-      list: () => {
-        const row = taskDao.get(taskId);
-        return row ? [row] : [];
-      },
-      get: (id: string) => taskDao.get(id),
-      upsert: (row: Parameters<TaskDao["upsert"]>[0]) => taskDao.upsert(row),
-    } as unknown as TaskDao;
+    const isolatedTasks = isolatedTaskStore(taskId);
     const { registry, handlers } = makeHarness({}, isolatedTasks);
 
     registry.restorePersisted();
@@ -418,14 +473,7 @@ describe("task.get 任务详情", () => {
       created_at: "2026-08-01T00:00:00.000Z",
       updated_at: "2026-08-01T00:00:00.000Z",
     });
-    const isolatedTasks = {
-      list: () => {
-        const row = taskDao.get(taskId);
-        return row ? [row] : [];
-      },
-      get: (id: string) => taskDao.get(id),
-      upsert: (row: Parameters<TaskDao["upsert"]>[0]) => taskDao.upsert(row),
-    } as unknown as TaskDao;
+    const isolatedTasks = isolatedTaskStore(taskId);
     const { registry, handlers } = makeHarness({}, isolatedTasks);
 
     registry.restorePersisted();
@@ -482,14 +530,7 @@ describe("task.get 任务详情", () => {
       updated_at: "2026-08-01T00:00:00.000Z",
     });
     // 该测试只恢复目标任务，避免共享测试数据库中的其他未结束任务占用并发槽。
-    const isolatedTasks = {
-      list: () => {
-        const row = taskDao.get(taskId);
-        return row ? [row] : [];
-      },
-      get: (id: string) => taskDao.get(id),
-      upsert: (row: Parameters<TaskDao["upsert"]>[0]) => taskDao.upsert(row),
-    } as unknown as TaskDao;
+    const isolatedTasks = isolatedTaskStore(taskId);
     const { registry, handlers } = makeHarness({}, isolatedTasks);
 
     registry.restorePersisted();
@@ -575,5 +616,96 @@ describe("queue.changed 与队列计数", () => {
     expect(queueEvents.length).toBeGreaterThan(0);
     const last = queueEvents[queueEvents.length - 1]?.payload as { waitingHuman: number };
     expect(last.waitingHuman).toBe(1);
+  });
+});
+
+
+describe("P1-06 queue IPC handlers", () => {
+  it("批量入队按输入顺序保留重复项并返回逐项失败", async () => {
+    const { registry, handlers } = makeHarness();
+    const create = vi.spyOn(registry, "create").mockImplementation(async (key: string) => {
+      if (key === "MX-BAD") {
+        const error = new Error("已有运行中任务") as Error & { code?: string };
+        error.code = "E_CONFLICT";
+        throw error;
+      }
+      return { state: { id: `task-${key}-${create.mock.calls.length}` } } as never;
+    });
+
+    await expect(handlers.queue({ keys: ["MX-1", "MX-BAD", "MX-1"] })).resolves.toEqual({
+      queued: ["task-MX-1-1", "task-MX-1-3"],
+      results: [
+        { key: "MX-1", ok: true, taskId: "task-MX-1-1" },
+        {
+          key: "MX-BAD",
+          ok: false,
+          error: { code: "E_CONFLICT", message: "已有运行中任务" },
+        },
+        { key: "MX-1", ok: true, taskId: "task-MX-1-3" },
+      ],
+    });
+    expect(create.mock.calls.map(([key]) => key)).toEqual(["MX-1", "MX-BAD", "MX-1"]);
+  });
+
+  it("批量入队拒绝非字符串、空 key 与超出上限的输入，不静默跳过", async () => {
+    const { registry, handlers } = makeHarness();
+    const create = vi.spyOn(registry, "create");
+
+    await expect(handlers.queue({ keys: ["MX-1", 7] })).rejects.toMatchObject({
+      code: "E_VALIDATION",
+    });
+    await expect(handlers.queue({ keys: ["  "] })).rejects.toMatchObject({
+      code: "E_VALIDATION",
+    });
+    await expect(handlers.queue({ keys: Array.from({ length: 101 }, (_, i) => `MX-${i}`) })).rejects.toMatchObject({
+      code: "E_VALIDATION",
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("队列控制只校验 taskId 并委托 Registry API", () => {
+    const { registry, handlers } = makeHarness();
+    const queueRegistry = registry as typeof registry & {
+      moveToFront(taskId: string): void;
+      removeQueued(taskId: string): void;
+      pauseInQueue(taskId: string): void;
+      pauseQueue(): void;
+      resumeQueue(): void;
+      queueSnapshot(): {
+        paused: boolean;
+        maxConcurrentTasks: number;
+        queued: string[];
+        waitingLock: string[];
+      };
+    };
+    queueRegistry.moveToFront = vi.fn();
+    queueRegistry.removeQueued = vi.fn();
+    queueRegistry.pauseInQueue = vi.fn();
+    queueRegistry.pauseQueue = vi.fn();
+    queueRegistry.resumeQueue = vi.fn();
+    queueRegistry.queueSnapshot = vi.fn(() => ({
+      paused: true,
+      maxConcurrentTasks: 3,
+      queued: ["t2", "t1"],
+      waitingLock: ["t3"],
+    }));
+
+    expect(handlers.moveToFront({ taskId: "t1" })).toEqual({ ok: true });
+    expect(handlers.removeFromQueue({ taskId: "t2" })).toEqual({ ok: true });
+    expect(handlers.pauseInQueue({ taskId: "t3" })).toEqual({ ok: true });
+    expect(handlers.pauseQueue()).toEqual({ ok: true });
+    expect(handlers.resumeQueue()).toEqual({ ok: true });
+    expect(handlers.queueSnapshot()).toEqual({
+      paused: true,
+      maxConcurrentTasks: 3,
+      queued: ["t2", "t1"],
+      waitingLock: ["t3"],
+    });
+    expect(queueRegistry.moveToFront).toHaveBeenCalledWith("t1");
+    expect(queueRegistry.removeQueued).toHaveBeenCalledWith("t2");
+    expect(queueRegistry.pauseInQueue).toHaveBeenCalledWith("t3");
+    expect(queueRegistry.pauseQueue).toHaveBeenCalledTimes(1);
+    expect(queueRegistry.resumeQueue).toHaveBeenCalledTimes(1);
+    expect(() => handlers.moveToFront({})).toThrowError(/任务 id/);
   });
 });

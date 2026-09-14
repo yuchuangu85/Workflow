@@ -1,6 +1,7 @@
 // AgentRegistry（Agent 分册 §4.2）：注册/发现/生命周期/热加载通知；内核只依赖 SPI。
 import { EventEmitter } from "events";
-import { createLogger } from "@mx/shared-telemetry";
+import { createLogger } from "@jira/shared-telemetry";
+import { deepCloneAndFreeze } from "./context";
 import { evaluateMatch } from "./match";
 import type { Agent, AgentDescriptor, EvidenceBundle, MatchScore } from "./types";
 
@@ -10,12 +11,20 @@ export class AgentRegistry extends EventEmitter {
   private readonly agents = new Map<string, Agent>();
 
   register(agent: Agent): void {
-    if (this.agents.has(agent.descriptor.id)) {
-      throw new Error("Agent id 重复: " + agent.descriptor.id);
+    const descriptor = deepCloneAndFreeze(agent.descriptor);
+    if (this.agents.has(descriptor.id)) {
+      throw new Error("Agent id 重复: " + descriptor.id);
     }
-    this.agents.set(agent.descriptor.id, agent);
-    this.emit("registered", agent.descriptor);
-    log.debug({ id: agent.descriptor.id }, "agent registered");
+    const registered = Object.freeze({
+      ...agent,
+      descriptor,
+      analyze: agent.analyze.bind(agent),
+      activate: agent.activate?.bind(agent),
+      deactivate: agent.deactivate?.bind(agent),
+    }) as Agent;
+    this.agents.set(descriptor.id, registered);
+    this.emit("registered", descriptor);
+    log.debug({ id: descriptor.id }, "agent registered");
   }
 
   unregister(agentId: string): void {
@@ -29,9 +38,9 @@ export class AgentRegistry extends EventEmitter {
 
   list(filter?: { category?: string; enabled?: boolean }): AgentDescriptor[] {
     const out: AgentDescriptor[] = [];
-    for (const a of this.agents.values()) {
-      if (filter?.category && !a.descriptor.category.includes(filter.category)) continue;
-      out.push(a.descriptor);
+    for (const agent of this.agents.values()) {
+      if (filter?.category && !agent.descriptor.category.includes(filter.category)) continue;
+      out.push(agent.descriptor);
     }
     return out;
   }
@@ -50,8 +59,8 @@ export class AgentRegistry extends EventEmitter {
   match(evidence: EvidenceBundle): MatchScore[] {
     const scores: MatchScore[] = [];
     for (const agent of this.agents.values()) {
-      const s = evaluateMatch(agent.descriptor.id, agent.descriptor.match, evidence);
-      if (s.score > 0) scores.push(s);
+      const score = evaluateMatch(agent.descriptor.id, agent.descriptor.match, evidence);
+      if (score.score > 0) scores.push(score);
     }
     return scores.sort((a, b) => b.score - a.score);
   }

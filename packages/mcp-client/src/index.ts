@@ -11,3 +11,4 @@ export * from "./router";
 export * from "./manager";
 export * from "./builtin";
 export * from "./secrets";
+export * from "./quota";

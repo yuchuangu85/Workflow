@@ -4,7 +4,7 @@
 >
 > 状态：目标矩阵 v1 / 未完成全矩阵验证　关联：development-plan S22、P1-9 资源预算、日志分册 §8.1 指标
 >
-> 验证边界：以下“支持范围”是发布目标，不是已认证声明。当前仓库未见三平台 Playwright 冒烟、完整 Jira Server/DC 适配、双 MCP 协议矩阵或五项性能基准 CI；在对应验收项通过前，应表述为 planned / 未验证。
+> 验证边界：以下“支持范围”不是远端认证声明。P1-05 已有本地 transport/连接/安全/配额自动化覆盖，但仓库仍没有真实远端 MCP 兼容矩阵、三平台 Playwright 冒烟、完整 Jira Server/DC 适配或五项性能基准 CI；在对应验收项通过前继续表述为 planned / 未验证。
 
 ---
 
@@ -15,8 +15,8 @@
 | 操作系统 | 目标：macOS 13+（x64/arm64）、Windows 10/11、Linux（主流发行版）                         | 未完成 CI 三平台矩阵验证                  |
 | 运行时   | Electron 内置 Node（≥20）；CLI 形态要求 Node ≥18                                         | 无需用户装 Node（Electron 形态）          |
 | git      | ≥2.30                                                                                    | 浅克隆/部分克隆能力需要                   |
-| Jira     | Cloud `/rest/api/3` 为当前实现基线；Server/DC 8.x/9.x `/rest/api/2` 适配 planned（v1.1） | Server/DC 尚未验证，不属于当前已认证范围  |
-| MCP 协议 | 目标：2024-11-05 与 2025-03-26 双版本协商；stdio / Streamable HTTP / SSE                 | 完整协议/transport 矩阵未验证             |
+| Jira     | Cloud `/rest/api/3`；Server `/rest/api/2` 有界读取适配（8.20.3 只读故障回查） | 完整 Server/DC 与写入尚未验收，不属于已认证范围  |
+| MCP 协议 | session-family 客户端提供 `2025-11-25`，接受 `2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；stdio / Streamable HTTP / legacy SSE | 本地测试已覆盖；真实远端矩阵未验收。明确不支持 `2026-07-28` stateless/MRTR |
 | LLM      | 目标：OpenAI 兼容端点、Anthropic Messages API、本地 CLI（claude/codex/codebuddy）        | provider 降级存在设计，完整兼容矩阵未验证 |
 | 外部命令 | git、npx 必须；claude/codex/codebuddy 可选（缺失时对应 provider 置灰）                   | PATH 探测 + UI 明示                       |
 
@@ -65,11 +65,32 @@
 
 ## 4. 验收标准
 
-- [ ] 兼容性矩阵各维度在 CI 三平台验证（冒烟 E2E 全绿）
+- [ ] 兼容性矩阵各维度在 CI 三平台验证（冒烟 E2E 全绿，含真实远端 MCP session-family 服务）
 - [ ] 5 项基准测试落 CI 且当前达标
-- [ ] Jira Server/DC 适配列入 v1.1 路线（端点前缀/字段差异清单）
+- [ ] Jira Server/DC 完整适配与目标版本写入验收（已增加部署探测及 v2 只读路径，不能据此宣称完整兼容）
 - [ ] 超预算项均有降级路径与 UI 明示
 
 ---
 
 _契约 v1。本文由 P3-14 任务产出，结论回填 refinement-backlog。_
+
+
+## 5. Jira REST P1-04 验证范围（2026-09-11）
+
+- Cloud v3 的本地 HTTP 契约测试覆盖 ADF、transition 未确认失败、AbortSignal/deadline、GET-only Retry-After、受限附件流和持久化写入去重；不是远端兼容认证。
+- 默认 request 60s，attachment stream 180s/2 GiB；缓冲附件 API ≤64 MiB，图片 ≤10 MiB。实际内存/RSS、公网吞吐不以这些配置值充当测量结果。
+- 实际 Cloud 测试入口与授权要求见 `packages/jira-client/CLOUD-CONTRACT.md`；当前无凭据，因此真实环境 **未验收**。
+- Server/DC 需要选定版本、认证方式、API v2/富文本差异、目标沙箱独立跑契约；本次没有宣称 8.x/9.x 兼容。
+- 配置 Cloud API token 时显式设置 `jira.auth.type=basic` 和 `jira.auth.email`，token 仍存 vault。没有 email 时默认 Bearer，不自动推测或转换凭据。
+
+## 6. MCP P1-05 本地兼容与性能边界（2026-09-11）
+
+- **发送完成语义**：连接层等待 `initialize` 回执，并等待 `notifications/initialized` 的 transport send 完成后才请求工具目录和进入 READY；stdio 还等待 stdin write callback。该语义证明本地发送链错误可见，不证明远端业务已接受工具副作用。
+- **流式恢复语义**：Streamable HTTP 对每条 POST SSE 响应独立保存 cursor；断流后以 GET + 该流 `Last-Event-ID` 续传。实现不会重新 POST，因此结果未知的工具调用不会因 resume 被客户端重复派发。session 404 会撤销会话并触发新连接代次，不重放 pending 请求。
+- **legacy 协商**：首次 initialize POST 返回 400/404/405 且尚无 session 时，可一次切换到 legacy SSE；客户端等待同源 endpoint 后再发送原始 initialize。重定向和跨源 endpoint 被拒绝。
+- **协议范围**：提供 `2025-11-25`，仅接受 session-family 的四个版本；`2026-07-28` stateless/MRTR 不是兼容目标，也不应在发布矩阵中标成 planned 支持。
+- **运行时控制**：生产装配已开启每服务器 health timer 和配置 watch；QPS/并发为进程内限制，SQLite 每日额度按 UTC 日持久化原子计数。当前文档不把这些限制值当作吞吐、延迟或资源实测。
+- **Jira REST 边界**：manager 动态注册带 Schema 的 Jira REST 只读能力作为路由 provider；`JiraMcpTicketSource` 仍要求显式绑定的 Jira MCP server 暴露可识别 catalog。两者不是同一验收条件。
+- **安全边界**：工具 Schema 的安全子集拒绝所有 `$ref`、`pattern`、`patternProperties`；审批回调缺失/拒绝、每日 quota store 缺失/失败、`auth` 或 credential-like env/header 明文、Vault 引用解析失败、`envFile`、外部明文 HTTP 均 fail-closed。普通非敏感 env/header 字面量允许。普通 load/watch 对旧明文凭证严格 fail-closed。启动时仅内置 preset 声明的 header 可通过 host-only 迁移：读取原始 user 文件、凭证占位清洗后验证旧结构、限制为 literal→Vault 替换、完整验证，并在原始字节未变时原子 rename；project overlay 被拒绝，自定义 env/auth 需显式迁移。`requiresApproval` 使用 Electron 原生确认和载荷哈希绑定 Gate，不信任 renderer 提供的确认标记。
+- **测试绑定**：`mcp.test` 的草稿包含 Vault 引用时，只允许测试已保存且 transport/url/command/args/env/headers/auth 完全相同的 snapshot；禁止将既有 Vault 能力重绑定到新 endpoint 或命令。
+- **未验收项**：没有真实远端服务接受证明，没有跨厂商/跨版本互操作报告，也没有 P50/P95、错误率、重连次数或内存/吞吐基准结果。完整管理 UI 与指标面仍按原计划单独验收。

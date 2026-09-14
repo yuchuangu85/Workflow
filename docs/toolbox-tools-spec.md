@@ -2,9 +2,9 @@
 
 > 定义 Agent 可调用的全部只读工具：命名、参数 JSON Schema、返回结构、默认权限矩阵、截断与错误约定。Agent 分册 §4.1 的 ToolboxRead 即本全集；Agent 通过 descriptor.tools.allow 引用全限定名收窄。写操作（文件/git 写/走单）不在本全集内，由编排层代执行。
 >
-> 文档类型：目标设计（planned）
-> 实现状态：仓库中尚无独立 Toolbox 注册表、统一 `ToolResult` 调度层或本表 16 个工具的完整实现；本表不得作为已交付能力清单。
-> 验证依据：当前 `packages/` 源码未提供与本目录对应的 Toolbox 模块；后续落地时应以注册表与契约测试为事实源。
+> 文档类型：已实现的 v1 契约
+> 实现状态：`@jira/toolbox` 注册并严格校验本表 16 个只读工具；`app-main` 在生产装配中注入 Jira/MCP 回退、SourceIndex、受限 Git、任务日志、脱敏案例、审计与不透明大结果引用。Provider 只接收工具定义和 `ToolResult`，不接触端口、凭证、宿主路径或审计器。
+> 验证依据：`packages/toolbox/test/registry.test.ts`、`packages/app-main/test/toolbox-runtime.test.ts`、`packages/app-main/test/toolbox-source-port.test.ts`、`packages/app-main/test/configured-agent-tool-loop.test.ts` 以及 `packages/core-storage/test/toolbox-storage.test.ts`。
 > 关联：Agent 分册 §4/§10、主设计 §10.3 工具白名单、日志分册 §6.4
 
 ---
@@ -102,7 +102,7 @@ interface ToolError {
 | 用途 | 按行窗读取源码                                                                                                                       |
 | 参数 | { "repoId": string, "path": string, "fromLine": { "type": "integer", "minimum": 1 }, "toLine": { "type": "integer", "minimum": 1 } } |
 | 返回 | { lines: { no, text }[], totalLines, truncated }                                                                                     |
-| 约束 | 行窗默认 200 行；路径必须在该仓库索引内（防任意文件读取）                                                                            |
+| 约束 | 行窗默认 200 行；路径必须是仓库内规范化相对路径，拒绝绝对路径、`..` 和符号链接越界（防任意文件读取） |
 
 ### source.symbols
 
@@ -203,7 +203,7 @@ interface ToolError {
 | source.locate / readFile / symbols             | ✓                                                            | ✓   | ✓      | ✓       | ✓    | ✓        | ✓       |
 | logs.query / raw / timeline                    | ✓                                                            | ✓   | ✓      | ✓       | ✓    | ✓        | ✓       |
 | git.blame / log / show                         | ✓                                                            | ✓   | ✓      | ✓       | ✓    | ✓        | ✓       |
-| git.diff                                       | 目标策略：仅预检失败迭代时动态授予当前 Agent；**当前未实现** |
+| git.diff                                       | 默认拒绝；仅宿主以 task/agent/run 作用域的 `approvedReadTools` 明确授予后可用，取消或 Tool Loop 结束即失效 |
 | memory.caseSearch                              | ✓                                                            | ✓   | ✓      | ✓       | ✓    | ✓        | ✓       |
 
 ---
@@ -212,21 +212,23 @@ interface ToolError {
 
 以下均为实现边界与目标约束；除非有对应源码与测试，不表示能力已经落地。
 
-- **动态授权状态**：`git.diff` 的“预检失败后授予”需要明确的授权主体、授权范围（task/agent/repo）、TTL、撤销时机和审计记录。当前仓库没有该授权生命周期实现，因此不得在运行时假定可动态获得权限。
+- **动态授权状态**：`git.diff` 默认无类别权限。只有 Host 将 `git.diff` 写入一次 Agent Tool Loop 的 `approvedReadTools` 后，注册表才分发该调用；该值不进入 Provider 消息，作用域绑定 task/agent/run，Tool Loop 取消或结束即撤销。每次尝试仍记录 `tool.call` 审计。当前 TaskRunner 不会自行授予该权限，预检失败后的授予必须由编排层显式作出。
 
 - **特权工具不入 Toolbox**：符号还原（mapping）、线程状态解析器、内存图表解析、抓包摘要解析、业务日志解析等（Agent 分册 §10.2）作为各 Agent **内置解析器**实现，不占用 Toolbox 协议面。
 - **写操作边界**：文件写（Sandbox）、git commit/push、Jira transition/comment/create 全部由编排层代执行（IPC 契约 §5.3/§5.4），Agent 无对应工具。
+- **文件边界实现（P0-03）**：FileSandbox 使用规范化相对路径、realpath 和原子临时文件；SourceIndex 本地读取拒绝绝对路径、`..` 及符号链接；报告导出只能使用报告根目录内路径。
+- **日志/归档预算（P0-03）**：下载限制压缩前字节数，gzip 使用流式解压并限制输出，归档提取使用 staging 目录并检查路径、符号链接、累计字节数和文件数。
 - **确定性优先**：工具实现必须确定性（同参数同结果），LLM 只在 Agent 推理环节介入；工具不得二次调用 LLM。
 
 ---
 
 ## 9. 验收标准
 
-- [ ] 16 个工具全部按 JSON Schema 校验入参（非法字段拒绝）
-- [ ] 权限矩阵执行正确（jira.search 对 crash Agent 返回 DENIED）
-- [ ] 截断约定生效（超 2000 tokens 返回 truncated + nextCursor）
-- [ ] 每次调用审计落库且 traceId 贯通
-- [ ] jira 域工具降级链 fallbackUsed 记录正确
+- [x] 16 个工具全部按 JSON Schema 校验入参（非法字段拒绝）
+- [x] 权限矩阵执行正确（`jira.search` 对 crash Agent 返回 `DENIED`）
+- [x] 截断约定生效（超 2000 tokens 返回 `truncated` + `nextCursor` / 不透明结果引用）
+- [x] 每次调用审计落库且 traceId 贯通
+- [x] jira 域工具降级链 `fallbackUsed` 记录正确
 
 ---
 

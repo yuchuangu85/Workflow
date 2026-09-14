@@ -30,9 +30,9 @@ describe("日志下载目录配置与文件管理 IPC", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-log-files-"));
     const downloadRoot = path.join(root, "downloads");
     fs.mkdirSync(path.join(downloadRoot, "MX-1"), { recursive: true });
-    fs.mkdirSync(path.join(downloadRoot, "MX-2", "nested"), { recursive: true });
+    fs.mkdirSync(path.join(downloadRoot, "0910_MX-2", "nested"), { recursive: true });
     fs.writeFileSync(path.join(downloadRoot, "MX-1", "app.bin"), "one");
-    fs.writeFileSync(path.join(downloadRoot, "MX-2", "nested", "crash.log"), "two");
+    fs.writeFileSync(path.join(downloadRoot, "0910_MX-2", "nested", "crash.log"), "two");
     fs.writeFileSync(path.join(downloadRoot, "other.txt"), "not a managed log");
     fs.mkdirSync(path.join(downloadRoot, "not-a-ticket"), { recursive: true });
     fs.writeFileSync(path.join(downloadRoot, "not-a-ticket", "skip.log"), "skip");
@@ -40,9 +40,10 @@ describe("日志下载目录配置与文件管理 IPC", () => {
 
     const files = logs.list();
     expect(files.map((file) => file.relativePath).sort()).toEqual([
+      path.join("0910_MX-2", "nested", "crash.log"),
       path.join("MX-1", "app.bin"),
-      path.join("MX-2", "nested", "crash.log"),
     ]);
+    expect(files.find((file) => file.relativePath.includes("0910_MX-2"))?.ticketKey).toBe("MX-2");
     expect(logs.delete({ paths: files.map((file) => file.relativePath) })).toEqual({
       deleted: files.map((file) => file.relativePath),
     });
@@ -60,5 +61,27 @@ describe("日志下载目录配置与文件管理 IPC", () => {
     expect(() => logs.saveConfig({ root: path.join(root, "missing") })).toThrow("日志下载路径不存在");
     expect(() => logs.delete({ paths: ["../outside.log"] })).toThrow("超出下载目录");
     expect(() => logs.delete({ paths: ["MX-1"] })).toThrow("只能删除工单目录内的日志文件");
+  });
+});
+
+describe("日志下载目录定期清理", () => {
+  it("仅清理受管工单目录中的过期日志，保留未受管文件", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-log-cleanup-"));
+    const downloadRoot = path.join(root, "downloads");
+    fs.mkdirSync(path.join(downloadRoot, "MX-1"), { recursive: true });
+    fs.mkdirSync(path.join(downloadRoot, "other"), { recursive: true });
+    const oldLog = path.join(downloadRoot, "MX-1", "old.log");
+    const foreign = path.join(downloadRoot, "other", "keep.log");
+    fs.writeFileSync(oldLog, "old");
+    fs.writeFileSync(foreign, "keep");
+    const past = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(oldLog, past, past);
+    const configFile = path.join(root, "config.json");
+    fs.writeFileSync(configFile, JSON.stringify({ logging: { retentionDays: 1, maxDirMb: 500 } }));
+    const logs = createLogDownloadHandlers({ configFile, defaultRoot: downloadRoot });
+
+    expect(logs.cleanup()).toMatchObject({ deleted: 1, reclaimedBytes: 3 });
+    expect(fs.existsSync(oldLog)).toBe(false);
+    expect(fs.existsSync(foreign)).toBe(true);
   });
 });

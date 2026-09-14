@@ -1,5 +1,5 @@
 {
-  "name": "@mx/task-core",
+  "name": "@jira/task-core",
   "version": "0.1.0",
   "private": true,
   "main": "dist/index.js",
@@ -12,10 +12,10 @@
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
-    "@mx/agent-runtime": "workspace:*",
-    "@mx/jira-client": "workspace:*",
-    "@mx/shared-ipc": "workspace:*",
-    "@mx/shared-telemetry": "workspace:*"
+    "@jira/agent-runtime": "workspace:*",
+    "@jira/jira-client": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
+    "@jira/shared-telemetry": "workspace:*"
   },
   "devDependencies": {
     "vitest": "^3.0.0"

@@ -2,8 +2,10 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as zlib from "node:zlib";
-import { TypedError } from "@mx/shared-ipc";
-import type { EvidenceBundle } from "@mx/agent-runtime";
+import { pipeline } from "node:stream/promises";
+import { Transform } from "node:stream";
+import { TypedError } from "@jira/shared-ipc";
+import type { EvidenceBundle } from "@jira/agent-runtime";
 
 const EXCEPTION_RE =
   /(NullPointerException|IndexOutOfBoundsException|ClassCastException|IllegalStateException|OutOfMemoryError|ConnectException|SocketTimeoutException|SIGSEGV|SIGABRT)/g;
@@ -17,12 +19,29 @@ export interface AnalyzeResult {
   extracted: string[];
 }
 
-export function gunzipFile(src: string, dest: string): void {
-  const buf = fs.readFileSync(src);
-  fs.writeFileSync(dest, zlib.gunzipSync(buf));
+/** 流式 gzip 解压，限制解压后字节数，避免压缩炸弹占满内存/磁盘。 */
+export async function gunzipFile(src: string, dest: string, maxOutputBytes = 100 * 1024 * 1024): Promise<void> {
+  const temporary = `${dest}.part-${process.pid}-${Date.now()}`;
+  let outputBytes = 0;
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      outputBytes += chunk.length;
+      if (outputBytes > maxOutputBytes) {
+        callback(new TypedError("E_PAYLOAD_TOO_LARGE", `gzip 解压后超过大小上限（${maxOutputBytes} bytes）`));
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(fs.createReadStream(src), zlib.createGunzip(), limiter, fs.createWriteStream(temporary, { flags: "wx" }));
+    fs.renameSync(temporary, dest);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
-// 目录内 .log/.txt/.gz 文本读取（gz 先解压到内存）；大小上限保护。
+// 目录内 .log/.txt/.gz 文本读取；压缩输入和解压输出都受大小上限保护。
 export function analyzeLogs(dir: string, maxFileBytes = 100 * 1024 * 1024): AnalyzeResult {
   const files: string[] = [];
   const extracted: string[] = [];
@@ -35,6 +54,7 @@ export function analyzeLogs(dir: string, maxFileBytes = 100 * 1024 * 1024): Anal
   };
   const walk = (d: string): void => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isSymbolicLink()) continue;
       const full = path.join(d, e.name);
       if (e.isDirectory()) {
         walk(full);
@@ -45,28 +65,27 @@ export function analyzeLogs(dir: string, maxFileBytes = 100 * 1024 * 1024): Anal
           evidence.summary += "（大文件跳过: " + e.name + "）";
           continue;
         }
-        const text = /\.gz$/i.test(full)
-          ? zlib.gunzipSync(fs.readFileSync(full)).toString("utf8")
-          : fs.readFileSync(full, "utf8");
+        let text: string;
+        try {
+          text = /\.gz$/i.test(full)
+            ? zlib.gunzipSync(fs.readFileSync(full), { maxOutputLength: maxFileBytes }).toString("utf8")
+            : fs.readFileSync(full, "utf8");
+        } catch {
+          evidence.summary += `（压缩日志跳过: ${e.name}）`;
+          continue;
+        }
         extract(text, evidence);
       }
     }
   };
   if (!fs.existsSync(dir)) throw new TypedError("E_NOT_FOUND", "日志目录不存在: " + dir);
   walk(dir);
-  for (const m of textAll(files)) {
-    void m;
-  }
-  // 摘要：首条 FATAL/EXCEPTION 行。
   const firstFatal = evidence.summary;
   evidence.summary = firstFatal || "已分析 " + files.length + " 个日志文件";
+  evidence.refs = files.map((file) => "log:" + path.basename(file));
   const keywords = evidence.keywords ?? [];
   if (keywords.length > 0) evidence.summary += " | 关键字: " + [...new Set(keywords)].join(",");
   return { evidence, files, extracted };
-}
-
-function textAll(files: string[]): string[] {
-  return files;
 }
 
 function extract(text: string, evidence: EvidenceBundle): void {

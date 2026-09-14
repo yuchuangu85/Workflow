@@ -122,7 +122,7 @@ describe("LlmClient（S10）", () => {
       ],
       defaultProviderId: "dead-default",
     });
-    await expect(client.chat(msgs, { retries: 0 })).rejects.toThrow("全部 provider 失败");
+    await expect(client.chat(msgs, { retries: 0 })).rejects.toMatchObject({ code: "E_SERVER" });
   });
 
   it("重试：首次 500 第二次成功", async () => {
@@ -153,12 +153,14 @@ describe("LlmClient（S10）", () => {
         },
       ],
     });
-    await expect(client.chat(msgs, { retries: 0 })).rejects.toThrow("直连未开启");
+    await expect(client.chat(msgs, { retries: 0 })).rejects.toMatchObject({ code: "E_PERMISSION" });
   });
 
   it("CLI provider：node 脚本输出 JSON 解析", async () => {
     const script = "console.log(JSON.stringify({ result: 'cli-ok' }))";
     const client = new LlmClient({
+      allowExternalApi: true,
+      allowedCliCommands: [process.execPath],
       providers: [{ id: "cli", kind: "cli", command: process.execPath, args: ["-e", script] }],
     });
     const r = await client.chat(msgs);
@@ -181,4 +183,59 @@ describe("LlmClient（S10）", () => {
     const r = await client.chat(msgs);
     expect(r.content).toBe("openai-ok");
   });
+});
+
+it("CLI provider receives the complete prompt through stdin", async () => {
+  const client = new LlmClient({
+    allowExternalApi: true,
+    allowedCliCommands: [process.execPath],
+    providers: [
+      {
+        id: "cli",
+        kind: "cli",
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.setEncoding('utf8');let s='';process.stdin.on('data',x=>s+=x).on('end',()=>process.stdout.write(JSON.stringify({content:s})));",
+        ],
+      },
+    ],
+  });
+  const result = await client.chat([
+    { role: "system", content: "system" },
+    { role: "user", content: "multi\nline" },
+  ]);
+  expect(result.content).toBe("system: system\nuser: multi\nline");
+});
+
+it("denies untrusted CLI commands and reports usage/cost metadata without prompt contents", async () => {
+  const events: unknown[] = [];
+  const denied = new LlmClient({
+    providers: [{ id: "cli", kind: "cli", command: process.execPath }],
+  });
+  await expect(denied.chat(msgs)).rejects.toThrow(/授权/);
+  const client = new LlmClient({
+    allowExternalApi: true,
+    allowedCliCommands: [process.execPath],
+    providers: [
+      {
+        id: "cli",
+        kind: "cli",
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume();process.stdin.on('end',()=>process.stdout.write('ok'))",
+        ],
+      },
+    ],
+    pricingUsdPerMillionTokens: { [process.execPath]: { prompt: 1, completion: 2 } },
+    onUsage: (event) => events.push(event),
+  });
+  const result = await client.chat(msgs);
+  expect(result.content).toBe("ok");
+  expect(events[0]).toMatchObject({
+    providerId: "cli",
+    usage: { promptTokens: 0, completionTokens: 0 },
+  });
+  expect(JSON.stringify(events)).not.toContain("hi");
 });

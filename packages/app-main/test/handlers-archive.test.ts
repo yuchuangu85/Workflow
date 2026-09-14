@@ -3,8 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
-import type { TaskSessionRow, TicketRow } from "@mx/core-storage";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import type { TaskSessionRow, TicketRow } from "@jira/core-storage";
 import { createArchiveHandlers } from "../src/handlers";
 
 function seedTicket(tickets: TicketDao, key: string, title = "启动崩溃"): void {

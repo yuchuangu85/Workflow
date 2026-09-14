@@ -82,33 +82,46 @@ describe("runRules（确定性校验）", () => {
   });
 });
 
-describe("renderAndValidate（失败重试 1 次）", () => {
+describe("renderAndValidate（渲染结果校验）", () => {
   it("变量齐全渲染成功 attempts=1", () => {
     const skill = BUILTIN_SKILLS.find((s) => s.id === "commit.conventional");
-    const ctx: RenderContext = {
-      ...fullCtx,
-      subject: "fix(MX-1234): 加空判断保护",
-    };
-    const out = renderAndValidate(skill!, ctx);
+    const out = renderAndValidate(skill!, fullCtx);
     expect(out.ok).toBe(true);
     expect(out.attempts).toBe(1);
     expect(out.output).toContain("fix(MX-1234)");
     expect(out.output).toContain("Closes MX-1234");
   });
 
-  it("rules 失败重试 2 次仍失败", () => {
+  it("subject/output 规则校验渲染产物且不接受输入字段伪造", () => {
     const skill = {
       ...BUILTIN_SKILLS[0]!,
-      rules: [{ field: "subject", pattern: "^fix\\([A-Z]+-\\d+\\)", required: true }],
+      prompt: "bad subject\nbody",
+      rules: [
+        { field: "subject", pattern: "^fix\\([A-Z]+-\\d+\\)", required: true },
+        { field: "output", pattern: "Closes [A-Z]+-\\d+", required: true },
+      ],
     };
     const out = renderAndValidate(skill, {
-      ticket: { key: "MX-1" },
-      plan: {},
-      evidence: {},
-      verify: {},
+      subject: "fix(MX-1): forged",
+      output: "Closes MX-1",
     });
     expect(out.ok).toBe(false);
-    expect(out.attempts).toBe(2);
+    expect(out.attempts).toBe(1);
+    expect(out.errors.map((error) => error.field)).toEqual(["subject", "output"]);
+  });
+
+  it("transition input rules 可读取 manifest defaults", () => {
+    const skill = BUILTIN_SKILLS.find((candidate) => candidate.id === "transition.default");
+    expect(renderAndValidate(skill!, fullCtx).ok).toBe(true);
+  });
+
+  it("普通 input rule 仍从输入上下文读取", () => {
+    const skill = {
+      ...BUILTIN_SKILLS[0]!,
+      rules: [{ field: "targetStatus", in: ["Resolved"], required: true }],
+    };
+    expect(renderAndValidate(skill, { ...fullCtx, targetStatus: "Resolved" }).ok).toBe(true);
+    expect(renderAndValidate(skill, { ...fullCtx, targetStatus: "Closed" }).ok).toBe(false);
   });
 });
 

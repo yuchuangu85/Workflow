@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 import type { LlmConfig, LlmProvider } from "./types";
 
 /** Where a Workflow provider profile came from. External private databases are never a source. */
@@ -210,7 +210,11 @@ function profileFromNative(provider: LlmProvider): ProviderProfileDraft {
   if (provider.maxTokens !== undefined) metadata.maxTokens = String(provider.maxTokens);
   if (provider.temperature !== undefined) metadata.temperature = String(provider.temperature);
   if (provider.command) metadata.command = provider.command;
-  if (provider.args?.length) metadata.args = JSON.stringify(provider.args);
+  if (provider.args?.length) metadata.args = JSON.stringify([...provider.args]);
+  if (provider.cliInputFormat) metadata.cliInputFormat = provider.cliInputFormat;
+  if (provider.cliOutputFormat) metadata.cliOutputFormat = provider.cliOutputFormat;
+  if (provider.cliPromptArgument !== undefined)
+    metadata.cliPromptArgument = String(provider.cliPromptArgument);
   return {
     id: provider.id,
     name: provider.provider?.trim() || provider.id,
@@ -260,6 +264,29 @@ export function llmProviderFromProfile(profile: ProviderProfile): LlmProvider {
         throw new TypedError("E_VALIDATION", "CLI Profile args metadata 非法");
       }
     }
+    const cliInputFormat = profile.metadata?.cliInputFormat;
+    if (
+      cliInputFormat !== undefined &&
+      cliInputFormat !== "text" &&
+      cliInputFormat !== "messages-json"
+    ) {
+      throw new TypedError("E_VALIDATION", "CLI Profile cliInputFormat metadata 非法");
+    }
+    const cliOutputFormat = profile.metadata?.cliOutputFormat;
+    if (
+      cliOutputFormat !== undefined &&
+      !["auto", "text", "json", "claude-json", "codex-jsonl"].includes(cliOutputFormat)
+    ) {
+      throw new TypedError("E_VALIDATION", "CLI Profile cliOutputFormat metadata 非法");
+    }
+    const cliPromptArgument = profile.metadata?.cliPromptArgument;
+    if (
+      cliPromptArgument !== undefined &&
+      cliPromptArgument !== "true" &&
+      cliPromptArgument !== "false"
+    ) {
+      throw new TypedError("E_VALIDATION", "CLI Profile cliPromptArgument metadata 非法");
+    }
     return {
       id: profile.id,
       kind: "cli",
@@ -267,6 +294,15 @@ export function llmProviderFromProfile(profile: ProviderProfile): LlmProvider {
       ...(args ? { args } : {}),
       ...(profile.model ? { model: profile.model } : {}),
       ...(profile.cliVersion ? { cliVersion: profile.cliVersion } : {}),
+      ...(cliInputFormat
+        ? { cliInputFormat: cliInputFormat as LlmProvider["cliInputFormat"] }
+        : {}),
+      ...(cliOutputFormat
+        ? { cliOutputFormat: cliOutputFormat as LlmProvider["cliOutputFormat"] }
+        : {}),
+      ...(cliPromptArgument !== undefined
+        ? { cliPromptArgument: cliPromptArgument === "true" }
+        : {}),
     };
   }
   return {

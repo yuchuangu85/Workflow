@@ -4,7 +4,7 @@
 >
 > 版本：v1.0　作者：MX / Workflow　状态：设计基线（部分实现）
 >
-> **当前实现状态（截至 2026-08-24）**：仓库已按 pnpm workspace 拆为 15 个 package，并实现配置/存储、stdio + 基础 HTTP/SSE MCP 适配、Jira REST、任务 FSM/Pipeline、IPC/UI、报告与重复检测等代码基线。`task-runner` 的路由、源码定位、方案生成、patch、commit 与 push 仍含 dev 占位；`e2e-main-path.test.ts` 是 handler 级 mock 集成测试，不是 Electron UI/真实 LLM/仓库/Jira E2E。完整 Streamable HTTP 会话、队列/仓库锁、统一 Scheduler、迁移 dry-run/rollback及部分安全与 AI 质量门禁尚未实现。发生冲突时，以源码、测试、ADR 和专题文档中的“当前实现状态”为准。
+> **当前实现状态（截至 2026-08-24）**：仓库已按 pnpm workspace 拆为 15 个 package，并实现配置/存储、stdio + 基础 HTTP/SSE MCP 适配、Jira REST、任务 FSM/Pipeline、IPC/UI、报告与重复检测等代码基线。`task-runner` 的路由、源码定位、方案生成、patch、commit 与 push 已接入真实运行边界；`e2e-main-path.test.ts` 仍是 handler 级等价隔离集成测试，不替代真实生产凭证/远端验证；另有真实本地 Git worktree 与 argv 验证契约测试。完整 Streamable HTTP 会话、队列/仓库锁、统一 Scheduler、迁移 dry-run/rollback及部分安全与 AI 质量门禁尚未实现。发生冲突时，以源码、测试、ADR 和专题文档中的“当前实现状态”为准。
 
 ---
 
@@ -55,8 +55,8 @@
 
 | #   | 决策点        | 方案                                                                                                                                                                                                                                                                       | 备选 / 说明                                                                                              |
 | --- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| D1  | 客户端形态    | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI + 本地 Web UI** 轻量形态                                                                                                                                  | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git）                               |
-| D2  | 分发方式      | npm 包 @mx/jira-agent-client，npm i -g 安装；Electron 壳用 electron-builder 打安装包                                                                                                                                                                                       | npx @mx/jira-agent-client 即开即用                                                                       |
+| D1  | 客户端形态    | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI**。v1 的 Vite renderer 仅作 Electron 热更新资源，不发布本地 Web UI。                                                                                       | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git，且不在 v1 范围）              |
+| D2  | 分发方式      | npm 包 @jira/jira-agent-client，npm i -g 安装；Electron 壳用 electron-builder 打安装包                                                                                                                                                                                     | npx @jira/jira-agent-client 即开即用                                                                     |
 | D3  | Jira 查询通道 | **MCP 客户端**：stdio 拉起本地服务器；当前 HTTP 仅为 JSON-RPC POST（可解析 JSON/缓冲 SSE 响应）；基础 SSE 用于兼容旧网关                                                                                                                                                   | 完整 Streamable HTTP 会话/增量流式/恢复及 legacy SSE 握手均 planned；附件下载用 **Jira REST + PAT** 兜底 |
 | D4  | LLM 接入      | 多形态 Provider 注册表（多种可选）：① **本地 CLI 调起**（claude / codex / codebuddy，headless json 输出）；② **打包 SDK + 配置 key**（@anthropic-ai/sdk、@openai/codex、openai SDK）；③ 内网网关 / 本地推理（OpenAI 兼容 / Anthropic）；支持默认 + 运行期切换 + 故障降级链 | 不允许把源码/日志发送到外部 SaaS；官方 API 直连默认关闭、需显式同意（见 §10.4）                          |
 | D5  | Agent 框架    | **自研轻量编排**：Router(分类器) + AgentRegistry + 专用 Agent，基于统一 AgentContext 与工具总线                                                                                                                                                                            | LangGraph 可替代编排层；MVP 阶段自研更可控                                                               |
@@ -75,7 +75,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph UI["表现层 · Electron Renderer / Web UI"]
+    subgraph UI["表现层 · Electron Renderer（Vite 仅作开发资源）"]
         P1["任务面板 / 工单列表"]
         P2["工单详情 + 日志分析报告"]
         P3["Diff 审查 + 修复方案"]
@@ -607,7 +607,9 @@ flowchart TB
 | 打包 SDK + 配 key | 客户端内置依赖             | **@anthropic-ai/sdk**（Claude Messages）、**@openai/codex**（Codex SDK）、openai SDK（任意 OpenAI 兼容端点）                     | apiKey: vault://<条目>；baseUrl 可指向官方或内网网关                                     | 请求级可控、审计完整；codex SDK 支持自定义 provider，可指向本地 Ollama/vLLM 实现完全离线 |
 | 网关 / 本地推理   | HTTP 协议                  | 内网 LLM 网关、vLLM、Ollama                                                                                                      | 同上                                                                                     | 默认主通道，数据不出内网                                                                 |
 
-- **provider 注册表（多种可选）**：config.json 的 llm.providers 段声明多套接入，llm.default 指定默认；UI/配置运行期切换；Agent 级覆盖用 descriptor.model.provider，skill 级覆盖用 skill.model.provider；支持故障降级链（primary → fallback，如 CLI 不可用自动切 SDK 或网关）。
+- **Model Transport 与 Agent Runtime 分离**：`llm.providers` 只声明 HTTP/OpenAI-compatible、Anthropic 和 CLI Transport；Codex SDK、Claude Agent SDK、in-process Agent 由 `AgentRuntimeRegistry` 独立注册。Workflow 不再使用含义不清的 `kind: sdk`。
+- **Provider/Profile**：Workflow 自有 Profile 记录 `native-config`、`imported-profile`、`local-proxy` 来源、版本、revision、配置 Hash 和有效期。外部工具只通过 Local Proxy、官方导出或公开接口接入，不读写 CC Switch 私有 SQLite；凭证只保留 Vault 引用。
+- **显式降级**：默认只调用 `llm.default` 一个 Provider；跨厂商 fallback 必须在 `llm.fallback.providerIds` 中显式声明，并在任务快照中冻结。
 
 ```json
 {
@@ -619,46 +621,26 @@ flowchart TB
         "kind": "api",
         "protocol": "openai-compatible",
         "baseUrl": "https://llm-gw.example.com/v1",
-        "apiKey": "vault://gw-key"
-      },
-      {
-        "id": "sdk-claude",
-        "kind": "sdk",
-        "sdk": "@anthropic-ai/sdk",
-        "apiKey": "vault://anthropic-key"
-      },
-      {
-        "id": "sdk-codex",
-        "kind": "sdk",
-        "sdk": "@openai/codex",
-        "apiKey": "vault://openai-key",
-        "provider": "openai"
+        "apiKey": "vault://gw-key",
+        "model": "reasoning-model"
       },
       {
         "id": "cli-claude",
         "kind": "cli",
         "command": "claude",
-        "args": ["-p", "--output-format", "json"],
-        "env": { "ANTHROPIC_API_KEY": "vault://anthropic-key" }
-      },
-      {
-        "id": "cli-codex",
-        "kind": "cli",
-        "command": "codex",
-        "args": ["exec", "--json"],
-        "env": { "OPENAI_API_KEY": "vault://openai-key" }
-      },
-      {
-        "id": "cli-codebuddy",
-        "kind": "cli",
-        "command": "codebuddy",
-        "args": ["-p", "--output-format", "json"],
-        "env": {}
+        "args": ["-p", "--output-format", "json"]
       }
-    ]
+    ],
+    "fallback": {
+      "enabled": false,
+      "providerIds": [],
+      "requireExplicitApproval": true
+    }
   }
 }
 ```
+
+Codex SDK 与 Claude Agent SDK 不写入上述 `llm.providers`，而是分别使用 `AgentRuntimeRegistry` 的 `codex-local` 与 `claude-agent-sdk` runtime provider；任务启动时将所选 Profile、Runtime、版本、权限、MCP/Skill 清单和外发边界冻结为不可变快照。
 
 - **CLI 形态约束**：① 工具循环在 CLI 进程内部，审计粒度降级为进程级（命令、耗时、stdout 流摘要），逐步解析输出流还原步骤；② 受限环境运行（仅工作副本只读 + 无网络写入），危险写操作仍受编排层 Gate 管控；③ 仅在用户显式选择该 provider 时启用。
 - **合规开关（沿用 D4）**：官方 API 直连（含 CLI 默认连官方账号体系）默认关闭，需用户显式同意外发；内网网关 / 本地推理 / codex 指向本地模型无外发风险，默认可用。
@@ -820,8 +802,8 @@ Closes MX-1234
 | 版本     | skillManifest 版本化；校验失败逐字段定位（同配置校验）                                                                                                                                               |
 
 > 可视化管理（列表 / 创建 / 导入导出 / 删除恢复 / 设默认）见 UI 分册 **docs/ui-design.md §10**。
-
-**Node Skill 与 Application Skill 的边界：**Node Skill Manifest 只定义固定流水线节点的 Prompt 模板、变量、规则与模型参数，不承载 Python 资产、Runtime、入口、Tool 或能力授权。Application Skill 从显式启用的本地 Root 激活为不可变 Snapshot；非脚本资源只能由宿主授权的 `read_skill_resource` 从 Snapshot 读取；脚本 Entrypoint 只能由 `run_skill_script` 从 Snapshot 执行，完整源码不得自动注入 Agent Prompt。可选 MCP Skill Loader 只能提供显式配置的只读 Catalog，失败时不影响本地 Root。
+>
+> 本节定义的是固定流水线节点使用的 **Node Skill**。用户通过自定义路径配置、由 Agent 渐进加载并可调用声明式 Python Tool 的 **Application Skill** 是独立的 planned Runtime，见 [`application-skill-runtime-design.md`](./application-skill-runtime-design.md)；两者不共享 Manifest 或持久化模型。
 
 ---
 
@@ -909,7 +891,7 @@ sequenceDiagram
 
 > 客户端自身开发日志与全链路追踪方案（结构化日志、trace/span、跨进程关联、崩溃诊断包）见 **docs/client-logging-tracing-design.md**。与业务审计互补：审计回答「做了什么」，开发日志回答「哪里出错、为什么慢」，两者共享 traceId 可互跳。
 
-- 事件流：{ts, actor(human|ai:agentId|system), action, payload, result} 全量落 SQLite；Application Skill 使用一等 `agent.skill_activation` 与 `agent.skill_tool_call` 事件记录激活和调用生命周期。审计只保留逻辑 Skill/Activation ID、状态、后端、错误码和 Artifact handle，不记录本地路径、完整脚本源码、Tool 输入、输出或 stderr。
+- 事件流：{ts, actor(human|ai:agentId|system), action, payload, result} 全量落 SQLite；工具调用记录入参与出参（脱敏版）。
 - 支持按任务回放时间线；审计库只增不改，提供导出。
 
 ---
@@ -936,7 +918,7 @@ sequenceDiagram
 > 下列单包目录树是早期逻辑视图。当前 as-built 结构为 `packages/*`，主要包包括 `app-main`、`app-ui`、`task-core`、`mcp-client`、`jira-client`、`agent-runtime`、`source-index`、`skill-engine`、`report-engine` 等；实际路径以 workspace 为准。
 
 ```text
-@mx/jira-agent-client/
+@jira/jira-agent-client/
 ├── package.json                # bin: jira-agent; electron 入口
 ├── src/
 │   ├── main/                   # 主进程/CLI：编排层 + 能力层宿主
@@ -964,11 +946,11 @@ sequenceDiagram
 
 ### 安装形态
 
-| 形态       | 命令                                        | 适用                             |
-| ---------- | ------------------------------------------- | -------------------------------- |
-| 全局 CLI   | npm i -g @mx/jira-agent-client → jira-agent | 命令行驱动 + 本地 Web UI（默认） |
-| npx 即用   | npx @mx/jira-agent-client                   | 不落地安装                       |
-| 桌面安装包 | electron-builder 产出 dmg/exe               | GUI 体验完整（通知/托盘）        |
+| 形态       | 命令                                          | 适用                             |
+| ---------- | --------------------------------------------- | -------------------------------- |
+| 全局 CLI   | npm i -g @jira/jira-agent-client → jira-agent | 命令行驱动；不启动 Web UI 端点    |
+| npx 即用   | npx @jira/jira-agent-client                   | 不落地安装                       |
+| 桌面安装包 | electron-builder 产出 dmg/exe                 | GUI 体验完整（通知/托盘）        |
 
 - 首次运行自动执行：npm exec jira-mcp-server --version 探测，缺失则引导安装（或自动安装到用户级目录）。
 - 升级：npm update -g；MCP 服务器版本与客户端版本兼容矩阵随发布说明维护。
@@ -980,7 +962,7 @@ sequenceDiagram
 | 阶段        | 范围                                                                                | 目标验收标准                 | 当前状态                                                |
 | ----------- | ----------------------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------- |
 | M1 地基     | npm 包骨架、配置/凭证/工作区、MCP Client、Jira REST Client、审计                    | 能查单、能下附件、全程审计   | 基础实现；外部系统未全量验证                            |
-| M2 分析     | Log Analyzer、Router、GeneralAgent、源码 AST 索引                                   | 单号 → 报告 + 嫌疑点         | 模块基线已具备；task-runner 路由/定位/方案仍含 dev 占位 |
+| M2 分析     | Log Analyzer、Router、GeneralAgent、源码 AST 索引                                   | 单号 → 报告 + 嫌疑点         | 模块基线已具备；task-runner 路由/定位/方案已接入 AgentResult 严格校验 |
 | M3 修复闭环 | 专用 Agent（Crash/ANR 先行）、方案/diff、G1、Sandbox 写、预检、commit/push（G2/G3） | 单号 → 人工确认 → 代码进远端 | FSM/审批骨架已具备；patch/commit/push 真实执行未闭环    |
 | M4 走单闭环 | 验证清单、G4、transition、评论/字段回写、复盘页                                     | 全链路走通一个真实工单       | handler 级 mock 集成路径通过；真实工单 E2E 未验收       |
 | M5 规模化   | 其余 Agent、向量检索、多 Agent 仲裁、PR 工作流、Gerrit 支持、批量队列               | 团队内 10+ 人日常使用        | 部分实现；批量队列、PR/Gerrit 与团队规模化未验收        |

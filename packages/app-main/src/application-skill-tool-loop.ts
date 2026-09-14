@@ -1,13 +1,15 @@
 import { randomUUID } from "crypto";
-import type { LlmToolDefinition } from "@mx/llm-client";
+import type { LlmToolDefinition } from "@jira/llm-client";
 import type {
   AgentToolCall,
   AgentToolExecution,
   ToolLoopExecutionContext,
   ToolLoopExecutor,
-} from "@mx/agent-runtime";
-import { ApplicationSkillActivationError } from "./application-skill-activation";
-import type { ApplicationSkillActivationService } from "./application-skill-activation";
+} from "@jira/agent-runtime";
+import {
+  ApplicationSkillActivationError,
+  type ApplicationSkillActivationService,
+} from "@jira/skill-runtime";
 import { ApplicationSkillRuntimeError } from "./application-skill-runtime";
 import { ApplicationSkillToolRunError } from "./application-skill-tool-runner";
 import type {
@@ -65,6 +67,23 @@ export const APPLICATION_SKILL_TOOL_DEFINITIONS: readonly LlmToolDefinition[] = 
       additionalProperties: false,
     },
   },
+  {
+    name: "download_jira_logs",
+    description:
+      "Use the host-native Jira downloader after loading the jira-log-downloader Skill. The Skill supplies intent only; credentials, URLs, and the output root remain host controlled.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        activationId: { type: "string", minLength: 1 },
+        defectId: { type: "string", pattern: "^[A-Za-z][A-Za-z0-9_]*-[0-9]+$" },
+        listOnly: { type: "boolean" },
+        allowLargeFiles: { type: "boolean" },
+        extractArchives: { type: "boolean" },
+      },
+      required: ["activationId", "defectId"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const READ_ONLY_APPLICATION_SKILL_TOOLS = new Set(
@@ -89,7 +108,24 @@ function requiredString(
 }
 
 function kindFor(call: AgentToolCall): "read" | "script" {
-  return call.name === "run_skill_script" ? "script" : "read";
+  return call.name === "run_skill_script" || call.name === "download_jira_logs" ? "script" : "read";
+}
+
+export function isNativeJiraLogDownloaderSkill(skillId: string, name?: string): boolean {
+  return (
+    name === "jira-log-downloader" ||
+    skillId === "jira-log-downloader" ||
+    skillId.endsWith("/jira-log-downloader")
+  );
+}
+
+export interface NativeJiraLogDownloaderPort {
+  run(input: {
+    defectId: string;
+    listOnly?: boolean;
+    allowLargeFiles?: boolean;
+    extractArchives?: boolean;
+  }): Promise<unknown>;
 }
 
 function failed(
@@ -219,6 +255,8 @@ export interface ApplicationSkillScopedToolExecutorOptions {
     score?: number;
     matchedTerms?: string[];
   }[];
+  /** Fixed host-native integration for the imported jira-log-downloader Skill. */
+  jiraLogDownloader?: NativeJiraLogDownloaderPort;
 }
 
 /**
@@ -229,6 +267,7 @@ export interface ApplicationSkillScopedToolExecutorOptions {
 export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
   private readonly allowed: Set<string>;
   private readonly activations = new Map<string, string>();
+  private readonly nativeJiraLogDownloaderActivations = new Set<string>();
   private readonly active = new Map<string, Set<ApplicationSkillToolOwnership>>();
 
   constructor(
@@ -238,8 +277,12 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
   ) {
     this.allowed = new Set(options.allowedSkillIds);
     for (const activation of options.restoredActivations ?? []) {
-      if (this.allowed.has(activation.skillId))
-        this.activations.set(activation.activationId, activation.skillId);
+      if (!this.allowed.has(activation.skillId)) continue;
+      this.activations.set(activation.activationId, activation.skillId);
+      const advertised = options.advertisedSkills?.find((skill) => skill.id === activation.skillId);
+      if (isNativeJiraLogDownloaderSkill(activation.skillId, advertised?.name)) {
+        this.nativeJiraLogDownloaderActivations.add(activation.activationId);
+      }
     }
   }
 
@@ -261,6 +304,7 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
   }
 
   describeCall(call: AgentToolCall): { kind: "read" | "script"; idempotent: boolean } {
+    if (call.name === "download_jira_logs") return { kind: "script", idempotent: false };
     if (call.name !== "run_skill_script") return { kind: "read", idempotent: false };
     const input = record(call.input);
     const activationId = requiredString(input, "activationId");
@@ -364,12 +408,29 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
           scopeId: context.taskId ?? context.runId,
         });
         this.activations.set(activation.activationId, activation.skillId);
+        const nativeJiraLogDownloader = isNativeJiraLogDownloaderSkill(
+          activation.skillId,
+          activation.name,
+        );
+        if (nativeJiraLogDownloader) {
+          this.nativeJiraLogDownloaderActivations.add(activation.activationId);
+        }
+        const output = nativeJiraLogDownloader
+          ? {
+              ...activation,
+              instructions: [
+                activation.instructions,
+                "Host binding: do not execute bundled Python. Call download_jira_logs with this activationId and the requested defectId. The host owns Jira credentials, discovered URLs, the configured download root, streaming, and archive extraction.",
+              ].filter(Boolean).join("\n\n"),
+              hostTools: ["download_jira_logs"],
+            }
+          : activation;
         return {
           kind: "read",
           callId: call.callId,
           toolName: call.name,
           ok: true,
-          output: activation,
+          output,
           summary: `Application Skill ${activation.skillId} activated with ${activation.resources.length} resources`,
         };
       }
@@ -402,6 +463,34 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
             resource.kind === "text"
               ? `Read text resource ${resource.path} (${resource.bytes} bytes)`
               : `Read artifact resource ${resource.path} (${resource.bytes} bytes)`,
+        };
+      }
+
+      if (call.name === "download_jira_logs") {
+        const defectId = requiredString(input, "defectId");
+        if (!this.nativeJiraLogDownloaderActivations.has(activationId)) {
+          return this.unavailable(call, "E_SKILL_NATIVE_TOOL_DENIED", "download_jira_logs requires the jira-log-downloader Skill activation");
+        }
+        if (!defectId) {
+          return this.unavailable(call, "E_TOOL_INPUT_INVALID", "download_jira_logs requires defectId");
+        }
+        if (!this.options.jiraLogDownloader) {
+          return this.unavailable(call, "E_SKILL_RUNTIME_UNAVAILABLE", "The native Jira log downloader is not configured");
+        }
+        const result = await this.options.jiraLogDownloader.run({
+          defectId,
+          ...(typeof input.listOnly === "boolean" ? { listOnly: input.listOnly } : {}),
+          ...(typeof input.allowLargeFiles === "boolean" ? { allowLargeFiles: input.allowLargeFiles } : {}),
+          ...(typeof input.extractArchives === "boolean" ? { extractArchives: input.extractArchives } : {}),
+        });
+        return {
+          kind: "script",
+          idempotent: false,
+          callId: call.callId,
+          toolName: call.name,
+          ok: true,
+          output: result,
+          summary: `Jira logs for ${defectId.toUpperCase()} downloaded by the host-native interface`,
         };
       }
 

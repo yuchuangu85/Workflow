@@ -1,6 +1,6 @@
 // 多条件筛选面板（UI 分册 §5.1）：条件行（字段/操作符/值）+ AND/OR + 行级 reset + 保存筛选器。
 import { useState } from "react";
-import type { FilterCondition, FilterField, FilterLogic, FilterOp } from "@mx/shared-ipc";
+import type { FilterCondition, FilterField, FilterLogic, FilterOp } from "@jira/shared-ipc";
 import { useTranslation } from "react-i18next";
 
 interface Props {

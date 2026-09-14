@@ -1,17 +1,18 @@
-// CLI headless 调起（主设计 §10.4）：纯文本 chat 保持兼容；Tool Loop 使用严格 stdin/stdout 协议。
-import { execFile, spawn } from "node:child_process";
-import { createLogger } from "@mx/shared-telemetry";
-import type {
-  ChatMessage,
-  ChatUsage,
-  LlmToolCall,
-  LlmToolDefinition,
-  ToolChatMessage,
-} from "./types";
+// Headless CLI transport. Prompts and JSON envelopes are passed as argv/stdin,
+// never through a shell. Output parsing is deliberately strict when requested.
+import { spawn, type ChildProcess } from "node:child_process";
+import type { ChatMessage, ChatUsage, LlmToolCall, LlmToolDefinition, ToolChatMessage } from "./types";
+import { LlmTransportError } from "./errors";
 
-const log = createLogger("llm.cli");
 const TOOL_LOOP_PROTOCOL = "mx.tool-loop.v1";
-const MAX_BUFFER = 8 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_INPUT_BYTES = 10 * 1024 * 1024;
+const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES = 64 * 1024;
+const TERMINATION_GRACE_MS = 250;
+
+type InputFormat = "text" | "messages-json";
+type OutputFormat = "auto" | "text" | "json" | "claude-json" | "codex-jsonl";
 
 export interface CliProviderInput {
   command: string;
@@ -19,6 +20,12 @@ export interface CliProviderInput {
   env?: Record<string, string>;
   messages: ChatMessage[];
   timeoutMs?: number;
+  signal?: AbortSignal;
+  inputFormat?: InputFormat;
+  outputFormat?: OutputFormat;
+  /** Append the serialized prompt as one argv element; stdin remains unused. */
+  promptArgument?: boolean;
+  model?: string;
 }
 
 export interface CliToolTurnInput {
@@ -30,6 +37,11 @@ export interface CliToolTurnInput {
   messages: readonly ToolChatMessage[];
   tools: readonly LlmToolDefinition[];
   timeoutMs?: number;
+  signal?: AbortSignal;
+  inputFormat?: InputFormat;
+  outputFormat?: OutputFormat;
+  promptArgument?: boolean;
+  model?: string;
 }
 
 export interface CliToolTurnOutput {
@@ -40,185 +52,241 @@ export interface CliToolTurnOutput {
   model: string | null;
 }
 
-function extractContent(parsed: unknown, raw: string): string {
-  if (typeof parsed === "string") return parsed;
-  if (parsed && typeof parsed === "object") {
-    const o = parsed as Record<string, unknown>;
-    for (const key of ["result", "content", "text", "output"]) {
-      const v = o[key];
-      if (typeof v === "string") return v;
-      if (Array.isArray(v)) {
-        const text = v
-          .map((i) => (typeof i === "string" ? i : ((i as { text?: string })?.text ?? "")))
-          .join("");
-        if (text) return text;
-      }
-    }
-  }
-  return raw;
-}
+type CliUsage = ChatUsage & { reportedCostUsd?: number };
+type ParsedOutput = { content: string; model: string | null; usage: CliUsage; nativeValue?: unknown };
 
-function record(value: unknown, message: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(message);
+function object(value: unknown, message: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw validation(message);
   return value as Record<string, unknown>;
 }
 
-function stringValue(value: Record<string, unknown>, key: string, message: string): string {
-  const candidate = value[key];
-  if (typeof candidate !== "string") throw new Error(message);
-  return candidate;
+function validation(message: string): LlmTransportError {
+  return new LlmTransportError("E_VALIDATION", message);
 }
 
-function requiredString(value: Record<string, unknown>, key: string, message: string): string {
-  const candidate = stringValue(value, key, message);
-  if (!candidate.trim()) throw new Error(message);
-  return candidate;
+function serverFailure(message: string): LlmTransportError {
+  return new LlmTransportError("E_SERVER", message);
 }
 
-function usage(value: unknown): ChatUsage {
-  const input = record(value, "CLI Tool Loop 响应缺少 usage");
-  const prompt = input.promptTokens;
-  const completion = input.completionTokens;
-  if (
-    typeof prompt !== "number" ||
-    !Number.isFinite(prompt) ||
-    prompt < 0 ||
-    typeof completion !== "number" ||
-    !Number.isFinite(completion) ||
-    completion < 0
-  ) {
-    throw new Error("CLI Tool Loop usage 格式无效");
+function unknownUsage(): CliUsage {
+  return { promptTokens: 0, completionTokens: 0, usageKnown: false };
+}
+
+function usageFrom(value: unknown, required = false): CliUsage {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    if (required) throw validation("CLI Tool Loop usage is required");
+    return unknownUsage();
   }
-  return { promptTokens: prompt, completionTokens: completion };
+  const raw = value as Record<string, unknown>;
+  const prompt = raw.promptTokens ?? raw.input_tokens ?? raw.inputTokens;
+  const completion = raw.completionTokens ?? raw.output_tokens ?? raw.outputTokens;
+  if (typeof prompt !== "number" || !Number.isFinite(prompt) || prompt < 0 || typeof completion !== "number" || !Number.isFinite(completion) || completion < 0) {
+    if (required) throw validation("CLI Tool Loop usage is invalid");
+    return unknownUsage();
+  }
+  return { promptTokens: prompt, completionTokens: completion, usageKnown: true };
 }
 
-function toolCalls(value: unknown): LlmToolCall[] {
-  if (!Array.isArray(value)) throw new Error("CLI Tool Loop 响应缺少 toolCalls");
-  const seen = new Set<string>();
-  return value.map((raw) => {
-    const call = record(raw, "CLI Tool Loop Tool Call 格式无效");
-    const callId = requiredString(call, "callId", "CLI Tool Loop Tool Call 缺少 callId").trim();
-    const name = requiredString(call, "name", "CLI Tool Loop Tool Call 缺少 name").trim();
-    if (!("input" in call) || seen.has(callId)) {
-      throw new Error(seen.has(callId) ? `CLI Tool Loop Tool Call callId 重复: ${callId}` : "CLI Tool Loop Tool Call 缺少 input");
+function withReportedCost(usage: CliUsage, value: unknown): CliUsage {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? { ...usage, reportedCostUsd: value }
+    : usage;
+}
+
+function textContent(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((part) => {
+    if (typeof part === "string") return part;
+    if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") return (part as Record<string, string>).text;
+    return "";
+  }).join("");
+}
+
+function parseStructuredJson(value: unknown, strict: boolean): ParsedOutput {
+  const raw = object(value, "Structured CLI output must be an object");
+  if (raw.is_error === true || raw.type === "error" || raw.subtype === "error" || (typeof raw.subtype === "string" && raw.subtype.startsWith("error_"))) {
+    throw serverFailure("CLI reported a structured failure");
+  }
+  const choices = Array.isArray(raw.choices) && raw.choices[0] && typeof raw.choices[0] === "object" ? raw.choices[0] as Record<string, unknown> : undefined;
+  const choiceMessage = choices?.message && typeof choices.message === "object" ? choices.message as Record<string, unknown> : undefined;
+  const extracted = textContent(raw.result ?? raw.content ?? raw.text ?? raw.output ?? choiceMessage?.content);
+  const content = extracted || (raw.protocol === TOOL_LOOP_PROTOCOL ? JSON.stringify(raw) : "");
+  if (strict && !content) throw validation("Structured CLI output missing final content");
+  const usage = withReportedCost(usageFrom(raw.usage), raw.total_cost_usd ?? raw.reportedCostUsd);
+  return { content, model: typeof raw.model === "string" ? raw.model : null, usage, nativeValue: raw };
+}
+
+function parseCodexJsonl(raw: string): ParsedOutput {
+  const events = raw.split(/\r?\n/).filter(Boolean).map((line) => {
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); } catch { throw validation("Codex JSONL contains malformed event"); }
+    return object(parsed, "Codex JSONL event must be an object");
+  });
+  let content = "";
+  let model: string | null = null;
+  let usage = unknownUsage();
+  for (const event of events) {
+    if (event.type === "error" || event.type === "turn.failed") throw serverFailure("Codex CLI reported a failed turn");
+    if (typeof event.model === "string") model = event.model;
+    const item = event.item && typeof event.item === "object" ? event.item as Record<string, unknown> : undefined;
+    if (typeof item?.model === "string") model = item.model;
+    if (event.type === "item.completed" && item?.type === "agent_message") {
+      const candidate = item.text ?? item.content;
+      if (typeof candidate === "string") content = candidate;
+      else if (Array.isArray(candidate)) content = textContent(candidate);
     }
+    if (event.type === "turn.completed") {
+      usage = withReportedCost(usageFrom(event.usage), event.reportedCostUsd ?? event.total_cost_usd);
+    }
+  }
+  if (!content) throw validation("Codex JSONL output missing final agent message");
+  return { content, model, usage, nativeValue: events };
+}
+
+function parseOutput(raw: string, format: OutputFormat): ParsedOutput {
+  const text = raw.trim();
+  if (format === "text") return { content: text, model: null, usage: unknownUsage() };
+  if (format === "codex-jsonl") return parseCodexJsonl(text);
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch {
+    if (format === "auto") return { content: text, model: null, usage: unknownUsage() };
+    throw validation(`${format} output must be valid JSON`);
+  }
+  return parseStructuredJson(parsed, format !== "auto");
+}
+
+function minimalEnv(overrides?: Record<string, string>): NodeJS.ProcessEnv {
+  const allowed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "OS", "SystemRoot", "ComSpec", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL"];
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of allowed) if (process.env[key] !== undefined) env[key] = process.env[key];
+  return { ...env, ...overrides };
+}
+
+function serializedPrompt(messages: readonly ChatMessage[] | readonly ToolChatMessage[], format: InputFormat, tool?: { runId: string; turn: number; messages: readonly ToolChatMessage[]; tools: readonly LlmToolDefinition[] }): string {
+  if (tool) return JSON.stringify({ protocol: TOOL_LOOP_PROTOCOL, runId: tool.runId, turn: tool.turn, messages: tool.messages, tools: tool.tools });
+  if (format === "messages-json") return JSON.stringify(messages);
+  return (messages as readonly ChatMessage[]).map((message) => `${message.role}: ${message.content}`).join("\n");
+}
+
+function transport(code: "E_ABORTED" | "E_TIMEOUT" | "E_SERVER" | "E_VALIDATION", message: string): LlmTransportError {
+  return new LlmTransportError(code, message);
+}
+
+function terminate(child: ChildProcess, processGroupId: number | undefined, force = false): void {
+  const signal = force ? "SIGKILL" : "SIGTERM";
+  if (process.platform !== "win32" && processGroupId !== undefined) {
+    // The process group remains addressable after its leader exits. Always signal
+    // the owned group so descendants inheriting stdio cannot keep close pending.
+    try { process.kill(-processGroupId, signal); } catch { /* Already gone or inaccessible. */ }
+    return;
+  }
+  // Windows has no portable owned process-group signal; terminate the direct
+  // child as bounded best effort while it is still addressable.
+  if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+}
+
+async function runCli(prompt: string, input: { command: string; args?: string[]; env?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; outputFormat: OutputFormat; promptArgument?: boolean }): Promise<ParsedOutput> {
+  if (Buffer.byteLength(prompt) > MAX_INPUT_BYTES) throw validation("CLI input exceeds size limit");
+  if (input.signal?.aborted) throw transport("E_ABORTED", "CLI call aborted");
+  const args = [...(input.args ?? []), ...(input.promptArgument ? [prompt] : [])];
+  let child: ChildProcess;
+  try {
+    child = spawn(input.command, args, { env: minimalEnv(input.env), shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
+  } catch {
+    throw transport("E_SERVER", "CLI process could not be started");
+  }
+  const processGroupId = process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0
+    ? child.pid
+    : undefined;
+  const stdout: Buffer[] = [];
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let termination: "abort" | "timeout" | "limit" | "input" | undefined;
+  let signalTermination: (() => void) | undefined;
+  const terminationRequested = new Promise<void>((resolve) => { signalTermination = resolve; });
+  let closeResolve: (() => void) | undefined;
+  const closed = new Promise<void>((resolve) => { closeResolve = resolve; });
+  const requestTermination = (reason: "abort" | "timeout" | "limit" | "input") => {
+    if (termination !== undefined) return;
+    termination = reason;
+    if (timer) clearTimeout(timer);
+    signalTermination?.();
+    terminate(child, processGroupId);
+  };
+  const abort = () => requestTermination("abort");
+  const timer = setTimeout(() => requestTermination("timeout"), input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  input.signal?.addEventListener("abort", abort, { once: true });
+  child.stdout?.on("data", (chunk: Buffer) => { stdoutBytes += chunk.length; if (stdoutBytes <= MAX_STDOUT_BYTES) stdout.push(chunk); else requestTermination("limit"); });
+  let resolveInput: (() => void) | undefined;
+  const inputCompleted = new Promise<void>((resolve) => { resolveInput = resolve; });
+  child.stdin?.once("finish", () => resolveInput?.());
+  child.stdin?.once("close", () => resolveInput?.());
+  child.stdin?.once("error", () => {
+    if (termination !== "abort" && termination !== "timeout") requestTermination("input");
+    resolveInput?.();
+  });
+  child.stderr?.on("data", (chunk: Buffer) => { stderrBytes += chunk.length; if (stderrBytes > MAX_STDERR_BYTES) requestTermination("limit"); });
+  const close = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once("close", (code, signal) => { closeResolve?.(); resolve({ code, signal }); }));
+  child.once("error", () => { closeResolve?.(); });
+  try {
+    child.stdin?.end(input.promptArgument ? undefined : prompt);
+    const result = await Promise.race([close, terminationRequested.then(() => undefined), new Promise<never>((_, reject) => child.once("error", () => reject(transport("E_SERVER", "CLI process could not be started"))))]);
+    if (!termination) await inputCompleted;
+    if (termination) {
+      await new Promise((resolve) => setTimeout(resolve, TERMINATION_GRACE_MS));
+      terminate(child, processGroupId, true);
+      await closed;
+      throw transport(
+        termination === "timeout" ? "E_TIMEOUT" : termination === "abort" ? "E_ABORTED" : "E_SERVER",
+        termination === "timeout" ? "CLI call timed out" : termination === "abort" ? "CLI call aborted" : termination === "input" ? "CLI input delivery failed" : "CLI output exceeded size limit",
+      );
+    }
+    if (!result || result.code !== 0) throw transport("E_SERVER", "CLI process failed");
+    return parseOutput(Buffer.concat(stdout).toString("utf8"), input.outputFormat);
+  } finally {
+    if (timer) clearTimeout(timer);
+    input.signal?.removeEventListener("abort", abort);
+    terminate(child, processGroupId, true);
+    await closed;
+  }
+}
+
+export async function callCli(input: CliProviderInput): Promise<{ content: string; model: string | null; usage: ChatUsage }> {
+  const parsed = await runCli(serializedPrompt(input.messages, input.inputFormat ?? "text"), { ...input, outputFormat: input.outputFormat ?? "auto" });
+  return { content: parsed.content, model: parsed.model ?? input.model ?? null, usage: parsed.usage };
+}
+
+function parseToolOutput(parsed: ParsedOutput, configuredModel?: string): CliToolTurnOutput {
+  let value: unknown = parsed.nativeValue;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    try { value = JSON.parse(parsed.content); } catch { throw validation("CLI Tool Loop stdout 必须是单个合法 JSON 对象"); }
+  }
+  const output = object(value, "CLI Tool Loop response format invalid");
+  if (output.protocol !== TOOL_LOOP_PROTOCOL) throw validation("CLI Tool Loop protocol mismatch");
+  if (typeof output.assistantText !== "string") throw validation("CLI Tool Loop response missing assistantText");
+  if (typeof output.finishReason !== "string" || !output.finishReason.trim()) throw validation("CLI Tool Loop finishReason is invalid");
+  if (!Array.isArray(output.toolCalls)) throw validation("CLI Tool Loop response missing toolCalls");
+  const seen = new Set<string>();
+  const toolCalls = output.toolCalls.map((raw) => {
+    const call = object(raw, "CLI Tool Call invalid");
+    const callId = typeof call.callId === "string" ? call.callId.trim() : "";
+    const name = typeof call.name === "string" ? call.name.trim() : "";
+    if (!callId || !name || !("input" in call) || seen.has(callId)) throw validation("CLI Tool Call invalid");
     seen.add(callId);
     return { callId, name, input: call.input };
   });
-}
-
-function parseToolTurn(raw: string, command: string): CliToolTurnOutput {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error("CLI Tool Loop stdout 必须是单个合法 JSON 对象");
-  }
-  const output = record(parsed, "CLI Tool Loop 响应格式无效");
-  if (output.protocol !== TOOL_LOOP_PROTOCOL) {
-    throw new Error("CLI Tool Loop protocol 不匹配");
-  }
   return {
-    assistantText: stringValue(output, "assistantText", "CLI Tool Loop 响应缺少 assistantText"),
-    toolCalls: toolCalls(output.toolCalls),
-    finishReason: requiredString(output, "finishReason", "CLI Tool Loop 响应缺少 finishReason"),
-    usage: usage(output.usage),
-    model: command,
+    assistantText: output.assistantText,
+    toolCalls,
+    finishReason: output.finishReason.trim(),
+    usage: usageFrom(output.usage, true),
+    model: parsed.model ?? configuredModel ?? null,
   };
 }
 
-export function callCli(
-  input: CliProviderInput,
-): Promise<{ content: string; model: string | null; usage: ChatUsage }> {
-  return new Promise((resolve, reject) => {
-    const prompt = input.messages.map((m) => m.role + ": " + m.content).join("\n");
-    execFile(
-      input.command,
-      input.args ?? [],
-      {
-        env: { ...process.env, ...input.env },
-        timeout: input.timeoutMs ?? 60000,
-        maxBuffer: MAX_BUFFER,
-      },
-      (err, stdout) => {
-        if (err) {
-          log.warn({ command: input.command, err }, "cli 调用失败");
-          reject(new Error("CLI 调用失败: " + err.message));
-          return;
-        }
-        const text = stdout.trim();
-        let content = text;
-        try {
-          content = extractContent(JSON.parse(text), text);
-        } catch {
-          // 非 JSON：原文返回（仅 legacy chat；Tool Loop 不允许此行为）。
-        }
-        resolve({ content, model: input.command, usage: { promptTokens: 0, completionTokens: 0 } });
-      },
-    );
-    void prompt;
-  });
-}
-
-/**
- * Strict, data-only CLI protocol for Tool Loop turns. The model process only
- * receives a JSON envelope; it never receives a shell string or a local tool executor.
- */
-export function callCliToolTurn(input: CliToolTurnInput): Promise<CliToolTurnOutput> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(input.command, input.args ?? [], {
-      env: { ...process.env, ...input.env },
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-    });
-    const stdout: Buffer[] = [];
-    let stdoutBytes = 0;
-    let settled = false;
-    const finish = (error?: Error, value?: CliToolTurnOutput) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve(value!);
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      finish(new Error("CLI Tool Loop 调用超时"));
-    }, input.timeoutMs ?? 60000);
-
-    child.once("error", (error) => finish(new Error("CLI Tool Loop 启动失败: " + error.message)));
-    child.stdin.once("error", (error) => finish(new Error("CLI Tool Loop stdin 写入失败: " + error.message)));
-    // stderr is intentionally not interpreted as Tool Loop output, but it must be drained to avoid blocking a child.
-    child.stderr.resume();
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > MAX_BUFFER) {
-        child.kill("SIGTERM");
-        finish(new Error("CLI Tool Loop stdout 超过大小限制"));
-        return;
-      }
-      stdout.push(chunk);
-    });
-    child.once("close", (code, signal) => {
-      if (settled) return;
-      if (code !== 0) {
-        finish(new Error(`CLI Tool Loop 退出失败: ${signal ?? code ?? "unknown"}`));
-        return;
-      }
-      try {
-        finish(undefined, parseToolTurn(Buffer.concat(stdout).toString("utf8").trim(), input.command));
-      } catch (error) {
-        finish(error instanceof Error ? error : new Error(String(error)));
-      }
-    });
-
-    const envelope = {
-      protocol: TOOL_LOOP_PROTOCOL,
-      runId: input.runId,
-      turn: input.turn,
-      messages: input.messages,
-      tools: input.tools,
-    };
-    child.stdin.end(JSON.stringify(envelope));
-  });
+export async function callCliToolTurn(input: CliToolTurnInput): Promise<CliToolTurnOutput> {
+  const prompt = serializedPrompt(input.messages, input.inputFormat ?? "messages-json", { runId: input.runId, turn: input.turn, tools: input.tools, messages: input.messages });
+  const parsed = await runCli(prompt, { ...input, outputFormat: input.outputFormat ?? "text" });
+  return parseToolOutput(parsed, input.model);
 }

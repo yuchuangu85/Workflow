@@ -28,7 +28,7 @@ export class HandoffController {
     if (!(from?.emits ?? []).includes(toId)) {
       return { accepted: false, chain, reason: "emits 未声明: " + toId };
     }
-    if (!(to.accepts ?? []).includes(fromId) && to.accepts.length > 0) {
+    if (!(to.accepts ?? []).includes(fromId)) {
       return { accepted: false, chain, reason: "accepts 未声明: " + fromId };
     }
     if (chain.filter((x) => x === toId).length > 0) {

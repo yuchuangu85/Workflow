@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "crypto";
 import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import type { SkillRootStore, SkillRootView } from "@mx/core-config";
+import type { SkillRootStore, SkillRootView } from "@jira/core-config";
 import type {
   ApplicationSkillActivationDto,
   ApplicationSkillCapability,
@@ -12,9 +12,8 @@ import type {
   ApplicationSkillTrustGrantDto,
   ApplicationSkillTrustInvalidReason,
   ApplicationSkillTrustStatus,
-} from "@mx/shared-ipc";
-import { ApplicationSkillActivationService } from "./application-skill-activation";
-import { ApplicationSkillCatalog } from "./application-skill-catalog";
+} from "@jira/shared-ipc";
+import { ApplicationSkillActivationService, LocalSkillCatalog } from "@jira/skill-runtime";
 
 const CAPABILITIES: readonly ApplicationSkillCapability[] = ["python", "network", "secrets", "externalProcess"];
 const RUNTIME_CACHE_SCHEMA = "application-skill-environment-v1";
@@ -252,7 +251,7 @@ function stableGrant(value: unknown): value is StoredTrustGrant {
  * It snapshots a Skill before hashing/reading requirements, but never executes Skill scripts.
  */
 export class ApplicationSkillRuntimeService {
-  private readonly catalog: ApplicationSkillCatalog;
+  private readonly catalog: LocalSkillCatalog;
   private readonly activations: ApplicationSkillActivationService;
   private readonly runCommand: ApplicationSkillCommandRunner;
 
@@ -263,7 +262,7 @@ export class ApplicationSkillRuntimeService {
     private readonly environmentsRoot: string,
     options: ApplicationSkillRuntimeOptions = {},
   ) {
-    this.catalog = new ApplicationSkillCatalog(roots);
+    this.catalog = new LocalSkillCatalog(roots);
     this.activations = new ApplicationSkillActivationService(roots, snapshotsRoot);
     this.runCommand = options.runCommand ?? defaultCommandRunner;
   }

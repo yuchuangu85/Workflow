@@ -2,10 +2,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { ProviderProfileStore } from "@mx/core-config";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
-import type { JiraRestClient, JiraTicket } from "@mx/jira-client";
-import { GateManager } from "@mx/task-core";
+import { ProviderProfileStore } from "@jira/core-config";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import type { JiraRestClient, JiraTicket } from "@jira/jira-client";
+import { GateManager } from "@jira/task-core";
 import { TaskRegistry } from "../src/task-runner";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-provider-task-"));

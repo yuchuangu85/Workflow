@@ -8,17 +8,18 @@ import {
   nativeProviderProfiles,
   ProviderProfileStore,
   SkillRootStore,
-} from "@mx/core-config";
-import type { AppConfig, LlmConfig, Vault } from "@mx/core-config";
-import { createLlmToolLoopProvider } from "@mx/agent-runtime";
-import { LlmClient } from "@mx/llm-client";
+} from "@jira/core-config";
+import type { AppConfig, LlmConfig, Vault } from "@jira/core-config";
+import { createLlmToolLoopProvider } from "@jira/agent-runtime";
+import { LlmClient, type LlmAuditEvent, type LlmToolDefinition, type LlmUsageEvent } from "@jira/llm-client";
+import { CompositeToolExecutor, ToolboxRegistry, TOOLBOX_DEFINITIONS, type ToolboxAuditSink, type ToolboxPorts, type ToolboxResultStore, type ToolboxToolName } from "@jira/toolbox";
 import {
   AgentSkillBlockedError,
   type AgentSkillRepairAction,
   type AgentToolLoopOptions,
   type AgentToolLoopScope,
 } from "./agent-service";
-import { ApplicationSkillActivationService } from "./application-skill-activation";
+import { ApplicationSkillActivationService } from "@jira/skill-runtime";
 import {
   ApplicationSkillRuntimeError,
   ApplicationSkillRuntimeService,
@@ -27,6 +28,8 @@ import { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
 import {
   ApplicationSkillScopedToolExecutor,
   APPLICATION_SKILL_TOOL_DEFINITIONS,
+  isNativeJiraLogDownloaderSkill,
+  type NativeJiraLogDownloaderPort,
 } from "./application-skill-tool-loop";
 
 function configuredLlm(config: AppConfig, configFile: string): LlmConfig | undefined {
@@ -114,11 +117,20 @@ function recoveredActivations(
  * task-gate capability. Script execution is enabled only after an AgentService
  * selection plan scopes the executor to advertised logical Skill IDs.
  */
+export interface ConfiguredAgentNativeTools {
+  jiraLogDownloader?: NativeJiraLogDownloaderPort;
+  onLlmAudit?: (event: LlmAuditEvent) => void;
+  onLlmUsage?: (event: LlmUsageEvent) => void;
+  /** Registered read-only Toolbox ports. Omitted only in explicitly constrained host assemblies. */
+  toolbox?: { ports: ToolboxPorts; audit?: ToolboxAuditSink; resultStore?: ToolboxResultStore };
+}
+
 export function createConfiguredAgentToolLoop(
   config: AppConfig,
   configFile: string,
   vault: Vault,
   snapshotsRoot: string,
+  nativeTools: ConfiguredAgentNativeTools = {},
 ): AgentToolLoopOptions | undefined {
   const llm = configuredLlm(config, configFile);
   if (!llm) return undefined;
@@ -127,8 +139,13 @@ export function createConfiguredAgentToolLoop(
       providers: llm.providers,
       defaultProviderId: llm.default,
       allowExternalApi: llm.allowExternalApi ?? false,
+      allowedExternalOrigins: llm.allowedExternalOrigins,
+      pricingUsdPerMillionTokens: llm.pricingUsdPerMillionTokens,
       resolveVault: (ref) => resolveVault(vault, ref),
       ...(llm.fallback ? { fallback: llm.fallback } : {}),
+      allowedCliCommands: llm.allowedCliCommands ?? [],
+      onAudit: nativeTools.onLlmAudit,
+      onUsage: nativeTools.onLlmUsage,
     });
     const root = path.dirname(configFile);
     const roots = new SkillRootStore(configFile);
@@ -141,21 +158,50 @@ export function createConfiguredAgentToolLoop(
     );
     const runner = new ApplicationSkillToolRunner(runtime, path.join(root, "task-artifacts"));
     return {
+      llm: client,
       provider: createLlmToolLoopProvider({
         client,
-        tools: APPLICATION_SKILL_TOOL_DEFINITIONS,
+        tools: [
+          ...APPLICATION_SKILL_TOOL_DEFINITIONS,
+          ...(nativeTools.toolbox ? (TOOLBOX_DEFINITIONS as readonly LlmToolDefinition[]) : []),
+        ],
         providerId: llm.default,
       }),
       providerId: llm.default,
-      executorFactory: (scope) =>
-        new ApplicationSkillScopedToolExecutor(activation, runner, {
+      executorFactory: (scope) => {
+        const applicationSkills = new ApplicationSkillScopedToolExecutor(activation, runner, {
           allowedSkillIds: scope.allowedSkillIds,
           capabilityAuthority: scope.capabilityAuthority,
           advertisedSkills: scope.candidates,
           restoredActivations: recoveredActivations(scope),
-        }),
+          jiraLogDownloader: nativeTools.jiraLogDownloader,
+        });
+        if (!nativeTools.toolbox) return applicationSkills;
+        return new CompositeToolExecutor(
+          new ToolboxRegistry(nativeTools.toolbox.ports, {
+            agentId: scope.agentId,
+            agentCategories: scope.agentCategories,
+            taskId: scope.taskId,
+            traceId: scope.runId,
+            approvedTools: scope.approvedReadTools as ToolboxToolName[],
+            audit: nativeTools.toolbox.audit,
+            resultStore: nativeTools.toolbox.resultStore,
+          }),
+          applicationSkills,
+        );
+      },
       preflightPinnedSkill: (scope) => {
         try {
+          const pinned = scope.candidates.find((candidate) => candidate.id === scope.pinnedSkillId);
+          if (isNativeJiraLogDownloaderSkill(scope.pinnedSkillId!, pinned?.name)) {
+            if (!nativeTools.jiraLogDownloader) {
+              throw new ApplicationSkillRuntimeError(
+                "E_SKILL_RUNTIME_UNAVAILABLE",
+                "原生 Jira 日志下载接口未配置",
+              );
+            }
+            return;
+          }
           runtime.preparedExecution({ skillId: scope.pinnedSkillId! });
         } catch (error) {
           if (error instanceof ApplicationSkillRuntimeError) throw blocked(scope, error);
@@ -180,6 +226,7 @@ export function createConfiguredAgentToolLoopFromFile(
   configFile: string,
   vault: Vault,
   snapshotsRoot: string,
+  nativeTools: ConfiguredAgentNativeTools = {},
 ): AgentToolLoopOptions | undefined {
   try {
     if (!fs.existsSync(configFile)) return undefined;
@@ -190,6 +237,7 @@ export function createConfiguredAgentToolLoopFromFile(
       configFile,
       vault,
       snapshotsRoot,
+      nativeTools,
     );
   } catch {
     return undefined;
@@ -201,10 +249,12 @@ export function createConfiguredAgentToolLoopFromWorkspace(
   configFile: string,
   vaultDir: string,
   snapshotsRoot: string,
+  nativeTools: ConfiguredAgentNativeTools = {},
 ): AgentToolLoopOptions | undefined {
   return createConfiguredAgentToolLoopFromFile(
     configFile,
     new FileVault(vaultDir),
     snapshotsRoot,
+    nativeTools,
   );
 }

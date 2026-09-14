@@ -1,21 +1,25 @@
 import * as fs from "fs";
 import { randomUUID } from "crypto";
 import * as path from "path";
-import { TypedError, type ApplicationSkillCapability } from "@mx/shared-ipc";
-import type { ProviderProfileSnapshot } from "@mx/core-config";
-import { createLogger } from "@mx/shared-telemetry";
+import { TypedError, type ApplicationSkillCapability } from "@jira/shared-ipc";
+import type { ProviderProfileSnapshot } from "@jira/core-config";
+import { createLogger } from "@jira/shared-telemetry";
 import {
   AgentRegistry,
+  AgentBus,
+  createLlmAnalyzer,
+  validateResult,
   Router,
   buildContext,
   createBuiltinAgents,
   loadDeclarative,
+  loadPluginFile,
   parseResult,
   runToolLoop,
   AgentRuntimeRegistry,
   CodexSdkRuntime,
   ClaudeAgentSdkRuntime,
-} from "@mx/agent-runtime";
+} from "@jira/agent-runtime";
 import type {
   Agent,
   AgentContext,
@@ -33,8 +37,14 @@ import type {
   AgentRuntimeEvent,
   AgentRuntimeRecovery,
   WorkflowToolGateway,
-} from "@mx/agent-runtime";
-import type { DeclarativeManifest } from "@mx/agent-runtime";
+} from "@jira/agent-runtime";
+import type {
+  LoadPluginFileOptions,
+  DeclarativeManifest,
+  AgentBusEvent,
+} from "@jira/agent-runtime";
+import type { LlmClient } from "@jira/llm-client";
+import { HandoffController } from "@jira/task-core";
 import {
   rankCatalogSkills,
   selectCatalogSkill,
@@ -102,6 +112,8 @@ export interface AgentExecutionInput {
   history?: Array<{ at: string; actor: "human" | "ai"; note: string }>;
   /** Host-only task gate. Missing means Python-only; elevated capability requires an explicit gate. */
   applicationSkillTaskCapabilities?: readonly ApplicationSkillCapability[];
+  /** Host-attested, run-scoped approval for exceptional read tools (for example git.diff). */
+  approvedReadTools?: readonly string[];
   /** The TaskRunner persists each loop event before the Provider can receive a later Turn. */
   onToolLoopEvent?: (
     event: ToolLoopEvent,
@@ -124,6 +136,8 @@ export interface AgentExecutionService {
   analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]>;
   /** Cancels only an in-memory executor instance registered for this task. */
   cancelTask?(taskId: string): void;
+  /** Host-attested references, never copied from unvalidated model output. */
+  evidenceRefs?(taskId: string): readonly string[];
 }
 
 export interface AgentSkillActivationEvent {
@@ -157,10 +171,14 @@ export interface AgentToolLoopScope extends AgentSkillSelectionPlan {
   taskId: string;
   runId: string;
   agentId: string;
+  /** Category matrix for the registered read-only Toolbox. */
+  agentCategories: string[];
   capabilityAuthority: {
     agentAllowList: ApplicationSkillCapability[];
     taskGate: ApplicationSkillCapability[];
   };
+  /** Host-attested approvals. Provider prompts and messages never receive this value. */
+  approvedReadTools: string[];
   /** Host-private complete history and pending call policy for a resumed run. */
   recovery?: ToolLoopRecoveryPlan;
 }
@@ -182,6 +200,7 @@ export class AgentSkillBlockedError extends Error {
 }
 
 export interface AgentToolLoopOptions {
+  llm?: LlmClient;
   /** Provider requests Turns only; it never receives the local executor. */
   provider: ToolLoopProvider;
   /** Logical Model Transport provider id; distinct from Agent Runtime provider ids. */
@@ -197,12 +216,21 @@ export interface AgentToolLoopOptions {
 }
 
 export interface AgentServiceOptions {
+  llm?: LlmClient;
+  providerId?: string;
+  /** Trusted host seam, never loaded from a user manifest. */
+  analyzer?: Analyzer;
+  onAgentEvent?: (event: AgentBusEvent) => void;
   skillCatalog?: SkillCatalogProvider;
   onSkillActivation?: (event: AgentSkillActivationEvent) => void;
   toolLoop?: AgentToolLoopOptions;
   runtimeRegistry?: AgentRuntimeRegistry;
   workflowGateway?:
-    WorkflowToolGateway | ((input: AgentExecutionInput) => WorkflowToolGateway | undefined);
+    | WorkflowToolGateway
+    | ((
+        input: AgentExecutionInput,
+        policy?: AgentDescriptor["tools"],
+      ) => WorkflowToolGateway | undefined);
   onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }
 
@@ -263,74 +291,15 @@ function safeDirectoryName(id: string): string {
   return name;
 }
 
-function resultFor(agent: Agent, ctx: AgentContext): AgentResult {
-  const summary = ctx.evidence.summary || ctx.ticket.description || ctx.ticket.title;
-  const sourceRepository = (
-    ctx.tools as { sourceRepository?: { id: string; path: string } } | undefined
-  )?.sourceRepository;
-  const suspects = (ctx.evidence.stackFrames ?? [])
-    .map((frame) => {
-      const match = frame.match(/(.+\.(?:kt|java|ts|tsx|js|jsx|py|cpp|c|m|mm)):(\d+)/);
-      if (!match || !sourceRepository) return null;
-      const candidate = match[1].replace(/^\/+/, "");
-      const absolute = path.resolve(sourceRepository.path, candidate);
-      if (
-        !absolute.startsWith(path.resolve(sourceRepository.path) + path.sep) ||
-        !fs.existsSync(absolute)
-      ) {
-        return null;
-      }
-      return {
-        repoId: sourceRepository.id,
-        file: path.relative(sourceRepository.path, absolute),
-        line: Number(match[2]),
-        hitBy: "symbol" as const,
-        score: 0.7,
-        evidence: frame,
-      };
-    })
-    .filter((suspect): suspect is NonNullable<typeof suspect> => suspect !== null);
-  const skillRefs = (ctx.skills ?? []).map(
-    (skill) => `skill:${skill.id}@${skill.sha256.slice(0, 12)}`,
-  );
-  const evidenceRefs = ["summary", `ticket:${ctx.ticket.key}`, ...skillRefs];
-  const skillSummary = ctx.skills?.length
-    ? `，已动态加载 Skill：${ctx.skills.map((skill) => skill.id).join("、")}`
-    : "";
-  return {
-    agentId: agent.descriptor.id,
-    hypotheses: [
-      {
-        id: `${agent.descriptor.id}-H1`,
-        statement: `${agent.descriptor.name}：${summary}`,
-        confidence: 0.55,
-        evidenceRefs: ["summary"],
-        excluded: false,
-      },
-    ],
-    suspects,
-    planDraft: {
-      strategy: `${agent.descriptor.name}只读分析`,
-      summary: `${agent.descriptor.name}已根据工单证据和已选源码目录完成分析${skillSummary}。`,
-      rootCause: summary,
-      files: suspects.map((suspect) => suspect.file),
-      risk: "当前为本地确定性 Agent 执行结果；请在 G1 人工确认前复核。",
-      testPlan: "根据复现步骤补充针对性回归验证。",
-    },
-    confidence: 0.55,
-    evidenceRefs,
-  };
-}
-
-function createLocalAnalyzer(): Analyzer {
-  return { analyze: async (agent, ctx) => resultFor(agent, ctx) };
-}
-
 export class AgentService implements AgentExecutionService {
   private state: AgentState;
   private registry = new AgentRegistry();
-  private readonly analyzer = createLocalAnalyzer();
-  private readonly router = new Router();
+  private readonly plugins = new Map<string, Agent>();
+  private readonly analyzer: Analyzer;
+  private readonly router: Router;
+  private readonly bus = new AgentBus();
+  private readonly handoff = new HandoffController(3);
+  private readonly receipts = new Map<string, Set<string>>();
   private readonly runtimeRegistry: AgentRuntimeRegistry;
   private readonly activeRuntimes = new Map<
     string,
@@ -338,8 +307,9 @@ export class AgentService implements AgentExecutionService {
   >();
   private readonly activeToolLoops = new Map<
     string,
-    { executor: ToolLoopExecutor; cancelled: boolean; runId: string }
+    { executor: ToolLoopExecutor; cancelled: boolean; controller: AbortController; runId: string }
   >();
+  private readonly activeTaskControllers = new Map<string, Set<AbortController>>();
 
   constructor(
     private readonly agentsDir: string,
@@ -347,6 +317,19 @@ export class AgentService implements AgentExecutionService {
     private readonly options: AgentServiceOptions = {},
   ) {
     this.state = this.loadState();
+    const llm = options.llm ?? options.toolLoop?.llm;
+    const providerId = options.providerId ?? options.toolLoop?.providerId;
+    this.router = new Router({ llm, providerId });
+    this.analyzer =
+      options.analyzer ??
+      (llm
+        ? createLlmAnalyzer(llm, { providerId })
+        : {
+            analyze: async () => {
+              throw new TypedError("E_AUTH", "未配置 LLM Analyzer 或受控 Agent Runtime");
+            },
+          });
+    if (options.onAgentEvent) this.bus.on("event", options.onAgentEvent);
     this.runtimeRegistry = options.runtimeRegistry ?? new AgentRuntimeRegistry();
     if (!options.runtimeRegistry && !this.runtimeRegistry.get("codex-local")) {
       this.runtimeRegistry.register(new CodexSdkRuntime());
@@ -451,11 +434,44 @@ export class AgentService implements AgentExecutionService {
       const state = this.stateOf(builtin.descriptor.id);
       if (!state.deleted && state.enabled) this.registry.register(builtin);
     }
+    for (const plugin of this.plugins.values()) this.registry.register(plugin);
     for (const manifest of this.userManifests()) {
       const state = this.stateOf(manifest.id);
       if (!state.deleted && state.enabled)
         this.registry.register(loadDeclarative(manifest, this.analyzer));
     }
+  }
+
+  /** Explicit trusted-host entry point; never accepts renderer IPC/plugin auto-discovery. */
+  async registerPlugin(file: string, options: LoadPluginFileOptions): Promise<void> {
+    if (
+      this.allEntries().some((entry) => entry.id === options.expectedAgentId) ||
+      this.plugins.has(options.expectedAgentId)
+    ) {
+      throw new TypedError("E_VALIDATION", "Agent id 重复: " + options.expectedAgentId);
+    }
+    const agent = await loadPluginFile(file, options);
+    try {
+      // Recheck after asynchronous sandbox metadata import, including disabled manifests.
+      if (
+        this.registry.get(agent.descriptor.id) ||
+        this.allEntries().some((entry) => entry.id === agent.descriptor.id)
+      )
+        throw new TypedError("E_VALIDATION", "Agent id 重复");
+      this.registry.register(agent);
+      this.plugins.set(agent.descriptor.id, agent);
+    } catch (error) {
+      await agent.deactivate?.();
+      throw error;
+    }
+  }
+
+  async unregisterPlugin(agentId: string): Promise<void> {
+    const agent = this.plugins.get(agentId);
+    if (!agent) return;
+    this.registry.unregister(agentId);
+    this.plugins.delete(agentId);
+    await agent.deactivate?.();
   }
 
   list(): AgentEntryView[] {
@@ -488,6 +504,8 @@ export class AgentService implements AgentExecutionService {
 
   save(manifest: unknown): { id: string } {
     validateManifest(manifest);
+    if (this.plugins.has(manifest.id))
+      throw new TypedError("E_VALIDATION", "Agent id 已被插件占用");
     const existing = this.allEntries().find((entry) => entry.id === manifest.id);
     if (existing?.level === "builtin") throw new TypedError("E_CONFLICT", "不能覆盖内置 Agent");
     const directory = path.join(this.agentsDir, safeDirectoryName(manifest.id));
@@ -584,8 +602,22 @@ export class AgentService implements AgentExecutionService {
   }
 
   async route(input: AgentExecutionInput): Promise<RouteDecision> {
-    const context = buildContext(input).ctx;
-    return this.router.route(this.registry, context);
+    const controller = this.registerTaskController(input.taskId);
+    try {
+      const context = buildContext(input).ctx;
+      const decision = await this.router.route(this.registry, context, {
+        signal: controller.signal,
+      });
+      throwIfAborted(controller.signal);
+      this.registry.resolve([...decision.primary, ...(decision.parallel ?? [])]);
+      this.bus.emitEvent({
+        type: "route.decision",
+        decision: { ...decision, taskId: input.taskId },
+      });
+      return decision;
+    } finally {
+      this.releaseTaskController(input.taskId, controller);
+    }
   }
 
   private async emitSkillActivation(
@@ -850,9 +882,22 @@ export class AgentService implements AgentExecutionService {
     };
   }
 
-  private runtimeGatewayFor(input: AgentExecutionInput): WorkflowToolGateway | undefined {
-    const gateway = this.options.workflowGateway;
-    return typeof gateway === "function" ? gateway(input) : gateway;
+  private runtimeGatewayFor(
+    input: AgentExecutionInput,
+    agent?: Agent,
+  ): WorkflowToolGateway | undefined {
+    if (!agent) return undefined;
+    const configured = this.options.workflowGateway;
+    const gateway =
+      typeof configured === "function" ? configured(input, agent.descriptor.tools) : configured;
+    if (!gateway) return undefined;
+    const profileTools = input.providerProfileSnapshot?.mcpTools;
+    const allowedTools = gateway.allowedTools.filter(
+      (name) => this.toolAllowed(agent, name) && (!profileTools || profileTools.includes(name)),
+    );
+    return allowedTools.length
+      ? { ...gateway, args: [...gateway.args], env: { ...gateway.env }, allowedTools }
+      : undefined;
   }
 
   private runtimeProfileSnapshot(
@@ -888,6 +933,7 @@ export class AgentService implements AgentExecutionService {
       throw new TypedError("E_NOT_FOUND", `Agent Runtime 不可用: ${runtimeConfig.provider}`);
     }
     const runtimeProfileSnapshot = this.runtimeProfileSnapshot(input, provider.id);
+    const workflowGateway = this.runtimeGatewayFor(input, agent);
     const recovery = input.runtimeRecovery;
     const runId = recovery?.runId ?? `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
     const runtimeInput = {
@@ -915,8 +961,15 @@ export class AgentService implements AgentExecutionService {
         type: "object",
         required: ["agentId", "hypotheses", "suspects", "confidence", "evidenceRefs"],
       },
-      workflowGateway: this.runtimeGatewayFor(input),
-      ...(runtimeProfileSnapshot ? { providerProfileSnapshot: runtimeProfileSnapshot } : {}),
+      workflowGateway,
+      ...(runtimeProfileSnapshot
+        ? {
+            providerProfileSnapshot: {
+              ...runtimeProfileSnapshot,
+              mcpTools: workflowGateway?.allowedTools ?? [],
+            },
+          }
+        : {}),
       onEvent: (event: AgentRuntimeEvent) => this.emitRuntimeEvent(input, event),
     };
     const controls = this.activeRuntimes.get(input.taskId) ?? new Set();
@@ -988,37 +1041,19 @@ export class AgentService implements AgentExecutionService {
       status: result.status,
       ...(result.metadata ? { metadata: result.metadata } : {}),
     } as const;
-    if (result.status !== "completed") {
-      return {
-        agentId: agent.descriptor.id,
-        runtime,
-        hypotheses: [],
-        suspects: [],
-        confidence: 0,
-        evidenceRefs: [`runtime:${result.runId}`, `runtime:${result.errorCode ?? result.status}`],
-      };
-    }
-    try {
-      const parsed = parseResult(agent.descriptor.id, result.finalResponse);
-      return {
-        ...parsed,
-        runtime,
-        evidenceRefs: [...parsed.evidenceRefs, `runtime:${result.runId}`],
-      };
-    } catch (error) {
-      log.warn(
-        { agentId: agent.descriptor.id, runId: result.runId, error },
-        "Agent Runtime 未返回合法 AgentResult",
+    if (result.status !== "completed")
+      throw new TypedError(
+        "E_VALIDATION",
+        `Agent Runtime 未成功完成: ${result.errorCode ?? result.status}`,
       );
-      return {
-        agentId: agent.descriptor.id,
-        runtime: { ...runtime, status: "failed" },
-        hypotheses: [],
-        suspects: [],
-        confidence: 0,
-        evidenceRefs: [`runtime:${result.runId}`, "runtime:invalid-agent-result"],
-      };
-    }
+    const parsed = parseResult(agent.descriptor.id, result.finalResponse);
+    this.assertResult(parsed, context, agent.descriptor.id);
+    this.recordRef(input.taskId, `runtime:${result.runId}`);
+    return {
+      ...parsed,
+      runtime,
+      evidenceRefs: [...parsed.evidenceRefs, `runtime:${result.runId}`],
+    };
   }
 
   private async analyzeWithToolLoop(
@@ -1028,6 +1063,13 @@ export class AgentService implements AgentExecutionService {
   ): Promise<AgentResult> {
     const toolLoop = this.options.toolLoop;
     if (!toolLoop) return agent.analyze(context);
+    const requestedProvider = agent.descriptor.model?.provider;
+    if (requestedProvider && requestedProvider !== toolLoop.providerId) {
+      throw new TypedError(
+        "E_VALIDATION",
+        "Agent model.provider 与配置的 Tool Loop provider 不一致: " + requestedProvider,
+      );
+    }
     const runId = input.toolLoopRecovery?.resumable
       ? input.toolLoopRecovery.runId
       : `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
@@ -1037,7 +1079,9 @@ export class AgentService implements AgentExecutionService {
       taskId: input.taskId,
       runId,
       agentId: agent.descriptor.id,
+      agentCategories: [...agent.descriptor.category],
       capabilityAuthority: this.applicationSkillCapabilityAuthority(agent, input),
+      approvedReadTools: [...new Set(input.approvedReadTools ?? [])],
       ...(input.toolLoopRecovery?.resumable ? { recovery: input.toolLoopRecovery } : {}),
     };
     if (selection.mode === "pinned" && toolLoop.preflightPinnedSkill) {
@@ -1065,12 +1109,14 @@ export class AgentService implements AgentExecutionService {
         throw blocked;
       }
     }
-    const executor = toolLoop.executorFactory
+    const hostExecutor = toolLoop.executorFactory
       ? await toolLoop.executorFactory(scope)
       : toolLoop.executor;
-    if (!executor) throw new TypedError("E_INTERNAL", "Agent Tool Loop 缺少 Host Tool Executor");
+    if (!hostExecutor)
+      throw new TypedError("E_INTERNAL", "Agent Tool Loop 缺少 Host Tool Executor");
+    const executor = this.scopedExecutor(agent, hostExecutor, scope.approvedReadTools);
     const prompt = (agent.descriptor as unknown as { prompt?: string }).prompt ?? "";
-    const control = { executor, cancelled: false, runId };
+    const control = { executor, cancelled: false, controller: new AbortController(), runId };
     this.activeToolLoops.set(input.taskId, control);
     let result;
     try {
@@ -1085,6 +1131,7 @@ export class AgentService implements AgentExecutionService {
           : { maxCallsPerTool: toolLoop.maxCallsPerTool }),
         ...(input.toolLoopRecovery?.resumable ? { recovery: input.toolLoopRecovery } : {}),
         isCancelled: () => control.cancelled,
+        signal: control.controller.signal,
         persistence: {
           append: async (event, privateEvent) => input.onToolLoopEvent?.(event, privateEvent),
         },
@@ -1148,41 +1195,96 @@ export class AgentService implements AgentExecutionService {
       if (this.activeToolLoops.get(input.taskId) === control)
         this.activeToolLoops.delete(input.taskId);
     }
-    if (result.status === "failed") {
-      log.warn(
-        { agentId: agent.descriptor.id, runId: result.runId, stopReason: result.stopReason },
-        "配置的 Tool Loop Provider 不可用，不以本地 Analyzer 掩盖失败",
+    if (result.status !== "completed")
+      throw new TypedError("E_VALIDATION", `Agent Tool Loop 未完成: ${result.stopReason}`);
+    const parsed = parseResult(agent.descriptor.id, result.lastAssistantText);
+    this.assertResult(parsed, context, agent.descriptor.id);
+    this.recordRef(input.taskId, `tool-loop:${result.runId}`);
+    return { ...parsed, evidenceRefs: [...parsed.evidenceRefs, `tool-loop:${result.runId}`] };
+  }
+
+  evidenceRefs(taskId: string): readonly string[] {
+    return Object.freeze([...(this.receipts.get(taskId) ?? [])]);
+  }
+
+  private recordRef(taskId: string, ref: string): void {
+    const refs = this.receipts.get(taskId) ?? new Set<string>();
+    refs.add(ref);
+    this.receipts.set(taskId, refs);
+  }
+
+  private assertResult(result: AgentResult, context: AgentContext, expectedAgentId: string): void {
+    if (result && typeof result === "object" && "runtime" in result)
+      throw new TypedError("E_VALIDATION", "Agent 不得自行声明宿主 runtime 回执");
+    const issues = validateResult(result, context, expectedAgentId);
+    if (issues.length)
+      throw new TypedError(
+        "E_VALIDATION",
+        "AgentResult 校验失败: " +
+          issues.map((issue) => `${issue.path}: ${issue.message}`).join("; "),
       );
-      return {
-        agentId: agent.descriptor.id,
-        hypotheses: [],
-        suspects: [],
-        confidence: 0,
-        evidenceRefs: [`tool-loop:${result.runId}`, `tool-loop:${result.stopReason}`],
-      };
-    }
-    try {
-      const parsed = parseResult(agent.descriptor.id, result.lastAssistantText);
-      return { ...parsed, evidenceRefs: [...parsed.evidenceRefs, `tool-loop:${result.runId}`] };
-    } catch (error) {
-      log.warn(
-        { agentId: agent.descriptor.id, runId: result.runId, stopReason: result.stopReason, error },
-        "Tool Loop 未返回可解析的 AgentResult，不以本地 Analyzer 掩盖 Provider 输出错误",
-      );
-      return {
-        agentId: agent.descriptor.id,
-        hypotheses: [],
-        suspects: [],
-        confidence: 0,
-        evidenceRefs: [`tool-loop:${result.runId}`, "tool-loop:invalid-agent-result"],
-      };
-    }
+  }
+
+  private toolAllowed(agent: Agent, name: string, approvedReadTools: readonly string[] = []): boolean {
+    const policy = agent.descriptor.tools;
+    const matches = (pattern: string) =>
+      pattern === name || (pattern.endsWith(".*") && name.startsWith(pattern.slice(0, -1)));
+    return (
+      Boolean(policy?.allow?.some(matches)) &&
+      !policy?.deny?.some(matches) &&
+      (!policy?.requiresApproval?.some(matches) || approvedReadTools.some(matches))
+    );
+  }
+
+  private scopedExecutor(
+    agent: Agent,
+    host: ToolLoopExecutor,
+    approvedReadTools: readonly string[] = [],
+  ): ToolLoopExecutor {
+    return {
+      describeCall: (call, ctx) =>
+        this.toolAllowed(agent, call.name, approvedReadTools)
+          ? (host.describeCall?.(call, ctx) ?? { kind: "script", idempotent: false })
+          : { kind: "read", idempotent: true },
+      execute: (call, ctx) =>
+        this.toolAllowed(agent, call.name, approvedReadTools)
+          ? host.execute(call, ctx)
+          : Promise.resolve({
+              callId: call.callId,
+              toolName: call.name,
+              kind: "read",
+              ok: false,
+              summary: "Agent 工具权限拒绝",
+              errorCode: "E_PERMISSION",
+              retryable: false,
+            }),
+      cancel: (ctx) => host.cancel?.(ctx),
+    };
+  }
+
+  private registerTaskController(taskId: string): AbortController {
+    const controller = new AbortController();
+    const controllers = this.activeTaskControllers.get(taskId) ?? new Set<AbortController>();
+    controllers.add(controller);
+    this.activeTaskControllers.set(taskId, controllers);
+    return controller;
+  }
+
+  private releaseTaskController(taskId: string, controller: AbortController): void {
+    const controllers = this.activeTaskControllers.get(taskId);
+    if (!controllers) return;
+    controllers.delete(controller);
+    if (controllers.size === 0) this.activeTaskControllers.delete(taskId);
   }
 
   cancelTask(taskId: string): void {
+    for (const controller of this.activeTaskControllers.get(taskId) ?? []) {
+      controller.abort();
+    }
     const control = this.activeToolLoops.get(taskId);
     if (control) {
       control.cancelled = true;
+      control.controller.abort();
       try {
         control.executor.cancel?.({ runId: control.runId, taskId });
       } catch {
@@ -1197,19 +1299,123 @@ export class AgentService implements AgentExecutionService {
   }
 
   async analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]> {
-    const context = buildContext({
-      ...input,
-      tools: { sourceRepository: input.sourceRepository },
-    }).ctx;
-    const agents = this.registry.resolve(agentIds);
-    return Promise.all(
-      agents.map(async (agent) => {
-        if (agent.descriptor.runtime) return this.analyzeWithRuntime(agent, context, input);
-        if (this.options.toolLoop) return this.analyzeWithToolLoop(agent, context, input);
-        const skill = await this.skillFor(agent, input);
-        const local = await agent.analyze(skill ? { ...context, skills: [skill] } : context);
-        return { ...local, evidenceRefs: [...local.evidenceRefs, "tool-loop:not-configured"] };
-      }),
-    );
+    if (!agentIds.length) throw new TypedError("E_VALIDATION", "Agent 选择不能为空");
+    const controller = this.registerTaskController(input.taskId);
+    try {
+      const selected = this.registry.resolve([...new Set(agentIds)]);
+      const capabilities = Object.fromEntries(
+        this.registry.list().map((descriptor) => [descriptor.id, descriptor.handoff]),
+      );
+      const results = new Map<string, AgentResult>();
+      const executed = new Map<string, Promise<AgentResult>>();
+      const run = (agent: Agent, chainInput: AgentExecutionInput): Promise<AgentResult> => {
+        const cached = executed.get(agent.descriptor.id);
+        if (cached) return cached;
+        const flight = Promise.resolve().then(async () => {
+          const context = buildContext({
+            ...chainInput,
+            tools: { sourceRepository: chainInput.sourceRepository },
+          }).ctx;
+          this.bus.emitEvent({
+            type: "agent.start",
+            agentId: agent.descriptor.id,
+            taskId: input.taskId,
+          });
+          try {
+            let result: AgentResult;
+            if (this.plugins.has(agent.descriptor.id)) {
+              result = await agent.analyze(context, { signal: controller.signal });
+              this.assertResult(result, context, agent.descriptor.id);
+            } else if (agent.descriptor.runtime)
+              result = await this.analyzeWithRuntime(agent, context, chainInput);
+            else if (this.options.toolLoop)
+              result = await this.analyzeWithToolLoop(agent, context, chainInput);
+            else {
+              const skill = await this.skillFor(agent, chainInput);
+              const enriched = skill
+                ? buildContext({ ...chainInput, tools: context.tools, skills: [skill] }).ctx
+                : context;
+              result = await agent.analyze(enriched, { signal: controller.signal });
+              this.assertResult(result, enriched, agent.descriptor.id);
+              if (skill) {
+                this.recordRef(input.taskId, `skill:${skill.id}`);
+                this.recordRef(input.taskId, `skill:${skill.id}@${skill.sha256.slice(0, 12)}`);
+              }
+            }
+            throwIfAborted(controller.signal);
+            this.bus.emitEvent({
+              type: "agent.finish",
+              agentId: agent.descriptor.id,
+              taskId: input.taskId,
+              confidence: result.confidence,
+            });
+            return result;
+          } catch (error) {
+            this.bus.emitEvent({
+              type: "agent.error",
+              agentId: agent.descriptor.id,
+              taskId: input.taskId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            throw error;
+          }
+        });
+        executed.set(agent.descriptor.id, flight);
+        return flight;
+      };
+      // Serial orchestration honors non-parallelizable manifests and deterministic handoff order.
+      for (const initial of selected) {
+        let agent = initial;
+        let chain = [initial.descriptor.id];
+        let chainInput = input;
+        while (true) {
+          const result = await run(agent, chainInput);
+          const request = result.handoffRequest;
+          if (!request) {
+            results.set(agent.descriptor.id, result);
+            break;
+          }
+          const decision = this.handoff.request(
+            agent.descriptor.id,
+            request.toAgentId,
+            capabilities,
+            chain,
+            request.reason,
+          );
+          if (!decision.accepted)
+            throw new TypedError("E_PERMISSION", "Agent 移交被拒: " + decision.reason);
+          chain = decision.chain;
+          this.bus.emitEvent({
+            type: "agent.handoff",
+            taskId: input.taskId,
+            fromAgentId: agent.descriptor.id,
+            toAgentId: request.toAgentId,
+            chain,
+          });
+          agent = this.registry.resolve([request.toAgentId])[0]!;
+          chainInput = {
+            ...input,
+            history: [
+              ...(input.history ?? []),
+              {
+                at: new Date().toISOString(),
+                actor: "ai",
+                note: `Handoff: ${request.reason}; ${JSON.stringify(request.payload)}`,
+              },
+            ],
+          };
+        }
+      }
+      return [...results.values()];
+    } finally {
+      this.releaseTaskController(input.taskId, controller);
+    }
   }
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("The operation was aborted", "AbortError");
 }

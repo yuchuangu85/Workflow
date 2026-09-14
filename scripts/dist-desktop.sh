@@ -29,7 +29,7 @@ if [ ! -x "$PNPM" ]; then
   exit 1
 fi
 
-# 2) 构建整个 workspace（所有 @mx/* 包 + 渲染进程产物）。
+# 2) 构建整个 workspace（所有 @jira/* 包 + 渲染进程产物）。
 echo "==> 构建 workspace…"
 (cd "$ROOT" && "$PNPM" -r --if-present build)
 

@@ -29,3 +29,17 @@ describe("FileSandbox（S13）", () => {
     expect(isSafeExtractPath("/abs/evil")).toBe(false);
   });
 });
+
+it("拒绝同前缀目录、绝对路径、反斜杠父级路径和文件符号链接", () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "mx-sb-prefix-out-"));
+  const sibling = root + "-repository";
+  fs.mkdirSync(sibling, { recursive: true });
+  const sb = new FileSandbox([root]);
+  expect(() => sb.write(path.join("..", path.basename(sibling), "evil"), "x")).toThrow();
+  expect(() => sb.write(sibling, "x")).toThrow();
+  expect(() => sb.write(path.join(outside, "evil"), "x")).toThrow();
+  const link = path.join(root, "linked-file");
+  fs.symlinkSync(path.join(outside, "real.txt"), link);
+  expect(() => sb.read("linked-file")).toThrow();
+  expect(() => sb.write("linked-file", "x")).toThrow();
+});

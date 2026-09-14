@@ -32,6 +32,7 @@ vi.mock("electron", () => {
     dialog: {
       showSaveDialog: vi.fn().mockResolvedValue({ canceled: true }),
     },
+    powerMonitor: { on: vi.fn() },
     shell: {
       openExternal: vi.fn().mockResolvedValue(undefined),
       openPath: vi.fn().mockResolvedValue(""),
@@ -65,6 +66,7 @@ import * as electron from "electron";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { CHANNELS, TOPICS } from "@jira/shared-ipc";
 
 const mainHome = fs.mkdtempSync(path.join(os.tmpdir(), "mx-main-home-"));
 const origHome = process.env.MX_AGENT_HOME;
@@ -82,12 +84,30 @@ describe("main.ts 装配（S21）", () => {
     expect(map.size).toBeGreaterThan(20);
     expect(map.has("ticket.searchLocal")).toBe(true);
     expect(map.has("task.create")).toBe(true);
+    for (const channel of [
+      "task.moveToFront",
+      "task.removeFromQueue",
+      "task.pauseInQueue",
+      "task.pauseQueue",
+      "task.resumeQueue",
+      "task.queueSnapshot",
+    ]) {
+      expect(map.has(channel)).toBe(true);
+    }
     expect(map.has("report.getConfig")).toBe(true);
     expect(map.has("report.saveConfig")).toBe(true);
     expect(map.has("report.selectDirectory")).toBe(true);
     expect(map.has("report.export")).toBe(true);
     expect(map.has("app.openPath")).toBe(true);
     expect(map.has("mcp.reconnect")).toBe(true);
+    expect(map.has("scheduler.status")).toBe(true);
+    expect(map.has("scheduler.setEnabled")).toBe(true);
+    expect(map.has("applicationSkill.list")).toBe(true);
+    expect(map.has("applicationSkill.testActivate")).toBe(true);
+    expect(map.has("applicationSkill.testTool")).toBe(true);
+    const powerMonitor = electron as unknown as { powerMonitor: { on: ReturnType<typeof vi.fn> } };
+    expect(powerMonitor.powerMonitor.on).toHaveBeenCalledWith("suspend", expect.any(Function));
+    expect(powerMonitor.powerMonitor.on).toHaveBeenCalledWith("resume", expect.any(Function));
     void ipcMain;
     if (origHome === undefined) delete process.env.MX_AGENT_HOME;
     else process.env.MX_AGENT_HOME = origHome;
@@ -125,6 +145,18 @@ describe("main.ts 装配（S21）", () => {
 });
 
 describe("preload.ts 桥（S21）", () => {
+  it("sandboxed preload 的静态白名单与 shared-ipc 契约保持一致", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../src/preload.ts"), "utf8");
+    const flatten = (value: unknown): string[] =>
+      typeof value === "string"
+        ? [value]
+        : value && typeof value === "object"
+          ? Object.values(value as Record<string, unknown>).flatMap(flatten)
+          : [];
+    for (const name of [...flatten(CHANNELS), ...flatten(TOPICS)]) {
+      expect(source).toContain(JSON.stringify(name));
+    }
+  });
   it("暴露 mxBridge 且 on 过滤事件包络", async () => {
     await import("../src/preload");
     const exposed = (
@@ -170,6 +202,53 @@ describe("preload.ts 桥（S21）", () => {
       meta: { ts: 0 },
     });
     expect(got).toEqual({ n: 1 });
+    listener2(undefined, {
+      kind: "evt",
+      eventId: "bad",
+      topic: "task.node",
+      payload: {},
+      meta: { ts: "bad" },
+    });
+    expect(got).toEqual({ n: 1 });
+    const off = exposed.mxBridge.on("task.node", () => undefined);
+    off();
+    off();
+    expect(
+      (electron.ipcRenderer as unknown as { removeListener: ReturnType<typeof vi.fn> })
+        .removeListener,
+    ).toHaveBeenCalled();
     void listener;
+  });
+
+  it("preload rejects undeclared channels and topics, and wraps requests in req envelopes", async () => {
+    const exposed = (
+      electron as unknown as {
+        __exposed: Record<
+          string,
+          {
+            invoke: (c: string, p: unknown) => Promise<unknown>;
+            on: (t: string, h: (p: unknown) => void) => () => void;
+          }
+        >;
+      }
+    ).__exposed;
+    expect(() => exposed.mxBridge.invoke("renderer.arbitrary", {})).toThrow(/未声明/);
+    expect(() => exposed.mxBridge.on("renderer.arbitrary", () => undefined)).toThrow(/未声明/);
+    const invoke = electron.ipcRenderer.invoke as unknown as ReturnType<typeof vi.fn>;
+    await exposed.mxBridge.invoke("app.getState", {});
+    expect(invoke).toHaveBeenCalledWith(
+      "app.getState",
+      expect.objectContaining({
+        kind: "req",
+        channel: "app.getState",
+        payload: {},
+        meta: expect.any(Object),
+      }),
+    );
+    const offs = Array.from({ length: 32 }, () =>
+      exposed.mxBridge.on("task.done", () => undefined),
+    );
+    expect(() => exposed.mxBridge.on("task.done", () => undefined)).toThrow(/订阅数量/);
+    for (const off of offs) off();
   });
 });

@@ -1,9 +1,12 @@
-// LlmClient：Provider 注册表 + 调用 + 重试 + 超时 + 降级链 + 合规开关（主设计 §10.4）。
+// Model transport policy and lifecycle shared by chat and Tool Loop turns.
 import { isIP } from "node:net";
-import { TypedError } from "@mx/shared-ipc";
-import { createLogger } from "@mx/shared-telemetry";
-import type { LlmProvider } from "./types";
+import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { KeyedSemaphore } from "@jira/core-config";
+import { TypedError } from "@jira/shared-ipc";
+import { LlmTransportError, throwIfAborted } from "./errors";
 import type {
+  LlmProvider,
   ChatMessage,
   ChatOptions,
   ChatResult,
@@ -22,22 +25,47 @@ import {
 } from "./providers";
 import { callCli, callCliToolTurn } from "./cli";
 
-const log = createLogger("llm.client");
-
 export interface LlmFallbackPolicy {
   enabled: boolean;
   providerIds: string[];
   requireExplicitApproval: true;
 }
-
+export interface LlmUsageEvent {
+  providerId: string;
+  model: string | null;
+  usage: ChatUsage;
+  latencyMs: number;
+  fallbackUsed: string[];
+}
+export interface LlmAuditEvent {
+  type:
+    "llm.egress" | "llm.started" | "llm.completed" | "llm.failed" | "llm.retry" | "llm.fallback";
+  requestId: string;
+  providerId: string;
+  kind: "api" | "cli";
+  attempt: number;
+  destination: "private" | "external" | "unknown-cli";
+  permitted?: boolean;
+  errorCode?: string;
+  durationMs?: number;
+  usage?: ChatUsage;
+}
 export interface LlmClientOptions {
   providers: LlmProvider[];
   defaultProviderId?: string;
   allowExternalApi?: boolean;
+  allowedExternalOrigins?: string[];
+  /** Explicit command trust, independent of network/data egress approval. */
+  allowedCliCommands?: string[];
   resolveVault?: (ref: string) => Promise<string>;
-  /** Fallback is disabled unless the caller explicitly supplies providerIds. */
   fallback?: LlmFallbackPolicy;
+  onUsage?: (event: LlmUsageEvent) => void;
+  /** Metadata only; synchronous persistence errors fail before dispatch, never trigger replay. */
+  onAudit?: (event: LlmAuditEvent) => void;
+  pricingUsdPerMillionTokens?: Record<string, { prompt: number; completion: number }>;
 }
+const PROVIDER_CONCURRENCY_LIMIT = 4;
+const providerSemaphore = new KeyedSemaphore();
 
 interface ProviderRuntime {
   apiKey?: string;
@@ -45,70 +73,104 @@ interface ProviderRuntime {
   timeoutMs: number;
 }
 
-function isLoopbackOrPrivateHost(hostname: string): boolean {
+function privateHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (host === "localhost") return true;
-  const version = isIP(host);
-  if (version === 4) {
-    const octets = host.split(".").map(Number);
-    return (
-      octets[0] === 127 ||
-      octets[0] === 10 ||
-      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
-      (octets[0] === 192 && octets[1] === 168)
-    );
+  if (isIP(host) === 4) {
+    const [a, b] = host.split(".").map(Number);
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
   }
-  if (version === 6) {
-    return (
-      host === "::1" ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      host.startsWith("fe8") ||
-      host.startsWith("fe9") ||
-      host.startsWith("fea") ||
-      host.startsWith("feb")
-    );
-  }
-  return false;
+  return host === "::1" || (isIP(host) === 6 && /^(fc|fd)/.test(host));
 }
-
-function isExternal(baseUrl?: string): boolean {
-  if (!baseUrl) return true; // 默认官方端点，必须显式允许公网外发。
+function endpoint(provider: LlmProvider): URL {
+  let url: URL;
   try {
-    return !isLoopbackOrPrivateHost(new URL(baseUrl).hostname);
+    url = new URL(
+      provider.baseUrl ??
+        (provider.protocol === "anthropic"
+          ? "https://api.anthropic.com"
+          : "https://api.openai.com/v1"),
+    );
   } catch {
-    return true; // 非法/不可解析端点 fail-closed。
+    throw new TypedError("E_VALIDATION", "LLM endpoint URL invalid");
   }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash)
+    throw new TypedError(
+      "E_VALIDATION",
+      "LLM endpoint must be HTTP(S) without embedded credentials",
+    );
+  return url;
 }
-
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
+function safeFailure(error: unknown): TypedError {
+  if (error instanceof LlmTransportError || error instanceof TypedError) return error;
+  return new LlmTransportError("E_VALIDATION", "LLM response or local configuration invalid");
 }
-
+function providerSemaphoreKey(provider: LlmProvider): string {
+  const providerName = provider.provider?.trim() || provider.protocol || provider.kind;
+  if (provider.kind === "cli") return `llm:cli:${providerName}:${provider.command ?? ""}`;
+  return `llm:api:${providerName}:${endpoint(provider).href.replace(/\/+$/, "")}`;
+}
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(new LlmTransportError("E_ABORTED", "LLM retry cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
 export class LlmClient implements LlmToolTurnClient {
   private readonly byId = new Map<string, LlmProvider>();
   private readonly order: string[];
-
-  constructor(private readonly options: LlmClientOptions) {
-    for (const p of options.providers) {
-      if (this.byId.has(p.id)) throw new Error("provider id 重复: " + p.id);
+  private readonly options: LlmClientOptions;
+  constructor(options: LlmClientOptions) {
+    // Never re-read caller-mutated policies or provider argv/env after registration.
+    this.options = {
+      ...structuredClone({
+        ...options,
+        resolveVault: undefined,
+        onUsage: undefined,
+        onAudit: undefined,
+      }),
+      resolveVault: options.resolveVault,
+      onUsage: options.onUsage,
+      onAudit: options.onAudit,
+    };
+    for (const p of this.options.providers) {
+      if (!p.id || this.byId.has(p.id))
+        throw new TypedError("E_VALIDATION", "provider id missing or duplicate");
       this.byId.set(p.id, p);
     }
-    this.order = options.providers.map((p) => p.id);
-    if (options.defaultProviderId && !this.byId.has(options.defaultProviderId)) {
-      throw new TypedError("E_VALIDATION", "默认 provider 不存在: " + options.defaultProviderId);
+    this.order = [...this.byId.keys()];
+    if (options.defaultProviderId && !this.byId.has(options.defaultProviderId))
+      throw new TypedError("E_VALIDATION", "默认 provider 不存在");
+    if (
+      options.fallback?.enabled &&
+      (options.fallback.requireExplicitApproval !== true ||
+        !options.fallback.providerIds.length ||
+        options.fallback.providerIds.some((id) => !this.byId.has(id)))
+    )
+      throw new TypedError("E_VALIDATION", "fallback 必须显式批准并列出已注册 providerIds");
+    for (const command of this.options.allowedCliCommands ?? [])
+      if (!isAbsolute(command))
+        throw new TypedError("E_VALIDATION", "CLI trust requires absolute executable paths");
+    for (const origin of this.options.allowedExternalOrigins ?? []) {
+      const url = endpoint({ id: "origin", kind: "api", baseUrl: origin });
+      if (url.origin !== origin)
+        throw new TypedError(
+          "E_VALIDATION",
+          "allowedExternalOrigins must contain canonical origins",
+        );
     }
-    if (options.fallback?.enabled) {
-      if (options.fallback.providerIds.length === 0) {
-        throw new TypedError("E_VALIDATION", "启用 fallback 时必须显式列出 providerIds");
-      }
-      for (const id of options.fallback.providerIds) {
-        if (!this.byId.has(id))
-          throw new TypedError("E_VALIDATION", "fallback provider 不存在: " + id);
-      }
-    }
+    for (const price of Object.values(this.options.pricingUsdPerMillionTokens ?? {}))
+      if (![price.prompt, price.completion].every((n) => Number.isFinite(n) && n >= 0))
+        throw new TypedError("E_VALIDATION", "LLM pricing must be finite nonnegative rates");
   }
-
   async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResult> {
     const response = await this.callWithFallback(opts, async (provider, runtime) => {
       const start = Date.now();
@@ -117,10 +179,15 @@ export class LlmClient implements LlmToolTurnClient {
         if (!provider.command) throw new TypedError("E_VALIDATION", "cli provider 缺少 command");
         out = await callCli({
           command: provider.command,
+          model: provider.model,
           args: provider.args,
           env: runtime.env,
           messages,
+          inputFormat: provider.cliInputFormat,
+          outputFormat: provider.cliOutputFormat,
+          promptArgument: provider.cliPromptArgument,
           timeoutMs: runtime.timeoutMs,
+          signal: opts.signal,
         });
       } else if (provider.protocol === "anthropic") {
         out = await callAnthropic({
@@ -128,6 +195,7 @@ export class LlmClient implements LlmToolTurnClient {
           messages,
           temperature: opts.temperature,
           maxTokens: opts.maxTokens ?? provider.maxTokens,
+          signal: opts.signal,
         });
       } else {
         out = await callOpenAiCompatible({
@@ -135,15 +203,17 @@ export class LlmClient implements LlmToolTurnClient {
           messages,
           temperature: opts.temperature,
           maxTokens: opts.maxTokens ?? provider.maxTokens,
+          signal: opts.signal,
         });
       }
       return { ...out, latencyMs: Date.now() - start };
     });
-    return {
+    const result = {
       ...response.value,
       providerId: response.providerId,
       fallbackUsed: response.fallbackUsed,
     };
+    return this.recordUsage(result);
   }
 
   async nextToolTurn(
@@ -151,113 +221,256 @@ export class LlmClient implements LlmToolTurnClient {
     tools: readonly LlmToolDefinition[],
     opts: ToolChatOptions,
   ): Promise<LlmToolTurnResult> {
-    const response = await this.callWithFallback(opts, async (provider, runtime) => {
-      const start = Date.now();
-      let out: Omit<LlmToolTurnResult, "providerId" | "latencyMs" | "fallbackUsed">;
-      if (provider.kind === "cli") {
-        if (!provider.command) throw new TypedError("E_VALIDATION", "cli provider 缺少 command");
-        out = await callCliToolTurn({
-          command: provider.command,
-          args: provider.args,
-          env: runtime.env,
-          runId: opts.runId,
-          turn: opts.turn,
-          messages,
-          tools,
-          timeoutMs: runtime.timeoutMs,
-        });
-      } else if (provider.protocol === "anthropic") {
-        out = await callAnthropicToolTurn({
-          provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-          messages,
-          tools,
-          temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? provider.maxTokens,
-        });
-      } else {
-        out = await callOpenAiCompatibleToolTurn({
-          provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-          messages,
-          tools,
-          temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? provider.maxTokens,
-        });
-      }
-      return { ...out, latencyMs: Date.now() - start };
-    });
-    return {
+    const response = await this.callWithFallback(
+      { ...opts, requestId: opts.requestId ?? `${opts.runId}:turn:${opts.turn}` },
+      async (provider, runtime) => {
+        const start = Date.now();
+        let out: Omit<LlmToolTurnResult, "providerId" | "latencyMs" | "fallbackUsed">;
+        if (provider.kind === "cli") {
+          if (!provider.command) throw new TypedError("E_VALIDATION", "cli provider 缺少 command");
+          out = await callCliToolTurn({
+            command: provider.command,
+            model: provider.model,
+            args: provider.args,
+            env: runtime.env,
+            runId: opts.runId,
+            turn: opts.turn,
+            messages,
+            tools,
+            inputFormat: provider.cliInputFormat,
+            outputFormat: provider.cliOutputFormat,
+            promptArgument: provider.cliPromptArgument,
+            timeoutMs: runtime.timeoutMs,
+            signal: opts.signal,
+          });
+        } else if (provider.protocol === "anthropic") {
+          out = await callAnthropicToolTurn({
+            provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
+            messages,
+            tools,
+            temperature: opts.temperature,
+            maxTokens: opts.maxTokens ?? provider.maxTokens,
+            signal: opts.signal,
+          });
+        } else {
+          out = await callOpenAiCompatibleToolTurn({
+            provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
+            messages,
+            tools,
+            temperature: opts.temperature,
+            maxTokens: opts.maxTokens ?? provider.maxTokens,
+            signal: opts.signal,
+          });
+        }
+        return { ...out, latencyMs: Date.now() - start };
+      },
+    );
+    const result = {
       ...response.value,
       providerId: response.providerId,
       fallbackUsed: response.fallbackUsed,
     };
+    return this.recordUsage(result);
   }
 
-  private async callWithFallback<T>(
+  private pricedUsage(model: string | null | undefined, raw: ChatUsage): ChatUsage {
+    const usage = { ...raw };
+    const rates = this.options.pricingUsdPerMillionTokens;
+    const pricing = model && rates && Object.hasOwn(rates, model) ? rates[model] : undefined;
+    if (pricing && usage.usageKnown !== false) {
+      const cost =
+        (usage.promptTokens * pricing.prompt + usage.completionTokens * pricing.completion) /
+        1_000_000;
+      if (Number.isFinite(cost)) usage.estimatedCostUsd = cost;
+    }
+    return usage;
+  }
+
+  private recordUsage<T extends LlmUsageEvent>(result: T): T {
+    const usage = this.pricedUsage(result.model, result.usage);
+    // Construct an allowlisted DTO; passing result would leak content/tool calls despite its TS type.
+    this.options.onUsage?.(
+      Object.freeze({
+        providerId: result.providerId,
+        // Remote metadata is untrusted too: only host-configured model IDs enter audit.
+        model: this.byId.get(result.providerId)?.model ?? null,
+        usage: Object.freeze({ ...usage }),
+        latencyMs: result.latencyMs,
+        fallbackUsed: Object.freeze([...result.fallbackUsed]) as string[],
+      }),
+    );
+    return { ...result, usage };
+  }
+
+  private permit(provider: LlmProvider): LlmAuditEvent["destination"] {
+    if (provider.kind === "cli") {
+      if (
+        !provider.command ||
+        !isAbsolute(provider.command) ||
+        !this.options.allowedCliCommands?.includes(provider.command)
+      )
+        throw new TypedError("E_PERMISSION", "CLI provider 命令未获信任授权");
+      // Command allow-list is NOT a network sandbox. Unknown CLI egress requires explicit approval.
+      if (this.options.allowExternalApi !== true)
+        throw new TypedError("E_PERMISSION", "CLI 外发目标未知，必须显式允许外发");
+      if (this.options.allowedExternalOrigins !== undefined)
+        throw new TypedError("E_PERMISSION", "CLI 无法证明 origin 限制，拒绝执行");
+      return "unknown-cli";
+    }
+    const url = endpoint(provider);
+    if (privateHost(url.hostname)) return "private";
+    if (
+      this.options.allowExternalApi !== true ||
+      (this.options.allowedExternalOrigins &&
+        !this.options.allowedExternalOrigins.includes(url.origin))
+    )
+      throw new TypedError(
+        "E_PERMISSION",
+        "官方 API 或未知公网端点外发未授权（allowExternalApi/origin）",
+      );
+    return "external";
+  }
+
+  private emit(event: LlmAuditEvent): void {
+    this.options.onAudit?.(Object.freeze(event));
+  }
+
+  private async callWithFallback<T extends { usage: ChatUsage }>(
     opts: ChatOptions,
     call: (provider: LlmProvider, runtime: ProviderRuntime) => Promise<T>,
   ): Promise<{ value: T; providerId: string; fallbackUsed: string[] }> {
+    throwIfAborted(opts.signal);
     const primaryId = opts.providerId ?? this.options.defaultProviderId ?? this.order[0];
-    if (!primaryId) throw new TypedError("E_VALIDATION", "未配置任何 LLM provider");
-    const configuredFallback = this.options.fallback;
-    const fallbackIds = configuredFallback?.enabled ? configuredFallback.providerIds : [];
-    const chain = [primaryId, ...fallbackIds.filter((id) => id !== primaryId)];
-    const fallbackUsed: string[] = [];
-    let lastErr: Error | null = null;
-    for (const id of chain) {
-      const provider = this.byId.get(id);
-      if (!provider) continue;
-      try {
-        const value = await this.callProviderWithRetries(provider, opts, call);
-        return { value, providerId: id, fallbackUsed };
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        fallbackUsed.push(id);
-        if (fallbackUsed.length < chain.length) {
-          log.warn({ id, err }, "provider 失败，尝试降级链下一级");
-        }
-      }
-    }
-    throw new TypedError("E_SERVER", "全部 provider 失败: " + (lastErr?.message ?? "unknown"));
-  }
-
-  private async callProviderWithRetries<T>(
-    provider: LlmProvider,
-    opts: ChatOptions,
-    call: (provider: LlmProvider, runtime: ProviderRuntime) => Promise<T>,
-  ): Promise<T> {
-    // 合规开关：allowExternalApi=false 拒绝官方外发（主设计 §10.4）。
-    if (
-      provider.kind !== "cli" &&
-      this.options.allowExternalApi !== true &&
-      isExternal(provider.baseUrl)
-    ) {
-      throw new TypedError("E_PERMISSION", "官方 API 直连未开启（allowExternalApi=false）");
-    }
-    const apiKey = provider.apiKey ? await this.resolveKey(provider.apiKey) : undefined;
-    const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(provider.env ?? {})) {
-      env[key] = value && value.startsWith("vault://") ? await this.resolveKey(value) : value;
-    }
+    if (!primaryId || !this.byId.has(primaryId))
+      throw new TypedError("E_VALIDATION", "未配置请求的 LLM provider");
     const retries = opts.retries ?? 1;
-    const runtime = { apiKey, env, timeoutMs: opts.timeoutMs ?? provider.timeoutMs ?? 60000 };
-    let lastErr: Error | null = null;
-    for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (!Number.isSafeInteger(retries) || retries < 0 || retries > 5)
+      throw new TypedError("E_VALIDATION", "retries must be 0..5");
+    const chain = [
+      ...new Set([
+        primaryId,
+        ...(this.options.fallback?.enabled ? this.options.fallback.providerIds : []),
+      ]),
+    ];
+    const fallbackUsed: string[] = [];
+    const requestId = opts.requestId ?? randomUUID();
+    for (const id of chain) {
+      const provider = this.byId.get(id)!;
+      const timeoutMs = opts.timeoutMs ?? provider.timeoutMs ?? 60_000;
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 3_600_000)
+        throw new TypedError("E_VALIDATION", "timeoutMs invalid");
+      let destination: LlmAuditEvent["destination"] =
+        provider.kind === "cli" ? "unknown-cli" : "external";
       try {
-        return await call(provider, runtime);
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        if (attempt < retries) await sleep(500 * Math.pow(2, attempt));
+        destination = this.permit(provider);
+      } catch (error) {
+        this.emit({
+          type: "llm.egress",
+          requestId,
+          providerId: id,
+          kind: provider.kind,
+          attempt: 0,
+          destination,
+          permitted: false,
+          errorCode: safeFailure(error).code,
+        });
+        throw error; // Policy rejection must not become a cross-provider fallback.
+      }
+      this.emit({
+        type: "llm.egress",
+        requestId,
+        providerId: id,
+        kind: provider.kind,
+        attempt: 0,
+        destination,
+        permitted: true,
+      });
+      let release: (() => void) | undefined;
+      try {
+        release = await providerSemaphore.acquire(providerSemaphoreKey(provider), {
+          limit: PROVIDER_CONCURRENCY_LIMIT,
+          signal: opts.signal,
+        });
+      } catch (error) {
+        if (opts.signal?.aborted) {
+          throw new LlmTransportError("E_ABORTED", "LLM request cancelled");
+        }
+        throw safeFailure(error);
+      }
+      try {
+        throwIfAborted(opts.signal);
+        const env: Record<string, string> = {};
+        const apiKey = provider.apiKey ? await this.resolveKey(provider.apiKey) : undefined;
+        for (const [key, value] of Object.entries(provider.env ?? {}))
+          env[key] = value.startsWith("vault://") ? await this.resolveKey(value) : value;
+        for (let attempt = 0; attempt <= retries; attempt++) {
+          throwIfAborted(opts.signal);
+          const base = { requestId, providerId: id, kind: provider.kind, attempt, destination };
+          this.emit({ ...base, type: "llm.started" });
+          throwIfAborted(opts.signal);
+          const started = Date.now();
+          let value: T;
+          try {
+            value = await call(provider, { apiKey, env, timeoutMs });
+          } catch (error) {
+            const failure = opts.signal?.aborted
+              ? new LlmTransportError("E_ABORTED", "LLM request cancelled")
+              : safeFailure(error);
+            this.emit({
+              ...base,
+              type: "llm.failed",
+              errorCode: failure.code,
+              durationMs: Date.now() - started,
+            });
+            if (
+              !(failure instanceof LlmTransportError) ||
+              !failure.retryable ||
+              failure.code === "E_ABORTED"
+            )
+              throw failure;
+            if (attempt < retries) {
+              this.emit({ ...base, type: "llm.retry", errorCode: failure.code });
+              await delay(
+                Math.min(30_000, failure.retryAfterMs ?? 500 * 2 ** attempt),
+                opts.signal,
+              );
+              continue;
+            }
+            if (id === chain.at(-1)) throw failure;
+            fallbackUsed.push(id);
+            this.emit({ ...base, type: "llm.fallback", errorCode: failure.code });
+            break;
+          }
+          // Outside retry catch: accounting failure must never replay a completed request.
+          const usage = this.pricedUsage(
+            (value as T & { model?: string | null }).model,
+            value.usage,
+          );
+          this.emit({
+            ...base,
+            type: "llm.completed",
+            durationMs: Date.now() - started,
+            usage: Object.freeze(usage),
+          });
+          throwIfAborted(opts.signal);
+          return { value, providerId: id, fallbackUsed };
+        }
+      } finally {
+        release();
       }
     }
-    throw lastErr ?? new Error("unknown");
+    throw new LlmTransportError("E_SERVER", "LLM providers exhausted");
   }
 
   private async resolveKey(ref: string): Promise<string> {
     if (!ref.startsWith("vault://")) return ref;
     if (!this.options.resolveVault) throw new TypedError("E_AUTH", "vault 解析器未注入");
-    return this.options.resolveVault(ref);
+    try {
+      return await this.options.resolveVault(ref);
+    } catch {
+      throw new TypedError("E_AUTH", "LLM credential unavailable");
+    }
   }
-
   listProviders(): string[] {
     return [...this.order];
   }

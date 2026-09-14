@@ -88,7 +88,7 @@
 - Framework/styling system: React 18 and plain CSS; no new dependency
 - Design-token constraints: all shared color, spacing, radius and elevation values come from CSS custom properties
 - Performance constraints: no large images; backdrop filters restricted to persistent chrome and modal overlays
-- Compatibility constraints: Electron `file://` production build and Vite Web development mode; light/dark appearance
+- Compatibility constraints: Electron `file://` production build and Vite renderer development server (not a standalone Web release); light/dark appearance
 - Test/screenshot expectations: Vitest remains green; production build is launched in Electron and checked by screenshot/CDP
 
 ## Open questions

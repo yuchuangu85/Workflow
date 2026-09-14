@@ -5,7 +5,7 @@ import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db";
 import { TicketDao } from "../src/daos";
-import type { FilterCondition } from "@mx/shared-ipc";
+import type { FilterCondition } from "@jira/shared-ipc";
 
 describe("筛选性能（S21）", () => {
   it("1000 行 3 条件 AND 过滤 < 500ms", () => {

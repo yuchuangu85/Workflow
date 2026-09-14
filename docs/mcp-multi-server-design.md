@@ -4,7 +4,7 @@
 >
 > 版本：v1.0　状态：部分实现（设计基线）
 >
-> **当前实现状态（截至 2026-08-24）**：`@mx/mcp-client` 已实现配置存储、stdio、基础 HTTP JSON-RPC POST 和基础 SSE transport、连接状态机、多服务器管理、工具注册/路由、熔断与健康探测方法，并在 UI/CLI 暴露基础管理能力；UI 已支持表单配置、单服务器可视化编辑（含 vault 支持的 Token 填写）、JSON 批量导入以及规范 v1 JSON 导出，连接失败时展示经过脱敏的具体原因；`mcp-confluence` / `mcp-jira` 以「内置模板」形式提供（只带请求头与凭证结构，不含服务地址，地址由用户手填后添加）。当前 `http` 适配器支持初始化响应中的 `Mcp-Session-Id`、后续请求的会话/协议版本头、空通知响应以及 JSON/缓冲 SSE 响应；尚不支持真正增量流式消费、会话 404 恢复或完整 2026-07-28 无会话协议。健康 timer 尚未接入应用启动流程；基础 SSE 也不等同于完整 legacy SSE endpoint 协商。工具 `requiresApproval` 策略、配额、完整管理页日志抽屉仍待补齐。
+> **当前实现状态（截至 2026-09-11）**：`@jira/mcp-client` 已实现配置存储与热加载、stdio、session-family Streamable HTTP、legacy SSE、连接代次、多服务器管理、工具注册/路由、熔断、健康探测、原生审批和配额；桌面生产装配已启动 manager health/watch，并在关闭时清理。客户端 `initialize` 提供 `2025-11-25`，接受 `2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`，明确拒绝 `2026-07-28` stateless/MRTR。HTTP SSE 响应按流增量消费并用每条流自己的 `Last-Event-ID` GET resume，绝不重新 POST 结果未知的工具调用；首次 initialize 的 400/404/405 可一次性协商 legacy SSE endpoint。session 404、同 id 配置变更和目录刷新失败均通过撤销旧注册/连接后重建处理，不重放请求。主进程还向 manager 动态注册带 Schema 的 Jira REST 只读能力；这不替代 `JiraMcpTicketSource` 对已绑定 Jira MCP 工具目录的要求。上述状态来自本地源码与自动化测试，不代表真实远端服务已验收；完整管理 UI、聚合指标与远端兼容矩阵仍保留为 planned/验收边界。
 
 ---
 
@@ -33,7 +33,7 @@
 | 编号 | 目标             | 说明                                                                                                                                                                                                |
 | ---- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | G1   | 多服务器并发接入 | 同时维护 N 个 MCP 连接，单个服务器故障不影响其他服务器                                                                                                                                              |
-| G2   | 三种传输         | 目标：stdio、完整 Streamable HTTP、legacy SSE。当前：stdio；基础 HTTP JSON-RPC POST（基础会话头、JSON/缓冲 SSE 响应）；基础 SSE 双通道。增量流式、会话恢复、2026-07-28 协议和 legacy 握手仍 planned |
+| G2   | 三种传输         | 已实现 stdio、session-family Streamable HTTP 与 legacy SSE；支持增量 SSE、每流 resume、会话撤销和 initialize legacy 协商。明确不支持 2026-07-28 stateless/MRTR |
 | G3   | 手动配置         | UI 表单 / CLI / 直接编辑 JSON 三渠道同源，保存即热加载                                                                                                                                              |
 | G4   | 统一工具命名空间 | 跨服务器工具目录、命名空间隔离、冲突检测                                                                                                                                                            |
 | G5   | 智能路由与降级   | 全限定调用、裸名解析、能力 fallback 链（MCP → REST）                                                                                                                                                |
@@ -72,7 +72,7 @@ flowchart TB
 
     subgraph EXT["外部 MCP 服务器"]
         E1["jira-mcp-server<br/>(stdio 子进程)"]
-        E2["gitlab-mcp<br/>(HTTP；完整 Streamable 会话 planned)"]
+        E2["gitlab-mcp<br/>(session-family Streamable HTTP)"]
         E3["公司统一 MCP 网关<br/>(HTTP)"]
         E4["任意自定义 MCP<br/>(stdio / SSE)"]
     end
@@ -92,9 +92,9 @@ flowchart TB
 
 | 模块              | 职责                                                    | 关键约束                                                                          |
 | ----------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| MCPConfigStore    | 配置唯一事实源，读写/校验/合并/迁移，变更广播热加载事件 | 三渠道（UI/CLI/文件）全部落此                                                     |
+| MCPConfigStore    | 配置唯一事实源，读写/校验/合并，变更广播热加载事件      | 三渠道（UI/CLI/文件）全部落此；严格 load fail-closed，host-only 迁移只处理原始 user 文件的凭证替换                                                     |
 | ConnectionManager | 服务器集合的增删启停、连接编排、状态汇总                | 一个服务器一个连接对象                                                            |
-| MCPConnection     | 单服务器状态机（§4），initialize 与请求管理             | 基础 HTTP 会话头已实现，完整流式/恢复仍为 planned；状态迁移目标为全部事件化入审计 |
+| MCPConnection     | 单服务器状态机（§4），initialize 与请求管理             | session-family HTTP 增量流/恢复已实现；不支持 2026-07-28 stateless/MRTR，完整状态指标仍 planned |
 | Transport 适配器  | stdio / http / sse 三种传输的编解码与握手               | 差异封装在适配器内；`http` 与 `sse` 是不同配置值，前者不是 SSE 的别名             |
 | ToolRegistry      | list_tools 结果缓存、命名空间、冲突检测                 | 工具目录是路由与 Agent 提示词的唯一来源                                           |
 | ToolRouter        | 全限定/裸名解析、优先级、歧义处理、降级链               | 每笔调用记录实际命中的服务器                                                      |
@@ -167,7 +167,12 @@ flowchart TB
       },
       "namespace": "jira",
       "status": "active",
-      "toolPolicy": { "mode": "allow", "list": ["get_issue", "search_issues", "add_comment"] },
+      "toolPolicy": {
+        "mode": "allow",
+        "list": ["get_issue", "search_issues", "add_comment"],
+        "requiresApproval": ["add_comment"]
+      },
+      "quota": { "qps": 10, "maxConcurrent": 4, "dailyLimit": 5000 },
       "priority": 10,
       "fallbackFor": ["jira"],
       "tags": ["prod"]
@@ -202,9 +207,9 @@ flowchart TB
 
 ### 3.4 凭证引用（vault://）
 
-- env / headers / auth 中的敏感值只写 **vault://<条目名>** 引用；运行时由 Vault（系统钥匙串）解析注入，配置文件中永不出现明文 PAT/token。
-- 解析失败 → 连接标记 AUTH_ERROR，UI 引导重新录入凭证；不影响其他服务器。
-- 明文值仅允许写非敏感项（URL、命名空间、超时等），Schema 校验时对 env/headers 值做敏感键名检查并告警。
+- `env` / `headers` / `auth` 中的秘密写为 **`vault://<条目名>`**；建连前由应用 Vault 解析到临时配置，原配置不会被明文回写或记录。`auth` 解析后注入 `Authorization: Bearer ...`，且不得与显式 Authorization header 并存。
+- `env` / `headers` 中名称被识别为 credential-like 的字段必须是精确 `vault://` 引用；普通非敏感键可保存字面量。`auth` 始终必须是精确 Vault 引用。普通 load/watch 对旧明文凭证严格 fail-closed。host-only `migrateLegacySecrets` 直接读取原始 user 文件而非 fallback，用凭证占位清洗后验证其余结构，只允许现有凭证字面量替换成有效 Vault 引用；转换结果需通过完整校验，并在提交前比对原始字节后原子 rename。project overlay 被拒绝；启动装配只用该通道迁移内置服务器声明的 header，自定义 `env` / `auth` 仍需显式迁移。`envFile` 没有受控加载器，Schema/运行时均 fail-closed，必须改为逐项 `env` vault 引用。
+- Vault resolver 缺失、条目缺失/为空或引用格式非法时连接失败；错误经过脱敏，不泄露 resolver 原始异常中的秘密。
 
 ### 3.5 手动配置三渠道（同源）
 
@@ -232,7 +237,7 @@ flowchart LR
 - 导出内容保留 `vault://` 凭证引用，不解析或写出钥匙串中的秘密；`env`/`headers` 中仍不应保存敏感明文。
 - 不内置服务地址：仓库、构建产物与安装包都不含任何站点或 MCP 服务端地址。`BUILTIN_SERVER_PRESETS` 只声明请求头结构、凭证位（`secrets`）与待填地址位（`endpoints`：`kind: "url"` 是 MCP 服务端地址本身，`kind: "header"` 是写进请求头的站点地址）。因此模板不能在启动时播种（http 缺 `url` 过不了 Schema 4），必须由用户在 UI 填好地址后经 `mcp.add` 落盘；`mcp.add` 与 `mcp.update` 都用 `missingEndpoints` 校验，缺失或被清空时报 `E_VALIDATION` 并点名字段，避免存下连不上的空地址。
 - 请求头凭证：`headers` 的值写成 `vault://<条目名>` 时，由 `secrets.resolveServerSecrets` 在每次建连前解析成真实值，配置文件与 IPC 响应始终只出现引用。内置模板的 Token 位（`X-JIRA-TOKEN` / `X-Confluence-TOKEN`）固定为引用形态，`mcp.update` 会把试图覆盖它们的明文改回引用，Token 只能经 `mcp.setSecret` 写入 vault。改完 Token 立即重连引用该条目的服务器，无需重启应用；条目缺失时该服务器停在 `FAILED`，状态列显示「vault 条目未配置」而不泄漏值。
-- 遗留明文迁移：旧版本或手工编辑会把 Token 直接写在 `headers` 里，此时凭证位「已配置」判定不能只看 vault。启动装配时 `migrateBuiltinHeaderSecrets` 把这些服务器的明文凭证搬进 vault 并把 `headers` 改成引用（vault 已有同名条目时只改引用，不覆盖用户后填的值），迁移写盘后按 diff 重建受影响连接；迁移失败不阻塞启动。`mcp.get` 同时按「vault 有条目 或 headers 仍是明文」判定 `configured`，并回一个尾部掩码 `preview`（如 `****wxyz`）供用户辨认存的是哪个 Token；返回给渲染层的 `headers` 一律换成引用形态，未迁移完的明文也不出主进程。`mcp.update` 在把 Token 位改回引用前先把尚未迁移的明文存进 vault，避免抹掉用户已填的 Token。
+- 遗留明文迁移：普通 `load()` / watch 不接受旧明文凭证，仍按 fail-safe 回退。启动装配的 `migrateBuiltinHeaderSecrets` 例外使用 host-only `ConfigStore.migrateLegacySecrets`：读取原始 user 文件（不读取 fallback），先把凭证位置清洗为占位值以验证非凭证结构，再仅允许内置 preset 声明的 header 从字面量替换为 `vault://`；转换结果需通过完整 Schema/安全校验。提交前重新读取并逐字节比对原文件，再以临时文件原子 rename，外部并发编辑时关闭失败。project overlay 直接拒绝，自定义服务器或 `env` / `auth` 不在自动范围，必须显式迁移。Vault 已有同名条目时不覆盖其值；迁移失败由启动状态报告，严格加载仍不会启用旧明文配置。
 - 三渠道全部落 MCPConfigStore 同一写入路径：任何渠道修改 → 校验 → 持久化 → 广播热加载 → 按 diff 增量生效（新增服务器建连接、删除服务器断开、修改服务器重建连接）。
 - 热加载失败（如新配置非法）→ 回滚保持旧配置并弹错误定位（文件+行号/字段）。
 
@@ -377,13 +382,13 @@ flowchart TD
 | 层面     | 措施                                                                                                                                |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | 进程执行 | stdio 用 spawn + args 数组（**不走 shell**），杜绝命令注入；配置界面明示「该服务器将以其配置在本机启动子进程」                      |
-| 网络     | http/sse 默认仅 https；TLS 校验默认开启；localhost 的 http 例外需显式勾选                                                           |
-| 凭证     | env/headers/auth 只存 vault:// 引用，运行时注入；配置文件中零明文敏感值                                                             |
+| 网络     | http/sse 端点必须是 HTTPS；仅严格回环地址允许 HTTP。公网明文 HTTP、URL 内嵌凭证、片段、跨源 legacy endpoint 和重定向均 fail-closed |
+| 凭证     | `auth` 与 credential-like env/header 必须是精确 vault 引用；普通非敏感字面量允许。严格 load/watch fail-closed；仅原始 user 文件中的内置声明 header 可走 host-only、凭证替换限定、字节比对的原子启动迁移，project overlay 与自定义 env/auth 不自动迁移 |
 | 首次信任 | **新服务器默认 inspect 模式**：普通能力由用户在工具浏览页逐个启用；被明确选为 Jira MCP 数据源后，应用只自动启用识别出的工单读取工具 |
-| 工具管控 | toolPolicy allow/deny + 工具级开关 + 高危工具 requiresApproval（走 Gate 门禁）                                                      |
-| 参数校验 | 调用前用工具 inputSchema 校验入参，拒绝越界参数（防提示注入类滥用）                                                                 |
+| 工具管控 | toolPolicy allow/deny + 工具级开关；`requiresApproval` 通过 Electron 原生确认框与载荷哈希绑定的 Gate 一次性批准，renderer 不能直接提交“已确认”布尔值 |
+| 参数校验 | 工具 `inputSchema` 非法、包含任意 `$ref` / `pattern` / `patternProperties` 或编译失败时默认禁用；调用前再次按受限 JSON 预算和 Schema 校验，失败不派发 |
 | 脱敏     | 审计与日志中过滤 Authorization/headers 敏感键、PAT/token 正则、vault 条目名                                                         |
-| 配额     | 每服务器可配 QPS 与每日调用上限，超限熔断并告警                                                                                     |
+| 配额     | 每服务器 QPS/最大并发由进程内控制器先预留；每日额度由 SQLite 按服务器和 UTC 日期原子计数，持久化 store 缺失/失败时拒绝调用 |
 
 ---
 
@@ -410,7 +415,7 @@ flowchart TD
 | policy.denied                    | 被白名单/配额拒绝的调用                             |
 | health.auto_restart              | 自动重启动作与结果                                  |
 
-- 全部落 SQLite 审计库（沿用主设计 §14.3），管理页提供每服务器最近日志流。
+- 当前主进程已记录原生审批 Gate 审计，manager 保留有界的脱敏工具试用消息流。完整事件覆盖、P50/P95/错误率聚合和管理页完整日志抽屉仍是 planned 边界，不以现有日志冒充指标验收。
 
 ---
 
@@ -437,7 +442,8 @@ interface ToolResult {
 }
 ```
 
-- 工单中心的搜索、增量拉取、按单号导入和状态刷新固定走用户显式绑定的 Jira MCP；未配置时拒绝远程读取，不自动降级 REST。Jira transition、评论、附件等写入或补充能力仍由 Jira REST/工作流门禁负责。
+- 主进程将 `jira-rest` 作为带 inputSchema 的动态 **只读** provider 注册到同一 manager；每次派发重新获取当前 Jira REST client，只开放登记的读取能力，未配置、Schema 不匹配或写操作均 fail-closed。
+- `JiraMcpTicketSource` 的搜索、增量拉取、按单号导入和状态刷新仍固定读取用户显式绑定服务器的当前 MCP 工具目录，并按 `inputSchema` 识别查询能力；manager 中存在 Jira REST provider 不满足这一 catalog 前置条件，也不会让该 ticket source 静默改走 REST。Jira transition、评论、附件等写入仍由 Jira REST/工作流门禁负责。
 
 ---
 
@@ -447,7 +453,7 @@ interface ToolResult {
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 服务器列表    | 状态灯（§4.1 七色）、名称、transport 图标、工具数、P95 延迟、启用开关、编辑/测试/删除                                                                                                           |
 | 添加/编辑表单 | transport 切换显示不同字段（stdio：命令/参数/env；http/sse：URL/headers/auth）；高级折叠区（timeout/retry/healthCheck/priority/toolPolicy）；凭证字段只接受 vault:// 引用，附「存入钥匙串」按钮 |
-| 测试连接      | 一键 initialize + list_tools，展示协议版本、能力列表、工具数、延迟；错误逐字段定位                                                                                                              |
+| 测试连接      | 一键 initialize + list_tools，展示协议版本、能力列表、工具数、延迟；草稿含 Vault 引用时必须与已保存的 transport/url/command/args/env/headers/auth 快照完全绑定，禁止 endpoint/命令重绑定                                                                                                              |
 | Jira MCP 设置 | MCP 管理页中的独立必填配置区；只选择服务器，运行时通过 `list_tools` 与 `inputSchema` 自动识别查询能力，保存后可执行一条工单拨测                                                                         |
 | 工具浏览      | 按服务器分组；每工具：名称、描述、inputSchema 预览、启用开关、requiresApproval 标记                                                                                                             |
 | 日志抽屉      | 该服务器最近审计事件与原始错误流                                                                                                                                                                |
@@ -461,17 +467,17 @@ interface ToolResult {
 ```text
 src/main/services/mcp/
 ├── config/
-│   ├── schema.json          # 配置 JSON Schema（含敏感键告警规则）
+│   ├── schema.json          # 配置 JSON Schema；credential-like 明文由阻断式安全校验补充
 │   ├── types.ts             # ServerConfig / ToolPolicy / CapabilityChain 等类型
-│   ├── loader.ts            # 读取 / 合并（project>user）/ 校验 / 版本迁移
+│   ├── loader.ts            # 读取 / 合并（project>user）/ fail-safe 校验
 │   └── store.ts             # 唯一事实源：写入 / diff / 热加载事件广播
 ├── core/
 │   ├── manager.ts           # ConnectionManager：集合编排
 │   ├── connection.ts        # MCPConnection：单服务器状态机
 │   ├── transport/
 │   │   ├── stdio.ts         # spawn 子进程 + JSON-RPC 编解码
-│   │   ├── http.ts          # HTTP POST + 基础会话/协议头；完整流式与恢复 planned
-│   │   └── sse.ts           # SSE transport（兼容旧网关）
+│   │   ├── http.ts          # session-family HTTP：增量 SSE、每流 resume、会话撤销、legacy initialize 协商
+│   │   └── sse.ts           # legacy SSE endpoint 握手、GET 重连与 POST
 │   ├── registry.ts          # ToolRegistry：工具目录 + 冲突检测
 │   ├── router.ts            # ToolRouter：裸名解析 / 歧义 / 降级链
 │   └── health.ts            # HealthMonitor：心跳 / 重启 / 熔断半开
@@ -510,7 +516,7 @@ cli/
 | 项       | 内容                                                                                                                                         |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | 输入     | 表单草稿配置                                                                                                                                 |
-| 处理     | 先做与 N1 相同的本地校验；测试连接创建**临时连接**：initialize → list_tools，测量握手与首个请求延迟；stdio 额外校验命令是否存在（PATH 探测） |
+| 处理     | 先做与 N1 相同的本地校验；测试连接创建**临时连接**：initialize → list_tools。草稿引用 Vault 时，id 必须存在且 transport/url/command/args/env/headers/auth 与已保存快照完全相同，实际测试使用该已保存快照的 clone；不允许借测试把 Vault 凭证重绑定到新 endpoint/命令 |
 | 输出     | 测试报告：协议版本、服务器能力、工具清单预览、延迟、告警                                                                                     |
 | 异常     | 连接失败分类展示：命令不存在 / 端口不通 / 401 / 协议版本不兼容，并给出修复建议                                                               |
 | 人机交互 | 「测试连接」按钮；测试过程不落库、不注册工具                                                                                                 |
@@ -529,19 +535,19 @@ cli/
 
 | 项   | stdio                                                         | http / sse                                                                                                                                                                                                                                     |
 | ---- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 处理 | spawn(command, args, {env})，子进程 stdout 走 JSON-RPC 行协议 | `http` 当前：POST JSON-RPC，保存初始化返回的会话 ID、发送后续协议头，完整缓冲响应后解析 JSON 或 SSE 文本；增量流式、会话恢复与 2026-07-28 协议 planned。`sse` 当前：基础版 GET 事件流接收 + 向同一 URL POST；完整 legacy endpoint 协商 planned |
+| 处理 | spawn(command, args, {env})，子进程 stdout 走 JSON-RPC 行协议 | `http`：POST JSON-RPC、会话/协议头、JSON 或增量 SSE；每个请求流用自己的 cursor GET resume，未知结果不 rePOST。首次 initialize 的 400/404/405 可一次协商 legacy SSE。`sse`：GET 等待同源 endpoint、向 endpoint POST、按 Last-Event-ID 重连 |
 | 超时 | connectMs 内未就绪 → 重试                                     | 同左                                                                                                                                                                                                                                           |
 | 异常 | 命令不存在 / 退出码非 0 / stdout 非 JSON-RPC                  | DNS/TLS/404/401/协议不支持                                                                                                                                                                                                                     |
-| 清理 | kill 子进程并回收                                             | 当前关闭适配器；完整 HTTP 会话清理 planned                                                                                                                                                                                                     |
+| 清理 | kill 子进程并回收                                             | 中止活动流；session-family HTTP 有 session id 时 best-effort DELETE，会话 404 会立即撤销并通知上层重建                                                                                                                                        |
 
 ### N5 initialize 与能力协商
 
 | 项   | 内容                                                                                        |
 | ---- | ------------------------------------------------------------------------------------------- |
 | 输入 | 传输层就绪                                                                                  |
-| 处理 | 发送 initialize（客户端协议版本与能力）→ 校验服务器能力 → 交换版本 → 记录 negotiatedVersion |
+| 处理 | 提供 `2025-11-25` → 接受 `2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25` → **等待** `notifications/initialized` send 完成 → 分页 `tools/list` → READY |
 | 输出 | 会话建立，进入 READY                                                                        |
-| 异常 | 协议版本不兼容 → 提示升级 jira-mcp-server / 网关版本，不进入 READY                          |
+| 异常 | `2026-07-28` stateless/MRTR 或其他版本不兼容、initialized 发送失败、目录非法 → 关闭本代 transport，不进入 READY |
 
 ### N6 list_tools 注册与冲突检测
 
@@ -595,11 +601,11 @@ cli/
 | 阶段             | 范围                                                                                                                          | 验收标准                                   |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
 | M1（已实现基线） | ConfigStore + 单服务器 stdio + 连接状态机 + 管理页列表/表单/测试连接                                                          | 手动添加 jira-mcp-server 并成功 list_tools |
-| M2（部分实现）   | 基础 HTTP POST/会话头/SSE + 多服务器 + ToolRegistry 已有代码；增量流式、会话恢复、2026-07-28 协议与 legacy SSE 握手仍 planned | 3 个异构服务器并存，工具目录无冲突         |
+| M2（已实现，本地验证） | session-family HTTP/SSE 增量流、每流 resume、404 会话撤销、legacy initialize 协商、多服务器和 ToolRegistry 已落地；2026-07-28 stateless/MRTR 明确不在范围 | 真实异构远端矩阵仍待验收 |
 | M3（部分实现）   | ToolRouter 路由/歧义 + 能力降级链 + 熔断与自动重启已具备代码与单测；真实断网演练仍需验收                                      | 断网演练：自动降级 REST、恢复后自动回切    |
-| M4（部分实现）   | inspect/白名单与脱敏已有基础；vault 引用可进入配置但端到端解析/注入、`requiresApproval` 完整执行链仍 planned                  | 安全评审通过；无明文凭证落盘               |
-| M5（部分实现）   | CLI/项目级覆盖已有基础；配额、完整工具浏览和日志抽屉仍 planned                                                                | 团队配置可版本化共享，日常全 UI 化操作     |
+| M4（已实现，本地验证） | inspect/白名单、安全 Schema 子集关闭（拒绝 `$ref`/正则关键字）、credential-like 明文配置关闭、Vault env/header/auth 注入、原生 Gate 审批、HTTP 安全边界与进程/SQLite 配额已落地 | 安全评审与真实凭证环境仍待验收 |
+| M5（部分实现）   | CLI/项目级覆盖、生产 health/watch 和有界工具试用日志已有；完整工具浏览、聚合指标和日志抽屉仍 planned | 团队配置可版本化共享，日常全 UI 化操作 |
 
 ---
 
-_文档结束。已决策：默认 toolPolicy 为 inspect、bareToolResolution 为 priority（ADR-013）。待评审/实现项：Streamable HTTP 增量流式/会话恢复/2026-07-28 协议、完整 legacy SSE 握手及其后续下线策略、requiresApproval 执行链、配额和完整管理 UI。_
+_文档结束。已决策：默认 toolPolicy 为 inspect、bareToolResolution 为 priority（ADR-013）；协议实现限定 session-family，不包含 2026-07-28 stateless/MRTR。待验收/实现项：真实远端协议矩阵、legacy SSE 后续下线策略、完整管理 UI、聚合指标和日志抽屉。_

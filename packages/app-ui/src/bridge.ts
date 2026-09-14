@@ -1,4 +1,6 @@
 // 类型化 IPC 桥（S15/S16）：ticket / filter 域封装（IPC 契约 §5.3/§5.5）。
+import { isIpcEnvelope } from "@jira/shared-ipc";
+import type { TaskQueueResponse, TaskQueueSnapshot, TaskQueueState } from "@jira/shared-ipc";
 import type {
   FilterCondition,
   FilterLogic,
@@ -33,6 +35,12 @@ async function safeInvoke(
 ): Promise<BridgeInvokeResult> {
   try {
     const data = await raw.invoke(channel, payload);
+    if (isIpcEnvelope(data)) {
+      if (data.kind === "res" && data.ok) return { ok: true, data: data.data };
+      if (data.kind === "err" && !data.ok) return { ok: false, error: data.error };
+      return { ok: false, error: { code: "E_INTERNAL", message: "IPC 响应信封无效" } };
+    }
+    // Web/mock transport compatibility: only Electron production returns envelopes.
     return { ok: true, data };
   } catch (err) {
     const e = err as { code?: string; message?: string };
@@ -50,11 +58,15 @@ export function createBridge(): IpcBridge {
       on: (topic, handler) => electronRaw.on(topic, handler),
     };
   }
-  // Web dev 形态：无主进程，返回空桥（S16 接入本地 HTTP 桥后替换）。
+  // 浏览器独立运行不是 v1 发布形态。Vite 仅为嵌入 Electron 的渲染层热更新提供资源；
+  // 没有 preload 时必须明确拒绝，而不是把空桥伪装成可用的 Web transport。
   return {
     invoke: async () => ({
       ok: false,
-      error: { code: "E_CHANNEL_UNKNOWN", message: "Web 形态未接入主进程桥" },
+      error: {
+        code: "E_CHANNEL_UNKNOWN",
+        message: "当前版本仅支持 Electron 传输；浏览器独立运行不是发布目标。",
+      },
     }),
     on: () => () => undefined,
   };
@@ -78,8 +90,7 @@ export interface AppApi {
 
 export function appApi(bridge: IpcBridge): AppApi {
   return {
-    openPath: (path, reveal = false) =>
-      unwrap(bridge.invoke("app.openPath", { path, reveal })),
+    openPath: (path, reveal = false) => unwrap(bridge.invoke("app.openPath", { path, reveal })),
   };
 }
 
@@ -109,13 +120,23 @@ export interface TicketApi {
   import(keys: string[]): Promise<{ imported: string[]; failed: string[] }>;
   refreshStatus(key: string): Promise<unknown>;
   attachmentDownload(key: string, attachmentId: string): Promise<{ jobId: string }>;
+  imageFetch(url: string): Promise<{ mimeType: string; dataUri: string }>;
   transition(payload: unknown): Promise<unknown>;
-  comment(payload: { key: string; body: string }): Promise<{ commentId: string }>;
-  clone(payload: { sourceKey: string; overrides?: Record<string, unknown> }): Promise<unknown>;
+  comment(payload: {
+    key: string;
+    body: string;
+    idempotencyKey: string;
+  }): Promise<{ commentId: string }>;
+  clone(payload: {
+    sourceKey: string;
+    overrides?: Record<string, unknown>;
+    idempotencyKey: string;
+  }): Promise<unknown>;
   duplicateConfirm(payload: {
     fromKey: string;
     toKey: string;
     relation?: string;
+    idempotencyKey: string;
   }): Promise<unknown>;
 }
 
@@ -127,7 +148,7 @@ export interface TaskView {
   ticketKey: string;
   phase: string;
   status: string;
-  queueState?: "QUEUED" | "RUNNING" | "PAUSED_BY_USER";
+  queueState?: TaskQueueState;
   nodeIndex: number;
   updatedAt: string;
   lastError?: string;
@@ -155,13 +176,26 @@ export interface TaskRecordView {
   text: string;
 }
 
+export interface TaskTimelinePage {
+  items: TaskRecordView[];
+  nextCursor: number;
+  highWatermark: number;
+}
+
 export interface TaskApi {
   create(key: string): Promise<{ taskId: string }>;
-  queue(keys: string[]): Promise<{ queued: string[] }>;
+  queue(keys: string[]): Promise<TaskQueueResponse>;
+  moveToFront(taskId: string): Promise<{ ok: true }>;
+  removeFromQueue(taskId: string): Promise<{ ok: true }>;
+  pauseInQueue(taskId: string): Promise<{ ok: true }>;
+  pauseQueue(): Promise<{ ok: true }>;
+  resumeQueue(): Promise<{ ok: true }>;
+  queueSnapshot(): Promise<TaskQueueSnapshot>;
   list(filter?: { group?: string; ticketKey?: string }): Promise<TaskView[]>;
   queueCounts(): Promise<QueueCounts>;
   get(taskId: string): Promise<TaskView>;
   records(taskId: string): Promise<TaskRecordView[]>;
+  timeline(taskId: string, options?: { afterId?: number; limit?: number }): Promise<TaskTimelinePage>;
   pause(taskId: string): Promise<{ ok: true }>;
   abort(taskId: string, reason?: string): Promise<{ ok: true }>;
   resume(taskId: string): Promise<{ ok: true }>;
@@ -180,10 +214,18 @@ export function taskApi(bridge: IpcBridge): TaskApi {
   return {
     create: (key) => unwrap(bridge.invoke("task.create", { key })),
     queue: (keys) => unwrap(bridge.invoke("task.queue", { keys })),
+    moveToFront: (taskId) => unwrap(bridge.invoke("task.moveToFront", { taskId })),
+    removeFromQueue: (taskId) => unwrap(bridge.invoke("task.removeFromQueue", { taskId })),
+    pauseInQueue: (taskId) => unwrap(bridge.invoke("task.pauseInQueue", { taskId })),
+    pauseQueue: () => unwrap(bridge.invoke("task.pauseQueue", {})),
+    resumeQueue: () => unwrap(bridge.invoke("task.resumeQueue", {})),
+    queueSnapshot: () => unwrap(bridge.invoke("task.queueSnapshot", {})),
     list: (filter) => unwrap(bridge.invoke("task.list", filter ? { filter } : {})),
     queueCounts: () => unwrap(bridge.invoke("task.queueCounts", {})),
     get: (taskId) => unwrap(bridge.invoke("task.get", { taskId })),
     records: (taskId) => unwrap(bridge.invoke("task.records", { taskId })),
+    timeline: (taskId, options) =>
+      unwrap(bridge.invoke("task.timeline.get", { taskId, ...(options ?? {}) })),
     pause: (taskId) => unwrap(bridge.invoke("task.pause", { taskId })),
     abort: (taskId, reason) => unwrap(bridge.invoke("task.abort", { taskId, reason })),
     resume: (taskId) => unwrap(bridge.invoke("task.resume", { taskId })),
@@ -199,7 +241,7 @@ export interface SkillEntryView {
   name: string;
   bindTo: string;
   version: string;
-  level: "builtin" | "user" | "project";
+  level: SkillLevel;
   status: "enabled" | "disabled" | "trashed";
   isDefault: boolean;
   effective: boolean;
@@ -234,18 +276,24 @@ export interface TestRenderResult {
   comment?: string;
 }
 
-export type SkillBindTo = "n3.log-analysis" | "n8.code-fix" | "n12.commit" | "n16.transition";
+export type SkillLevel = "builtin" | "user" | "project";
+export type SkillBindTo =
+  "n2.log-download" | "n3.log-analysis" | "n8.code-fix" | "n12.commit" | "n16.transition";
 
 export interface SkillApi {
   list(): Promise<SkillEntryView[]>;
-  save(payload: { manifest: unknown; level: string }): Promise<{ id: string }>;
-  rebind(id: string, bindTo: SkillBindTo): Promise<{ id: string; bindTo: SkillBindTo }>;
-  delete(id: string): Promise<{ ok: true }>;
-  restore(id: string): Promise<{ ok: true }>;
-  purge(id: string): Promise<{ ok: true }>;
-  setDefault(bindTo: string, id: string): Promise<{ ok: true }>;
-  setEnabled(id: string, enabled: boolean): Promise<{ ok: true }>;
-  export(id: string): Promise<string>;
+  save(payload: { manifest: unknown; level: SkillLevel }): Promise<{ id: string }>;
+  rebind(
+    id: string,
+    bindTo: SkillBindTo,
+    level: SkillLevel,
+  ): Promise<{ id: string; bindTo: SkillBindTo }>;
+  delete(id: string, level: SkillLevel): Promise<{ ok: true }>;
+  restore(id: string, level: SkillLevel): Promise<{ ok: true }>;
+  purge(id: string, level: SkillLevel): Promise<{ ok: true }>;
+  setDefault(bindTo: SkillBindTo, id: string, level: SkillLevel): Promise<{ ok: true }>;
+  setEnabled(id: string, enabled: boolean, level: SkillLevel): Promise<{ ok: true }>;
+  export(id: string, level: SkillLevel): Promise<string>;
   import(content: string): Promise<{ imported: number; conflicts: Array<{ id: string }> }>;
   importDirectory(bindTo: SkillBindTo): Promise<{
     canceled: boolean;
@@ -254,6 +302,7 @@ export interface SkillApi {
     sourcePath?: string;
     id?: string;
     bindTo?: SkillBindTo;
+    scriptCount?: number;
   }>;
   testRender(payload: {
     manifest: unknown;
@@ -265,13 +314,15 @@ export function skillApi(bridge: IpcBridge): SkillApi {
   return {
     list: () => unwrap(bridge.invoke("skill.list", {})),
     save: (payload) => unwrap(bridge.invoke("skill.save", payload)),
-    rebind: (id, bindTo) => unwrap(bridge.invoke("skill.rebind", { id, bindTo })),
-    delete: (id) => unwrap(bridge.invoke("skill.delete", { id })),
-    restore: (id) => unwrap(bridge.invoke("skill.restore", { id })),
-    purge: (id) => unwrap(bridge.invoke("skill.purge", { id })),
-    setDefault: (bindTo, id) => unwrap(bridge.invoke("skill.setDefault", { bindTo, id })),
-    setEnabled: (id, enabled) => unwrap(bridge.invoke("skill.setEnabled", { id, enabled })),
-    export: (id) => unwrap(bridge.invoke("skill.export", { id })),
+    rebind: (id, bindTo, level) => unwrap(bridge.invoke("skill.rebind", { id, bindTo, level })),
+    delete: (id, level) => unwrap(bridge.invoke("skill.delete", { id, level })),
+    restore: (id, level) => unwrap(bridge.invoke("skill.restore", { id, level })),
+    purge: (id, level) => unwrap(bridge.invoke("skill.purge", { id, level })),
+    setDefault: (bindTo, id, level) =>
+      unwrap(bridge.invoke("skill.setDefault", { bindTo, id, level })),
+    setEnabled: (id, enabled, level) =>
+      unwrap(bridge.invoke("skill.setEnabled", { id, enabled, level })),
+    export: (id, level) => unwrap(bridge.invoke("skill.export", { id, level })),
     import: (content) => unwrap(bridge.invoke("skill.import", { content })),
     importDirectory: (bindTo) => unwrap(bridge.invoke("skill.importDirectory", { bindTo })),
     testRender: (payload) => unwrap(bridge.invoke("skill.testRender", payload)),
@@ -322,7 +373,8 @@ export function agentApi(bridge: IpcBridge): AgentApi {
     restore: (id) => unwrap(bridge.invoke("agent.restore", { id })),
     purge: (id) => unwrap(bridge.invoke("agent.purge", { id })),
     setEnabled: (id, enabled) => unwrap(bridge.invoke("agent.setEnabled", { id, enabled })),
-    setSkillBinding: (id, binding) => unwrap(bridge.invoke("agent.setSkillBinding", { id, binding })),
+    setSkillBinding: (id, binding) =>
+      unwrap(bridge.invoke("agent.setSkillBinding", { id, binding })),
     export: (id) => unwrap(bridge.invoke("agent.export", { id })),
     import: (content) => unwrap(bridge.invoke("agent.import", { content })),
     importDirectory: () => unwrap(bridge.invoke("agent.importDirectory", {})),
@@ -372,6 +424,7 @@ export interface DuplicateApi {
     groupId: string;
     action: string;
     params?: { sourceKey?: string; overrides?: Record<string, unknown> };
+    idempotencyKey: string;
   }): Promise<{ ok: true; newKey?: string }>;
 }
 
@@ -453,6 +506,7 @@ export function ticketApi(bridge: IpcBridge): TicketApi {
     refreshStatus: (key) => unwrap(bridge.invoke("ticket.refreshStatus", { key })),
     attachmentDownload: (key, attachmentId) =>
       unwrap(bridge.invoke("ticket.attachment.download", { key, attachmentId })),
+    imageFetch: (url) => unwrap(bridge.invoke("ticket.image.fetch", { url })),
     transition: (payload) => unwrap(bridge.invoke("ticket.transition", payload)),
     comment: (payload) => unwrap(bridge.invoke("ticket.comment", payload)),
     clone: (payload) => unwrap(bridge.invoke("ticket.clone", payload)),
@@ -467,5 +521,38 @@ export function filterApi(bridge: IpcBridge): FilterApi {
     delete: (filterId) => unwrap(bridge.invoke("filter.delete", { filterId })),
     export: (filterIds) => unwrap(bridge.invoke("filter.export", { filterIds })),
     import: (content) => unwrap(bridge.invoke("filter.import", { content })),
+  };
+}
+
+
+export type SchedulerResultKind = "success" | "skipped" | "failed" | "aborted";
+
+export interface SchedulerJobStatus {
+  id: string;
+  intervalMs: number;
+  enabled: boolean;
+  running: boolean;
+  catchUp: boolean;
+  retryPolicy: "exponential" | "never";
+  maxRetries: number;
+  budgetMs?: number;
+  lastRunAt: number | null;
+  lastDurationMs: number | null;
+  failures: number;
+  skipCount: number;
+  nextRunAt: number | null;
+  lastResult: SchedulerResultKind | null;
+  lastReason: string | null;
+}
+
+export interface SchedulerApi {
+  status(): Promise<SchedulerJobStatus[]>;
+  setEnabled(jobId: string, enabled: boolean): Promise<SchedulerJobStatus>;
+}
+
+export function schedulerApi(bridge: IpcBridge): SchedulerApi {
+  return {
+    status: () => unwrap(bridge.invoke("scheduler.status", {})),
+    setEnabled: (jobId, enabled) => unwrap(bridge.invoke("scheduler.setEnabled", { jobId, enabled })),
   };
 }

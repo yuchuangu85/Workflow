@@ -1,5 +1,5 @@
 {
-  "name": "@mx/app-main",
+  "name": "@jira/app-main",
   "version": "0.1.0",
   "description": "Jira 故障自愈 Agent 桌面客户端",
   "author": "MX",
@@ -21,24 +21,27 @@
     "dist:linux": "pnpm -r --if-present build && electron-builder --linux --config electron-builder.yml"
   },
   "dependencies": {
-    "@mx/agent-runtime": "workspace:*",
-    "@mx/core-config": "workspace:*",
-    "@mx/core-storage": "workspace:*",
-    "@mx/duplicate-detector": "workspace:*",
-    "@mx/jira-client": "workspace:*",
-    "@mx/mcp-client": "workspace:*",
-    "@mx/report-engine": "workspace:*",
-    "@mx/shared-ipc": "workspace:*",
-    "@mx/shared-telemetry": "workspace:*",
-    "@mx/skill-engine": "workspace:*",
-    "@mx/task-core": "workspace:*",
+    "@jira/agent-runtime": "workspace:*",
+    "@jira/core-config": "workspace:*",
+    "@jira/core-storage": "workspace:*",
+    "@jira/duplicate-detector": "workspace:*",
+    "@jira/jira-client": "workspace:*",
+    "@jira/llm-client": "workspace:*",
+    "@jira/mcp-client": "workspace:*",
+    "@jira/report-engine": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
+    "@jira/shared-telemetry": "workspace:*",
+    "@jira/skill-runtime": "workspace:*",
+    "@jira/skill-engine": "workspace:*",
+    "@jira/source-index": "workspace:*",
+    "@jira/task-core": "workspace:*",
+    "@jira/toolbox": "workspace:*",
     "@naria2/node": "^0.1.2",
-    "ajv": "^8.20.0",
-    "@mx/llm-client": "workspace:*"
+    "ajv": "^8.20.0"
   },
   "devDependencies": {
     "electron": "^37.0.0",
-    "electron-builder": "^25.1.8",
+    "electron-builder": "26.15.3",
     "tsx": "^4.19.0",
     "vitest": "^3.0.0"
   },

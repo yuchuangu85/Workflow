@@ -639,6 +639,8 @@ src/agents/
 | 输出 | 注册 + 默认禁用（inspect）                                                                                                       |
 | 异常 | 冒烟失败 → 不注册并给出日志                                                                                                      |
 
+Application Skill 不通过本节点加载为 Agent 插件。它在 Agent Run 中通过候选发现、不可变 Skill Activation 和 Tool Runtime 渐进使用；详细边界见 [`application-skill-runtime-design.md`](./application-skill-runtime-design.md)。
+
 ---
 
 ## 13. 与主流框架映射对照
@@ -669,3 +671,51 @@ src/agents/
 ---
 
 _文档结束。待评审项：L1 阈值与 L2 置信度阈值默认值、并行 Agent 数量上限（默认 3）、handoff 链长上限（默认 3）、仲裁五维权重是否按项目可配置。_
+
+## 15. P1-01 生产接线与安全边界（2026-09-11）
+
+本节记录当前实现；前文里程碑中案例库、审计看板和并行性能目标不因本节而宣告完成。
+
+- `registerIpcHandlers` 将配置的 `LlmClient` 经 `createConfiguredAgentToolLoop` 交给 `AgentService`。Service 注册内置与已启用声明式 Agent，L1 弱命中才调用同一配置的 L2 分类器。缺少 Analyzer/Runtime 配置时拒绝执行，不制造本地“分析结果”。
+- manifest 的 `prompt` 保留到 descriptor，进入 LLM system prompt、Tool Loop 或 SDK Runtime prompt。显式 `model.provider` 必须存在；固定 Tool Loop 与 manifest provider 不一致时拒绝执行，不静默忽略。
+- Service 串行执行去重后的候选，每次 analyze 内同一 Agent 只执行一次；Handoff 同时要求来源 `emits` 和目标 `accepts`，空列表不代表接受所有来源。拒绝不存在目标、循环与超过 3 个 Agent 的链；目标收到包含 payload 的历史快照。
+- TaskRunner N5 与 G1 人工反馈重分析共用严格结果接收边界：校验结构、证据与真实仓库文件，再调用五维 `Arbitrator`，保存 scores/reason/winner。不是按 confidence 最大值选胜者。中间 Handoff 输出不能直接进入修复方案。
+- LLM、Tool Loop、SDK、插件与注入 Analyzer 的原始结果均在补充宿主回执之前校验预期 agentId 与实际输入 refs；不接受任意 `runtime:*` / `tool-loop:*` / `skill:*` 前缀，也不接受模型自报 runtime 元数据。宿主回执以任务为单位记录，后续严格方案校验只使用宿主已确认的 refs。
+- Registry descriptor 与 Context 使用独立深冻结快照；Blackboard 每个分区的 writer 首次领取后不可替换，读出的 entry/快照也不可修改。Context 仅接受可安全快照的数据，不支持携带任意宿主对象或函数。
+
+### 权限矩阵
+
+| 路径 | 工具 | 文件与网络 |
+| --- | --- | --- |
+| 声明式 LLM Analyzer | 无直接工具执行能力 | 仅发送宿主组装的 Context；传输权限由 LlmClient 管理 |
+| Tool Loop | 宿主 executor ∩ Agent allow；deny 优先；requiresApproval 无审批回执时拒绝 | Application Skill 的 Trust/Task Gate/运行时隔离继续独立生效 |
+| SDK Runtime Gateway | 宿主 Gateway allow ∩ Agent allow ∩ 已有任务 Profile mcpTools；空交集不提供 Gateway | 由对应 SDK sandbox 实施；不能以 prompt 代替权限检查 |
+| 代码插件 | 子进程 RPC 到宿主 broker；宿主 allow ∩ descriptor allow，deny/审批限制优先 | OS 沙箱；不可用时拒绝加载，不回退到主进程 import 或仅 VM 隔离 |
+
+插件不是 Application Skill。只有 trusted host 可以显式调用 `AgentService.registerPlugin(file, options)`，绑定 `expectedAgentId` 与宿主工具权限；成功加载后进入同一 Registry/Router/Handoff/校验链。没有 renderer 安装/执行入口，不扫描相邻 JS，也不自动加载第三方目录。`unregisterPlugin` 释放插件快照；加载冲突同样清理已创建快照。平台支持与真实隔离证据以 `agent-runtime/test/loaders.test.ts` 为准。
+
+### Node Skill 修正
+
+Node Skill 状态使用 `level:id`，默认项记录精确 `{id, level}`，UI/IPC 行操作传递 scope；同 ID 的用户/项目/内置项不会相互覆盖。生产 Store 与测试渲染入口校验注册 provider，rules 校验渲染后的 output/subject/body，非法正则在执行前拒绝。它与 Application Skill Root、激活快照和脚本运行权限仍是不同契约。
+
+### 验收定位
+
+- `app-main/test/agent-runtime-p1.test.ts`：L2、prompt、失败关闭、工具矩阵、Handoff 与宿主显式插件接线。
+- `app-main/test/task-runner-agent-p1.test.ts`：真实 TaskRunner + AgentService 的选择/执行/仲裁及反馈路径拒绝无效结果。
+- `agent-runtime/test/{analyzer,router,blackboard,loaders}.test.ts` 与其他 validation 测试：输出、冻结和真实插件 OS 沙箱。
+- LLM/Jira/SDK 的真实远端服务及桌面安装包不是上述本地自动测试的验收证据；不得将 fixture 通过等同真实服务认证完成。
+
+## 16. P1-02 Model Transport 接线（2026-09-11）
+
+`registerIpcHandlers` → `createConfiguredAgentToolLoopFromFile` → `LlmClient` 是生产装配链，而非测试专用实例。Router 的普通 chat 和 Agent 的 Tool Loop 共用该实例的 provider、外发策略、显式 fallback 和审计。
+
+- CLI 普通 chat 默认将完整角色消息发送到 stdin；可选 `cliInputFormat: messages-json` 保留消息结构，`cliPromptArgument: true` 将整个 prompt 作为一个 argv 元素传递。不会拼接 shell 字符串。argv 模式可能被 OS 进程列表看到，敏感输入优先使用默认 stdin。
+- `cliOutputFormat` 支持 `auto`、`text`、`json`、`claude-json`、`codex-jsonl`。指定结构化格式时，格式错误和原生失败事件均拒绝，不冒充成功文本。Tool Loop 仍要求最终解析出 `mx.tool-loop.v1` 信封；原生 CLI 的文本结果不会被猜测成可执行工具调用。
+- HTTP 和 CLI 共用 `LlmClient` 的 dispatch 前权限检查。未知 HTTP 公网端点默认拒绝；私有 IP/loopback 可作为内网模型网关。CLI 要同时提供绝对路径 `allowedCliCommands` 和 `allowExternalApi: true`，并记录 `unknown-cli` 外发类别。**命令信任不是 OS 网络沙箱**，不能证明 CLI 的实际目的地；配置了 origin 限制时 CLI 因无法证明满足该限制而拒绝执行。
+- HTTP 禁止自动重定向，避免私有网关跳转到未授权地址或转发认证信息。错误只包含安全错误码/HTTP status，不包含远端响应正文。
+- `AbortSignal` 贯穿 Provider 请求、重试等待和 Agent Tool Loop；取消后不会重试、fallback 或执行后续工具。HTTP 超时终止 fetch；POSIX CLI 在自身进程组内 TERM→KILL，并等待退出。Windows 只保证直接子进程终止，不宣称未经平台验收的后代树隔离。
+- HTTP 429/5xx、传输失败与超时允许有界重试，支持 Retry-After；取消、权限、鉴权、结构错误不重试或跨 Provider 降级。CLI 的未知失败默认不盲重试。fallback 只使用配置中明确批准的 Provider IDs。
+- 审计记录 `llm.egress/started/completed/failed/retry/fallback`，含 requestId、Provider ID、attempt、目标类别、耗时和用量；`llm.usage` 记录成功调用的用量/成本。记录不携带 prompt、模型正文、工具参数、argv、env、密钥或原始错误体；usage 事件中的 model 仅取宿主配置，不信任 Provider 的同名元数据。完成后审计失败不会触发模型请求重放。
+- 未返回 token usage 时记录 `usageKnown: false`，零值仅为兼容字段占位，不代表免费。`reportedCostUsd` 是 CLI 报告值；`estimatedCostUsd` 只根据配置的每百万 token 单价及已知 usage 计算，不内置可能过期的商业价目表，也不冒充服务端账单。响应丢失的远端计费无法回推，失败事件不伪造用量。
+
+验收使用真实本地 HTTP 服务与 Node 子进程，不向真实模型供应商发送数据。对应测试位于 `llm-client/test/cli-contract.test.ts`、`lifecycle-policy.test.ts` 和 `app-main/test/configured-llm-p2.test.ts`、`agent-provider-cancel-p1.test.ts`。

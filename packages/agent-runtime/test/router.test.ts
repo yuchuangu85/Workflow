@@ -81,3 +81,16 @@ describe("Router（S11）", () => {
     expect(prefs.get("FATAL")).toBe("business");
   });
 });
+
+it("malformed L2 confidence is rejected rather than trusted", async () => {
+  const router = new Router({ llm: fakeLlm(() => JSON.stringify({ primary: ["network"], confidence: "certain" })) as never });
+  const decision = await router.route(registry(), { taskId: "bad", ticket: { key: "X", title: "opaque" }, evidence: {} });
+  expect(decision.primary).toEqual(["general"]);
+  expect(decision.confidence).toBe(0.3);
+  expect(decision.evidenceRefs).not.toContain("summary");
+});
+
+it("does not route a disabled general fallback", async () => {
+  const reg = registry(); reg.unregister("general");
+  await expect(new Router().route(reg, { taskId: "disabled", ticket: { key: "X", title: "opaque" }, evidence: {} })).rejects.toThrow(/已启用/);
+});

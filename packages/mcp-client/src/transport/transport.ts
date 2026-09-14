@@ -3,7 +3,8 @@ import type { JsonRpcMessage } from "../types";
 
 export interface Transport {
   start(): Promise<void>;
-  send(msg: JsonRpcMessage): void | Promise<void>;
+  send(msg: JsonRpcMessage): Promise<void>;
+  cancelRequest?(id: number | string): void;
   onMessage(cb: (msg: JsonRpcMessage) => void): void;
   onClose(cb: (err?: Error) => void): void;
   close(): Promise<void>;

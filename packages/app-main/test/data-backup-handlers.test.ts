@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { openDatabase, TicketDao } from "@mx/core-storage";
+import { openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import { createDataBackupHandlers } from "../src/data-backup-handlers";
 
 function createWorkspace(prefix: string): { root: string; db: ReturnType<typeof openDatabase> } {
@@ -34,6 +34,30 @@ function upsertTicket(db: ReturnType<typeof openDatabase>, key: string, title: s
 }
 
 describe("完整数据备份", () => {
+  it("导入保留副作用许可，重复导入不得把本机 completed 降为 pending", async () => {
+    const source = createWorkspace("effect-backup-source-");
+    const target = createWorkspace("effect-backup-target-");
+    const exportParent = fs.mkdtempSync(path.join(os.tmpdir(), "effect-backup-export-"));
+    try {
+      upsertTicket(source.db, "MX-EFFECT", "effect");
+      const sourceTasks = new TaskDao(source.db);
+      sourceTasks.upsert({ id: "effect-task", ticket_key: "MX-EFFECT", phase: "COMMITTED", queue_state: "RUNNING", workspace: null, source_repos: "[]", branch: null, created_at: "now", updated_at: "now" });
+      sourceTasks.claimEffect({ task_id: "effect-task", attempt: 0, kind: "commit", operation_key: "effect-task:0:commit", request_json: "{}", checkpoint_json: "{}" });
+      const exported = await createDataBackupHandlers({ workspaceRoot: source.root, backupsRoot: exportParent, db: source.db, selectExportDirectory: async () => exportParent }).export();
+      const importer = createDataBackupHandlers({ workspaceRoot: target.root, backupsRoot: path.join(target.root, "backups"), db: target.db, selectImportDirectory: async () => exported.path });
+      await importer.import();
+      const targetTasks = new TaskDao(target.db);
+      expect(targetTasks.effect("effect-task", "commit")?.status).toBe("pending");
+      targetTasks.completeEffect("effect-task", "commit", JSON.stringify("sha"));
+      await importer.import();
+      expect(targetTasks.effect("effect-task", "commit")).toMatchObject({ status: "completed", result_json: JSON.stringify("sha") });
+      expect(targetTasks.claimEffect({ task_id: "effect-task", attempt: 0, kind: "commit", operation_key: "effect-task:0:commit", request_json: "{}", checkpoint_json: "{}" })).toBe(false);
+    } finally {
+      source.db.close(); target.db.close();
+      for (const root of [source.root, target.root, exportParent]) fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("导出受校验的应用数据，并默认合并导入且保留本机额外数据", async () => {
     const source = createWorkspace("mx-data-backup-source-");
     const exportParent = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-backup-export-"));

@@ -7,7 +7,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 
 export interface Aria2DownloadRequest {
   url: string;

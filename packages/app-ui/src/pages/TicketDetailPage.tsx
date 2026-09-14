@@ -22,6 +22,13 @@ function formatBytes(n: number): string {
   return (n / 1024 / 1024).toFixed(1) + " MB";
 }
 
+function recoveryState(output: Record<string, unknown>): "checking" | "manual_required" | null {
+  const recovery = output.recovery;
+  if (!recovery || typeof recovery !== "object" || Array.isArray(recovery)) return null;
+  const state = (recovery as { state?: unknown }).state;
+  return state === "checking" || state === "manual_required" ? state : null;
+}
+
 export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Props): JSX.Element {
   const { t } = useTranslation();
   const tickets = useMemo(() => ticketApi(bridge), [bridge]);
@@ -31,6 +38,8 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
   const [error, setError] = useState("");
   const [downloads, setDownloads] = useState<Record<string, string>>({});
   const [showDup, setShowDup] = useState(false);
+  const [taskAction, setTaskAction] = useState<"create" | "retry" | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -49,6 +58,49 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
   useEffect(() => {
     void load();
   }, [load]);
+
+  const refreshJiraStatus = useCallback(async (): Promise<void> => {
+    setRefreshing(true);
+    setError("");
+    try {
+      await tickets.refreshStatus(ticketKey);
+      await load();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(`Jira 状态刷新失败：${message}。当前显示的是本地缓存数据，可能已过期。`);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [tickets, ticketKey, load]);
+
+  const startTask = useCallback(async (): Promise<void> => {
+    setTaskAction("create");
+    setError("");
+    try {
+      const { taskId } = await tasks.create(ticketKey);
+      onOpenFlow(taskId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTaskAction(null);
+    }
+  }, [tasks, ticketKey, onOpenFlow]);
+
+  const retryTask = useCallback(
+    async (taskId: string): Promise<void> => {
+      setTaskAction("retry");
+      setError("");
+      try {
+        await tasks.retry(taskId);
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTaskAction(null);
+      }
+    },
+    [tasks, load],
+  );
 
   // 附件下载长任务进度（task.progress 事件，IPC 契约 §6）。
   useEffect(() => {
@@ -79,6 +131,7 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
 
   const mainButton =
     detail.status === "Verified" || detail.status === "Resolved" ? t("走单") : t("开始分析");
+  const taskRecoveryState = task ? recoveryState(task.output) : null;
 
   return (
     <section className="page">
@@ -88,10 +141,12 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
           {detail.key} {detail.title}
         </h2>
         <StatusBadge text={detail.status ?? "—"} tone="blue" />
-        <button onClick={() => void load()}>{t("刷新")}</button>
+        <button disabled={refreshing} onClick={() => void refreshJiraStatus()}>
+          {refreshing ? t("刷新中…") : t("刷新")}
+        </button>
         <button onClick={() => setShowDup(true)}>{t("查找重复问题")}</button>
       </div>
-      {error && <p className="error-message">{error}</p>}
+      {error && <p className="error-message" role="alert">{error}</p>}
       <div className="split-grid">
         <div className="card">
           <h3>{t("描述")}</h3>
@@ -99,6 +154,7 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
             value={detail.descriptionMd}
             emptyText={t("（无描述）")}
             aria-label={t("工单描述")}
+            bridge={bridge}
           />
           <h3>{t("字段")}</h3>
           <table>
@@ -153,7 +209,12 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
           {detail.comments.map((c) => (
             <div key={c.id} style={{ marginBottom: 8 }}>
               <strong>{c.author}</strong> <span style={{ color: "#888" }}>{c.created}</span>
-              <RichText value={c.body} emptyText={t("（无内容）")} aria-label={t("评论内容")} />
+              <RichText
+                value={c.body}
+                emptyText={t("（无内容）")}
+                aria-label={t("评论内容")}
+                bridge={bridge}
+              />
             </div>
           ))}
         </div>
@@ -165,9 +226,24 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
                 当前: {task.phase}（{task.status}）
               </p>
               {task.lastError && <p style={{ color: "red", fontSize: 12 }}>{task.lastError}</p>}
+              {taskRecoveryState === "checking" && (
+                <p role="status" style={{ color: "#666", fontSize: 12 }}>
+                  正在核对任务恢复状态，暂不可执行恢复操作
+                </p>
+              )}
+              {taskRecoveryState === "manual_required" && (
+                <p role="alert" style={{ color: "#b45309", fontSize: 12 }}>
+                  需人工核对后新建任务
+                </p>
+              )}
               <button onClick={() => onOpenFlow(task.taskId)}>▶ {t("继续查看流程")}</button>
-              {task.phase === "FAILED" && (
-                <button onClick={() => void tasks.retry(task.taskId)}>{t("重试")}</button>
+              {task.phase === "FAILED" && taskRecoveryState === null && (
+                <button
+                  disabled={taskAction !== null}
+                  onClick={() => void retryTask(task.taskId)}
+                >
+                  {taskAction === "retry" ? t("重试中…") : t("重试")}
+                </button>
               )}
               {task.pending && (
                 <p style={{ color: "#ef6c00", fontSize: 12 }}>等待审批：{task.pending.gate}</p>
@@ -178,11 +254,10 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
               <p>当前: 无任务</p>
               <button
                 className="primary"
-                onClick={() => {
-                  void tasks.create(ticketKey).then(({ taskId }) => onOpenFlow(taskId));
-                }}
+                disabled={taskAction !== null}
+                onClick={() => void startTask()}
               >
-                {mainButton}
+                {taskAction === "create" ? t("启动中…") : mainButton}
               </button>
             </>
           )}

@@ -1,5 +1,5 @@
 // TaskFSM（主设计 §6 + P1-7 PAUSED/ABORTED）：相位迁移表 + 状态旗标 + 序列化断点。
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 
 export type TaskPhase =
   | "QUERYING"
@@ -72,27 +72,37 @@ export class TaskFSM {
   }
 
   pause(): void {
-    if (this.state.status === "ABORTED") throw new TypedError("E_TASK_STATE", "已中止不可暂停");
+    this.assertControllable("暂停");
     this.state.status = "PAUSED";
     this.state.updatedAt = new Date().toISOString();
   }
 
   resume(): void {
+    this.assertControllable("恢复");
     if (this.state.status !== "PAUSED") throw new TypedError("E_TASK_STATE", "仅暂停态可恢复");
     this.state.status = "RUNNING";
     this.state.updatedAt = new Date().toISOString();
   }
 
   abort(reason: string): void {
+    if (this.state.status === "ABORTED") return;
+    this.assertControllable("中止");
     this.state.status = "ABORTED";
     this.state.lastError = reason;
     this.state.updatedAt = new Date().toISOString();
   }
 
   fail(reason: string): void {
+    if (this.state.status === "ABORTED" || this.state.phase === "DONE") return;
     this.state.phase = "FAILED";
     this.state.lastError = reason;
     this.state.updatedAt = new Date().toISOString();
+  }
+
+  private assertControllable(action: string): void {
+    if (this.state.status === "ABORTED" || this.state.phase === "DONE" || this.state.phase === "FAILED") {
+      throw new TypedError("E_TASK_STATE", `终态任务不可${action}`);
+    }
   }
 
   // 序列化断点：JSON 往返后从原状态继续（断点续跑）。

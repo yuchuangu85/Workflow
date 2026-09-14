@@ -185,3 +185,27 @@ describe("设置 > 完整数据备份", () => {
     expect(await screen.findByText(/本机未包含在备份中的数据已保留/)).toBeTruthy();
   });
 });
+
+describe("设置 > 高级 > 统一调度器", () => {
+  it("展示任务状态并临时停用单个任务", async () => {
+    const jobs = [{
+      id: "mcp.health", intervalMs: 30_000, enabled: true, running: false, catchUp: false,
+      retryPolicy: "exponential", maxRetries: 3, lastRunAt: null, lastDurationMs: null,
+      failures: 0, skipCount: 0, nextRunAt: 30_000, lastResult: "success", lastReason: null,
+    }];
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "scheduler.status") return { ok: true, data: jobs };
+      if (channel === "scheduler.setEnabled") {
+        return { ok: true, data: { ...jobs[0], enabled: (payload as { enabled: boolean }).enabled } };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<SettingsPage bridge={bridge} initialModule="advanced" />);
+
+    expect(await screen.findByText("mcp.health")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "临时停用" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("scheduler.setEnabled", { jobId: "mcp.health", enabled: false }));
+    expect(await screen.findByRole("button", { name: "恢复" })).toBeTruthy();
+  });
+});

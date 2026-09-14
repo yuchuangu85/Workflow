@@ -26,19 +26,28 @@ export const CHANNELS = {
     get: "ticket.get",
     refreshStatus: "ticket.refreshStatus",
     attachmentDownload: "ticket.attachment.download",
+    imageFetch: "ticket.image.fetch",
     transition: "ticket.transition",
     comment: "ticket.comment",
     duplicateFind: "ticket.duplicate.find",
     duplicateConfirm: "ticket.duplicate.confirm",
+    legacyDuplicateConfirm: "ticket.duplicateConfirm",
     duplicateResult: "ticket.duplicate.result",
     clone: "ticket.clone",
   },
   task: {
     create: "task.create",
     queue: "task.queue",
+    moveToFront: "task.moveToFront",
+    removeFromQueue: "task.removeFromQueue",
+    pauseInQueue: "task.pauseInQueue",
+    pauseQueue: "task.pauseQueue",
+    resumeQueue: "task.resumeQueue",
+    queueSnapshot: "task.queueSnapshot",
     list: "task.list",
     get: "task.get",
     records: "task.records",
+    timeline: "task.timeline.get",
     pause: "task.pause",
     abort: "task.abort",
     resume: "task.resume",
@@ -60,6 +69,8 @@ export const CHANNELS = {
     get: "mcp.get",
     builtins: "mcp.builtins",
     tools: "mcp.tools",
+    callTool: "mcp.callTool",
+    messages: "mcp.messages",
     add: "mcp.add",
     update: "mcp.update",
     setSecret: "mcp.setSecret",
@@ -128,6 +139,7 @@ export const CHANNELS = {
     importDirectory: "agent.importDirectory",
     export: "agent.export",
     setEnabled: "agent.setEnabled",
+    setSkillBinding: "agent.setSkillBinding",
   },
   report: {
     getConfig: "report.getConfig",
@@ -143,11 +155,30 @@ export const CHANNELS = {
     list: "repo.list",
     add: "repo.add",
     remove: "repo.remove",
+    selectDirectory: "repo.selectDirectory",
     sync: "repo.sync",
   },
   index: {
     build: "index.build",
     status: "index.status",
+  },
+  scheduler: {
+    status: "scheduler.status",
+    setEnabled: "scheduler.setEnabled",
+  },
+  download: {
+    engineStatus: "download.engineStatus",
+    start: "download.start",
+  },
+  logDownload: {
+    getConfig: "logDownload.getConfig",
+    saveConfig: "logDownload.saveConfig",
+    list: "logDownload.list",
+    delete: "logDownload.delete",
+  },
+  dataBackup: {
+    export: "dataBackup.export",
+    import: "dataBackup.import",
   },
   logs: {
     streamSubscribe: "logs.stream.subscribe",
@@ -157,12 +188,33 @@ export const CHANNELS = {
   diag: { export: "diag.export" },
 } as const;
 
+export type TaskQueueState = "QUEUED" | "WAITING_LOCK" | "RUNNING" | "PAUSED_BY_USER";
+
+export interface TaskQueueSnapshot {
+  paused: boolean;
+  maxConcurrentTasks: number;
+  queued: string[];
+  waitingLock: string[];
+}
+
+export type TaskQueueResult =
+  | { key: string; ok: true; taskId: string }
+  | { key: string; ok: false; error: { code: string; message: string } };
+
+export interface TaskQueueResponse {
+  /** Compatibility list retained for existing consumers. */
+  queued: string[];
+  /** One result per input key, in original order, including duplicates. */
+  results: TaskQueueResult[];
+}
+
 export const TOPICS = {
   taskStateChanged: "task.state_changed",
   taskNode: "task.node",
   taskWaitingHuman: "task.waiting_human",
   taskProgress: "task.progress",
   taskDone: "task.done",
+  taskTimeline: "task.timeline",
   queueChanged: "queue.changed",
   ticketPulled: "ticket.pulled",
   mcpStatusChanged: "mcp.status_changed",
@@ -170,6 +222,8 @@ export const TOPICS = {
   filterApplied: "filter.applied",
   applicationSkillCatalogChanged: "applicationSkill.catalogChanged",
   taskProviderProfileBoundary: "task.provider_profile.boundary",
+  schedulerStatusChanged: "scheduler.status_changed",
+  schedulerAlert: "scheduler.alert",
 } as const;
 
-export const CHANNEL_NAME_PATTERN = /^[a-z][a-zA-Z0-9_]*\.[a-zA-Z0-9_.]+$/;
+export const CHANNEL_NAME_PATTERN = /^[a-z][a-zA-Z0-9_-]*\.[a-zA-Z0-9_.-]+$/;

@@ -5,6 +5,8 @@ import {
   TOPICS,
   isIpcEnvelope,
   isIpcErrorCode,
+  isSkillIdentityPayload,
+  isSkillLevel,
 } from "../src/index";
 
 describe("shared-ipc 协议骨架（S0）", () => {
@@ -27,10 +29,22 @@ describe("shared-ipc 协议骨架（S0）", () => {
     for (const name of flat) expect(CHANNEL_NAME_PATTERN.test(name)).toBe(true);
   });
 
-  it("isIpcErrorCode 校验 17 个错误码", () => {
+  it("isIpcErrorCode 校验错误码", () => {
     expect(isIpcErrorCode("E_GATE_REQUIRED")).toBe(true);
     expect(isIpcErrorCode("E_UNKNOWN")).toBe(false);
     expect(isIpcErrorCode(42)).toBe(false);
+  });
+
+  it("Node Skill scope payload 必须包含精确 level", () => {
+    expect(isSkillLevel("builtin")).toBe(true);
+    expect(isSkillLevel("user")).toBe(true);
+    expect(isSkillLevel("project")).toBe(true);
+    expect(isSkillLevel("workspace")).toBe(false);
+
+    expect(isSkillIdentityPayload({ id: "commit.conventional", level: "builtin" })).toBe(true);
+    expect(isSkillIdentityPayload({ id: "commit.conventional" })).toBe(false);
+    expect(isSkillIdentityPayload({ id: "", level: "user" })).toBe(false);
+    expect(isSkillIdentityPayload({ id: "commit.team", level: "workspace" })).toBe(false);
   });
 
   it("isIpcEnvelope 识别四类信封", () => {

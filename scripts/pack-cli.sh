@@ -29,7 +29,7 @@ OUT="$OUT" PKGS="${PKGS[*]}" node -e '
       const deps = j[depKey] ?? {};
       for (const k of Object.keys(deps)) {
         if (typeof deps[k] === "string" && deps[k].startsWith("workspace:")) {
-          const short = k.replace("@mx/", "mx-");
+          const short = k.replace("@jira/", "jira-");
           deps[k] = "file:" + path.join(out, short + "-0.1.0.tgz");
           changed = true;
         }
@@ -59,7 +59,7 @@ echo "[3/4] 临时目录安装"
 CLI_DIR="$(mktemp -d)"
 cd "$CLI_DIR"
 npm init -y >/dev/null 2>&1
-npm install --cache "$CLI_DIR/.npm-cache" --no-audit --no-fund "$OUT"/mx-*.tgz >/dev/null 2>&1
+npm install --cache "$CLI_DIR/.npm-cache" --no-audit --no-fund "$OUT"/jira-*.tgz >/dev/null 2>&1
 
 echo "[4/4] CLI 冒烟"
 echo "-- banner --"; npx jira-agent 2>&1 | head -2 || true

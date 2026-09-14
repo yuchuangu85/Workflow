@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 
 export interface DownloadLogConfigView {
   root: string;
@@ -21,7 +21,12 @@ export interface LogDownloadHandlersDeps {
   defaultRoot: string;
 }
 
-const TICKET_DIRECTORY = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
+export interface DownloadLogCleanupResult {
+  deleted: number;
+  reclaimedBytes: number;
+}
+
+const TICKET_DIRECTORY = /^(?:\d{4}_)?([A-Za-z][A-Za-z0-9_]*-\d+)$/;
 
 function readConfig(configFile: string): Record<string, unknown> {
   if (!fs.existsSync(configFile)) return {};
@@ -95,13 +100,64 @@ function listDownloadedLogs(root: string): DownloadLogFileView[] {
       throw new TypedError("E_VALIDATION", "日志下载路径必须是目录: " + root);
     }
     const files = fs.readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || !TICKET_DIRECTORY.test(entry.name)) return [];
-      return collectLogFiles(root, entry.name, path.join(root, entry.name));
+      if (!entry.isDirectory() || entry.isSymbolicLink()) return [];
+      const ticket = entry.name.match(TICKET_DIRECTORY)?.[1];
+      if (!ticket) return [];
+      return collectLogFiles(root, ticket, path.join(root, entry.name));
     });
     return files.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
   } catch (err) {
     if (err instanceof TypedError) throw err;
     throw new TypedError("E_SERVER", "读取已下载日志失败", err instanceof Error ? err.message : String(err));
+  }
+}
+
+function cleanupDownloadedLogs(root: string, retentionDays: number, maxDirMb: number): DownloadLogCleanupResult {
+  if (!fs.existsSync(root)) return { deleted: 0, reclaimedBytes: 0 };
+  if (!fs.statSync(root).isDirectory()) throw new TypedError("E_VALIDATION", "日志下载路径必须是目录: " + root);
+  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+  const files = listDownloadedLogs(root).map((file) => ({ ...file, modifiedMs: Date.parse(file.modifiedAt) }));
+  let deleted = 0;
+  let reclaimedBytes = 0;
+  const remove = (file: DownloadLogFileView): void => {
+    const target = path.resolve(root, file.relativePath);
+    if (!contains(root, target)) return;
+    try {
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
+      fs.unlinkSync(target);
+      deleted += 1;
+      reclaimedBytes += stat.size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  };
+  const retained: DownloadLogFileView[] = [];
+  for (const file of files) {
+    if (file.modifiedMs < cutoff) remove(file);
+    else retained.push(file);
+  }
+  const maxBytes = maxDirMb * 1024 * 1024;
+  let total = retained.reduce((sum, file) => sum + file.size, 0);
+  for (const file of [...retained].sort((a, b) => a.modifiedAt.localeCompare(b.modifiedAt))) {
+    if (total <= maxBytes) break;
+    remove(file);
+    total -= file.size;
+  }
+  return { deleted, reclaimedBytes };
+}
+
+function readCleanupPolicy(configFile: string): { retentionDays: number; maxDirMb: number } {
+  try {
+    const logging = readConfig(configFile).logging;
+    if (!logging || typeof logging !== "object" || Array.isArray(logging)) return { retentionDays: 7, maxDirMb: 500 };
+    const values = logging as Record<string, unknown>;
+    return {
+      retentionDays: typeof values.retentionDays === "number" && Number.isSafeInteger(values.retentionDays) && values.retentionDays >= 1 ? values.retentionDays : 7,
+      maxDirMb: typeof values.maxDirMb === "number" && Number.isSafeInteger(values.maxDirMb) && values.maxDirMb >= 1 ? values.maxDirMb : 500,
+    };
+  } catch {
+    return { retentionDays: 7, maxDirMb: 500 };
   }
 }
 
@@ -149,6 +205,11 @@ export function createLogDownloadHandlers(deps: LogDownloadHandlersDeps) {
     },
     list(): DownloadLogFileView[] {
       return listDownloadedLogs(root());
+    },
+    /** Scheduler-only retention pass. It only touches validated ticket subtrees. */
+    cleanup(): DownloadLogCleanupResult {
+      const policy = readCleanupPolicy(deps.configFile);
+      return cleanupDownloadedLogs(root(), policy.retentionDays, policy.maxDirMb);
     },
     delete(payload: unknown): { deleted: string[] } {
       const paths = (payload as { paths?: unknown } | undefined)?.paths;

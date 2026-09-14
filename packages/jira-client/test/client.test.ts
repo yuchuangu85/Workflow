@@ -2,7 +2,8 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { JiraRestClient } from "../src/client";
-import { TypedError } from "@mx/shared-ipc";
+import { toAdf } from "../src/adf";
+import { TypedError } from "@jira/shared-ipc";
 
 let server: http.Server;
 let baseUrl = "";
@@ -12,11 +13,13 @@ const state = {
   status: "Open",
   transitionCalls: 0,
   failTransitionOnce: false,
+  dropTransitionResponseOnce: false,
   searchTotal: 0,
   searchIssues: [] as Array<Record<string, unknown>>,
   lastLink: null as { type: string; inward: string; outward: string } | null,
   lastTransitionBody: null as Record<string, unknown> | null,
   lastCommentBody: null as { body: string } | null,
+  htmlResponse: false,
 };
 
 function ticket(key: string, status: string): Record<string, unknown> {
@@ -26,7 +29,7 @@ function ticket(key: string, status: string): Record<string, unknown> {
     fields: {
       summary: "启动崩溃",
       issuetype: { name: "Bug" },
-      status: { name: status },
+      status: { id: status, name: status },
       priority: { name: "P1" },
       assignee: { displayName: "zhangsan" },
       reporter: { displayName: "lisi" },
@@ -60,14 +63,19 @@ beforeAll(async () => {
 
     void (async () => {
       if (path === "/rest/api/3/issue/MX-1" && req.method === "GET") {
-        respond(200, ticket("MX-1", state.status));
+        if (state.htmlResponse) {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end("<!DOCTYPE html><html><body>login</body></html>");
+        } else {
+          respond(200, ticket("MX-1", state.status));
+        }
         return;
       }
       if (path === "/rest/api/3/issue/MX-1/transitions" && req.method === "GET") {
         respond(200, {
           transitions: [
-            { id: "21", name: "Resolve" },
-            { id: "31", name: "Close" },
+            { id: "21", name: "Resolve", to: { id: "Resolved", name: "Resolved" } },
+            { id: "31", name: "Close", to: { id: "Closed", name: "Closed" } },
           ],
         });
         return;
@@ -82,6 +90,11 @@ beforeAll(async () => {
         }
         state.transitionCalls += 1;
         state.status = "Resolved";
+        if (state.dropTransitionResponseOnce) {
+          state.dropTransitionResponseOnce = false;
+          res.destroy();
+          return;
+        }
         respond(204, undefined);
         return;
       }
@@ -119,36 +132,24 @@ beforeAll(async () => {
         respond(201, {});
         return;
       }
-      if (path === "/rest/api/3/issue/createmeta" && req.method === "GET") {
-        respond(200, {
-          projects: [
-            {
-              issuetypes: [
-                {
-                  name: "Bug",
-                  fields: {
-                    environment: { name: "环境", required: false, allowedValues: [] },
-                    customfield_1: {
-                      required: true,
-                      allowedValues: [{ name: "A" }, { name: "B" }],
-                    },
-                  },
-                },
-              ],
-            },
-          ],
-        });
-        return;
+      if (path === "/rest/api/3/issue/createmeta/MX/issuetypes" && req.method === "GET") {
+        respond(200, { values: [{ id: "1", name: "Bug" }], isLast: true, total: 1 }); return;
       }
-      if (path === "/rest/api/3/search" && req.method === "GET") {
-        const startAt = Number(url.searchParams.get("startAt") ?? 0);
+      if (path === "/rest/api/3/issue/createmeta/MX/issuetypes/1" && req.method === "GET") {
+        respond(200, { values: [
+          { fieldId: "environment", name: "环境", required: false, allowedValues: [] },
+          { fieldId: "customfield_1", required: true, allowedValues: [{ name: "A" }, { name: "B" }] },
+        ], isLast: true, total: 2 }); return;
+      }
+      if (path === "/rest/api/3/search/jql" && req.method === "GET") {
+        const startAt = Number(url.searchParams.get("nextPageToken") ?? 0);
         const maxResults = Number(url.searchParams.get("maxResults") ?? 50);
+        const end = startAt + maxResults;
         respond(200, {
-          issues: state.searchIssues.slice(startAt, startAt + maxResults),
-          total: state.searchTotal,
-          startAt,
-        });
-        return;
+          issues: state.searchIssues.slice(startAt, end),
+          isLast: end >= state.searchTotal,
+          ...(end < state.searchTotal ? { nextPageToken: String(end) } : {}),
+        }); return;
       }
       if (
         path.startsWith("/rest/api/3/issue/") &&
@@ -196,11 +197,13 @@ beforeEach(() => {
   state.status = "Open";
   state.transitionCalls = 0;
   state.failTransitionOnce = false;
+  state.dropTransitionResponseOnce = false;
   state.searchTotal = 0;
   state.searchIssues = [];
   state.lastLink = null;
   state.lastTransitionBody = null;
   state.lastCommentBody = null;
+  state.htmlResponse = false;
 });
 
 const client = () => new JiraRestClient({ baseUrl, tokenProvider: async () => "tok" });
@@ -213,11 +216,20 @@ describe("JiraRestClient（S5 兜底）", () => {
     expect(t.type).toBe("Bug");
     expect(t.assignee).toBe("zhangsan");
     expect(t.components).toEqual(["启动"]);
-    expect(t.url).toBe("https://jira.example.com/browse/MX-1");
+    expect(t.url).toBe(baseUrl + "/browse/MX-1");
   });
 
   it("404 映射 E_NOT_FOUND", async () => {
     await expect(client().getIssue("MX-9")).rejects.toThrow(TypedError);
+  });
+
+  it("HTML 登录页不再泄露 JSON.parse 异常，映射为可操作的认证错误", async () => {
+    state.htmlResponse = true;
+    await expect(client().getIssue("MX-1")).rejects.toMatchObject({
+      code: "E_AUTH",
+      message: expect.stringContaining("网页而不是 API JSON"),
+    });
+    await expect(client().getIssue("MX-1")).rejects.not.toThrow("Unexpected token");
   });
 
   it("RestProvider 面：has/call 路由", async () => {
@@ -239,7 +251,8 @@ describe("JiraRestClient（S14 业务闭环）", () => {
       maxResults: 3,
     });
     expect(p1.issues).toHaveLength(3);
-    expect(p1.total).toBe(5);
+    expect(p1.total).toBe(4);
+    expect(p1.totalExact).toBe(false);
     expect(p1.isLast).toBe(false);
     const p2 = await client().searchPage("project=MX", { startAt: 3, maxResults: 3 });
     expect(p2.issues).toHaveLength(2);
@@ -263,11 +276,23 @@ describe("JiraRestClient（S14 业务闭环）", () => {
     expect(state.lastTransitionBody).toMatchObject({ transition: { id: "21" } });
   });
 
-  it("409 冲突重拉工作流后重试成功", async () => {
+  it("transition POST 收到 409 时不自动重发", async () => {
     state.failTransitionOnce = true;
-    const out = await client().transition("MX-1", "21", {}, { pollAttempts: 0 });
-    expect(state.transitionCalls).toBe(2);
-    expect(out.status).toBe("Resolved");
+    await expect(client().transition("MX-1", "21", {}, { pollAttempts: 0 })).rejects.toMatchObject({
+      code: "E_CONFLICT",
+      message: expect.stringContaining("未自动重试"),
+    });
+    expect(state.transitionCalls).toBe(1);
+  });
+
+  it("transition 远端已应用但响应丢失时只发送一次 POST，并以未知结果失败关闭", async () => {
+    state.dropTransitionResponseOnce = true;
+    await expect(client().transition("MX-1", "21", {}, { pollAttempts: 0 })).rejects.toMatchObject({
+      code: "E_TIMEOUT",
+      message: expect.stringContaining("远端结果未知"),
+    });
+    expect(state.transitionCalls).toBe(1);
+    expect(state.status).toBe("Resolved");
   });
 
   it("cloneIssue 复制源单字段", async () => {
@@ -297,7 +322,7 @@ describe("JiraRestClient（S14 业务闭环）", () => {
   it("addComment 回写只增", async () => {
     const res = await client().addComment("MX-1", "已修复，见 commit abc123");
     expect(res.commentId).toBe("c1");
-    expect(state.lastCommentBody).toEqual({ body: "已修复，见 commit abc123" });
+    expect(state.lastCommentBody).toEqual({ body: toAdf("已修复，见 commit abc123") });
   });
 
   it("listComments 分页透传", async () => {

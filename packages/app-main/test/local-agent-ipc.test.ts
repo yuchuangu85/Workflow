@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { LOCAL_AGENT_CHANNELS } from "@mx/shared-ipc";
+import { LOCAL_AGENT_CHANNELS } from "@jira/shared-ipc";
 import { createLocalAgentHandlers, registerLocalAgentIpcHandlers } from "../src/local-agent-ipc";
 import type { LocalAgentService } from "../src/local-agent-service";
 

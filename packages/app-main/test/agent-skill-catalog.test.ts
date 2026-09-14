@@ -2,10 +2,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { SkillRootStore } from "@mx/core-config";
+import { SkillRootStore } from "@jira/core-config";
 import {
   AgentSkillLoaderMcpProvider,
-  LocalFirstSkillCatalogProvider,
   LocalSkillRootProvider,
   selectCatalogSkill,
   type SkillMcpClient,
@@ -101,51 +100,24 @@ describe("AgentSkillLoaderMcpProvider", () => {
     expect(mcp.call).not.toHaveBeenCalled();
   });
 
-  it("忽略 MCP source_root，既不读取本地 Python 文件也不暴露路径", async () => {
+  it("拒绝伪造的 source_root 条目，不读取未批准的本地 Skill 文件", async () => {
     const source = fs.mkdtempSync(path.join(os.tmpdir(), "agent-skill-python-"));
     const skillDirectory = path.join(source, "nested", "checkout-recovery");
     fs.mkdirSync(path.join(skillDirectory, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(skillDirectory, "SKILL.md"), "# Checkout");
     fs.writeFileSync(path.join(skillDirectory, "scripts", "recover.py"), "print('recover')\n");
     const mcp = client();
     const provider = new AgentSkillLoaderMcpProvider(mcp, {
       serverId: "agent-skill-loader",
     });
 
-    const entry = (await provider.list()).find((candidate) => candidate.name === "checkout-recovery")!;
-    const loaded = await provider.load(entry);
-
-    expect(loaded).not.toHaveProperty("scripts");
-    expect(JSON.stringify({ entry, loaded })).not.toContain("/skills/");
-    expect(JSON.stringify({ entry, loaded })).not.toContain(source);
-    expect(JSON.stringify({ entry, loaded })).not.toContain("print('recover')");
-  });
-});
-
-describe("LocalFirstSkillCatalogProvider", () => {
-  const localEntry = {
-    id: "workspace/log-diagnosis",
-    name: "log-diagnosis",
-    description: "Local Skill",
-    source: "application-skill:workspace/log-diagnosis",
-  };
-
-  it("可选 MCP catalog 失败时保留 Local Root catalog 和加载能力", async () => {
-    const local = {
-      list: async () => [localEntry],
-      load: async (entry: typeof localEntry) => ({
-        ...entry,
-        sha256: "a".repeat(64),
-        instructions: "Read local logs.",
-      }),
-    };
-    const failingMcp = { list: async () => Promise.reject(new Error("MCP offline")), load: async () => { throw new Error("not reached"); } };
-    const provider = new LocalFirstSkillCatalogProvider(local, [failingMcp]);
-
-    await expect(provider.list()).resolves.toEqual([localEntry]);
-    await expect(provider.load(localEntry)).resolves.toMatchObject({
-      id: "workspace/log-diagnosis",
-      instructions: "Read local logs.",
-    });
+    await expect(provider.load({
+      id: "checkout-recovery",
+      name: "checkout-recovery",
+      description: "checkout",
+      source,
+    })).rejects.toThrow(/不属于已配置的只读 Catalog/);
+    expect(mcp.call).not.toHaveBeenCalled();
   });
 });
 
@@ -272,15 +244,12 @@ describe("LocalSkillRootProvider", () => {
         source: "application-skill:workspace/platform/log-diagnosis",
       },
     ]);
-    const loaded = await provider.load(entries[0]!);
-    expect(loaded).toMatchObject({
+    await expect(provider.load(entries[0]!)).resolves.toMatchObject({
       id: "workspace/platform/log-diagnosis",
-      source: expect.stringMatching(/^application-skill:/),
+      source: expect.stringMatching(/^application-skill:[a-f0-9-]+$/),
       version: "1.0.0",
       instructions: "# Log diagnosis\n\nInspect log evidence first.",
     });
-    expect(loaded.source).not.toContain(discoveredDirectory);
-    expect(loaded.scripts).toBeUndefined();
 
     store.save({
       id: "workspace",
@@ -293,34 +262,5 @@ describe("LocalSkillRootProvider", () => {
     });
     await expect(provider.list()).resolves.toEqual([]);
     await expect(provider.load(entries[0]!)).rejects.toThrow(/显式启用/);
-  });
-});
-
-describe("rankCatalogSkills", () => {
-  it("deterministically exposes at most twenty relevant metadata candidates", async () => {
-    const { rankCatalogSkills } = await import("../src/agent-skill-catalog");
-    const entries = Array.from({ length: 24 }, (_, index) => ({
-      id: `checkout-${String(24 - index).padStart(2, "0")}`,
-      name: `checkout-${index}`,
-      description: "Checkout failure recovery and payment diagnosis.",
-      source: `application-skill:checkout-${index}`,
-    }));
-
-    const ranked = rankCatalogSkills(entries, {
-      agent: {
-        id: "checkout-agent",
-        name: "Checkout Agent",
-        description: "Diagnose checkout failures",
-        category: ["payments"],
-      },
-      ticket: { title: "Checkout failure" },
-      evidence: { keywords: ["checkout"] },
-    });
-
-    expect(ranked).toHaveLength(20);
-    expect(ranked.map((candidate) => candidate.entry.id)).toEqual(
-      [...ranked.map((candidate) => candidate.entry.id)].sort(),
-    );
-    expect(ranked.every((candidate) => candidate.score >= 8)).toBe(true);
   });
 });

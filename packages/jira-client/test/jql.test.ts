@@ -1,7 +1,7 @@
 // JQL 编译/解析（S16 多条件筛选双域执行 + JQL 双向同步）。
 import { describe, expect, it } from "vitest";
 import { compileJql, parseJql } from "../src/jql";
-import type { FilterCondition } from "@mx/shared-ipc";
+import type { FilterCondition } from "@jira/shared-ipc";
 
 describe("compileJql", () => {
   it("多条件 AND 编译 JQL", () => {

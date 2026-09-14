@@ -1,5 +1,5 @@
 // 任务中心页测试（UI §2 分组 / §8.1 双徽标 / 状态列 / 查看入口）。
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { IpcBridge, TaskView } from "../src/bridge";
 import { TaskCenterPage } from "../src/pages/TaskCenterPage";
@@ -23,8 +23,17 @@ function view(over: Partial<TaskView>): TaskView {
 }
 
 function makeBridge(rows: TaskView[]) {
+  let paused = false;
   const invoke = vi.fn(async (channel: string) => {
     if (channel === "task.list") return { ok: true, data: rows } as const;
+    if (channel === "task.pauseQueue") paused = true;
+    if (channel === "task.resumeQueue") paused = false;
+    if (channel === "task.queueSnapshot") {
+      return {
+        ok: true,
+        data: { paused, maxConcurrentTasks: 3, queued: [], waitingLock: [] },
+      } as const;
+    }
     return { ok: true, data: { ok: true } } as const;
   });
   const bridge: IpcBridge = { invoke, on: () => () => undefined };
@@ -113,6 +122,28 @@ describe("任务中心", () => {
 
     fireEvent.click(viewButtons[0]);
     expect(onOpenFlow).toHaveBeenCalledWith("t1");
+  });
+
+
+  it("排队任务提供队首、移出和暂停动作，全局队列可暂停后恢复", async () => {
+    const { bridge, invoke } = makeBridge([
+      view({ taskId: "queued-1", queueState: "QUEUED" }),
+      view({ taskId: "lock-1", queueState: "WAITING_LOCK" }),
+    ]);
+    render(<TaskCenterPage bridge={bridge} onOpenFlow={vi.fn()} onOpenTicket={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "暂停队列" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("task.pauseQueue", {}));
+    expect(await screen.findByRole("button", { name: "恢复队列" })).toBeTruthy();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "移到队首" })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: "移出队列" })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: "暂停排队" })[0]!);
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("task.moveToFront", { taskId: "queued-1" });
+      expect(invoke).toHaveBeenCalledWith("task.removeFromQueue", { taskId: "queued-1" });
+      expect(invoke).toHaveBeenCalledWith("task.pauseInQueue", { taskId: "queued-1" });
+    });
   });
 
   it("归档任务也通过查看进入分析流程", async () => {

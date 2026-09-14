@@ -2,8 +2,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { SkillRootStore } from "@mx/core-config";
-import { ApplicationSkillCatalog } from "../src/application-skill-catalog";
+import { SkillRootStore } from "@jira/core-config";
+import { LocalSkillCatalog } from "@jira/skill-runtime";
 
 function writeSkill(
   directory: string,
@@ -34,7 +34,7 @@ function root(id: string, source: string, scope: "user" | "workspace", priority:
   };
 }
 
-describe("ApplicationSkillCatalog", () => {
+describe("LocalSkillCatalog", () => {
   it("从显式 Root 扫描并解释 Standard、Legacy、Invalid、资源与安全隔离", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "application-skill-catalog-"));
     const rootDirectory = path.join(directory, "skills");
@@ -117,7 +117,7 @@ describe("ApplicationSkillCatalog", () => {
       root("workspace", rootDirectory, "workspace", 10),
       root("unavailable", path.join(directory, "missing"), "user", 99),
     ]);
-    const catalog = new ApplicationSkillCatalog(store).scan();
+    const catalog = new LocalSkillCatalog(store).scan();
 
     expect(catalog.roots).toEqual([
       expect.objectContaining({ rootId: "workspace", status: "available" }),
@@ -203,7 +203,7 @@ describe("ApplicationSkillCatalog", () => {
     const store = writeConfig(path.join(directory, "config.json"), [
       root("workspace", rootDirectory, "workspace", 10),
     ]);
-    const entries = new ApplicationSkillCatalog(store).scan().entries;
+    const entries = new LocalSkillCatalog(store).scan().entries;
 
     expect(entries.find((entry) => entry.skillId === "missing-schema")).toMatchObject({
       compatibility: "invalid",
@@ -232,7 +232,7 @@ describe("ApplicationSkillCatalog", () => {
       root("workspace", rootDirectory, "workspace", 1),
     ]);
 
-    const entry = new ApplicationSkillCatalog(store, { maxFiles: 1 }).scan().entries[0];
+    const entry = new LocalSkillCatalog(store, { maxFiles: 1 }).scan().entries[0];
 
     expect(entry).toMatchObject({
       skillId: "oversized",
@@ -258,7 +258,7 @@ describe("ApplicationSkillCatalog", () => {
       root("beta", sameRankRoot, "workspace", 10),
       root("alpha", workspaceRoot, "workspace", 10),
     ]);
-    const entries = new ApplicationSkillCatalog(store).scan().entries;
+    const entries = new LocalSkillCatalog(store).scan().entries;
 
     expect(entries.map((entry) => `${entry.rootId}/${entry.skillId}`)).toEqual([
       "alpha/alpha",
@@ -299,7 +299,7 @@ describe("ApplicationSkillCatalog", () => {
         tools: [{ name: "run", description: "Run", entry: "scripts/run.py", inputSchema: {}, outputSchema: {}, capabilities: ["python", "root"] }],
       }),
     );
-    const entries = new ApplicationSkillCatalog(
+    const entries = new LocalSkillCatalog(
       writeConfig(path.join(directory, "config.json"), [root("workspace", rootDirectory, "workspace", 1)]),
     ).scan().entries;
     expect(entries.find((entry) => entry.skillId === "valid")?.tools).toEqual([
@@ -334,7 +334,7 @@ describe("ApplicationSkillCatalog", () => {
         ],
       }),
     );
-    const catalog = new ApplicationSkillCatalog(
+    const catalog = new LocalSkillCatalog(
       writeConfig(path.join(directory, "config.json"), [
         root("workspace", rootDirectory, "workspace", 1),
       ]),

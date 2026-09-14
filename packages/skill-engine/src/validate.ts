@@ -1,6 +1,6 @@
 // skillManifest 校验（config-schema-spec §6 Schema 5）：ajv2020 严格模式 + 语义校验。
 import Ajv2020 from "ajv/dist/2020";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 import { isKnownVariable } from "./catalog";
 import type { SkillManifest } from "./types";
 
@@ -13,7 +13,9 @@ const SCHEMA = {
     id: { type: "string", pattern: "^[a-z][a-z0-9._-]*$" },
     name: { type: "string" },
     version: { type: "string", pattern: "^\\d+\\.\\d+\\.\\d+$" },
-    bindTo: { enum: ["n3.log-analysis", "n8.code-fix", "n12.commit", "n16.transition"] },
+    bindTo: {
+      enum: ["n2.log-download", "n3.log-analysis", "n8.code-fix", "n12.commit", "n16.transition"],
+    },
     prompt: { type: "string" },
     variables: {
       type: "object",
@@ -54,6 +56,22 @@ const SCHEMA = {
         provider: { type: "string" },
       },
     },
+    scripts: {
+      type: "array",
+      maxItems: 32,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          path: { type: "string", pattern: "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+\\.py$" },
+          language: { const: "python" },
+          content: { type: "string", maxLength: 262144 },
+          sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+          size: { type: "integer", minimum: 0, maximum: 262144 },
+        },
+        required: ["path", "language", "content", "sha256", "size"],
+      },
+    },
     requiresApproval: { type: "boolean", default: true },
   },
   required: ["skillManifest", "id", "name", "version", "bindTo"],
@@ -67,36 +85,8 @@ export interface ValidationIssue {
   message: string;
 }
 
-const LEGACY_APPLICATION_SKILL_FIELDS = new Set([
-  "scripts",
-  "python",
-  "runtime",
-  "tools",
-  "entry",
-  "entrypoint",
-  "capabilities",
-  "requirements",
-]);
-
-function legacyApplicationSkillIssues(data: unknown): ValidationIssue[] {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return [];
-  for (const field of LEGACY_APPLICATION_SKILL_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(data, field)) {
-      return [{
-        path: `/${field}`,
-        message:
-          `Legacy Application Skill field "${field}" is unsupported in Node Skill manifests; ` +
-          "migrate executable behavior to a configured Application Skill Root and declared Tool.",
-      }];
-    }
-  }
-  return [];
-}
-
 /** Schema 校验（additionalProperties 严格拒绝，逐字段定位）。 */
 export function validateManifest(data: unknown): ValidationIssue[] {
-  const legacyIssues = legacyApplicationSkillIssues(data);
-  if (legacyIssues.length > 0) return legacyIssues;
   if (validate(data)) return [];
   return (validate.errors ?? []).map((e) => {
     // 缺必填/多余字段的定位：把字段名映射进 path（契约 §6 逐字段定位）。
@@ -148,6 +138,14 @@ export function semanticValidate(
       path: "/model/provider",
       message: "provider 不在 llm.providers 注册表: " + provider,
     });
+  }
+  for (const [index, rule] of (manifest.rules ?? []).entries()) {
+    if (!rule.pattern) continue;
+    try {
+      new RegExp(rule.pattern);
+    } catch {
+      issues.push({ path: `/rules/${index}/pattern`, message: "无效正则表达式" });
+    }
   }
   return issues;
 }

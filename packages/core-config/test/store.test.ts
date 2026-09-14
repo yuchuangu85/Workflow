@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { ConfigStore, projectConfigFile } from "../src/store";
+import { ConfigStore, projectConfigFile, semanticIssues } from "../src/store";
 
 const base = {
   version: 1,
@@ -47,6 +47,210 @@ describe("ConfigStore（S1）", () => {
     expect(second.source).toBe("fallback");
     expect(second.config.logging?.retentionDays).toBe(7);
     expect(second.warnings.length).toBeGreaterThan(0);
+  });
+
+  it("语义校验：default/fallback provider、CLI allow-list、origin 和 endpoint 必须一致", () => {
+    const config = {
+      ...base,
+      llm: {
+        default: "missing",
+        allowedCliCommands: ["claude"],
+        allowedExternalOrigins: ["https://api.example.com/path"],
+        providers: [
+          { id: "cli", kind: "cli" as const, command: "claude" },
+          { id: "api", kind: "api" as const, baseUrl: "ftp://api.example.com/v1" },
+        ],
+        fallback: {
+          enabled: true,
+          providerIds: ["missing"],
+          requireExplicitApproval: true as const,
+        },
+      },
+    };
+    const issues = semanticIssues(config);
+    expect(issues.some((w) => w.path === "/llm/default")).toBe(true);
+    expect(issues.some((w) => w.path === "/llm/fallback/providerIds")).toBe(true);
+    expect(issues.some((w) => w.path.includes("allowedCliCommands"))).toBe(true);
+    expect(issues.some((w) => w.path.includes("allowedExternalOrigins"))).toBe(true);
+    expect(issues.some((w) => w.path.includes("/baseUrl"))).toBe(true);
+
+    expect(
+      semanticIssues({
+        ...base,
+        llm: {
+          default: "cli",
+          allowExternalApi: true,
+          allowedCliCommands: ["/usr/local/bin/claude"],
+          providers: [{ id: "cli", kind: "cli", command: "/usr/local/bin/claude" }],
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it("CLI 同时要求命令 allow-list 和 allowExternalApi，且不能与 origin allow-list 共存", () => {
+    const cliConfig = (overrides: Record<string, unknown> = {}) => ({
+      ...base,
+      llm: {
+        default: "cli",
+        providers: [{ id: "cli", kind: "cli" as const, command: "/usr/local/bin/claude" }],
+        ...overrides,
+      },
+    });
+    const noTrust = semanticIssues(cliConfig());
+    expect(noTrust.some((issue) => issue.message.includes("allowedCliCommands"))).toBe(true);
+    expect(noTrust.some((issue) => issue.message.includes("allowExternalApi=true"))).toBe(true);
+
+    expect(
+      semanticIssues(
+        cliConfig({
+          allowExternalApi: true,
+          allowedCliCommands: ["/usr/local/bin/claude"],
+        }),
+      ),
+    ).toEqual([]);
+
+    const originRestricted = semanticIssues(
+      cliConfig({
+        allowExternalApi: true,
+        allowedCliCommands: ["/usr/local/bin/claude"],
+        allowedExternalOrigins: [],
+      }),
+    );
+    expect(originRestricted.some((issue) => issue.message.includes("禁止使用 CLI"))).toBe(true);
+  });
+
+  it("allowExternalApi 控制公网 endpoint，缺省 origin 列表允许显式目的地，存在时精确限制", () => {
+    const endpointConfig = (allowExternalApi: boolean, allowedExternalOrigins?: string[]) => ({
+      ...base,
+      llm: {
+        default: "api",
+        allowExternalApi,
+        ...(allowedExternalOrigins ? { allowedExternalOrigins } : {}),
+        providers: [{ id: "api", kind: "api" as const, baseUrl: "https://api.example.com/v1" }],
+      },
+    });
+    expect(
+      semanticIssues(endpointConfig(false)).some((issue) => issue.path.endsWith("/baseUrl")),
+    ).toBe(true);
+    expect(semanticIssues(endpointConfig(true))).toEqual([]);
+    expect(
+      semanticIssues(endpointConfig(true, ["https://other.example.com"])).some((issue) =>
+        issue.message.includes("allowedExternalOrigins"),
+      ),
+    ).toBe(true);
+    expect(semanticIssues(endpointConfig(true, ["https://api.example.com"]))).toEqual([]);
+    expect(
+      semanticIssues({
+        ...base,
+        llm: {
+          default: "local",
+          providers: [{ id: "local", kind: "api", baseUrl: "http://127.0.0.1:8787/v1" }],
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it("仅明确本地地址免 allowExternalApi，未知 .internal/.local host 仍按外部目的地处理", () => {
+    for (const endpoint of [
+      "http://localhost:8787/v1",
+      "http://127.42.0.1:8787/v1",
+      "http://10.0.0.1/v1",
+      "http://172.16.0.1/v1",
+      "http://172.31.255.255/v1",
+      "http://192.168.1.1/v1",
+      "http://[::1]:8787/v1",
+      "http://[fc00::1]/v1",
+      "http://[fd00::1]/v1",
+    ]) {
+      expect(
+        semanticIssues({
+          ...base,
+          llm: { default: "api", providers: [{ id: "api", kind: "api", baseUrl: endpoint }] },
+        }),
+      ).toEqual([]);
+    }
+
+    for (const endpoint of [
+      "http://service.internal/v1",
+      "http://service.local/v1",
+      "http://169.254.1.1/v1",
+      "http://[fe80::1]/v1",
+    ]) {
+      expect(
+        semanticIssues({
+          ...base,
+          llm: { default: "api", providers: [{ id: "api", kind: "api", baseUrl: endpoint }] },
+        }).some((issue) => issue.message.includes("allowExternalApi=true")),
+      ).toBe(true);
+    }
+  });
+
+  it("provider endpoint 拒绝 userinfo 和 hash，但允许普通 query", () => {
+    for (const endpoint of [
+      "https://user:pass@api.example.com/v1",
+      "https://api.example.com/v1#fragment",
+    ]) {
+      expect(
+        semanticIssues({
+          ...base,
+          llm: {
+            default: "api",
+            allowExternalApi: true,
+            providers: [{ id: "api", kind: "api", baseUrl: endpoint }],
+          },
+        }).some((issue) => issue.message.includes("HTTP(S)")),
+      ).toBe(true);
+    }
+    expect(
+      semanticIssues({
+        ...base,
+        llm: {
+          default: "api",
+          allowExternalApi: true,
+          providers: [{ id: "api", kind: "api", baseUrl: "https://api.example.com/v1?mode=test" }],
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it("origin allow-list 拒绝 userinfo、query、fragment、路径和非 canonical origin", () => {
+    for (const origin of [
+      "https://user:pass@api.example.com",
+      "https://api.example.com?token=1",
+      "https://api.example.com#fragment",
+      "https://api.example.com/v1",
+      "https://api.example.com/",
+      "ftp://api.example.com",
+      "http://127.0.0.1:8787",
+      "http://localhost:8787",
+    ]) {
+      const issues = semanticIssues({
+        ...base,
+        llm: {
+          default: "api",
+          providers: [{ id: "api", kind: "api" }],
+          allowedExternalOrigins: [origin],
+        },
+      });
+      expect(issues.some((issue) => issue.path.includes("allowedExternalOrigins"))).toBe(true);
+    }
+  });
+
+  it("运行时 pricing 拒绝 NaN 和 Infinity", () => {
+    const issues = semanticIssues({
+      ...base,
+      llm: {
+        default: "api",
+        providers: [{ id: "api", kind: "api" }],
+        pricingUsdPerMillionTokens: {
+          m: { prompt: Number.NaN, completion: Number.POSITIVE_INFINITY },
+        },
+      },
+    });
+    expect(issues.map((issue) => issue.path)).toEqual([
+      "/llm/pricingUsdPerMillionTokens/m/prompt",
+      "/llm/pricingUsdPerMillionTokens/m/completion",
+    ]);
   });
 
   it("语义校验：llm.default 必须存在", () => {

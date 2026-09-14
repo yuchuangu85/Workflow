@@ -73,6 +73,8 @@ export interface ToolLoopProviderInput {
   messages: readonly ToolLoopMessage[];
   /** Results produced after the immediately preceding assistant Turn. */
   toolResults: readonly AgentToolResult[];
+  /** Task-owned cancellation signal; never serialized into AgentContext or trace data. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -267,6 +269,8 @@ export interface ToolLoopRunOptions {
   recovery?: ToolLoopRecoveryPlan;
   /** A task-owned cancellation signal checked before and after every execution. */
   isCancelled?: () => boolean;
+  /** Transport cancellation signal, kept outside serialized messages. */
+  signal?: AbortSignal;
 }
 
 export interface ToolLoopRunResult {
@@ -874,7 +878,9 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
         turn: providerTurn,
         messages,
         toolResults: nextTurnResults,
+        ...(options.signal ? { signal: options.signal } : {}),
       });
+      if (cancelled()) return stop("partial", "cancelled");
       await options.onProviderTurn?.({
         phase: "completed",
         turn: providerTurn,
@@ -882,6 +888,7 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
         ...(turn.fallbackUsed ? { fallbackUsed: [...turn.fallbackUsed] } : {}),
       });
     } catch (error) {
+      if (cancelled()) return stop("partial", "cancelled");
       await options.onProviderTurn?.({ phase: "failed", turn: providerTurn });
       return stop("failed", "provider_error", {
         message: error instanceof Error ? error.message : String(error),

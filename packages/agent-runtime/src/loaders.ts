@@ -2,6 +2,13 @@
 import * as fs from "fs";
 import * as path from "path";
 import { createLogger } from "@jira/shared-telemetry";
+import { createIsolatedPluginAgent } from "./isolated-plugin-runtime";
+import type { LoadPluginFileOptions } from "./isolated-plugin-protocol";
+export type {
+  LoadPluginFileOptions,
+  PluginHostExecutionPolicy,
+  PluginToolBroker,
+} from "./isolated-plugin-protocol";
 import type {
   Agent,
   AgentContext,
@@ -53,8 +60,12 @@ export function loadDeclarative(manifest: DeclarativeManifest, analyzer: Analyze
   };
   return {
     descriptor,
-    analyze: (ctx: AgentContext): Promise<AgentResult> =>
-      analyzer.analyze({ descriptor, analyze: () => Promise.reject(new Error("unused")) }, ctx),
+    analyze: (ctx: AgentContext, options): Promise<AgentResult> =>
+      analyzer.analyze(
+        { descriptor, analyze: () => Promise.reject(new Error("unused")) },
+        ctx,
+        options,
+      ),
   };
 }
 
@@ -82,12 +93,7 @@ export function loadDeclarativeDir(dir: string, analyzer: Analyzer): Agent[] {
   return out;
 }
 
-// 方式 B：代码插件（ESM 动态加载）。受限环境在 S10 补齐；此处做存在性与导出校验。
-export async function loadPluginFile(file: string): Promise<Agent> {
-  const mod = (await import(file)) as { default?: Agent; agent?: Agent };
-  const agent = mod.default ?? mod.agent;
-  if (!agent || typeof agent.analyze !== "function" || !agent.descriptor) {
-    throw new Error("插件导出非法（需 default/agent 导出 Agent）: " + file);
-  }
-  return agent;
+// 方式 B：代码插件。仅供 trusted host 显式调用；导入与执行始终发生在 fail-closed OS 沙箱子进程。
+export async function loadPluginFile(file: string, options: LoadPluginFileOptions): Promise<Agent> {
+  return createIsolatedPluginAgent(file, options);
 }

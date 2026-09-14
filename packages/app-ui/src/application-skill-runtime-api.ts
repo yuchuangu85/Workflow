@@ -6,7 +6,7 @@ import {
   type ApplicationSkillToolRunDto,
   type ApplicationSkillTrustGrantDto,
   type TestApplicationSkillToolDto,
-} from "@mx/shared-ipc";
+} from "@jira/shared-ipc";
 import type { IpcBridge } from "./bridge";
 
 async function invoke<T>(bridge: IpcBridge, channel: string, payload: unknown): Promise<T> {

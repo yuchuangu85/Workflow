@@ -2,8 +2,9 @@
 import * as fs from "fs";
 import * as path from "path";
 import { EventEmitter } from "events";
+import { isIP } from "node:net";
 import { watch, type FSWatcher } from "chokidar";
-import { createLogger } from "@mx/shared-telemetry";
+import { createLogger } from "@jira/shared-telemetry";
 import { validateConfig } from "./schema";
 import type { ValidationIssue } from "./schema";
 import type { AppConfig } from "./types";
@@ -58,17 +59,172 @@ function shallowDiff(a: AppConfig, b: AppConfig): string[] {
   return diff;
 }
 
+function isAbsoluteExecutablePath(value: string): boolean {
+  return /^(?:\/|[A-Za-z]:[\\/])/.test(value);
+}
+
+function requiresExternalApi(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) {
+    const [a, b] = host.split(".").map(Number);
+    return !(
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  if (ipVersion === 6) {
+    return !(host === "::1" || host.startsWith("fc") || host.startsWith("fd"));
+  }
+  return host !== "localhost";
+}
+
+function canonicalHttpOrigin(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || url.search || url.hash || url.pathname !== "/") return null;
+    if (url.origin !== value || !requiresExternalApi(url.hostname)) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+function validateHttpEndpoint(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      !url.username &&
+      !url.password &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function semanticIssues(config: AppConfig): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
-  const providers = config.llm?.providers ?? [];
-  if (config.llm && !providers.some((p) => p.id === config.llm?.default)) {
+  const llm = config.llm;
+  const providers = llm?.providers ?? [];
+  if (llm && !providers.some((p) => p.id === llm.default)) {
     issues.push({ path: "/llm/default", message: "默认 provider 不存在于 providers 列表" });
+  }
+  const allowedCliCommands = llm?.allowedCliCommands;
+  for (const [index, command] of (allowedCliCommands ?? []).entries()) {
+    if (!isAbsoluteExecutablePath(command)) {
+      issues.push({
+        path: `/llm/allowedCliCommands/${index}`,
+        message: "允许的 CLI command 必须是绝对路径",
+      });
+    }
+  }
+  const allowedOrigins = llm?.allowedExternalOrigins;
+  const canonicalAllowedOrigins = new Set<string>();
+  for (const [index, origin] of (allowedOrigins ?? []).entries()) {
+    const canonical = canonicalHttpOrigin(origin);
+    if (!canonical) {
+      issues.push({
+        path: `/llm/allowedExternalOrigins/${index}`,
+        message: "外部 origin 必须是 canonical HTTP(S) origin",
+      });
+    } else {
+      canonicalAllowedOrigins.add(canonical);
+    }
+  }
+  for (const [index, provider] of providers.entries()) {
+    if (provider.baseUrl && !validateHttpEndpoint(provider.baseUrl)) {
+      issues.push({
+        path: `/llm/providers/${index}/baseUrl`,
+        message: "provider endpoint 只支持 HTTP(S)",
+      });
+    }
+    if (provider.kind === "cli") {
+      if (!provider.command || !isAbsoluteExecutablePath(provider.command)) {
+        issues.push({
+          path: `/llm/providers/${index}/command`,
+          message: "CLI command 必须是绝对路径",
+        });
+      } else if (!allowedCliCommands?.includes(provider.command)) {
+        issues.push({
+          path: `/llm/providers/${index}/command`,
+          message: "CLI command 未包含在 allowedCliCommands 显式 allow-list 中",
+        });
+      }
+      if (!llm?.allowExternalApi) {
+        issues.push({
+          path: `/llm/providers/${index}`,
+          message: "CLI provider 无法提供网络隔离，必须显式设置 allowExternalApi=true",
+        });
+      }
+      if (allowedOrigins !== undefined) {
+        issues.push({
+          path: `/llm/providers/${index}`,
+          message:
+            "CLI provider 无法强制 allowedExternalOrigins，配置 origin allow-list 时禁止使用 CLI",
+        });
+      }
+    }
+    if (provider.baseUrl && validateHttpEndpoint(provider.baseUrl)) {
+      const endpoint = new URL(provider.baseUrl);
+      if (requiresExternalApi(endpoint.hostname) && !llm?.allowExternalApi) {
+        issues.push({
+          path: `/llm/providers/${index}/baseUrl`,
+          message: "公网 provider endpoint 需要 allowExternalApi=true",
+        });
+      } else if (
+        requiresExternalApi(endpoint.hostname) &&
+        allowedOrigins !== undefined &&
+        !canonicalAllowedOrigins.has(endpoint.origin)
+      ) {
+        issues.push({
+          path: `/llm/providers/${index}/baseUrl`,
+          message: "provider endpoint origin 不在 allowedExternalOrigins 中",
+        });
+      }
+    }
+  }
+  for (const [model, rates] of Object.entries(llm?.pricingUsdPerMillionTokens ?? {})) {
+    if (!Number.isFinite(rates.prompt) || rates.prompt < 0) {
+      issues.push({
+        path: `/llm/pricingUsdPerMillionTokens/${model}/prompt`,
+        message: "pricing prompt 必须是有限的非负数",
+      });
+    }
+    if (!Number.isFinite(rates.completion) || rates.completion < 0) {
+      issues.push({
+        path: `/llm/pricingUsdPerMillionTokens/${model}/completion`,
+        message: "pricing completion 必须是有限的非负数",
+      });
+    }
   }
   const seen = new Set<string>();
   for (const p of providers) {
     if (seen.has(p.id))
       issues.push({ path: "/llm/providers", message: "provider id 重复: " + p.id });
     seen.add(p.id);
+  }
+  const fallback = llm?.fallback;
+  if (fallback) {
+    const providerIds = new Set(providers.map((provider) => provider.id));
+    if (fallback.enabled && fallback.providerIds.length === 0) {
+      issues.push({
+        path: "/llm/fallback/providerIds",
+        message: "启用 fallback 时必须显式列出 providerIds",
+      });
+    }
+    for (const id of fallback.providerIds) {
+      if (!providerIds.has(id)) {
+        issues.push({
+          path: "/llm/fallback/providerIds",
+          message: "fallback provider 不存在: " + id,
+        });
+      }
+    }
   }
   const repos = config.repositories ?? [];
   const repoIds = new Set(repos.map((r) => r.id));

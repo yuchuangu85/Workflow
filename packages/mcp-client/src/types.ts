@@ -1,6 +1,19 @@
 // MCP 协议与配置类型（MCP 分册 §3.2 / 协议 JSON-RPC 消息）。
 export type McpTransportKind = "stdio" | "http" | "sse";
 
+export interface McpToolPolicy {
+  mode: "allow" | "deny";
+  list: string[];
+  /** Host-authored tool names that require an approval callback before dispatch. */
+  requiresApproval?: string[];
+}
+
+export interface McpToolQuota {
+  qps?: number;
+  dailyLimit?: number;
+  maxConcurrent?: number;
+}
+
 export interface McpServerConfig {
   id: string;
   name?: string;
@@ -14,7 +27,8 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   auth?: string;
   namespace?: string;
-  toolPolicy?: { mode: "allow" | "deny"; list: string[] };
+  toolPolicy?: McpToolPolicy;
+  quota?: McpToolQuota;
   status?: "active" | "inspect";
   timeout?: { connectMs?: number; requestMs?: number };
   retry?: { max?: number; backoffMs?: number };
@@ -32,6 +46,9 @@ export interface McpConfig {
     healthCheck?: { enabled?: boolean; intervalMs?: number };
   };
   servers: McpServerConfig[];
+  routing?: {
+    capabilities: Record<string, { providers: string[] }>;
+  };
   /** 被用户删除的内置服务器 id：阻止启动播种反复复活（见 config-store.seedBuiltins）。 */
   removedBuiltins?: string[];
 }

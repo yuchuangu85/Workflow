@@ -73,6 +73,15 @@ applicationSkill.list
 
 这是一条**Electron 主进程 IPC 集成路径**，不是 Playwright 驱动的 renderer UI 自动化。renderer UI 的点击/视觉 E2E 尚无仓库内 harness；在其落地前不得将本用例描述为完整 GUI E2E。
 
+`configured-agent-tool-loop.test.ts` 额外覆盖生产 Tool Loop 装配的协议级闭环：本地 loopback
+OpenAI-compatible HTTP Provider 依次返回 `load_skill` 和 `run_skill_script`；`AgentService` 经
+`createConfiguredAgentToolLoop()` 创建不可变 Activation、调用真实 Python、把含 Artifact handle 的
+Tool Result 回传给下一 Provider turn，并只在第三轮返回合法 `AgentResult`。该用例还断言
+Tool Loop 生命周期（turn/tool-call/tool-result/stopped）和 Provider 请求不包含绝对 Root 或 stderr。
+
+这证明的是**真实 LlmClient HTTP transport 与 host Python Runner 的可重复协议集成**，不等同于某个
+外部 SaaS 账号、模型或 macOS Docker/Podman 环境的发布验收；它们仍需要各自独立的凭证/平台证据。
+
 ## 5. 审计关联与脱敏
 
 TaskRunner 的持久化关系如下：

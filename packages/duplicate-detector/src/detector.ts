@@ -1,6 +1,6 @@
 // 重复问题检测（主设计 D13 + UI §5.3）：特征抽取 → 召回（向量+规则加权）→ 判定 → 聚类。
-import type { EmbeddingProvider } from "@mx/source-index";
-import { createLogger } from "@mx/shared-telemetry";
+import type { EmbeddingProvider } from "@jira/source-index";
+import { createLogger } from "@jira/shared-telemetry";
 
 const log = createLogger("dup.detect");
 
@@ -61,6 +61,8 @@ function djb2(s: string): number {
 }
 
 export class TextEmbeddingProvider implements EmbeddingProvider {
+  readonly model = "text-token-hash";
+  readonly version = "1";
   readonly dimensions = 256;
 
   async embed(texts: string[]): Promise<number[][]> {

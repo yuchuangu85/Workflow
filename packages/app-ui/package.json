@@ -1,5 +1,5 @@
 {
-  "name": "@mx/app-ui",
+  "name": "@jira/app-ui",
   "version": "0.1.0",
   "private": true,
   "scripts": {
@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@mx/shared-ipc": "workspace:*",
+    "@jira/shared-ipc": "workspace:*",
     "dompurify": "3.4.14",
     "i18next": "^26.4.0",
     "react": "^18.3.1",

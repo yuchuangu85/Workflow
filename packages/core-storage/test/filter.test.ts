@@ -6,8 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db";
 import { TicketDao, FilterDao, PullStateDao } from "../src/daos";
 import { compileFilterSql, localStatusPhases } from "../src/filter";
-import { filterFingerprint } from "@mx/shared-ipc";
-import type { FilterCondition } from "@mx/shared-ipc";
+import { filterFingerprint } from "@jira/shared-ipc";
+import type { FilterCondition } from "@jira/shared-ipc";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-filter-"));
 const db = openDatabase(path.join(dir, "t.db"));

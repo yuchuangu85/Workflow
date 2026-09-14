@@ -4,6 +4,53 @@ import type { IpcBridge } from "../bridge";
 import { duplicateApi } from "../bridge";
 import type { DupGroupView, DupResultView } from "../bridge";
 
+const PENDING_MUTATION_PREFIX = "mx.duplicate.pending.";
+
+type DuplicateIntent = {
+  groupId: string;
+  action: string;
+  params?: Record<string, unknown>;
+};
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+async function pendingMutationStorageKey(intent: DuplicateIntent): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(canonicalJson(intent)),
+  );
+  const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+  return PENDING_MUTATION_PREFIX + hash;
+}
+
+async function acquireIdempotencyKey(
+  intent: DuplicateIntent,
+): Promise<{ idempotencyKey: string; storageKey: string }> {
+  const storageKey = await pendingMutationStorageKey(intent);
+  const existing = localStorage.getItem(storageKey);
+  if (existing) return { idempotencyKey: existing, storageKey };
+
+  const idempotencyKey = globalThis.crypto.randomUUID();
+  localStorage.setItem(storageKey, idempotencyKey);
+  if (localStorage.getItem(storageKey) !== idempotencyKey) {
+    throw new Error("无法持久化操作标识，已阻止提交");
+  }
+  return { idempotencyKey, storageKey };
+}
+
 interface Props {
   bridge: IpcBridge;
   /** byKey=按单号；batch=一键获取（当前筛选条件内批量扫描）。 */
@@ -78,8 +125,11 @@ export function DuplicatePanel(props: Props): JSX.Element {
     action: string,
     params?: Record<string, unknown>,
   ): Promise<void> => {
+    const intent = { groupId: group.id, action, params };
     try {
-      const res = await dups.confirm({ groupId: group.id, action, params });
+      const { idempotencyKey, storageKey } = await acquireIdempotencyKey(intent);
+      const res = await dups.confirm({ ...intent, idempotencyKey });
+      localStorage.removeItem(storageKey);
       setCloneResult("已创建新单: " + (res.newKey ?? ""));
       setCloneFor(null);
     } catch (err) {

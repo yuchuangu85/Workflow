@@ -8,7 +8,7 @@ import {
   type LocalAgentRefreshRequest,
   type LocalAgentRemoveRequest,
   type LocalAgentTestRequest,
-} from "@mx/shared-ipc";
+} from "@jira/shared-ipc";
 import { LocalAgentService } from "./local-agent-service";
 
 export interface LocalAgentIpcMain {

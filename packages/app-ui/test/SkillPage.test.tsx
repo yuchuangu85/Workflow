@@ -1,5 +1,5 @@
 // Skill 管理页组件测试（S18：列表/删除二次确认/测试渲染）。
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { IpcBridge, SkillEntryView } from "../src/bridge";
 import { SkillPage } from "../src/pages/SkillPage";
@@ -40,6 +40,40 @@ const entries: SkillEntryView[] = [
     },
   },
   {
+    id: "commit.project",
+    name: "项目提交 Skill",
+    bindTo: "n12.commit",
+    version: "1.0.0",
+    level: "project",
+    status: "enabled",
+    isDefault: false,
+    effective: true,
+    manifest: {
+      skillManifest: 1,
+      id: "commit.project",
+      name: "项目提交 Skill",
+      version: "1.0.0",
+      bindTo: "n12.commit",
+    },
+  },
+  {
+    id: "commit.trashed",
+    name: "已删除用户 Skill",
+    bindTo: "n12.commit",
+    version: "1.0.0",
+    level: "user",
+    status: "trashed",
+    isDefault: false,
+    effective: false,
+    manifest: {
+      skillManifest: 1,
+      id: "commit.trashed",
+      name: "已删除用户 Skill",
+      version: "1.0.0",
+      bindTo: "n12.commit",
+    },
+  },
+  {
     id: "transition.default",
     name: "默认走单规范",
     bindTo: "n16.transition",
@@ -63,15 +97,23 @@ function makeBridge(): { bridge: IpcBridge; calls: Array<{ channel: string; payl
   const bridge: IpcBridge = {
     invoke: async (channel, payload) => {
       calls.push({ channel, payload });
+      if (channel === "skillRoot.list" || channel === "skillRoot.rescan") {
+        return { ok: true, data: [] };
+      }
       if (channel === "skill.list") return { ok: true, data: entries };
       if (
         channel === "skill.delete" ||
         channel === "skill.restore" ||
+        channel === "skill.purge" ||
+        channel === "skill.save" ||
         channel === "skill.setEnabled" ||
         channel === "skill.setDefault" ||
         channel === "skill.rebind"
       ) {
         return { ok: true, data: { ok: true } };
+      }
+      if (channel === "skill.export") {
+        return { ok: true, data: JSON.stringify({ skillManifest: 1 }) };
       }
       if (channel === "skill.importDirectory") {
         return {
@@ -106,18 +148,44 @@ function makeBridge(): { bridge: IpcBridge; calls: Array<{ channel: string; payl
 }
 
 describe("SkillPage（S18）", () => {
+  it("每次 list 返回新数组时只加载一次，避免 effect 自触发", async () => {
+    let listCalls = 0;
+    const bridge: IpcBridge = {
+      invoke: async (channel) => {
+        if (channel === "skill.list") {
+          listCalls += 1;
+          return { ok: true, data: entries.map((entry) => ({ ...entry })) };
+        }
+        if (channel === "skillRoot.list" || channel === "skillRoot.rescan") {
+          return { ok: true, data: [] };
+        }
+        return { ok: true, data: {} };
+      },
+      on: () => () => undefined,
+    };
+
+    render(<SkillPage bridge={bridge} />);
+    await screen.findByText("默认提交规范");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(listCalls).toBe(1);
+  });
+
   it("渲染分组列表与回收站", async () => {
     const { bridge } = makeBridge();
     render(<SkillPage bridge={bridge} />);
     expect(await screen.findByText("默认提交规范")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "n2.log-download（日志下载）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n3.log-analysis（日志分析）" })).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Application Skill Roots" })).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Node Skills" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n8.code-fix（代码修复）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n12.commit（提交）" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "n16.transition（走单）" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Application Skill Roots" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Node Skills" })).toBeTruthy();
     expect(screen.getByText(/默认走单规范/)).toBeTruthy(); // 回收站
-    expect(screen.getByText("恢复")).toBeTruthy();
+    expect(screen.getAllByText("恢复")).toHaveLength(2);
   });
 
   it("删除二次确认弹窗 → 确认调用 skill.delete", async () => {
@@ -129,7 +197,10 @@ describe("SkillPage（S18）", () => {
     expect(await screen.findByText("确认删除（二次确认）")).toBeTruthy();
     fireEvent.click(screen.getByText("确认删除"));
     await vi.waitFor(() => {
-      expect(calls.some((c) => c.channel === "skill.delete")).toBe(true);
+      expect(calls).toContainEqual({
+        channel: "skill.delete",
+        payload: { id: "commit.conventional", level: "builtin" },
+      });
     });
   });
 
@@ -145,8 +216,73 @@ describe("SkillPage（S18）", () => {
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "skill.rebind",
-        payload: { id: "folder.review-helper", bindTo: "n8.code-fix" },
+        payload: { id: "folder.review-helper", bindTo: "n8.code-fix", level: "user" },
       });
+    });
+  });
+
+  it("所有 Node Skill 行级操作携带精确 level", async () => {
+    const { bridge, calls } = makeBridge();
+    render(<SkillPage bridge={bridge} />);
+
+    const userRow = (await screen.findByText("导入的审查 Skill")).closest("tr");
+    expect(userRow).not.toBeNull();
+    fireEvent.click(within(userRow!).getByRole("button", { name: "设为默认" }));
+    fireEvent.click(within(userRow!).getByRole("button", { name: "禁用" }));
+    fireEvent.click(within(userRow!).getByRole("button", { name: "导出" }));
+
+    fireEvent.click(within(userRow!).getByRole("button", { name: "编辑" }));
+    fireEvent.click(await screen.findByRole("button", { name: /保存/ }));
+
+    const projectRow = (await screen.findByText("项目提交 Skill")).closest("tr");
+    expect(projectRow).not.toBeNull();
+    fireEvent.click(within(projectRow!).getByRole("button", { name: "编辑" }));
+    fireEvent.click(await screen.findByRole("button", { name: /保存/ }));
+
+    const trashed = screen.getByText(/已删除用户 Skill/).parentElement;
+    expect(trashed).not.toBeNull();
+    fireEvent.click(within(trashed!).getByRole("button", { name: "恢复" }));
+    fireEvent.click(within(trashed!).getByRole("button", { name: "永久删除" }));
+
+    await vi.waitFor(() => {
+      expect(calls).toEqual(
+        expect.arrayContaining([
+          {
+            channel: "skill.setDefault",
+            payload: { bindTo: "n12.commit", id: "folder.review-helper", level: "user" },
+          },
+          {
+            channel: "skill.setEnabled",
+            payload: { id: "folder.review-helper", enabled: false, level: "user" },
+          },
+          {
+            channel: "skill.export",
+            payload: { id: "folder.review-helper", level: "user" },
+          },
+          expect.objectContaining({
+            channel: "skill.save",
+            payload: expect.objectContaining({
+              manifest: expect.objectContaining({ id: "folder.review-helper" }),
+              level: "user",
+            }),
+          }),
+          expect.objectContaining({
+            channel: "skill.save",
+            payload: expect.objectContaining({
+              manifest: expect.objectContaining({ id: "commit.project" }),
+              level: "project",
+            }),
+          }),
+          {
+            channel: "skill.restore",
+            payload: { id: "commit.trashed", level: "user" },
+          },
+          {
+            channel: "skill.purge",
+            payload: { id: "commit.trashed", level: "user" },
+          },
+        ]),
+      );
     });
   });
 
@@ -156,17 +292,19 @@ describe("SkillPage（S18）", () => {
     await screen.findByText("默认提交规范");
 
     fireEvent.change(screen.getByLabelText("Skill 文件夹导入节点"), {
-      target: { value: "n3.log-analysis" },
+      target: { value: "n2.log-download" },
     });
     fireEvent.click(screen.getByRole("button", { name: "选择 Skill 文件夹导入" }));
 
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "skill.importDirectory",
-        payload: { bindTo: "n3.log-analysis" },
+        payload: { bindTo: "n2.log-download" },
       });
     });
-    expect(await screen.findByText(/已从 \/skills\/review-helper 导入 folder.review-helper/)).toBeTruthy();
+    expect(
+      await screen.findByText(/已从 \/skills\/review-helper 导入 folder.review-helper/),
+    ).toBeTruthy();
   });
 
   it("新建编辑 → 测试渲染展示输出", async () => {

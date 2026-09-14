@@ -10,24 +10,30 @@
       "additionalProperties": false,
       "properties": {
         "instanceUrl": { "type": "string", "format": "uri" },
+        "deployment": { "enum": ["auto", "cloud", "server"], "default": "auto" },
+        "auth": {
+          "oneOf": [
+            { "type": "object", "required": ["type"], "additionalProperties": false, "properties": { "type": { "const": "bearer" } } },
+            {
+              "type": "object",
+              "required": ["type", "email"],
+              "additionalProperties": false,
+              "properties": { "type": { "const": "basic" }, "email": { "type": "string", "format": "email" } }
+            }
+          ]
+        },
         "defaultProject": { "type": "string" }
       },
       "required": ["instanceUrl"]
     },
     "llm": { "$ref": "#/$defs/llm" },
     "repositories": { "type": "array", "items": { "$ref": "#/$defs/repository" } },
-    "projectRepoMapping": {
-      "type": "object",
-      "additionalProperties": { "type": "array", "items": { "type": "string" } }
-    },
+    "projectRepoMapping": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
     "logging": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "levels": {
-          "type": "object",
-          "additionalProperties": { "enum": ["trace", "debug", "info", "warn", "error", "fatal"] }
-        },
+        "levels": { "type": "object", "additionalProperties": { "enum": ["trace", "debug", "info", "warn", "error", "fatal"] } },
         "retentionDays": { "type": "integer", "minimum": 1, "default": 7 },
         "maxDirMb": { "type": "integer", "minimum": 100, "default": 500 }
       }
@@ -42,29 +48,23 @@
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
-            "properties": {
-              "providers": {
-                "type": "array",
-                "items": { "type": "string", "pattern": "^(mcp|rest):[A-Za-z0-9._-]+$" }
-              }
-            },
+            "properties": { "providers": { "type": "array", "items": { "type": "string", "pattern": "^(mcp|rest):[A-Za-z0-9._-]+$" } } },
             "required": ["providers"]
           }
         }
       }
     },
-    "gate": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "approvalTtlSeconds": { "type": "integer", "minimum": 60, "default": 3600 }
-      }
-    },
+    "gate": { "type": "object", "additionalProperties": false, "properties": { "approvalTtlSeconds": { "type": "integer", "minimum": 60, "default": 3600 } } },
     "taskQueue": {
       "type": "object",
       "additionalProperties": false,
+      "properties": { "maxConcurrentTasks": { "type": "integer", "minimum": 1, "maximum": 5, "default": 3 } }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "maxConcurrentTasks": { "type": "integer", "minimum": 1, "maximum": 5, "default": 3 }
+        "mcp": { "type": "object", "additionalProperties": false, "properties": { "allowStdio": { "type": "boolean", "default": false } } }
       }
     },
     "workspace": {
@@ -72,23 +72,53 @@
       "additionalProperties": false,
       "properties": {
         "root": { "type": "string", "default": "~/.mx-jira-agent" },
-        "downloads": {
+        "downloads": { "type": "object", "additionalProperties": false, "properties": { "root": { "type": "string", "default": "~/Downloads" } } },
+        "reports": { "type": "object", "additionalProperties": false, "properties": { "root": { "type": "string", "default": "~/.mx-jira-agent/reports" } } },
+        "validation": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "root": { "type": "string", "default": "~/Downloads" }
-          }
-        },
-        "reports": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "root": { "type": "string", "default": "~/.mx-jira-agent/reports" }
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": { "type": "string", "minLength": 1 },
+                  "args": { "type": "array", "items": { "type": "string" } },
+                  "label": { "type": "string" },
+                  "timeoutMs": { "type": "integer", "minimum": 1000 }
+                },
+                "required": ["command"]
+              }
+            }
           }
         }
       }
     },
-    "skills": { "$ref": "#/$defs/applicationSkills" }
+    "skills": { "$ref": "#/$defs/applicationSkills" },
+    "scheduler": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "jobs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mcp.health": { "$ref": "#/$defs/schedulerJob" },
+            "jira.statusRefresh": { "$ref": "#/$defs/schedulerJob" },
+            "ticket.pullIncremental": { "$ref": "#/$defs/schedulerJob" },
+            "repo.sync": { "$ref": "#/$defs/schedulerJob" },
+            "index.incremental": { "$ref": "#/$defs/schedulerJob" },
+            "logs.rotation": { "$ref": "#/$defs/schedulerJob" },
+            "disk.watermark": { "$ref": "#/$defs/schedulerJob" },
+            "queue.tick": { "$ref": "#/$defs/schedulerJob" },
+            "scheduler.watchdog": { "$ref": "#/$defs/schedulerJob" }
+          }
+        }
+      }
+    }
   },
   "required": ["version"],
   "$defs": {
@@ -96,10 +126,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "roots": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/skillRoot" }
-        },
+        "roots": { "type": "array", "items": { "$ref": "#/$defs/skillRoot" } },
         "catalogProviders": {
           "type": "object",
           "additionalProperties": false,
@@ -107,9 +134,7 @@
             "mcpSkillLoader": {
               "type": "object",
               "additionalProperties": false,
-              "properties": {
-                "serverId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-              },
+              "properties": { "serverId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" } },
               "required": ["serverId"]
             }
           }
@@ -163,15 +188,30 @@
       "additionalProperties": false,
       "properties": {
         "default": { "type": "string" },
-        "allowExternalApi": { "type": "boolean", "default": false },
+        "allowExternalApi": { "type": "boolean", "default": false, "description": "Required for public or unknown API hosts and for every CLI provider." },
+        "allowedCliCommands": {
+          "type": "array",
+          "description": "Exact approved absolute executable paths; provider declarations do not imply trust.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "allowedExternalOrigins": {
+          "type": "array",
+          "description": "Exact enforceable HTTP(S) origins. When present, CLI providers are denied.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "pricingUsdPerMillionTokens": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "prompt": { "type": "number", "minimum": 0 }, "completion": { "type": "number", "minimum": 0 } },
+            "required": ["prompt", "completion"]
+          }
+        },
         "fallback": {
           "type": "object",
           "additionalProperties": false,
-          "properties": {
-            "enabled": { "type": "boolean" },
-            "providerIds": { "type": "array", "items": { "type": "string" } },
-            "requireExplicitApproval": { "const": true }
-          },
+          "properties": { "enabled": { "type": "boolean" }, "providerIds": { "type": "array", "items": { "type": "string" } }, "requireExplicitApproval": { "const": true } },
           "required": ["enabled", "providerIds", "requireExplicitApproval"]
         },
         "providers": {
@@ -185,6 +225,9 @@
               "protocol": { "enum": ["openai-compatible", "anthropic"] },
               "sdkVersion": { "type": "string" },
               "cliVersion": { "type": "string" },
+              "cliInputFormat": { "enum": ["text", "messages-json"] },
+              "cliOutputFormat": { "enum": ["auto", "text", "json", "claude-json", "codex-jsonl"] },
+              "cliPromptArgument": { "type": "boolean" },
               "baseUrl": { "type": "string", "format": "uri" },
               "apiKey": { "type": "string", "pattern": "^vault://[A-Za-z0-9][A-Za-z0-9._-]*$" },
               "provider": { "type": "string" },
@@ -203,13 +246,7 @@
                 "then": {
                   "properties": { "apiKey": {} },
                   "required": ["apiKey"],
-                  "anyOf": [
-                    { "properties": { "baseUrl": {} }, "required": ["baseUrl"] },
-                    {
-                      "properties": { "protocol": { "const": "anthropic" } },
-                      "required": ["protocol"]
-                    }
-                  ]
+                  "anyOf": [{ "properties": { "baseUrl": {} }, "required": ["baseUrl"] }, { "properties": { "protocol": { "const": "anthropic" } }, "required": ["protocol"] }]
                 }
               },
               {
@@ -241,15 +278,14 @@
       },
       "required": ["id", "kind"],
       "allOf": [
-        {
-          "if": { "properties": { "kind": { "const": "local" } }, "required": ["kind"] },
-          "then": { "properties": { "path": {} }, "required": ["path"] }
-        },
-        {
-          "if": { "properties": { "kind": { "const": "remote" } }, "required": ["kind"] },
-          "then": { "properties": { "url": {} }, "required": ["url"] }
-        }
+        { "if": { "properties": { "kind": { "const": "local" } }, "required": ["kind"] }, "then": { "properties": { "path": {} }, "required": ["path"] } },
+        { "if": { "properties": { "kind": { "const": "remote" } }, "required": ["kind"] }, "then": { "properties": { "url": {} }, "required": ["url"] } }
       ]
+    },
+    "schedulerJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" }, "intervalMs": { "type": "integer", "minimum": 500, "maximum": 604800000 } }
     }
   }
 }

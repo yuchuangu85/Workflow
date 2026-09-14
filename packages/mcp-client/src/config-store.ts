@@ -2,8 +2,11 @@
 import * as fs from "fs";
 import * as path from "path";
 import { EventEmitter } from "events";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { isCredentialFieldName, parseVaultRef } from "./secrets";
 import { watch, type FSWatcher } from "chokidar";
-import { createLogger } from "@mx/shared-telemetry";
+import { createLogger } from "@jira/shared-telemetry";
 import { semanticIssues, validateMcpConfig } from "./schema";
 import type { ValidationIssue } from "./schema";
 import type { McpConfig, McpServerConfig } from "./types";
@@ -40,8 +43,64 @@ function readRemovedBuiltins(config: McpConfig): string[] {
   return list.filter((x): x is string => typeof x === "string");
 }
 
+/** Validate legacy shape without granting permission to persist its plaintext credentials. */
+function validateLegacyShape(raw: unknown): void {
+  const sanitized: unknown = structuredClone(raw);
+  if (isMergeableObject(sanitized) && Array.isArray(sanitized.servers)) {
+    for (const server of sanitized.servers) {
+      if (!isMergeableObject(server)) continue;
+      for (const section of ["headers", "env"]) {
+        const fields = server[section];
+        if (!isMergeableObject(fields)) continue;
+        for (const [key, value] of Object.entries(fields)) {
+          if (
+            isCredentialFieldName(key) &&
+            typeof value === "string" &&
+            parseVaultRef(value) === null
+          ) {
+            fields[key] = "vault://legacy-validation-placeholder";
+          }
+        }
+      }
+      if (typeof server.auth === "string" && parseVaultRef(server.auth) === null) {
+        server.auth = "vault://legacy-validation-placeholder";
+      }
+    }
+  }
+  if (validateMcpConfig(sanitized).length > 0) {
+    throw new Error("遗留凭证迁移拒绝：原配置含非凭证校验错误");
+  }
+}
+
+function isSecretOnlyChange(before: unknown, after: unknown, keys: string[] = []): boolean {
+  if (isDeepStrictEqual(before, after)) return true;
+  const credentialPath =
+    keys[0] === "servers" &&
+    ((keys.length === 3 && keys[2] === "auth") ||
+      (keys.length === 4 &&
+        (keys[2] === "headers" || keys[2] === "env") &&
+        isCredentialFieldName(keys[3]!)));
+  if (credentialPath && typeof before === "string" && typeof after === "string") {
+    return parseVaultRef(before) === null && parseVaultRef(after) !== null;
+  }
+  if (!isMergeableObject(before) || !isMergeableObject(after)) {
+    if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length)
+      return false;
+    return before.every((value, index) =>
+      isSecretOnlyChange(value, after[index], [...keys, String(index)]),
+    );
+  }
+  if (!isDeepStrictEqual(Object.keys(before).sort(), Object.keys(after).sort())) return false;
+  return Object.keys(before).every((key) =>
+    isSecretOnlyChange(before[key], after[key], [...keys, key]),
+  );
+}
+
 export class McpConfigStore extends EventEmitter {
   private lastGood: McpConfig | null = null;
+  private watcher: FSWatcher | null = null;
+  private watcherReady: Promise<void> | null = null;
+  private stopWatchingFlight: Promise<void> | null = null;
 
   constructor(
     private readonly userFile: string,
@@ -60,6 +119,7 @@ export class McpConfigStore extends EventEmitter {
     const projectRaw = this.projectFile ? this.read(this.projectFile) : null;
     if (!userRaw && !projectRaw) {
       const empty: McpConfig = { version: 1, servers: [] };
+      this.lastGood = empty;
       return { config: empty, warnings: [], source: "loaded" };
     }
     const merged = deepMerge(
@@ -98,6 +158,67 @@ export class McpConfigStore extends EventEmitter {
     this.lastGood = next;
     if (diff.length > 0) this.emit("change", { config: next, diff });
     return { config: next, diff };
+  }
+
+  /**
+   * Host-only legacy migration. Never reads load()'s fallback or accepts general config edits.
+   * Project overlays are rejected rather than flattened into the user file. The transformer may
+   * write credentials to a local vault; it must not log them or send them over the network.
+   * Vault writes cannot be rolled back here if the file changes while the transformer is awaiting.
+   */
+  async migrateLegacySecrets(transform: (raw: unknown) => Promise<unknown>): Promise<boolean> {
+    if (this.projectFile !== undefined) {
+      throw new Error("遗留凭证迁移不支持 project 配置；不会覆盖或合并项目配置");
+    }
+    let original: Buffer;
+    try {
+      original = fs.readFileSync(this.userFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw new Error("遗留凭证迁移无法读取原配置");
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(original.toString("utf8")) as unknown;
+    } catch {
+      throw new Error("遗留凭证迁移拒绝：原配置不是有效 JSON");
+    }
+    validateLegacyShape(raw);
+    let transformed: unknown;
+    try {
+      const result = await transform(structuredClone(raw));
+      transformed = JSON.parse(JSON.stringify(result)) as unknown;
+      if (!isDeepStrictEqual(result, transformed)) throw new Error("non-JSON transform");
+    } catch {
+      throw new Error("遗留凭证转换失败，原配置未修改");
+    }
+    if (isDeepStrictEqual(raw, transformed)) return false;
+    if (!isSecretOnlyChange(raw, transformed)) {
+      throw new Error("遗留凭证迁移只允许将现有凭证字面值替换为有效 vault:// 引用");
+    }
+    if (validateMcpConfig(transformed).length > 0) {
+      throw new Error("遗留凭证迁移结果未通过完整配置校验");
+    }
+    const next = transformed as McpConfig;
+    const temporary = `${this.userFile}.migration-${randomUUID()}.tmp`;
+    let temporaryCreated = false;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { flag: "wx", mode: 0o600 });
+      temporaryCreated = true;
+      // No await between byte comparison and atomic replacement. Concurrent host calls serialize
+      // here; external editors observed after the transformation cause a closed failure.
+      if (!fs.readFileSync(this.userFile).equals(original)) {
+        throw new Error("config changed");
+      }
+      fs.renameSync(temporary, this.userFile);
+    } catch {
+      throw new Error("遗留凭证迁移提交失败或原配置已变更；未应用迁移");
+    } finally {
+      if (temporaryCreated && fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    }
+    this.lastGood = next;
+    this.emit("change", { config: next, diff: ["servers"] });
+    return true;
   }
 
   upsertServer(server: McpServerConfig): { config: McpConfig; diff: string[] } {
@@ -150,23 +271,56 @@ export class McpConfigStore extends EventEmitter {
   }
 
   startWatch(): FSWatcher {
+    if (this.watcher) return this.watcher;
     const files = [this.userFile];
     if (this.projectFile) files.push(this.projectFile);
-    return watch(files, { ignoreInitial: true, awaitWriteFinish: { stabilityThreshold: 200 } }).on(
-      "all",
-      () => {
-        const prev = this.lastGood;
-        const result = this.load();
-        if (prev && result.source === "loaded") {
-          const diff = Object.keys(result.config).filter(
-            (k) =>
-              JSON.stringify((prev as unknown as Record<string, unknown>)[k]) !==
-              JSON.stringify((result.config as unknown as Record<string, unknown>)[k]),
-          );
-          if (diff.length > 0) this.emit("change", { config: result.config, diff });
-        }
-      },
-    );
+    const watcher = watch(files, {
+      ignoreInitial: true,
+      awaitWriteFinish: { stabilityThreshold: 200 },
+    });
+    watcher.on("all", () => {
+      const prev = this.lastGood;
+      let result: McpConfigLoadResult;
+      try {
+        result = this.load();
+      } catch (err) {
+        log.warn({ err }, "mcp 配置热加载失败，保留上次可用配置");
+        return;
+      }
+      if (prev && result.source === "loaded") {
+        const diff = Object.keys(result.config).filter(
+          (key) =>
+            JSON.stringify((prev as unknown as Record<string, unknown>)[key]) !==
+            JSON.stringify((result.config as unknown as Record<string, unknown>)[key]),
+        );
+        if (diff.length > 0) this.emit("change", { config: result.config, diff });
+      }
+    });
+    this.watcher = watcher;
+    this.watcherReady = new Promise<void>((resolve, reject) => {
+      watcher.once("ready", resolve);
+      watcher.once("error", reject);
+    });
+    return watcher;
+  }
+
+  async startWatching(): Promise<void> {
+    await this.stopWatchingFlight;
+    this.startWatch();
+    await this.watcherReady;
+  }
+
+  stopWatching(): Promise<void> {
+    if (this.stopWatchingFlight) return this.stopWatchingFlight;
+    const watcher = this.watcher;
+    this.watcher = null;
+    this.watcherReady = null;
+    if (!watcher) return Promise.resolve();
+    const stopping = watcher.close().finally(() => {
+      if (this.stopWatchingFlight === stopping) this.stopWatchingFlight = null;
+    });
+    this.stopWatchingFlight = stopping;
+    return stopping;
   }
 
   get last(): McpConfig | null {

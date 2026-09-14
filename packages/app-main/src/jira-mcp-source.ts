@@ -1,9 +1,9 @@
 import * as fs from "fs";
 import * as path from "path";
-import type { JiraTicket, SearchPage } from "@mx/jira-client";
-import type { ToolCallRequest, ToolCallResult, ToolEntry } from "@mx/mcp-client";
-import { TypedError } from "@mx/shared-ipc";
-import type { IpcErrorCode } from "@mx/shared-ipc";
+import type { JiraTicket, SearchPage } from "@jira/jira-client";
+import type { ToolCallRequest, ToolCallResult, ToolEntry } from "@jira/mcp-client";
+import { TypedError } from "@jira/shared-ipc";
+import type { IpcErrorCode } from "@jira/shared-ipc";
 
 export interface JiraMcpConfig {
   version: 1;

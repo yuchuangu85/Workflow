@@ -7,7 +7,7 @@ import {
   BUILTIN_SERVER_PRESETS,
   McpConfigStore,
   type McpManager,
-} from "@mx/mcp-client";
+} from "@jira/mcp-client";
 import { createMcpHandlers, migrateBuiltinHeaderSecrets } from "../src/handlers";
 
 /** 内置模板不带地址，测试里统一填这套占位地址（应用本身不内置任何地址）。 */
@@ -60,6 +60,13 @@ function setup(options: { seed?: boolean } = {}) {
     vault,
   });
   return { handlers, store, vault, manager, restart, entries, dir };
+}
+
+function writeLegacyToken(store: McpConfigStore, dir: string, token: string): void {
+  const config = structuredClone(store.load().config);
+  const jira = config.servers.find((server) => server.id === "mcp-jira")!;
+  jira.headers = { ...jira.headers, "X-JIRA-TOKEN": token };
+  fs.writeFileSync(path.join(dir, "mcp-servers.json"), JSON.stringify(config));
 }
 
 describe("内置 MCP 服务器 handler", () => {
@@ -263,14 +270,10 @@ describe("内置 MCP 服务器 handler", () => {
     expect(JSON.stringify(detail)).not.toContain("abcdefgh1234");
   });
 
-  it("headers 里遗留明文 Token 也算已配置（旧配置不再误显示未配置）", async () => {
-    const { handlers, store } = setup();
-    const jira = store.load().config.servers.find((s) => s.id === "mcp-jira")!;
-    // 模拟旧版本/手工编辑：Token 直接写在 headers 里，vault 为空。
-    store.upsertServer({
-      ...jira,
-      headers: { ...jira.headers, "X-JIRA-TOKEN": "legacy-plain-token" },
-    });
+  it("遗留 Token 受控迁移后显示已配置且不泄露明文", async () => {
+    const { handlers, store, vault, dir } = setup();
+    writeLegacyToken(store, dir, "legacy-plain-token");
+    await migrateBuiltinHeaderSecrets(store, vault);
 
     const detail = await handlers.get({ id: "mcp-jira" });
 
@@ -278,13 +281,10 @@ describe("内置 MCP 服务器 handler", () => {
     expect(JSON.stringify(detail)).not.toContain("legacy-plain-token");
   });
 
-  it("update 不丢弃尚未迁移的明文 Token：先搬进 vault 再换成引用", async () => {
-    const { handlers, store, vault, entries } = setup();
-    const jira = store.load().config.servers.find((s) => s.id === "mcp-jira")!;
-    store.upsertServer({
-      ...jira,
-      headers: { ...jira.headers, "X-JIRA-TOKEN": "legacy-plain-token" },
-    });
+  it("启动迁移后 update 保留 Vault Token", async () => {
+    const { handlers, store, vault, entries, dir } = setup();
+    writeLegacyToken(store, dir, "legacy-plain-token");
+    await migrateBuiltinHeaderSecrets(store, vault);
 
     await handlers.update({ id: "mcp-jira", name: "Jira MCP 改名" });
 
@@ -296,11 +296,11 @@ describe("内置 MCP 服务器 handler", () => {
   });
 
   it("update 不覆盖 vault 里已有的 Token", async () => {
-    const { handlers, store, vault, entries } = setup();
+    const { handlers, store, vault, entries, dir } = setup();
     await vault.set("mcp-jira-token", "user-token");
     vault.set.mockClear();
-    const jira = store.load().config.servers.find((s) => s.id === "mcp-jira")!;
-    store.upsertServer({ ...jira, headers: { ...jira.headers, "X-JIRA-TOKEN": "stale-plain" } });
+    writeLegacyToken(store, dir, "stale-plain");
+    await migrateBuiltinHeaderSecrets(store, vault);
 
     await handlers.update({ id: "mcp-jira", enabled: true });
 
@@ -315,10 +315,10 @@ describe("内置 MCP 服务器 handler", () => {
 describe("遗留明文 Token 启动迁移", () => {
   it("把 headers 明文搬进 vault 并改写配置为引用", async () => {
     const { store, vault, entries, dir } = setup();
-    const jira = store.load().config.servers.find((s) => s.id === "mcp-jira")!;
-    store.upsertServer({ ...jira, headers: { ...jira.headers, "X-JIRA-TOKEN": "plain-jira" } });
-
-    const done = await migrateBuiltinHeaderSecrets(store, vault);
+    writeLegacyToken(store, dir, "plain-jira");
+    const coldStore = new McpConfigStore(path.join(dir, "mcp-servers.json"));
+    expect(coldStore.load().source).toBe("fallback");
+    const done = await migrateBuiltinHeaderSecrets(coldStore, vault);
 
     expect(done).toEqual(["mcp-jira:X-JIRA-TOKEN→vault://mcp-jira-token"]);
     expect(entries.get("mcp-jira-token")).toBe("plain-jira");

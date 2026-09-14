@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { AgentRuntimeRegistry, type AgentRuntimeProvider } from "@mx/agent-runtime";
+import { AgentRuntimeRegistry, type AgentRuntimeProvider } from "@jira/agent-runtime";
 import { AgentService } from "../src/agent-service";
 
 function service(registry: AgentRuntimeRegistry): AgentService {
@@ -27,6 +27,11 @@ const manifest = {
   description: "Codex read-only review",
   match: { anyOf: [{ field: "keyword" as const, in: ["ANR"] }] },
   prompt: "检查 ANR 根因并给出证据。",
+  tools: {
+    allow: ["jira.getIssue", "skill.load", "python.run", "source.read"],
+    deny: ["python.run"],
+    requiresApproval: ["skill.load"],
+  },
   runtime: { provider: "codex-test", mode: "read-only" as const },
 };
 
@@ -71,7 +76,7 @@ describe("AgentService Codex Runtime integration", () => {
           providerName: "codex-local",
           configHash: "a".repeat(64),
           permissions: ["read"],
-          mcpTools: ["source.read"],
+          mcpTools: ["jira.getIssue", "skill.load", "python.run", "source.read"],
           skillIds: [],
           externalDataBoundary: { jira: true, logs: true, source: true, network: false },
           fallback: { enabled: false, providerIds: [], requireExplicitApproval: true },
@@ -87,7 +92,7 @@ describe("AgentService Codex Runtime integration", () => {
       agentId: manifest.id,
       sandboxMode: "read-only",
       workingDirectory: "/repo",
-      workflowGateway: expect.objectContaining({ allowedTools: ["jira.getIssue", "skill.load", "python.run", "source.read"] }),
+      workflowGateway: expect.objectContaining({ allowedTools: ["jira.getIssue", "source.read"] }),
       outputSchema: expect.objectContaining({ type: "object" }),
       providerProfileSnapshot: expect.objectContaining({ snapshotId: "snapshot-1", profileRevision: 2 }),
     }));
@@ -150,6 +155,6 @@ describe("AgentService Codex Runtime integration", () => {
     expect(cancel).not.toHaveBeenCalled();
     agents.cancelTask("task-cancel");
     expect(cancel).toHaveBeenCalledTimes(1);
-    await expect(running).resolves.toEqual([expect.objectContaining({ runtime: expect.objectContaining({ status: "cancelled" }) })]);
+    await expect(running).rejects.toThrow("Agent Runtime 未成功完成: E_AGENT_RUNTIME_CANCELLED");
   });
 });

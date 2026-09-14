@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { taskApi } from "../bridge";
 import type { IpcBridge, TaskGroup, TaskView } from "../bridge";
+import type { TaskQueueSnapshot } from "@jira/shared-ipc";
 import { StatusBadge } from "../components/StatusBadge";
 import {
   jiraStatusTone,
@@ -32,11 +33,18 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
   const [tab, setTab] = useState<GroupTab>("all");
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [queueSnapshot, setQueueSnapshot] = useState<TaskQueueSnapshot | null>(null);
+  const [queueAction, setQueueAction] = useState("");
 
   const load = useCallback(async () => {
     try {
       // 一次取全量，分组在前端切：切标签不再走 IPC，也不会闪空列表。
-      setRows(await tasks.list());
+      const [nextRows, nextQueueSnapshot] = await Promise.all([
+        tasks.list(),
+        tasks.queueSnapshot(),
+      ]);
+      setRows(nextRows);
+      setQueueSnapshot(nextQueueSnapshot);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -51,7 +59,7 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
 
   // 事件订阅（§8.2 推送优先）：任何任务状态/门禁变化都重取列表。
   useEffect(() => {
-    const topics = ["task.state_changed", "task.waiting_human", "task.done"];
+    const topics = ["task.state_changed", "task.waiting_human", "task.done", "queue.changed"];
     const offs = topics.map((topic) => bridge.on(topic, () => void load()));
     return () => offs.forEach((off) => off());
   }, [bridge, load]);
@@ -69,6 +77,22 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
   }, [rows]);
 
   const filtered = tab === "all" ? rows : rows.filter((r) => r.group === tab);
+
+  const runQueueAction = useCallback(
+    async (action: string, invoke: () => Promise<unknown>): Promise<void> => {
+      setQueueAction(action);
+      setError("");
+      try {
+        await invoke();
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setQueueAction("");
+      }
+    },
+    [load],
+  );
 
   return (
     <section className="page">
@@ -89,6 +113,25 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
           ))}
         </div>
         <span className="toolbar-spacer">
+          {queueSnapshot && (
+            <>
+              <span className="muted">
+                {t("排队")} {queueSnapshot.queued.length} · {t("等待锁")} {queueSnapshot.waitingLock.length}
+                {" · "}{t("并发")} {queueSnapshot.maxConcurrentTasks}
+              </span>
+              <button
+                disabled={queueAction === "queue-global"}
+                onClick={() =>
+                  void runQueueAction(
+                    "queue-global",
+                    queueSnapshot.paused ? tasks.resumeQueue : tasks.pauseQueue,
+                  )
+                }
+              >
+                {queueSnapshot.paused ? t("恢复队列") : t("暂停队列")}
+              </button>
+            </>
+          )}
           <button onClick={() => void load()}>{t("刷新")}</button>
         </span>
       </div>
@@ -121,6 +164,9 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
                   row={r}
                   onOpenFlow={onOpenFlow}
                   onOpenTicket={onOpenTicket}
+                  queueAction={queueAction}
+                  onQueueAction={runQueueAction}
+                  tasks={tasks}
                 />
               ))}
             </tbody>
@@ -135,6 +181,9 @@ function TaskRow(props: {
   row: TaskView;
   onOpenFlow: (taskId: string) => void;
   onOpenTicket: (key: string) => void;
+  queueAction: string;
+  onQueueAction: (action: string, invoke: () => Promise<unknown>) => Promise<void>;
+  tasks: ReturnType<typeof taskApi>;
 }): JSX.Element {
   const { t } = useTranslation();
   const { row } = props;
@@ -174,6 +223,40 @@ function TaskRow(props: {
       <td className="cell-nowrap">{new Date(row.updatedAt).toLocaleString()}</td>
       <td className="task-actions">
         <button onClick={() => props.onOpenFlow(row.taskId)}>{t("查看")}</button>
+        {(row.queueState === "QUEUED" || row.queueState === "WAITING_LOCK") && row.live && (
+          <>
+            <button
+              disabled={props.queueAction === `${row.taskId}:front`}
+              onClick={() =>
+                void props.onQueueAction(`${row.taskId}:front`, () =>
+                  props.tasks.moveToFront(row.taskId),
+                )
+              }
+            >
+              {t("移到队首")}
+            </button>
+            <button
+              disabled={props.queueAction === `${row.taskId}:remove`}
+              onClick={() =>
+                void props.onQueueAction(`${row.taskId}:remove`, () =>
+                  props.tasks.removeFromQueue(row.taskId),
+                )
+              }
+            >
+              {t("移出队列")}
+            </button>
+            <button
+              disabled={props.queueAction === `${row.taskId}:pause`}
+              onClick={() =>
+                void props.onQueueAction(`${row.taskId}:pause`, () =>
+                  props.tasks.pauseInQueue(row.taskId),
+                )
+              }
+            >
+              {t("暂停排队")}
+            </button>
+          </>
+        )}
       </td>
     </tr>
   );

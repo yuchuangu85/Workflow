@@ -1,7 +1,15 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { TaskQueueSnapshot } from "@jira/shared-ipc";
 import { App } from "../src/App";
 import type { IpcBridge } from "../src/bridge";
+
+const emptyQueueSnapshot: TaskQueueSnapshot = {
+  paused: false,
+  maxConcurrentTasks: 3,
+  queued: [],
+  waitingLock: [],
+};
 
 describe("App 壳（S15/S16）", () => {
   beforeEach(() => localStorage.clear());
@@ -163,6 +171,9 @@ describe("App 壳（S15/S16）", () => {
   it("侧边栏进入任务中心，点工单跳详情后返回任务中心", async () => {
     const invoke = vi.fn(async (channel: string) => {
       if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
+      if (channel === "task.queueSnapshot") {
+        return { ok: true, data: emptyQueueSnapshot };
+      }
       if (channel === "task.list") {
         return {
           ok: true,
@@ -233,6 +244,9 @@ describe("App 壳（S15/S16）", () => {
       if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
       if (channel === "task.queueCounts") {
         return { ok: true, data: { queued: 0, running: 1, waitingHuman: 2, paused: 0 } };
+      }
+      if (channel === "task.queueSnapshot") {
+        return { ok: true, data: emptyQueueSnapshot };
       }
       return { ok: true, data: [] };
     });

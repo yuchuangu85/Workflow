@@ -3,14 +3,14 @@
 // 其余命令体系（mcp/skill/report/diag/eval）在对应 S 步骤接入。
 import * as fs from "fs";
 import * as path from "path";
-import { agentHome, workspacePaths } from "@mx/core-config";
-import { McpConfigStore, McpManager } from "@mx/mcp-client";
-import type { McpServerConfig } from "@mx/mcp-client";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
-import { renderHtml, renderMarkdown } from "@mx/report-engine";
-import { defaultReportFileName } from "@mx/report-engine";
-import { SkillStore } from "@mx/skill-engine";
-import { buildReportDataFromDb } from "./handlers";
+import { agentHome, workspacePaths } from "@jira/core-config";
+import { McpConfigStore, McpManager } from "@jira/mcp-client";
+import type { McpServerConfig } from "@jira/mcp-client";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import { renderHtml, renderMarkdown } from "@jira/report-engine";
+import { defaultReportFileName } from "@jira/report-engine";
+import { SkillStore } from "@jira/skill-engine";
+import { buildReportDataFromDb, readConfiguredSkillProviderIds } from "./handlers";
 import * as pkg from "../package.json";
 
 export function banner(): string {
@@ -116,6 +116,7 @@ export function skillCommand(args: string[], print: (t: string) => void): void {
   const store = new SkillStore({
     userDir: paths.skills,
     stateFile: path.join(paths.root, "skills-state.json"),
+    providerIds: () => readConfiguredSkillProviderIds(path.join(paths.root, "config.json")),
   });
   if (args[0] === "list") {
     for (const e of store.list()) {

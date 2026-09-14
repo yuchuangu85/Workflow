@@ -5,7 +5,7 @@ import {
   type ApplicationSkillResourceReadDto,
   type LoadApplicationSkillDto,
   type ReadApplicationSkillResourceDto,
-} from "@mx/shared-ipc";
+} from "@jira/shared-ipc";
 import type { IpcBridge } from "./bridge";
 
 async function invoke<T>(bridge: IpcBridge, channel: string, payload: unknown): Promise<T> {

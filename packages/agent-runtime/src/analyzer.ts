@@ -1,13 +1,12 @@
 // LLM Analyzer 桥（S11）：agent-runtime Analyzer 接口 ← llm-client。
-import { createLogger } from "@mx/shared-telemetry";
-import type { LlmClient } from "@mx/llm-client";
-import type { Agent, AgentContext, AgentResult, Analyzer } from "./types";
-
-const log = createLogger("agents.analyzer");
+import type { LlmClient } from "@jira/llm-client";
+import type { Agent, AgentContext, AgentExecutionOptions, AgentResult, Analyzer } from "./types";
+import { validateResult, validateResultShape } from "./validate";
 
 const OUTPUT_CONTRACT = `输出契约（严格 JSON，不得增加顶层字段）：
-{"agentId":"<id>","hypotheses":[{"id":"H1","statement":"根因假设","confidence":0.9,"evidenceRefs":["summary"],"excluded":false}],"suspects":[{"repoId":"","file":"","line":1,"symbol":"","hitBy":"symbol","score":0.9,"evidence":""}],"planDraft":{"strategy":"A","summary":"","rootCause":"","files":[],"risk":"","testPlan":""},"confidence":0.9,"evidenceRefs":["summary"]}
-每条 hypothesis 必须带 evidenceRefs 且引用必须真实存在于输入；无把握降低 confidence 并说明；只输出 JSON。`;
+{"agentId":"<id>","hypotheses":[{"id":"H1","statement":"根因假设","confidence":0.9,"evidenceRefs":["summary"],"excluded":false}],"suspects":[{"repoId":"","file":"","line":1,"symbol":"","hitBy":"symbol","score":0.9,"evidence":""}],"planDraft":{"strategy":"A","summary":"","rootCause":"","files":[],"risk":"","testPlan":"","patch":"<unified diff>"},"confidence":0.9,"evidenceRefs":["summary"]}
+分析或 handoff 可以返回空 suspects 并省略 planDraft；repair 输出由更严格边界校验。所有数组字段仍必须显式提供。
+每条 hypothesis 必须带 evidenceRefs 且引用必须真实存在于输入；可用引用仅包括 ticket:<key>、宿主 evidence 引用以及 skill:<activated-skill-id>。tools.sourceRepository 是宿主冻结快照；suspect.repoId 必须使用其 id，file 必须是该仓库内相对路径。无把握降低 confidence 并说明；只输出 JSON。`;
 
 function activatedSkills(ctx: AgentContext): string {
   if (!ctx.skills?.length) return "";
@@ -21,55 +20,64 @@ function activatedSkills(ctx: AgentContext): string {
 
 export function createLlmAnalyzer(llm: LlmClient, opts?: { providerId?: string }): Analyzer {
   return {
-    async analyze(agent: Agent, ctx: AgentContext): Promise<AgentResult> {
-      const system = [
-        (agent.descriptor as unknown as { prompt?: string }).prompt,
-        activatedSkills(ctx),
-        OUTPUT_CONTRACT,
-      ]
+    async analyze(
+      agent: Agent,
+      ctx: AgentContext,
+      options?: AgentExecutionOptions,
+    ): Promise<AgentResult> {
+      throwIfAborted(options?.signal);
+      const system = [agent.descriptor.prompt, activatedSkills(ctx), OUTPUT_CONTRACT]
         .filter(Boolean)
         .join("\n\n");
       const user = JSON.stringify({
         ticket: ctx.ticket,
         evidence: ctx.evidence,
         history: ctx.history ?? [],
+        tools: ctx.tools,
       });
       const messages = [
         { role: "system" as const, content: system },
         { role: "user" as const, content: user },
       ];
-      try {
-        const r = await llm.chat(messages, {
-          providerId: opts?.providerId,
-          temperature: agent.descriptor.model?.temperature,
-        });
-        return parseResult(agent.descriptor.id, r.content);
-      } catch (err) {
-        log.warn({ agentId: agent.descriptor.id, err }, "LLM 调用失败，返回低置信空结果");
-        return {
-          agentId: agent.descriptor.id,
-          hypotheses: [],
-          suspects: [],
-          confidence: 0,
-          evidenceRefs: [],
-        };
+      const providerId = agent.descriptor.model?.provider ?? opts?.providerId;
+      if (providerId !== undefined && !llm.listProviders().includes(providerId)) {
+        throw new Error(`Agent LLM provider 未配置: ${providerId}`);
       }
+      const response = await llm.chat(messages, {
+        providerId,
+        temperature: agent.descriptor.model?.temperature,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      throwIfAborted(options?.signal);
+      const result = parseResult(agent.descriptor.id, response.content);
+      const issues = validateResult(result, ctx, agent.descriptor.id);
+      if (issues.length > 0) {
+        throw new Error(
+          `AgentResult 校验失败: ${issues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+        );
+      }
+      return result;
     },
   };
 }
 
-export function parseResult(agentId: string, text: string): AgentResult {
-  const cleaned = extractJson(text);
-  const parsed = JSON.parse(cleaned) as AgentResult;
-  return {
-    agentId: parsed.agentId ?? agentId,
-    hypotheses: parsed.hypotheses ?? [],
-    suspects: parsed.suspects ?? [],
-    planDraft: parsed.planDraft,
-    handoffRequest: parsed.handoffRequest,
-    confidence: typeof parsed.confidence === "number" ? parsed.confidence : 0,
-    evidenceRefs: parsed.evidenceRefs ?? [],
-  };
+export function parseResult(expectedAgentId: string, text: string): AgentResult {
+  const parsed: unknown = JSON.parse(extractJson(text));
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    Object.prototype.hasOwnProperty.call(parsed, "runtime")
+  ) {
+    throw new Error("AgentResult 解析失败: runtime receipt 只能由宿主注入");
+  }
+  const issues = validateResultShape(parsed, expectedAgentId);
+  if (issues.length > 0) {
+    throw new Error(
+      `AgentResult 解析失败: ${issues.map((issue) => `${issue.path} ${issue.message}`).join("; ")}`,
+    );
+  }
+  return parsed as AgentResult;
 }
 
 function extractJson(text: string): string {
@@ -79,4 +87,11 @@ function extractJson(text: string): string {
   const last = text.lastIndexOf("}");
   if (first >= 0 && last > first) return text.slice(first, last + 1);
   return text;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("The operation was aborted", "AbortError");
 }

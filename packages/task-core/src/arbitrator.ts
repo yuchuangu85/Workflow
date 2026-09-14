@@ -1,5 +1,5 @@
 // Arbitrator（Agent 分册 §6.3）：五维加权仲裁（证据 40 / 自洽 25 / 影响面 15 / 可测 10 / 案例 10）。
-import type { AgentResult } from "@mx/agent-runtime";
+import type { AgentResult } from "@jira/agent-runtime";
 
 export interface ArbitrationInput {
   results: AgentResult[];

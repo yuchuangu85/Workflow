@@ -3,9 +3,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { AuditWriter, openDatabase, TicketDao } from "@mx/core-storage";
-import { FileVault } from "@mx/core-config";
-import type { JiraRestClient } from "@mx/jira-client";
+import { AuditWriter, openDatabase, TicketDao } from "@jira/core-storage";
+import { FileVault } from "@jira/core-config";
+import type { JiraRestClient } from "@jira/jira-client";
 import { createTicketHandlers } from "../src/handlers";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-sec-"));
@@ -73,7 +73,7 @@ describe("安全清单核对（S21）", () => {
   });
 
   it("SEC-4 报告 HTML 用户数据转义（XSS 防护）", async () => {
-    const { renderHtml } = await import("@mx/report-engine");
+    const { renderHtml } = await import("@jira/report-engine");
     const html = renderHtml({
       ticketKey: "MX-1",
       generatedAt: "now",
@@ -87,7 +87,7 @@ describe("安全清单核对（S21）", () => {
   });
 
   it("SEC-5 错误码体系无敏感信息泄漏面（TypedError 结构）", async () => {
-    const { TypedError } = await import("@mx/shared-ipc");
+    const { TypedError } = await import("@jira/shared-ipc");
     const err = new TypedError("E_AUTH", "凭证失效");
     expect(err.name).toBe("TypedError");
     expect(err.code).toBe("E_AUTH");

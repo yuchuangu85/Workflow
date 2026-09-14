@@ -6,7 +6,7 @@ import { banner, tailLogs } from "../src/cli";
 
 describe("CLI（S0 + S3）", () => {
   it("banner 包含包名与版本", () => {
-    expect(banner()).toContain("@mx/app-main v0.1.0");
+    expect(banner()).toContain("@jira/app-main v0.1.0");
     expect(banner()).toContain("Jira 故障自愈 Agent");
   });
 
@@ -20,7 +20,7 @@ describe("CLI（S0 + S3）", () => {
 });
 
 // —— S18 skill CLI ——
-import { agentHome, workspacePaths } from "@mx/core-config";
+import { agentHome, workspacePaths } from "@jira/core-config";
 import { skillCommand } from "../src/cli";
 
 const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "mx-skill-cli-home-"));
@@ -79,7 +79,7 @@ describe("CLI skill 命令（S18）", () => {
 
 // —— S19 report CLI ——
 import { reportCommand } from "../src/cli";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@mx/core-storage";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 
 describe("CLI report 命令（S19）", () => {
   beforeAll(() => {

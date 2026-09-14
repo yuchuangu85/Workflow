@@ -1,129 +1,110 @@
-# 任务队列与并发设计（P1-6）
+# 任务队列与并发调度（P1-06）
 
-> 定义批量任务的排队、并发上限与资源互斥：任务队列模型、调度策略、仓库互斥锁、LLM provider 信号量、与状态机/IPC 的联动。已确认决策：**并发上限 3**、**FIFO + 手动置顶**。
->
-> 状态：目标契约 v1（planned，尚未完整实现）　关联：主设计 §6 状态机、development-plan S12、IPC 契约 §5.4 task.queue、UI 分册 §5 批量开始
->
-> **当前实现状态（截至 2026-08-26）**：全局并发槽、默认上限 3（配置范围 1~5）、FIFO 排队、重复工单去重、暂停/恢复/中止释放槽位、终态自动补位，以及 `QUEUED/RUNNING/PAUSED_BY_USER` 队列态持久化已落地；主进程启动时可恢复已保存的排队任务与人工检查点。手动置顶/移除、仓库写锁、provider 信号量、锁等待态和完整的 RUNNING 断点续跑仍未实现。以下未特别标注的内容均为目标设计。
+> 更新：2026-09-14。本文区分已落地调度行为和后续资源预算；关联 `task-pause-abort-resume.md`、`implementation-todo.md`。
 
----
+## 1. 运行模型
 
-## 1. 目标
-
-- 批量入队后按策略自动调度，人工可干预（置顶/移除/暂停/中止）。
-- 全局并发 ≤ 3；同一仓库写阶段互斥，防止两个任务互相污染工作副本。
-- LLM 调用受 provider 级并发信号量约束，避免打爆网关。
-- 所有队列事件可观测（queue.changed 事件、审计）。
-
----
-
-## 2. 目标队列模型（planned）
+- 单个主进程的 TaskRegistry 统一管理全局任务槽，默认 **3**，配置范围 **1–5**。
+- 同一 Registry 内 FIFO；手动置顶只改变等待队列，不抢占正在运行的节点。
+- `QUEUED`、`RUNNING`、`WAITING_LOCK`、`PAUSED_BY_USER` 持久化于 SQLite。`ABORTED` 保留专用历史标识；DONE/FAILED 由 phase 表示。
+- 任务 phase、控制 status 与 queueState 是独立维度。等待人工的任务可以保持 status=RUNNING，但 **不占任务槽**。
+- 暂停/中止正在执行的节点时，不提前释放它的任务槽或仓库锁。暂停在节点边界生效；中止会发出取消信号并等待节点 settle。连续 pause/resume 不创建重叠执行。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> QUEUED : task.queue 批量入队（去重）
-    QUEUED --> RUNNING : 调度器放行（并发槽空闲 + 无锁冲突）
-    QUEUED --> WAITING_LOCK : 需要仓库写锁但被占用
-    WAITING_LOCK --> RUNNING : 锁释放（按申请序）
-    QUEUED --> PAUSED_BY_USER : 用户暂停（占位不执行）
-    PAUSED_BY_USER --> QUEUED : 用户恢复
-    RUNNING --> DONE : 流程结束
-    RUNNING --> FAILED : 失败（可手动重试回 QUEUED）
-    RUNNING --> ABORTED : 用户中止
-    QUEUED --> REMOVED : 用户移除
+    [*] --> QUEUED : 入队
+    QUEUED --> RUNNING : 获准调度
+    RUNNING --> WAITING_LOCK : 到达写节点且锁冲突
+    QUEUED --> WAITING_LOCK : 恢复写检查点且锁冲突
+    WAITING_LOCK --> RUNNING : 重新获得锁
+    QUEUED --> PAUSED_BY_USER : 暂停排队
+    WAITING_LOCK --> PAUSED_BY_USER : 暂停排队
+    PAUSED_BY_USER --> QUEUED : 恢复
+    RUNNING --> DONE : 完成
+    RUNNING --> FAILED : 失败
+    QUEUED --> ABORTED : 移出队列并保留历史
 ```
 
-| 队列态         | 说明                             | UI 展示             |
-| -------------- | -------------------------------- | ------------------- |
-| QUEUED         | 等待调度                         | 队列序号（第 N 位） |
-| WAITING_LOCK   | 等仓库写锁                       | 显示占用者 taskId   |
-| RUNNING        | 执行中（内部状态机相位照常流转） | 运行徽标            |
-| PAUSED_BY_USER | 用户暂停（不占并发槽）           | 暂停徽标            |
+## 2. 持久化与恢复
 
-> `QueueState` 与 `TaskStatus` 是两个正交维度：本文目标 `QueueState` 表示调度位置（如 `QUEUED/WAITING_LOCK/RUNNING/PAUSED_BY_USER`）；源码中的 `TaskStatus` 表示任务控制状态（`RUNNING/PAUSED/ABORTED`），任务相位另由 `TaskPhase` 表示。当前数据库列名 `queue_state` 实际保存 `TaskStatus`，属于待迁移的命名/模型债务，不应据此推断目标队列状态机已经实现。
+`core-storage` migration v7 增加：
 
----
+- `task_session.queue_order`：持久化队列顺序。
+- `queued_at`：本轮入队时间。
+- `waiting_resource`：等待的仓库资源键。
+- `task_queue_control`：全局暂停队列状态。
 
-## 3. 并发上限与排队策略（已确认）
+普通节点 checkpoint upsert 不会覆盖队列元数据。置顶通过事务重排；暂停/移除清理排队元数据；恢复重新申请任务槽并排到队尾。
 
-| 项           | 值                                                                        | 说明                                                              |
-| ------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| 全局并发上限 | **3**（maxConcurrentTasks，config 可调 1~5）                              | 每个 RUNNING 任务占用一个并发槽                                   |
-| 排队策略     | **FIFO + 手动置顶**                                                       | 默认按入队顺序；用户可置顶（插到队首）、移除、暂停/恢复           |
-| 抢占         | 不抢占                                                                    | RUNNING 任务不被新入队任务打断（等待人工节点的任务仍占槽，见 §6） |
-| 去重         | 同 key 重复入队 → 拒绝并入审计（E_CONFLICT），提示「该单已在队列/运行中」 | 防重复分析                                                        |
+启动扫描所有非 DONE 记录，**没有最近 200 条截断**。优先使用持久化 queue_order，再按 created_at/id 排序，不按 updated_at 猜测 FIFO。
 
----
+- QUEUED / WAITING_LOCK 重新进入调度。
+- 新协议（`effectProtocolVersion=1`）的无 pending RUNNING 检查点自动重新排队，从保存的 nodeIndex 继续。
+- 旧协议 RUNNING 检查点保留人工继续，不因本次升级猜测副作用是否已执行。
+- 保存的 pause/abort 意图在重启后仍生效；FAILED/ABORTED 不自动重跑。
+- 人工门禁保留原 approvalId、payload 和 nodeIndex，不重新执行门禁节点。
+- G2/G3 等写区间的 pending 恢复、或暂停后恢复，必须走 **只申请锁、不执行节点** 的调度路径。等待调度/仓库锁时，后端拒绝审批。
+- 新节点开始前先保存检查点；副作用仍依赖 P0-05 的 SQLite 写前许可、参数绑定、已完成结果及远端回查。未知 patch/Jira 等结果不能因自动恢复而盲目重发。
 
-## 4. 仓库互斥锁
+## 3. 仓库写锁
 
-| 项         | 设计                                                                                               |
-| ---------- | -------------------------------------------------------------------------------------------------- |
-| 锁粒度     | **repoId 级**：同一仓库同时最多 1 个任务处于「写阶段」                                             |
-| 只读可并行 | 分析/定位/下载等只读阶段不占锁；同一仓库可多个任务并行只读（只读共享工作副本，各自独立 task 目录） |
-| 写阶段定义 | 从 N10 应用修复（创建 fix 分支）起，到 N13 push 完成止，持有写锁；N14~N17 释放                     |
-| 等待策略   | 进入 WAITING_LOCK 队列，按申请序 FIFO；不阻塞其他仓库任务                                          |
-| 死锁避免   | 单任务最多锁 1 个仓库（多仓库修复需跨仓库 → 视为一个锁组，按 repoId 字典序申请）                   |
-| 泄漏防护   | 任务中止/崩溃 → 锁随任务终止自动释放；看门狗检测超过 2×预估时长的持锁并告警                        |
-| 锁信息     | UI 展示：锁持有者 taskId、等待队列                                                                 |
+| 项 | 实现 |
+| --- | --- |
+| 身份 | 源仓库路径 `realpath` 后的 SHA-256；symlink 别名共享同一锁 |
+| 保护范围 | **实际 N8 应用 patch 至 N13 push**，不是旧设计中的 N10 起点 |
+| 人工检查点 | 正常持有 G2/G3 门禁期间保留仓库锁，但不占任务槽 |
+| 释放 | 完成 push 离开写区间、终态、或已生效的暂停/中止；运行节点未 settle 时不释放 |
+| 争用 | WAITING_LOCK 不推进 nodeIndex，不占任务槽；扫描可运行的其他仓库任务 |
+| 公平性 | Registry 队列内按顺序竞争同一资源；手动置顶显式调整顺序 |
+| 跨进程 | 应用 home 下共享锁数据库；owner 包含 host/PID/token/taskId |
+| 崩溃回收 | 仅回收本机且 PID 探测明确 ESRCH 的 owner；活进程、EPERM、异机、损坏记录均拒绝接管 |
+| 原子性 | SQLite 写事务串行化所有权判定与接管；release 按 token 条件删除，旧 handle 不删除新 owner |
+| 释放失败 | 保留 handle 并重试，不把未确认释放当作成功 |
 
----
+调度由任务结束/入队/控制动作触发。存在锁等待或待重试释放时，以 100ms 有界轮询发现其他进程释放的锁；没有等待时不轮询。全局暂停队列只停止新派发，不中断现有节点。
 
-## 5. 资源信号量
+**范围边界：** 全局任务槽和 FIFO 属于单主进程 Registry；Provider semaphore 属于单进程。仓库锁提供跨进程互斥，但不承诺多个独立应用进程之间的 FIFO；所有参与者必须使用同一个锁数据库，不能和旧目录锁版本混跑或在持锁期间替换数据库。PID 复用、异机 owner 或损坏的 owner 均保守阻断，不能据此宣称任意损坏均可自动恢复。
 
-| 信号量            | 默认值                                            | 说明                                        |
-| ----------------- | ------------------------------------------------- | ------------------------------------------- |
-| LLM provider 并发 | 每 provider 4（全局 3 任务 × 每任务 ≤2 并发调用） | 超出排队（LLM Client 内部队列），防打爆网关 |
-| 附件下载并发      | 每任务 2，全局 6                                  | 带宽保护                                    |
-| 索引构建          | 全局 1（构建互斥，检索不受限）                    | 避免磁盘与 CPU 争用                         |
-| 磁盘水位          | 工作区低于 1GB 剩余 → 停止新任务入队并告警        | 保护本地磁盘                                |
+## 4. Provider 信号量
 
----
+- `core-config/KeyedSemaphore`：FIFO、有界 waiter 队列（每 key 默认 10,000）、等待取消、幂等 release、无插队；空闲 key 回收。
+- LLM：每 provider 默认 **4**，同一进程中跨 LlmClient 实例共享；key 包含 transport/provider/endpoint 或 CLI 身份。实际调用、响应读取、重试和 fallback 的对应 provider 尝试均受约束，finally 释放。
+- MCP/REST tool dispatch：按 serverId 共享并发槽，使用 `quota.maxConcurrent`，默认 4；超限排队而不是立即拒绝。
+- MCP 等待结束后重新检查 registry/policy/connection 身份；取得槽后才消费 QPS/daily quota，保持审批、Schema 和 HALF_OPEN 受控探针约束。等待取消不会派发工具。
 
-## 6. 目标调度规则（planned）
+## 5. IPC / UI / 审计
 
-1. 每 500ms 或事件驱动（任务结束/锁释放/入队）执行一次调度轮。
-2. 放行条件：并发槽有空 && 队首任务无锁冲突（WAITING_LOCK 队列单独判锁）。
-3. 等待人工（waiting_human）的任务仍占并发槽（流程未结束）；用户在任务卡可「暂停占位」→ 释放槽转入 PAUSED_BY_USER。
-4. FAILED 任务不进自动重试；手动「重试」回 QUEUED 队尾（置顶可用）。
-5. 客户端重启：队列持久化（SQLite），重启后恢复 QUEUED/WAITING_LOCK；RUNNING 任务进入「恢复中」→ 按断点续跑（主设计 §6）自动续 RUNNING 并占槽。
+`task.queue` 接受 1–100 个输入 key，逐项返回结果，不静默跳过重复项或失败：
 
----
+```ts
+{
+  queued: string[]; // 兼容字段：成功创建的 taskId
+  results: Array<
+    { key: string; ok: true; taskId: string } |
+    { key: string; ok: false; error: { code: string; message: string } }
+  >;
+}
+```
 
-## 7. 与状态机 / IPC 联动
+队列操作贯通 shared-ipc、主进程 handler、安全 allowlist、preload、bridge 和任务中心：
 
-| 项              | 联动                                                                                                                                                                                                  |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| IPC（当前已有） | `task.queue` → `{ queued: taskId[] }`；事件主题常量 `queue.changed` 已声明，但当前未形成完整队列快照推送                                                                                              |
-| IPC（planned）  | `task.moveToFront` / `task.removeFromQueue` / `task.pauseInQueue` 尚未进入 `shared-ipc` channel 常量或主进程 handler；实现前不得作为可调用接口。后续引入时须先更新 IPC 契约、类型、handler 与契约测试 |
-| 状态机          | 队列态与任务相位独立并存；进入写阶段前由编排层申请仓库锁（申请失败 → 任务挂起于 WAITING_LOCK，相位不前进）                                                                                            |
-| 审计            | queue.enqueue / queue.schedule / queue.move / queue.remove / lock.acquire / lock.release / lock.wait 全事件                                                                                           |
-| 日志            | 调度轮与锁事件带 taskId/traceId 入开发日志（日志分册）                                                                                                                                                |
+- `task.moveToFront` / `task.removeFromQueue` / `task.pauseInQueue`
+- `task.pauseQueue` / `task.resumeQueue`
+- `task.queueSnapshot` → `{ paused, maxConcurrentTasks, queued, waitingLock }`
 
----
+`queued` 是有序等待总表，`waitingLock` 是其中的子集；不能把两者相加当总数。移除仅限等待任务，转 ABORTED 保留历史；终态不能再置顶/暂停/恢复。批量开始展示逐项错误。
 
-## 8. 边界情况
+`queue.changed` 通知刷新；审计记录 queue.enqueue/schedule/move/remove/pause/resume 与 lock.acquire/wait/release，原有任务控制审计保留。
 
-| 场景                           | 处理                                                   |
-| ------------------------------ | ------------------------------------------------------ |
-| 批量 100 单入队                | 只放行 3 个，其余 QUEUED；列表展示全部与序号           |
-| 同单重复入队                   | E_CONFLICT 拒绝 + 提示                                 |
-| 任务中止                       | 释放并发槽与仓库锁；WAITING_LOCK 队首自动补位          |
-| 锁持有任务长时间 waiting_human | 不释放写锁（保留工作副本）；提示用户其他同仓任务在等待 |
-| 客户端异常退出                 | 重启后锁按「任务未 RUNNING 则视为已释放」重建          |
-| 磁盘低于阈值                   | 停新入队 + 告警；进行中任务允许完成                    |
+## 6. 验收证据与后续范围
 
----
+回归文件：
 
-## 9. 验收标准
+- `core-storage/test/task-scheduling.test.ts`：migration v0–v6 升级、205 条全量恢复、事务重排/重开数据库、全局暂停持久化。
+- `app-main/test/task-scheduling.test.ts`：205 条队列顺序、40 个任务 FIFO/并发峰值/故障补位、pause/abort/legacy 恢复、锁等待不占槽、不同仓库并发、pending 锁恢复和释放失败重试。
+- `app-main/test/repository-write-lock.test.ts`：跨进程竞争、symlink、强杀与安全接管、旧 token 释放、损坏/异机/权限错误。
+- `app-main/test/task-scheduling-crash.test.ts`：实际子进程强杀后从写区间 checkpoint 恢复。
+- `core-config/test/concurrency.test.ts`、`llm-client/test/concurrency.test.ts`、`mcp-client/test/router-concurrency.test.ts`：FIFO/取消/并发上限/派发前复核。
+- task-center、preload、安全 IPC、TaskCenterPage/TicketListPage 测试覆盖操作与批量结果。
 
-- [x] 3 个任务并行、第 4 个保持 QUEUED；结束/中止后自动放行（默认并发上限 3）
-- [ ] 同仓库两个任务进入写阶段时，后一个进入 WAITING_LOCK 且前一个完成后自动补位
-- [ ] 置顶/移除/暂停/恢复全部生效且入审计（暂停/恢复已实现；置顶/移除及完整审计待实现）
-- [x] 同 key 重复入队被拒绝
-- [ ] 重启后队列与锁状态正确恢复（QUEUED 与人工检查点已恢复；RUNNING 自动续跑、锁状态待实现）
-- [ ] 磁盘低于阈值时新入队被拒并告警
-
----
-
-_目标契约 v1。并发上限 3、FIFO+手动置顶是已确认设计决策；当前已实现并发槽、FIFO 基础排队与恢复检查点，仓库锁、provider 信号量和手动队列操作仍在后续范围。_
+以下旧设计项仍为 **planned / 未实现，不属于本轮完成声明**：附件全局下载 semaphore、全局索引构建 semaphore、磁盘低水位准入、跨进程统一任务槽、任意损坏/异机锁自动修复及完整队列监控面板。

@@ -26,7 +26,11 @@ beforeAll(async () => {
     req.on("end", () => {
       const parsed = JSON.parse(body) as Record<string, unknown>;
       if (req.url === "/slow/openai/v1/chat/completions") {
-        setTimeout(() => respond(res, { choices: [{ finish_reason: "stop", message: { content: "late" } }] }), 100);
+        setTimeout(
+          () =>
+            respond(res, { choices: [{ finish_reason: "stop", message: { content: "late" } }] }),
+          100,
+        );
         return;
       }
       if (req.url === "/openai/v1/chat/completions") {
@@ -280,7 +284,9 @@ describe("LlmClient Tool Call protocol", () => {
   it("keeps Tool Turn retry, timeout fallback, and external-API compliance semantics", async () => {
     openAiFailuresBeforeSuccess = 1;
     const retrying = new LlmClient({
-      providers: [{ id: "retry", kind: "api", protocol: "openai-compatible", baseUrl: base + "/openai/v1" }],
+      providers: [
+        { id: "retry", kind: "api", protocol: "openai-compatible", baseUrl: base + "/openai/v1" },
+      ],
     });
     await expect(
       retrying.nextToolTurn(initialMessages(), tools, { runId: "run-retry", turn: 1, retries: 1 }),
@@ -291,7 +297,12 @@ describe("LlmClient Tool Call protocol", () => {
     openAiSuccesses = 0;
     const timed = new LlmClient({
       providers: [
-        { id: "slow", kind: "api", protocol: "openai-compatible", baseUrl: base + "/slow/openai/v1" },
+        {
+          id: "slow",
+          kind: "api",
+          protocol: "openai-compatible",
+          baseUrl: base + "/slow/openai/v1",
+        },
         { id: "working", kind: "api", protocol: "openai-compatible", baseUrl: base + "/openai/v1" },
       ],
       defaultProviderId: "slow",
@@ -310,8 +321,12 @@ describe("LlmClient Tool Call protocol", () => {
       allowExternalApi: false,
     });
     await expect(
-      blocked.nextToolTurn(initialMessages(), tools, { runId: "run-compliance", turn: 1, retries: 0 }),
-    ).rejects.toThrow("官方 API 直连未开启");
+      blocked.nextToolTurn(initialMessages(), tools, {
+        runId: "run-compliance",
+        turn: 1,
+        retries: 0,
+      }),
+    ).rejects.toMatchObject({ code: "E_PERMISSION" });
   });
 
   it("uses a strict CLI JSON envelope and rejects free text rather than guessing a local command", async () => {
@@ -326,12 +341,19 @@ describe("LlmClient Tool Call protocol", () => {
       "});",
     ].join("\n");
     const client = new LlmClient({
-      providers: [{ id: "cli", kind: "cli", command: process.execPath, args: ["-e", script, capture] }],
+      allowExternalApi: true,
+      allowedCliCommands: [process.execPath],
+      providers: [
+        { id: "cli", kind: "cli", command: process.execPath, args: ["-e", script, capture] },
+      ],
     });
-    const result = await client.nextToolTurn(initialMessages(), tools, { runId: "run-cli", turn: 1 });
+    const result = await client.nextToolTurn(initialMessages(), tools, {
+      runId: "run-cli",
+      turn: 1,
+    });
     expect(result).toMatchObject({
       providerId: "cli",
-      model: process.execPath,
+      model: null,
       toolCalls: [{ callId: "cli_1", name: "list_skills", input: {} }],
       finishReason: "tool_calls",
       usage: { promptTokens: 2, completionTokens: 1 },
@@ -345,6 +367,8 @@ describe("LlmClient Tool Call protocol", () => {
     });
 
     const malformed = new LlmClient({
+      allowExternalApi: true,
+      allowedCliCommands: [process.execPath],
       providers: [
         {
           id: "bad-cli",
@@ -355,7 +379,11 @@ describe("LlmClient Tool Call protocol", () => {
       ],
     });
     await expect(
-      malformed.nextToolTurn(initialMessages(), tools, { runId: "run-bad-cli", turn: 1, retries: 0 }),
+      malformed.nextToolTurn(initialMessages(), tools, {
+        runId: "run-bad-cli",
+        turn: 1,
+        retries: 0,
+      }),
     ).rejects.toThrow("stdout 必须是单个合法 JSON");
   });
 

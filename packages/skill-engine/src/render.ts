@@ -1,5 +1,5 @@
 // Skill 渲染引擎（主设计 §12.4 + skill-variable-catalog P0-5）：
-// 变量注入 → 模板渲染（$ticket.key 与 {{ticket.key}} 等价）→ rules 确定性校验（失败重试 1 次）。
+// 变量注入 → 模板渲染（$ticket.key 与 {{ticket.key}} 等价）→ rules 确定性校验。
 import { isKnownVariable } from "./catalog";
 import type { SkillManifest, SkillRule } from "./types";
 
@@ -154,35 +154,31 @@ export function runRules(rules: SkillRule[] | undefined, ctx: RenderContext): Ru
 }
 
 /**
- * 渲染 + 校验（失败重试 1 次，仍失败交人工 —— 主设计 §12.4 运行时链路）。
- * 确定性渲染重试结果一致，attempts 记录尝试次数（LLM 接入后重试才有意义）。
+ * 渲染 + 校验。output/subject/body 是渲染结果字段，其余字段来自输入上下文。
+ * 本函数是确定性模板渲染，不重复执行相同重试；LLM 重试应由上层生成链路负责。
  */
 export function renderAndValidate(
   manifest: SkillManifest,
   ctx: RenderContext,
 ): RenderAndValidateResult {
   const aliases = buildAliases(manifest, ctx);
-  const aliasPaths = cleanAliasPaths(manifest);
-  const base: RenderAndValidateResult = {
-    ok: false,
-    attempts: 0,
-    output: "",
-    warnings: [],
-    errors: [],
+  const rendered = renderTemplate(manifest.prompt ?? "", aliases, cleanAliasPaths(manifest));
+  const lines = rendered.text.split(/\r?\n/);
+  const ruleContext: RenderContext = {
+    ...manifest.defaults,
+    ...aliases,
+    output: rendered.text,
+    subject: lines[0] ?? "",
+    body: lines.slice(1).join("\n").trim(),
   };
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const rendered = renderTemplate(manifest.prompt ?? "", aliases, aliasPaths);
-    const check = runRules(manifest.rules, aliases);
-    const output = rendered.text;
-    if (check.ok) {
-      return { ok: true, attempts: attempt, output, warnings: rendered.warnings, errors: [] };
-    }
-    base.attempts = attempt;
-    base.output = output;
-    base.warnings = rendered.warnings;
-    base.errors = check.errors;
-  }
-  return base;
+  const check = runRules(manifest.rules, ruleContext);
+  return {
+    ok: check.ok,
+    attempts: 1,
+    output: rendered.text,
+    warnings: rendered.warnings,
+    errors: check.errors,
+  };
 }
 
 function cleanAliasPaths(manifest: SkillManifest): Record<string, string> {

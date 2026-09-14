@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { FileVault, isVaultRef, resolveVaultRefs } from "../src/vault";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 
 describe("FileVault（S1）", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-vault-"));

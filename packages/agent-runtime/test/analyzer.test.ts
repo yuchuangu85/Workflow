@@ -9,34 +9,154 @@ const ctx: AgentContext = {
   evidence: { exceptionType: ["NullPointerException"] },
 };
 
+const validResult = {
+  agentId: "crash",
+  hypotheses: [
+    {
+      id: "H1",
+      statement: "x",
+      confidence: 0.8,
+      evidenceRefs: ["exceptionType:NullPointerException"],
+      excluded: false,
+    },
+  ],
+  suspects: [],
+  confidence: 0.8,
+  evidenceRefs: ["exceptionType:NullPointerException"],
+};
+
 describe("LLM Analyzer（S11）", () => {
-  it("解析 LLM JSON 为 AgentResult（含代码块提取）", () => {
-    const parsed = parseResult(
-      "crash",
-      '\u0060\u0060\u0060json\n{"agentId":"crash","hypotheses":[{"id":"H1","statement":"x","confidence":0.8,"evidenceRefs":["summary"],"excluded":false}],"confidence":0.8,"evidenceRefs":["summary"]}\n\u0060\u0060\u0060',
-    );
-    expect(parsed.agentId).toBe("crash");
-    expect(parsed.hypotheses[0].statement).toBe("x");
-    expect(parsed.evidenceRefs).toContain("summary");
+  it("解析完整 LLM JSON（含代码块提取），允许 handoff 分析无 repair plan/suspects", () => {
+    const parsed = parseResult("crash", `\`\`\`json\n${JSON.stringify(validResult)}\n\`\`\``);
+    expect(parsed).toEqual(validResult);
   });
 
-  it("analyze 经 fake LLM 产出带证据 AgentResult（验收：样例日志 → 带证据产出）", async () => {
+  it("拒绝 malformed、foreign agentId，且不伪造缺失数组", () => {
+    expect(() => parseResult("crash", JSON.stringify({ ...validResult, agentId: "foreign" }))).toThrow(
+      "agentId",
+    );
+    expect(() =>
+      parseResult("crash", JSON.stringify({ ...validResult, confidence: Number.NaN })),
+    ).toThrow("confidence");
+    const missingSuspects = {
+      agentId: validResult.agentId,
+      hypotheses: validResult.hypotheses,
+      confidence: validResult.confidence,
+      evidenceRefs: validResult.evidenceRefs,
+    };
+    expect(() => parseResult("crash", JSON.stringify(missingSuspects))).toThrow("suspects");
+    expect(() =>
+      parseResult("crash", JSON.stringify({ ...validResult, untrusted: true })),
+    ).toThrow("未知顶层字段");
+    expect(() =>
+      parseResult("crash", JSON.stringify({
+        ...validResult,
+        runtime: {
+          providerId: "model-claimed",
+          runId: "untrusted-run",
+          status: "completed",
+        },
+      })),
+    ).toThrow("runtime");
+    expect(() => parseResult("crash", "not-json")).toThrow();
+  });
+
+  it("analyze 使用 manifest prompt，并把宿主 tools/sourceRepository 快照放入 user prompt", async () => {
+    let systemPrompt = "";
+    let userPrompt: unknown;
     const llm = {
+      chat: async (messages: Array<{ role: string; content: string }>) => {
+        systemPrompt = messages.find((message) => message.role === "system")?.content ?? "";
+        userPrompt = JSON.parse(
+          messages.find((message) => message.role === "user")?.content ?? "null",
+        ) as unknown;
+        return {
+          content: JSON.stringify({
+            ...validResult,
+            suspects: [
+              {
+                repoId: "repo-main",
+                file: "src/Main.kt",
+                line: 42,
+                hitBy: "semantic",
+                score: 0.8,
+                evidence: "host snapshot",
+              },
+            ],
+          }),
+          providerId: "t",
+          model: null,
+          usage: { promptTokens: 0, completionTokens: 0 },
+          latencyMs: 1,
+          fallbackUsed: [],
+        };
+      },
+    };
+    const analyzer = createLlmAnalyzer(llm as never);
+    const crash = createBuiltinAgents(analyzer).find((agent) => agent.descriptor.id === "crash")!;
+    const result = await crash.analyze({
+      ...ctx,
+      tools: {
+        sourceRepository: {
+          id: "repo-main",
+          path: "/host/snapshots/repo-main",
+        },
+      },
+    });
+    expect(systemPrompt).toContain(crash.descriptor.prompt);
+    expect(userPrompt).toMatchObject({
+      tools: {
+        sourceRepository: {
+          id: "repo-main",
+          path: "/host/snapshots/repo-main",
+        },
+      },
+    });
+    expect(result.suspects).toEqual([
+      expect.objectContaining({ repoId: "repo-main", file: "src/Main.kt", line: 42 }),
+    ]);
+  });
+
+
+  it("descriptor provider 覆盖默认 provider，并在 chat 前拒绝未知 provider", async () => {
+    const providerCalls: Array<{ providerId?: string }> = [];
+    let chatCalls = 0;
+    const llm = {
+      listProviders: () => ["host-default", "agent-provider"],
+      chat: async (_messages: unknown, options: { providerId?: string }) => {
+        chatCalls += 1;
+        providerCalls.push(options);
+        return {
+          content: JSON.stringify(validResult),
+          providerId: options.providerId ?? "host-default",
+          model: null,
+          usage: { promptTokens: 0, completionTokens: 0 },
+          latencyMs: 1,
+          fallbackUsed: [],
+        };
+      },
+    };
+    const analyzer = createLlmAnalyzer(llm as never, { providerId: "host-default" });
+    const crash = createBuiltinAgents(analyzer).find((agent) => agent.descriptor.id === "crash")!;
+    crash.descriptor.model = { ...crash.descriptor.model, provider: "agent-provider" };
+
+    await expect(crash.analyze(ctx)).resolves.toMatchObject({ agentId: "crash" });
+    expect(providerCalls).toEqual([expect.objectContaining({ providerId: "agent-provider" })]);
+
+    crash.descriptor.model = { ...crash.descriptor.model, provider: "missing-provider" };
+    await expect(crash.analyze(ctx)).rejects.toThrow("missing-provider");
+    expect(chatCalls).toBe(1);
+  });
+
+  it("LLM errors and fabricated context refs fail closed without fallback result", async () => {
+    const failingLlm = { chat: async () => Promise.reject(new Error("offline")) };
+    const analyzer = createLlmAnalyzer(failingLlm as never);
+    const crash = createBuiltinAgents(analyzer).find((agent) => agent.descriptor.id === "crash")!;
+    await expect(crash.analyze(ctx)).rejects.toThrow("offline");
+
+    const fabricatedLlm = {
       chat: async () => ({
-        content: JSON.stringify({
-          agentId: "crash",
-          hypotheses: [
-            {
-              id: "H1",
-              statement: "空指针",
-              confidence: 0.9,
-              evidenceRefs: ["summary"],
-              excluded: false,
-            },
-          ],
-          confidence: 0.9,
-          evidenceRefs: ["summary"],
-        }),
+        content: JSON.stringify({ ...validResult, evidenceRefs: ["runtime:run-1"] }),
         providerId: "t",
         model: null,
         usage: { promptTokens: 0, completionTokens: 0 },
@@ -44,13 +164,11 @@ describe("LLM Analyzer（S11）", () => {
         fallbackUsed: [],
       }),
     };
-    const analyzer = createLlmAnalyzer(llm as never);
-    const agents = createBuiltinAgents(analyzer);
-    const crash = agents.find((a) => a.descriptor.id === "crash")!;
-    const result = await crash.analyze(ctx);
-    expect(result.agentId).toBe("crash");
-    expect(result.evidenceRefs).toContain("summary");
-    expect(result.hypotheses[0].confidence).toBe(0.9);
+    const fabricatedAnalyzer = createLlmAnalyzer(fabricatedLlm as never);
+    const fabricatedCrash = createBuiltinAgents(fabricatedAnalyzer).find(
+      (agent) => agent.descriptor.id === "crash",
+    )!;
+    await expect(fabricatedCrash.analyze(ctx)).rejects.toThrow("不存在的证据");
   });
 
   it("只注入已激活 Skill 的说明，不注入遗留 Python 源码", async () => {
@@ -59,12 +177,7 @@ describe("LLM Analyzer（S11）", () => {
       chat: async (messages: Array<{ role: string; content: string }>) => {
         systemPrompt = messages.find((message) => message.role === "system")?.content ?? "";
         return {
-          content: JSON.stringify({
-            agentId: "crash",
-            hypotheses: [],
-            confidence: 0.5,
-            evidenceRefs: ["summary"],
-          }),
+          content: JSON.stringify(validResult),
           providerId: "t",
           model: null,
           usage: { promptTokens: 0, completionTokens: 0 },
@@ -87,7 +200,6 @@ describe("LLM Analyzer（S11）", () => {
           version: "1.0.0",
           sha256: "b".repeat(64),
           instructions: "先检查 tombstone 与崩溃线程。",
-          // Legacy input must be ignored even if an old caller bypasses TypeScript.
           scripts: [
             {
               path: "scripts/triage.py",

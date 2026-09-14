@@ -76,6 +76,44 @@ describe("SkillStore 三级覆盖与热加载", () => {
     expect(entry?.manifest.name).toBe("项目级版本");
   });
 
+  it("同 id 的 user/project 状态、删除和默认精确按 level 隔离", () => {
+    const store = makeStore();
+    store.save(customCommit, "user");
+    store.setEnabled("commit.custom", true, "user");
+    store.save({ ...customCommit, name: "项目级版本" }, "project");
+    store.setEnabled("commit.custom", true, "project");
+    store.setDefault("n12.commit", "commit.custom", "project");
+
+    store.setEnabled("commit.custom", false, "user");
+    store.delete("commit.custom", "user");
+
+    expect(store.get("commit.custom", "user")?.status).toBe("trashed");
+    expect(store.get("commit.custom", "project")?.status).toBe("enabled");
+    expect(store.get("commit.custom", "project")?.isDefault).toBe(true);
+    expect(store.resolve("n12.commit")?.name).toBe("项目级版本");
+  });
+
+  it("provider resolver 在加载、保存和导入时显式 fail closed", () => {
+    const providerSkill = {
+      ...customCommit,
+      id: "commit.provider",
+      model: { provider: "private" },
+    };
+    const store = new SkillStore({
+      userDir: path.join(dir, "user"),
+      projectDir: path.join(dir, "project"),
+      stateFile: path.join(dir, "state.json"),
+      providerIds: () => ["allowed"],
+    });
+
+    expect(() => store.save(providerSkill, "user")).toThrow(/model\/provider/);
+    expect(() => store.import(JSON.stringify(providerSkill))).toThrow(/model\/provider/);
+
+    fs.mkdirSync(path.join(dir, "user"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "user", "commit.provider.json"), JSON.stringify(providerSkill));
+    expect(store.get("commit.provider", "user")).toBeUndefined();
+  });
+
   it("setDefault 切换默认并回退语义（验收：切换 commit skill 后格式变化）", () => {
     const store = makeStore();
     store.save(customCommit, "user");

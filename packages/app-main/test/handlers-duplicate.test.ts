@@ -3,8 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { AuditWriter, encodeJson, openDatabase, TicketDao } from "@mx/core-storage";
-import type { JiraWorkflowService } from "@mx/task-core";
+import { AuditWriter, encodeJson, openDatabase, TicketDao } from "@jira/core-storage";
+import type { JiraWorkflowService } from "@jira/task-core";
 import { createDuplicateHandlers } from "../src/handlers";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dup-hdl-"));

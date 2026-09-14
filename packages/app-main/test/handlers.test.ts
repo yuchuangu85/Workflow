@@ -2,8 +2,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { openDatabase, TicketDao, TicketSearch } from "@mx/core-storage";
-import type { JiraRestClient } from "@mx/jira-client";
+import { openDatabase, TicketDao, TicketSearch } from "@jira/core-storage";
+import type { JiraRestClient } from "@jira/jira-client";
 import type { JiraTicketSource } from "../src/jira-mcp-source";
 import { createSearchHandlers } from "../src/handlers";
 
@@ -32,10 +32,33 @@ tickets.upsert({
 });
 
 describe("IPC search handlers（S15）", () => {
-  it("searchLocal 返回本地结果", async () => {
+  it("searchLocal 返回本地结果；没有任务时不伪造本地状态", async () => {
     const h = createSearchHandlers({ search: new TicketSearch(db), tickets });
     const out = await h.searchLocal({ query: "启动崩溃" });
-    expect(out.some((r) => r.key === "MX-100" && r.source === "local")).toBe(true);
+    const result = out.find((r) => r.key === "MX-100");
+    expect(result).toMatchObject({ key: "MX-100", source: "local" });
+    expect(result).not.toHaveProperty("localStatus");
+  });
+
+  it("searchLocal 投影对应工单的持久化任务状态", async () => {
+    const h = createSearchHandlers({
+      search: new TicketSearch(db),
+      tickets,
+      taskByTicket: (key) =>
+        key === "MX-100"
+          ? { phase: "ANALYZING", status: "RUNNING", queueState: "RUNNING", group: "active" }
+          : undefined,
+    });
+
+    await expect(h.searchLocal({ query: "启动崩溃" })).resolves.toContainEqual(
+      expect.objectContaining({
+        key: "MX-100",
+        localStatus: "active",
+        localPhase: "ANALYZING",
+        localTaskStatus: "RUNNING",
+        localQueueState: "RUNNING",
+      }),
+    );
   });
 
   it("searchJira 未配置 Jira MCP 时拒绝查询", async () => {
@@ -47,9 +70,21 @@ describe("IPC search handlers（S15）", () => {
     const jiraMcp = {
       search: async () => [fakeTicket("MX-101")],
     } as unknown as JiraTicketSource;
-    const h = createSearchHandlers({ search: new TicketSearch(db), tickets, jiraMcp });
+    const h = createSearchHandlers({
+      search: new TicketSearch(db),
+      tickets,
+      jiraMcp,
+      taskByTicket: (key) =>
+        key === "MX-101" ? { phase: "FAILED", status: "FAILED", group: "failed" } : undefined,
+    });
     await expect(h.searchJira({ mode: "simple", conditions: { text: "x" } })).resolves.toEqual([
-      expect.objectContaining({ key: "MX-101", source: "jira" }),
+      expect.objectContaining({
+        key: "MX-101",
+        source: "jira",
+        localStatus: "failed",
+        localPhase: "FAILED",
+        localTaskStatus: "FAILED",
+      }),
     ]);
   });
 
@@ -63,11 +98,25 @@ describe("IPC search handlers（S15）", () => {
       return [fakeTicket("MX-103")];
     };
     const jiraMcp = { searchNaturalLanguage } as unknown as JiraTicketSource;
-    const h = createSearchHandlers({ search: new TicketSearch(db), tickets, jiraMcp });
+    const h = createSearchHandlers({
+      search: new TicketSearch(db),
+      tickets,
+      jiraMcp,
+      taskByTicket: (key) =>
+        key === "MX-103" ? { phase: "REVIEWING", status: "PAUSED", group: "human" } : undefined,
+    });
 
     await expect(
       h.searchNaturalLanguage({ query: "查询本周登录失败的问题", projectName: "MX" }),
-    ).resolves.toEqual([expect.objectContaining({ key: "MX-103", source: "jira" })]);
+    ).resolves.toEqual([
+      expect.objectContaining({
+        key: "MX-103",
+        source: "jira",
+        localStatus: "human",
+        localPhase: "REVIEWING",
+        localTaskStatus: "PAUSED",
+      }),
+    ]);
   });
 
   it("JQL 工单查询可不指定模块，也会在指定时固定项目范围", async () => {
@@ -89,9 +138,10 @@ describe("IPC search handlers（S15）", () => {
   });
 });
 // —— S14 ticket 业务闭环 handlers ——
-import { encodeJson, type TicketRow } from "@mx/core-storage";
-import type { JiraTicket } from "@mx/jira-client";
-import { JiraWorkflowService } from "@mx/task-core";
+import { encodeJson, type TicketRow } from "@jira/core-storage";
+import type { JiraTicket } from "@jira/jira-client";
+import { JiraWorkflowService } from "@jira/task-core";
+import { TypedError } from "@jira/shared-ipc";
 import { createDownloadHandlers, createTicketHandlers } from "../src/handlers";
 
 function fakeTicket(key: string): JiraTicket {
@@ -215,6 +265,23 @@ describe("IPC ticket handlers（S14）", () => {
     await expect(h.clone({ sourceKey: "MX-1" })).rejects.toThrow();
   });
 
+  it("ticket.transition IPC 禁止绕过 TaskRunner 直达 Jira 写操作", async () => {
+    let writes = 0;
+    const jira = {
+      async transition() {
+        writes += 1;
+        return { status: "Resolved", previousStatus: "Open" };
+      },
+    } as unknown as JiraRestClient;
+    const h = createTicketHandlers({
+      tickets: dao,
+      jira,
+      workflow: new JiraWorkflowService({ jira }),
+    });
+    await expect(h.transition({ key: "MX-1", transitionId: "21" })).rejects.toThrow(TypedError);
+    expect(writes).toBe(0);
+  });
+
   it("comment 参数校验与透传", async () => {
     const bodies: string[] = [];
     const jira = {
@@ -229,7 +296,7 @@ describe("IPC ticket handlers（S14）", () => {
       workflow: new JiraWorkflowService({ jira }),
     });
     await expect(h.comment({ key: "MX-1" })).rejects.toThrow();
-    const res = await h.comment({ key: "MX-1", body: "已修复" });
+    const res = await h.comment({ key: "MX-1", body: "已修复", idempotencyKey: "comment-test-1" });
     expect(res.commentId).toBe("c9");
     expect(bodies).toEqual(["已修复"]);
   });
@@ -251,9 +318,9 @@ describe("IPC ticket handlers（S14）", () => {
       jira,
       workflow: new JiraWorkflowService({ jira }),
     });
-    await h.duplicateConfirm({ fromKey: "MX-1", toKey: "MX-2", relation: "duplicate" });
-    await h.duplicateConfirm({ fromKey: "MX-1", toKey: "MX-3", relation: "relates" });
-    await h.duplicateConfirm({ fromKey: "MX-1", toKey: "MX-4" });
+    await h.duplicateConfirm({ fromKey: "MX-1", toKey: "MX-2", relation: "duplicate", idempotencyKey: "dup-test-1" });
+    await h.duplicateConfirm({ fromKey: "MX-1", toKey: "MX-3", relation: "relates", idempotencyKey: "dup-test-2" });
+    await h.duplicateConfirm({ fromKey: "MX-1", toKey: "MX-4", idempotencyKey: "dup-test-3" });
     expect(linked).toEqual([
       { from: "MX-1", to: "MX-2" },
       { from: "MX-1", to: "MX-3" },
@@ -262,7 +329,7 @@ describe("IPC ticket handlers（S14）", () => {
   });
 });
 // —— S16 增量拉取游标与筛选器 handlers ——
-import { FilterDao, PullStateDao } from "@mx/core-storage";
+import { FilterDao, PullStateDao } from "@jira/core-storage";
 import { createFilterHandlers } from "../src/handlers";
 
 describe("IPC ticket handlers（S16 增量拉取/筛选器）", () => {

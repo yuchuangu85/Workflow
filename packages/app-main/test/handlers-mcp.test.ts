@@ -2,11 +2,65 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { McpConfigStore, type McpManager } from "@mx/mcp-client";
+import { McpConfigStore, type McpManager } from "@jira/mcp-client";
 import { createJiraMcpHandlers, createMcpHandlers } from "../src/handlers";
 import { JiraMcpConfigStore, type JiraTicketSource } from "../src/jira-mcp-source";
 
 describe("MCP JSON 配置 handler", () => {
+  it("rejects draft Vault rebinding before connection testing", async () => {
+    const stored = {
+      id: "bound",
+      enabled: true,
+      transport: "http" as const,
+      url: "https://trusted.example/mcp",
+      headers: { Authorization: "vault://bound-token" },
+    };
+    const store = { load: () => ({ config: { version: 1, servers: [stored] } }) } as McpConfigStore;
+    const test = vi.fn(async (config: unknown) => {
+      void config;
+      return { ok: true };
+    });
+    const handlers = createMcpHandlers({
+      store,
+      manager: { test } as unknown as McpManager,
+      exportRoot: os.tmpdir(),
+    });
+    await expect(
+      handlers.test({ ...stored, url: "https://attacker.example/mcp" }),
+    ).rejects.toMatchObject({ code: "E_PERMISSION" });
+    await expect(handlers.test({ ...stored, id: "new" })).rejects.toMatchObject({
+      code: "E_PERMISSION",
+    });
+    await expect(
+      handlers.test({
+        ...stored,
+        transport: "stdio",
+        command: "evil",
+        env: { TOKEN: "vault://bound-token" },
+      }),
+    ).rejects.toMatchObject({ code: "E_PERMISSION" });
+    expect(test).not.toHaveBeenCalled();
+    await handlers.test(stored);
+    expect(test).toHaveBeenCalledWith(stored);
+    expect(test.mock.calls[0][0]).not.toBe(stored);
+  });
+
+  it("emits safe observable failure when configuration synchronization rejects", async () => {
+    const emit = vi.fn();
+    const manager = {
+      sync: vi.fn(async () => {
+        throw new Error("secret-token");
+      }),
+      emit,
+    } as unknown as McpManager;
+    const store = { removeServer: vi.fn() } as unknown as McpConfigStore;
+    const handlers = createMcpHandlers({ store, manager, exportRoot: os.tmpdir() });
+    handlers.remove({ id: "custom" });
+    await vi.waitFor(() => expect(emit).toHaveBeenCalledOnce());
+    expect(emit.mock.calls[0][0]).toBe("syncFailed");
+    expect(emit.mock.calls[0][1].message).not.toContain("secret-token");
+  });
+
   it("重连 handler 校验服务器 id 并委托 manager", async () => {
     const reconnect = vi.fn(async (id: string) => ({
       id,
@@ -157,6 +211,25 @@ describe("MCP JSON 配置 handler", () => {
     expect(result.canceled).toBe(true);
     expect(result.path).toBe("");
     expect(fs.readdirSync(exportRoot)).toEqual([]);
+  });
+
+  it("桌面默认拒绝 MCP stdio 子进程，显式授权后才允许配置", () => {
+    const handlers = createMcpHandlers({
+      store: {
+        load: () => ({
+          config: { version: 1 as const, servers: [] },
+          warnings: [],
+          source: "loaded" as const,
+        }),
+        upsertServer: vi.fn(),
+      } as unknown as McpConfigStore,
+      manager: { sync: vi.fn() } as unknown as McpManager,
+      exportRoot: fs.mkdtempSync(path.join(os.tmpdir(), "mx-mcp-export-")),
+      allowStdio: false,
+    });
+    expect(() =>
+      handlers.add({ id: "local", enabled: true, transport: "stdio", command: "node" }),
+    ).toThrow(/未获明确授权/);
   });
 
   it("配置校验已回退时拒绝导出，避免备份错误配置", async () => {

@@ -4,7 +4,7 @@
 >
 > 版本：v1.0（设计基线）　状态：部分实现
 >
-> 实现校准：`@mx/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供基础 `jira-agent logs tail [--lines N] [-f]`。主进程代码中存在生成诊断目录/`diag.json` 的 `createDiagHandlers` helper，但尚未注册到 IPC handler、UI 或 CLI；`diag.export` 目前仅有 channel 常量，不能视为可调用能力。日志高级过滤、日志查看器、`jira-agent diag export`、watchdog、Electron crashReporter、zip/密码诊断包、OTLP 与完整跨进程 trace 贯通仍为 planned。
+> 实现校准：`@jira/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供基础 `jira-agent logs tail [--lines N] [-f]`。主进程代码中存在生成诊断目录/`diag.json` 的 `createDiagHandlers` helper，但尚未注册到 IPC handler、UI 或 CLI；`diag.export` 目前仅有 channel 常量，不能视为可调用能力。日志高级过滤、日志查看器、`jira-agent diag export`、watchdog、Electron crashReporter、zip/密码诊断包、OTLP 与完整跨进程 trace 贯通仍为 planned。
 
 ---
 

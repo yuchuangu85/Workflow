@@ -4,7 +4,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 
 const VAULT_REF = /^vault:\/\/([A-Za-z0-9][A-Za-z0-9._-]*)$/;
 

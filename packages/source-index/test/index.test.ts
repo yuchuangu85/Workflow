@@ -39,7 +39,7 @@ describe("源码索引（S8）", () => {
     idx.build("main", localDir, "head-1");
     const cls = idx.find({ symbol: "LaunchTask" });
     expect(cls.length).toBe(1);
-    expect(cls[0].file.endsWith("LaunchTask.kt")).toBe(true);
+    expect(cls[0].file).toBe("LaunchTask.kt");
     expect(cls[0].line).toBe(1);
     const method = idx.find({ symbol: "run" });
     expect(method.some((m) => m.file.endsWith("LaunchTask.kt") && m.line === 2)).toBe(true);
@@ -75,4 +75,16 @@ describe("源码索引（S8）", () => {
     expect(blame.hash).toBeTruthy();
     expect(blame.ticketRefs).toContain("MX-1234");
   });
+});
+
+it("本地源码读取拒绝绝对路径、父级路径和越界符号链接", async () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "mx-idx-out-"));
+  fs.writeFileSync(path.join(outside, "secret.kt"), "class Secret {}\n");
+  const link = path.join(localDir, "outside-link.kt");
+  fs.symlinkSync(path.join(outside, "secret.kt"), link);
+  const manager = new RepoManager({ reposRoot });
+  manager.sync([{ id: "main", kind: "local", path: localDir }]);
+  await expect(manager.readFile("main", "../secret.kt")).rejects.toThrow();
+  await expect(manager.readFile("main", path.join(outside, "secret.kt"))).rejects.toThrow();
+  await expect(manager.readFile("main", "outside-link.kt")).rejects.toThrow();
 });

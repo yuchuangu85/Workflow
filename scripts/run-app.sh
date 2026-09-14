@@ -21,8 +21,8 @@ fi
 
 # 2) 构建 main + ui
 echo "构建 app-main + app-ui..."
-(cd "$ROOT" && ./node_modules/.bin/pnpm --filter @mx/app-main build >/dev/null)
-(cd "$ROOT" && ./node_modules/.bin/pnpm --filter @mx/app-ui build >/dev/null)
+(cd "$ROOT" && ./node_modules/.bin/pnpm --filter @jira/app-main build >/dev/null)
+(cd "$ROOT" && ./node_modules/.bin/pnpm --filter @jira/app-ui build >/dev/null)
 
 # 3) 启动 Electron（受限环境/无 GPU 时降级：--no-sandbox --disable-gpu 仅本地开发）
 echo "启动 Jira 故障自愈 Agent..."

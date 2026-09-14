@@ -743,7 +743,7 @@ button.sidebar-item.active {
 .flow-split-grid {
   --flow-panel-height: min(56vh, 520px);
 
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   align-items: stretch;
   height: var(--flow-panel-height);
   min-height: 0;
@@ -2005,7 +2005,16 @@ li {
   color: var(--mac-accent);
 }
 
-/* 内嵌图片被净化成外链（Jira 图片需登录态），按可点标签排版。 */
+/* Jira 内嵌图片由主进程鉴权读取，渲染器只接收 data URI。 */
+.rich-text img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 0 10px;
+  border: 1px solid var(--mac-separator-soft);
+  border-radius: 6px;
+}
+
 .rich-text a[target="_blank"] {
   overflow-wrap: anywhere;
 }

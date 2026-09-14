@@ -13,6 +13,9 @@ function makeBridge(view: TaskView): {
     invoke: async (channel, payload) => {
       calls.push({ channel, payload });
       if (channel === "task.get") return { ok: true, data: view };
+      if (channel === "task.timeline.get") {
+        return { ok: true, data: { items: [], nextCursor: 0, highWatermark: 0 } };
+      }
       if (channel === "report.export")
         return {
           ok: true,

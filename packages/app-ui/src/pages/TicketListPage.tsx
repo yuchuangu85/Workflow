@@ -1,13 +1,15 @@
 // 工单列表页（UI 分册 §5）：列表 + 多条件筛选 + 分组 + 增量拉取进度 + 状态驱动按钮。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { compileJql } from "@mx/shared-ipc";
-import type { FilterCondition, FilterLogic } from "@mx/shared-ipc";
+import { compileJql } from "@jira/shared-ipc";
+import type { FilterCondition, FilterLogic } from "@jira/shared-ipc";
 import type { IpcBridge } from "../bridge";
 import { filterApi, taskApi, ticketApi } from "../bridge";
 import type { PullResult, PullStats, SearchResult } from "../types";
 import { DuplicatePanel } from "../components/DuplicatePanel";
 import { FilterPanel } from "../components/FilterPanel";
 import { StatusBadge } from "../components/StatusBadge";
+import type { BadgeTone } from "../components/StatusBadge";
+import { localStatusBadge } from "../task-status";
 import {
   MCP_PROMPT_COMBINED_EXAMPLE,
   MCP_PROMPT_FORMAT_HINT,
@@ -33,6 +35,13 @@ const GROUPS: Array<{ key: GroupKey; label: string }> = [
   { key: "failed", label: "失败" },
 ];
 
+function localTicketBadge(row: SearchResult): { label: string; tone: BadgeTone } | undefined {
+  if (!row.localStatus) return undefined;
+  if (row.localQueueState === "QUEUED") return { label: "排队中", tone: "purple" };
+  if (row.localPhase) return localStatusBadge(row.localPhase, row.localTaskStatus);
+  return { label: row.localStatus, tone: "gray" };
+}
+
 function quoteJql(value: string): string {
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
@@ -57,6 +66,7 @@ export function buildTicketListJql(
 function mergePulledRows(current: SearchResult[], issues: PullResult["issues"]): SearchResult[] {
   const byKey = new Map(current.map((row) => [row.key, row]));
   for (const issue of issues) {
+    const previous = byKey.get(issue.key);
     byKey.set(issue.key, {
       key: issue.key,
       title: issue.title,
@@ -65,6 +75,10 @@ function mergePulledRows(current: SearchResult[], issues: PullResult["issues"]):
       type: issue.type,
       priority: issue.priority,
       assignee: issue.assignee,
+      localStatus: previous?.localStatus,
+      localPhase: previous?.localPhase,
+      localTaskStatus: previous?.localTaskStatus,
+      localQueueState: previous?.localQueueState,
       updatedAt: issue.updatedAt,
     });
   }
@@ -89,12 +103,13 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
   const [pullStats, setPullStats] = useState<PullStats | null>(null);
   const [pulling, setPulling] = useState(false);
   const [stoppingPull, setStoppingPull] = useState(false);
-  const [pullOutcome, setPullOutcome] = useState<"idle" | "pulling" | "stopped" | "finished">(
-    "idle",
-  );
+  const [pullOutcome, setPullOutcome] = useState<
+    "idle" | "pulling" | "stopped" | "finished" | "partial-failed"
+  >("idle");
   const stopPullRequested = useRef(false);
   const [searching, setSearching] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [queueing, setQueueing] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [showDup, setShowDup] = useState(false);
@@ -225,6 +240,54 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
     t,
   ]);
 
+  const queueSelected = useCallback(async () => {
+    const keys = [...selected];
+    if (keys.length === 0) return;
+    setQueueing(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await tasks.queue(keys);
+      const failed = result.results.filter(
+        (item): item is Extract<(typeof result.results)[number], { ok: false }> => !item.ok,
+      );
+      const queuedKeys = new Set(result.results.flatMap((item) => (item.ok ? [item.key] : [])));
+      if (queuedKeys.size > 0) {
+        setRows((previous) =>
+          previous.map((row) =>
+            queuedKeys.has(row.key)
+              ? {
+                  ...row,
+                  localStatus: "active",
+                  localPhase: "QUERYING",
+                  localTaskStatus: "RUNNING",
+                  localQueueState: "QUEUED",
+                }
+              : row,
+          ),
+        );
+        setSelected((previous) => {
+          const next = new Set(previous);
+          for (const key of queuedKeys) next.delete(key);
+          return next;
+        });
+      }
+      setNotice(
+        failed.length > 0
+          ? t("已排队 {{queued}} 条，{{failed}} 条失败：{{errors}}", {
+              queued: result.queued.length,
+              failed: failed.length,
+              errors: failed.map((item) => `${item.key}：${item.error.message}`).join("；"),
+            })
+          : t("已排队 {{queued}} 条任务", { queued: result.queued.length }),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQueueing(false);
+    }
+  }, [selected, tasks, t]);
+
   useEffect(() => {
     let active = true;
     void bridge.invoke("jiraMcp.getConfig", {}).then((result) => {
@@ -257,6 +320,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
     setPullOutcome("pulling");
     setPullStats(null);
     setError("");
+    let pulledCount = 0;
     try {
       let cursor: number | null | undefined;
       let finished = false;
@@ -271,6 +335,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         });
         cursor = res.nextCursor;
         finished = res.stats.finished;
+        pulledCount = res.stats.totalFetched;
         setPullStats(res.stats);
         setRows((current) => mergePulledRows(current, res.issues));
         if (stopPullRequested.current && !finished) {
@@ -286,8 +351,19 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         if (searchJql) await queryJiraMcp();
       }
     } catch (err) {
-      setPullOutcome("idle");
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      if (pulledCount > 0) {
+        setPullOutcome("partial-failed");
+        setError(
+          t("已拉取 {{count}} 条，后续拉取失败：{{message}}。已保留已拉取结果，可再次点击增量拉取继续。", {
+            count: pulledCount,
+            message,
+          }),
+        );
+      } else {
+        setPullOutcome("idle");
+        setError(message);
+      }
     } finally {
       setPulling(false);
       setStoppingPull(false);
@@ -365,6 +441,13 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
             {t("筛选")}({conditions.length}) ▾
           </button>
         )}
+        <button
+          disabled={selected.size === 0 || queueing}
+          aria-label={t("批量开始")}
+          onClick={() => void queueSelected()}
+        >
+          {queueing ? t("排队中…") : `${t("批量开始")}(${selected.size})`}
+        </button>
         <button
           disabled={selected.size === 0 || !jiraMcpConfigured || importing}
           aria-label={t("批量导入")}
@@ -475,7 +558,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         </div>
       )}
 
-      {error && <p className="error-message">{error}</p>}
+      {error && <p className="error-message" role="alert">{error}</p>}
 
       {notice && (
         <p className="success-message" role="status" aria-label={t("导入结果")}>
@@ -584,11 +667,10 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
                 <StatusBadge text={r.status ?? "—"} tone="blue" />
               </td>
               <td>
-                {r.localStatus && r.localStatus !== "none" ? (
-                  <StatusBadge text={r.localStatus} tone="purple" />
-                ) : (
-                  "—"
-                )}
+                {(() => {
+                  const badge = localTicketBadge(r);
+                  return badge ? <StatusBadge text={badge.label} tone={badge.tone} /> : "—";
+                })()}
               </td>
               <td>{r.priority ?? "—"}</td>
               <td>{r.assignee ?? "—"}</td>

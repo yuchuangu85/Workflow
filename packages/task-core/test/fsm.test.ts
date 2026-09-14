@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createTask, TaskFSM, canTransition } from "../src/fsm";
-import { TypedError } from "@mx/shared-ipc";
+import { TypedError } from "@jira/shared-ipc";
 
 describe("TaskFSM（S12）", () => {
   it("主路径 QUERYING→DONE 全迁移合法", () => {
@@ -55,5 +55,40 @@ describe("TaskFSM（S12）", () => {
     restored.abort("x");
     expect(restored.state.status).toBe("ABORTED");
     expect(() => restored.pause()).toThrow(TypedError);
+  });
+
+  it.each(["DONE", "FAILED"] as const)("%s 终态拒绝 pause/resume/abort", (phase) => {
+    const fsm = new TaskFSM({ ...createTask("MX-TERMINAL"), phase });
+    expect(() => fsm.pause()).toThrow(TypedError);
+    expect(() => fsm.resume()).toThrow(TypedError);
+    expect(() => fsm.abort("late abort")).toThrow(TypedError);
+    expect(fsm.state.phase).toBe(phase);
+    expect(fsm.state.status).toBe("RUNNING");
+  });
+
+  it("ABORTED 终态拒绝 pause/resume，重复 abort 与迟到 fail 均 no-op", () => {
+    const fsm = new TaskFSM(createTask("MX-ABORTED"));
+    fsm.abort("用户中止");
+    const snapshot = { ...fsm.state };
+
+    expect(() => fsm.pause()).toThrow(TypedError);
+    expect(() => fsm.resume()).toThrow(TypedError);
+    expect(() => fsm.abort("迟到中止")).not.toThrow();
+    fsm.fail("迟到失败");
+
+    expect(fsm.state).toEqual(snapshot);
+  });
+
+  it("外部显式重试重置状态后仍可合法迁移", () => {
+    const fsm = new TaskFSM(createTask("MX-RETRY-RESET"));
+    fsm.abort("用户中止");
+
+    fsm.state.phase = "QUERYING";
+    fsm.state.status = "RUNNING";
+    fsm.state.lastError = undefined;
+    fsm.transition("FETCHED");
+
+    expect(fsm.state.phase).toBe("FETCHED");
+    expect(fsm.state.status).toBe("RUNNING");
   });
 });

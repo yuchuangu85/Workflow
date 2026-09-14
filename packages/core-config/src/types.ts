@@ -7,6 +7,9 @@ export type SyncMode = "on-task" | "manual" | "schedule";
 
 export interface JiraConfig {
   instanceUrl: string;
+  deployment?: "auto" | "cloud" | "server";
+  /** Cloud API tokens require basic email auth; legacy integrations default to bearer. */
+  auth?: { type: "bearer" } | { type: "basic"; email: string };
   defaultProject?: string;
 }
 
@@ -17,6 +20,9 @@ export interface LlmProvider {
   /** SDK version is metadata only; Agent SDK runtimes are not LLM providers. */
   sdkVersion?: string;
   cliVersion?: string;
+  cliInputFormat?: "text" | "messages-json";
+  cliOutputFormat?: "auto" | "text" | "json" | "claude-json" | "codex-jsonl";
+  cliPromptArgument?: boolean;
   baseUrl?: string;
   apiKey?: string;
   provider?: string;
@@ -31,7 +37,13 @@ export interface LlmProvider {
 
 export interface LlmConfig {
   default: string;
+  /** Required for public/unknown API hosts and every CLI provider. */
   allowExternalApi?: boolean;
+  /** Exact absolute executable paths; provider declarations never imply trust. */
+  allowedCliCommands?: string[];
+  /** Exact enforceable HTTP(S) origins. Its presence disables CLI providers. */
+  allowedExternalOrigins?: string[];
+  pricingUsdPerMillionTokens?: Record<string, { prompt: number; completion: number }>;
   providers: LlmProvider[];
   fallback?: {
     enabled: boolean;
@@ -70,10 +82,18 @@ export interface GateConfig {
   approvalTtlSeconds?: number;
 }
 
+export interface WorkspaceValidationCommand {
+  command: string;
+  args?: string[];
+  label?: string;
+  timeoutMs?: number;
+}
+
 export interface WorkspaceConfig {
   root?: string;
   downloads?: { root?: string };
   reports?: { root?: string };
+  validation?: { commands?: WorkspaceValidationCommand[] };
 }
 
 export type SkillRootScope = "user" | "workspace";
@@ -122,6 +142,28 @@ export interface ApplicationSkillsConfig {
   };
 }
 
+/** Persisted defaults; per-session Settings toggles deliberately do not write this section. */
+export interface SchedulerJobConfig {
+  enabled?: boolean;
+  intervalMs?: number;
+}
+
+export interface SchedulerConfig {
+  enabled?: boolean;
+  jobs?: Partial<Record<
+    | "mcp.health"
+    | "jira.statusRefresh"
+    | "ticket.pullIncremental"
+    | "repo.sync"
+    | "index.incremental"
+    | "logs.rotation"
+    | "disk.watermark"
+    | "queue.tick"
+    | "scheduler.watchdog",
+    SchedulerJobConfig
+  >>;
+}
+
 export interface AppConfig {
   version: 1;
   jira?: JiraConfig;
@@ -132,6 +174,8 @@ export interface AppConfig {
   routing?: RoutingConfig;
   gate?: GateConfig;
   taskQueue?: { maxConcurrentTasks?: number };
+  scheduler?: SchedulerConfig;
+  security?: { mcp?: { allowStdio?: boolean } };
   workspace?: WorkspaceConfig;
   skills?: ApplicationSkillsConfig;
 }

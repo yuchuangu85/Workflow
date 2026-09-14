@@ -4,7 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import { PassThrough } from "stream";
 import { describe, expect, it } from "vitest";
-import { SkillRootStore } from "@mx/core-config";
+import { SkillRootStore } from "@jira/core-config";
 import {
   ApplicationSkillRuntimeService,
   type ApplicationSkillCommandRunner,

@@ -33,67 +33,84 @@
 
 ### TODO-P0-01 完成真实自动修复主链
 
-- [ ] 用 Agent Router 替换 `task-runner` 的占位路由。
-- [ ] 接入真实工单上下文、日志分析和源码定位结果。
-- [ ] 生成包含证据引用的根因假设和修复方案，并执行结果 Schema 校验。
-- [ ] 在隔离工作区生成真实 patch，并输出真实 diff/stat。
-- [ ] 执行配置的验证命令，保存命令、退出码、摘要和完整日志引用。
-- [ ] 执行真实 commit；仅在 G3 批准后 push，禁止生成 `dev-*` 伪提交。
-- [ ] 只有真实验证通过且 G4 与当前任务绑定时，才能执行 Jira transition。
+- [x] 用 Agent Router 替换 `task-runner` 的占位路由；缺少 Router 时 fail-closed。
+- [x] 接入真实工单上下文、日志分析和源码定位结果。
+- [x] 生成包含证据引用的根因假设和修复方案，并执行严格 `AgentResult` Schema 校验。
+- [x] 在隔离 Git worktree 生成真实 patch，并输出真实 diff/stat/hash。
+- [x] 执行配置的 argv 验证命令，保存命令、退出码、摘要和完整日志引用。
+- [x] 执行真实 commit；仅在 G3 批准后 push，禁止生成 `dev-*` 伪提交。
+- [x] 只有真实验证通过、commit/push 成功且 G4 绑定当前任务时，才能执行 Jira transition。
 
-**完成条件：** 从真实或等价隔离的 Jira 工单开始，经日志、源码、LLM、Git 到 Jira 回写的闭环 E2E 通过；失败节点不得继续走单。
+**完成条件：** 已通过等价隔离的 Jira/Agent/Git/Jira 回写闭环 E2E，以及真实本地 Git worktree/argv 验证契约测试；失败节点不得继续走单。生产试用仍需配置真实 Agent Provider、源码仓库、验证命令和 Git remote。
 
 **关联：** `jira-agent-client-design.md`、`development-plan.md`、`agent-routing-orchestration-design.md`
 
 ### TODO-P0-02 修复审批门禁和写操作授权
 
-- [ ] G4 审批绑定 `kind/taskId/ticketKey/transitionId/payloadHash`。
-- [ ] 审批凭证单次原子消费，禁止跨任务、跨工单、跨 transition 重放。
-- [ ] 禁止 IPC 调用绕过 TaskRunner 直接执行未授权 transition。
-- [ ] G1~G4 的创建、批准、拒绝、过期、消费和失败均写入审计。
-- [ ] 增加错误审批类型、跨任务重放、并发消费和超时回查测试。
+- [x] G4 审批绑定 `kind/taskId/ticketKey/transitionId/payloadHash`；最终 transition 载荷使用稳定 SHA-256 哈希。
+- [x] 审批凭证在写操作前单次原子消费，禁止跨任务、跨工单、跨 transition 和跨载荷重放；SQLite 使用条件 UPDATE。
+- [x] `ticket.transition` IPC 仅保留兼容 channel 并 fail-closed，真实走单只能由 TaskRunner N16 调用。
+- [x] G1~G4 的创建、批准、拒绝、过期、消费和失败写入脱敏审计；审批状态与绑定持久化到 approval 表。
+- [x] 增加错误审批类型、跨任务重放、并发消费、过期回查和真实 P0 G4 闭环测试。
 
-**完成条件：** 任意不匹配或已消费的审批都无法触发 Jira/Git 写操作。
+**完成条件：** 已验证任意不匹配或已消费的审批都无法触发 Jira transition；TaskRunner 之外的 IPC transition 调用不会触发 Jira 写操作。
 
 **关联：** `ipc-protocol-spec.md`、`threat-model.md`、`task-pause-abort-resume.md`
 
 ### TODO-P0-03 收紧文件、源码与工作区边界
 
-- [ ] FileSandbox 使用规范化相对路径判定，修复同前缀目录和符号链接逃逸。
-- [ ] SourceIndex 读取拒绝绝对路径、`..` 和符号链接越界。
-- [ ] 写文件时处理目录创建和最终落盘之间的 TOCTOU 风险。
-- [ ] 报告导出目录使用允许根目录或显式受信文件选择结果，禁止任意路径覆盖。
-- [ ] 附件和 gzip 同时限制压缩前、解压后大小，并改为流式处理。
+- [x] FileSandbox 使用规范化相对路径判定，修复同前缀目录和符号链接逃逸。
+- [x] SourceIndex 读取拒绝绝对路径、`..` 和符号链接越界。
+- [x] 写文件时处理目录创建和最终落盘之间的 TOCTOU 风险。
+- [x] 报告导出目录使用允许根目录或显式受信文件选择结果，禁止任意路径覆盖。
+- [x] 附件和 gzip 同时限制压缩前、解压后大小，并改为流式处理。
 
 **完成条件：** 路径穿越、同前缀目录、符号链接、压缩炸弹和任意导出路径用例全部被拒绝。
+
+**验证记录（2026-09-11）：**
+
+- `@jira/task-core`：50 tests passed；覆盖 FileSandbox 路径穿越/同前缀目录/文件符号链接、gzip 解压后超限及临时文件清理。
+- `@jira/source-index`：12 tests passed；覆盖绝对路径、`..`、符号链接源码读取拒绝。
+- `@jira/app-main` 定向：`handlers-report.test.ts` 7 tests、`jira-log-downloader.test.ts` 8 tests passed；覆盖报告目录越界/符号链接、归档路径穿越/归档符号链接/解压后累计大小。
+- 关键实现：原子临时文件 + `O_NOFOLLOW`、目录 realpath 复核、归档 staging 目录和 lstat 检查。
 
 **关联：** `threat-model.md`、`resource-budgets.md`、`toolbox-tools-spec.md`
 
 ### TODO-P0-04 完成 IPC/Electron 安全边界
 
-- [ ] preload 只允许 `CHANNELS`/`TOPICS` 白名单，不接受任意字符串。
-- [ ] 所有 handler 校验 sender/origin 和 payload Schema。
-- [ ] 对 MCP stdio 启动、外部 URL 和其他高风险操作增加策略与明确授权。
-- [ ] 增加 CSP，禁止非预期导航和 `window.open`。
-- [ ] 限制消息大小、订阅数量和事件速率。
-- [ ] 补齐当前缺失的 handler/topic，移除或纳入契约的额外 handler。
-- [ ] 请求、响应、错误和事件真正使用统一 envelope，而不是 UI 本地包装原始返回值。
+- [x] preload 只允许 `CHANNELS`/`TOPICS` 白名单，不接受任意字符串。
+- [x] 生产 handler 统一校验 sender/frame origin、JSON payload 大小和对象 Schema；业务 handler 继续执行字段级校验。
+- [x] MCP stdio 默认关闭，仅在 `security.mcp.allowStdio=true` 的任务主机配置下启动；外部 URL 仅允许系统浏览器打开。
+- [x] BrowserWindow 显式启用 `sandbox`/`webSecurity`，注入 CSP，禁止非预期导航和 `window.open`。
+- [x] 限制消息大小、单 Renderer 订阅数量和事件速率。
+- [x] 将已落地的 `mcp.callTool`/`mcp.messages`、`skillRoot.catalog` 及历史扩展 channel 纳入契约，并移除契约漂移。
+- [x] 请求、响应、错误和事件统一使用 `req/res/err/evt` envelope；Renderer bridge 仅解包主进程响应。
 
 **完成条件：** IPC 契约测试覆盖白名单、来源、Schema、大小限制、错误码和订阅清理；Renderer 无法调用未声明能力。
+
+**验证记录（2026-09-11）：**
+
+- `@jira/shared-ipc`：3 tests passed；覆盖 envelope、错误码和 channel/topic 命名。
+- `@jira/app-main` IPC 定向：20 tests passed；覆盖 sender/frame origin、未知 channel/topic、payload Schema/大小、统一错误 envelope、广播大小/速率、订阅上限/清理和 CSP/导航装配。
+- `@jira/mcp-client`：36 tests passed；桌面主机默认拒绝 stdio 子进程，显式授权策略单测通过。
+- `@jira/app-ui` typecheck、`@jira/core-config` typecheck/test、`git diff --check` 通过。
+- `@jira/app-main` 全量测试仍有 5 项既有基线失败（Agent Skill catalog、packaging 版本断言），不属于本轮 IPC 改动。
 
 **关联：** `ipc-protocol-spec.md`、`error-code-spec.md`、`threat-model.md`
 
 ### TODO-P0-05 消除任务并发重入和重复副作用
 
-- [ ] `start/resume/retry` 共用 single-flight 互斥保护。
-- [ ] 暂停正在执行的节点时建立明确的取消、等待或完成语义。
-- [ ] Jira transition、commit、push 等非幂等节点禁用通用盲重试。
-- [ ] 通过持久化幂等键和服务端结果回查处理“远端成功、响应丢失”。
-- [ ] DONE/FAILED/ABORTED 等终态禁止产生矛盾的暂停或恢复状态。
+- [x] `start/resume/retry` 共用 single-flight 互斥保护。
+- [x] 暂停正在执行的节点时建立明确的取消、等待或完成语义。
+- [x] Jira transition、commit、push 等非幂等节点禁用通用盲重试。
+- [x] 通过持久化幂等键和服务端结果回查处理“远端成功、响应丢失”。
+- [x] DONE/FAILED/ABORTED 等终态禁止产生矛盾的暂停或恢复状态。
 
 **完成条件：** 并发 pause/resume、超时重试和进程重启测试证明每个外部副作用至多执行一次。
 
 **关联：** `task-pause-abort-resume.md`、`task-queue-concurrency.md`
+
+**实现边界（2026-09-11）：** SQLite 原子 write-ahead claim（task + 修复轮次 + 节点）+ 单任务 single-flight；commit/push 支持只读结果恢复，Jira 无操作级因果回执时仅诊断回查并阻止重发。不是 exactly-once/自动最终成功承诺。覆盖并发控制、响应丢失、独立发送进程退出后的恢复；未对真实 Jira 服务执行写入验收。详见关联文档 P0-05 协议。
 
 ---
 
@@ -101,115 +118,152 @@
 
 ### TODO-P1-01 接入完整 Agent Runtime
 
-- [ ] 在主流程装配 AgentRegistry、两级 Router、内置 Agent、LlmAnalyzer、Arbitrator 和 Handoff。
-- [ ] 保留并使用声明式 Agent manifest 中的 prompt。
-- [ ] `validateResult` 接入所有 Agent 输出路径，校验 agentId、证据引用和结构。
-- [ ] Blackboard writer 不可被未授权替换；Context 生成深度不可变快照。
-- [ ] 插件在受限进程/沙箱运行，落实工具、网络和文件权限矩阵。
-- [ ] 修复 Skill scope、provider 语义校验及 rules 校验对象错误。
+- [x] 在主流程装配 AgentRegistry、两级 Router、内置 Agent、LlmAnalyzer、Arbitrator 和 Handoff。
+- [x] 保留并使用声明式 Agent manifest 中的 prompt。
+- [x] `validateResult` 接入所有 Agent 输出路径，校验 agentId、证据引用和结构。
+- [x] Blackboard writer 不可被未授权替换；Context 生成深度不可变快照。
+- [ ] 插件在受限进程/沙箱运行，落实工具、网络和文件权限矩阵（实现已落盘，但 Darwin sandbox 回归仍有 SIGABRT，未验收）。
+- [x] 修复 Skill scope、provider 语义校验及 rules 校验对象错误。
 
 **完成条件：** 生产主链能够选择、执行、仲裁和切换 Agent；越权工具调用与无效输出被拒绝。
 
 ### TODO-P1-02 完成 LLM Provider 链路
 
-- [ ] CLI Provider 通过参数或 stdin 传递真实 prompt，并适配各 CLI 输出格式。
-- [ ] HTTP/CLI Provider 统一执行外发许可策略；默认拒绝未知公网端点。
-- [ ] 实现超时、取消、重试、降级、token/成本记录和敏感内容审计。
-- [ ] 在 app-main 中装配 LlmClient，而不是只保留独立包和测试。
-- [ ] 增加真实 CLI 契约测试，断言子进程确实收到完整消息。
+- [x] CLI Provider 通过参数或 stdin 传递真实 prompt，并适配各 CLI 输出格式。
+- [x] HTTP/CLI Provider 统一执行外发许可策略；默认拒绝未知公网端点。
+- [x] 实现超时、取消、重试、降级、token/成本记录和敏感内容审计。
+- [x] 在 app-main 中装配 LlmClient，而不是只保留独立包和测试。
+- [x] 增加真实 CLI 契约测试，断言子进程确实收到完整消息。
 
 **关联：** `jira-agent-client-design.md`、`agent-routing-orchestration-design.md`、`threat-model.md`
 
+**验收记录（2026-09-11）：** CLI 消息经真实子进程 stdin/单 argv 传递，支持 Claude JSON/Codex JSONL 适配；API/CLI 共用 dispatch 前外发许可。取消贯穿 L2 Router、Analyzer、Tool Loop、HTTP/CLI 与重试等待；权限/鉴权/结构错误不盲重试或 fallback。生产 Main 持久化白名单审计与用量（model 仅取 Host 配置），成本区分报告值/配置估算/未知。详见 Agent 分册 §16；本地 HTTP/Node 契约测试不是云端认证、真实计费或 Windows 后代进程树验收。P1-01 的 Darwin 插件 SIGABRT 与旧 packaging 版本断言仍是独立未完成项，不计入本项完成声明。
+
 ### TODO-P1-03 修复并完成源码索引
 
-- [ ] 本地仓库读取真实 HEAD commit SHA。
-- [ ] 重建时原子替换旧 symbol/vector 数据，清理删除或重命名文件。
-- [ ] 统一存储仓库相对路径，确保语义索引包含源码正文而非仅签名。
-- [ ] 远程 clone 失败仅在存在可读旧快照时降级，并展示 stale 原因与时间。
-- [ ] Vector 持久化记录模型、版本和维度，损坏或不兼容时自动安全重建。
-- [ ] 完成多仓库定位、blame、增量索引和资源预算验收。
+- [x] 本地仓库读取真实 HEAD commit SHA。
+- [x] 重建时原子替换旧 symbol/vector 数据，清理删除或重命名文件。
+- [x] 统一存储仓库相对路径，确保语义索引包含源码正文而非仅签名。
+- [x] 远程 clone 失败仅在存在可读旧快照时降级，并展示 stale 原因与时间。
+- [x] Vector 持久化记录模型、版本和维度，损坏或不兼容时自动安全重建。
+- [x] 完成多仓库定位、blame、增量索引和资源预算验收。
+
+**验收记录（2026-09-11）：** 本地真实 HEAD + 工作树内容指纹；cache/shallow 固定 commit 的正文索引与 blame。symbol/vector/文件指纹同代原子发布，跨仓模型迁移全部成功才提交；失败或构建期变更保留旧文件，配置移除后持久清理。持久化校验模型/版本/维度；损坏/不兼容在首次 locate 安全重建。超时传递取消，同 provider 查询有界，不响应取消者占用槽位直至实际结束。
+
+**验证：** source-index 86 项普通回归通过，规模测试另行执行通过；真实 200,001 源码路径（多数为空文件 hardlink）默认 symbol-only、embedding 调用 0，含发布前二次校验的构建约 32.0 s，符号查询约 0.14 ms，结束 RSS 431,243,264 bytes。app-main 8 项源码索引集成测试、Settings 9 项测试通过；相关 TypeScript/ESLint、UI build、文档校验通过。规模数据不是 20 万大型真实文件或生产 embedding 语义质量证明。
+
+**复审：** 原始四项与后续三项边界问题均已补回归并修复，独立复审 APPROVE，无本项范围内剩余 HIGH/CRITICAL。
+
+**边界：** 符号扫描仍是正则，默认 HashEmbedding 是测试/降级实现；本项接通生产 repo/index IPC 与 Settings，不替换任务 N5 的 Agent 定位策略。RSS 采样不是 OS 级 provider 内存沙箱。全量 Main 的 Darwin 插件 SIGABRT/旧 electron-builder 断言，以及 UI FlowPage 旧 Skill 状态断言仍未解决，属于本项之外的已有失败。
 
 ### TODO-P1-04 完成 Jira REST 契约
 
-- [ ] 使用 Jira Cloud REST v3 ADF 读写评论和多行字段。
-- [ ] transition 轮询耗尽时返回未确认/失败，不得报告假成功。
-- [ ] 实现统一 AbortSignal 超时、429 `Retry-After`、可重试错误分类和幂等去重。
-- [ ] 附件改为有大小上限的流式下载。
-- [ ] 实现 `/project`、`/status`、`/user/search`。
+- [x] 使用 Jira Cloud REST v3 ADF 读写评论和多行字段。
+- [x] transition 轮询耗尽时返回未确认/失败，不得报告假成功。
+- [x] 实现统一 AbortSignal 超时、429 `Retry-After`、可重试错误分类和幂等去重。
+- [x] 附件改为有大小上限的流式下载。
+- [x] 实现 `/project`、`/status`、`/user/search`。
 - [ ] 增加真实 Jira Cloud 契约测试；Server/DC 支持按目标版本单独验收。
+
+**本地验证：** ADF/现代分页端点、目标状态确认、超时/取消、GET-only Retry-After、附件实际字节上限及幂等回执已实现；实际子进程重启测试验证完成回执复用、未知结果禁止重放。两种 app-main REST 构造持久化到 `jira-effects`；Cloud Basic email 配置已接入。
+
+**远端验收缺口：** 已增加默认跳过的 `cloud-live.test.ts` 和 `CLOUD-CONTRACT.md`。当前没有 Jira Cloud 凭据/授权沙箱，真实 Cloud 测试未运行；Server/DC 未按目标版本验收，因此最后一项保持未完成。
 
 **关联：** `rest-api-endpoints.md`、`performance-compatibility.md`
 
 ### TODO-P1-05 完成 MCP 传输和运行时管理
 
-- [ ] Transport `send()` 统一为可 await 的 Promise，发送失败立即结束对应请求。
-- [ ] 实现完整 Streamable HTTP 会话、session ID、增量流式、恢复和 legacy SSE 协商。
-- [ ] 同 ID 配置变化时比较配置并安全重建连接。
-- [ ] 在生产装配中启动健康检查、配置监听和真实 REST fallback。
-- [ ] 非 localhost 明文 HTTP 作为阻断错误，而不是可继续连接的 warning。
-- [ ] 非法工具 inputSchema 默认拒绝，落实 `requiresApproval`、配额和 Vault 注入。
-- [ ] HALF_OPEN 熔断只允许受控探针。
+- [x] Transport `send()` 统一为可 await 的 Promise，发送失败立即结束对应请求；通知发送失败不会进入 READY。
+- [x] 实现 session-family Streamable HTTP 会话、session ID、增量 SSE、逐流游标恢复和 legacy SSE 协商；断流与 session 404 不重新 POST 未知结果的工具调用。
+- [x] 同 ID 有效配置变化同步撤销旧工具，等待旧连接关闭后重建；旧进程终止失败阻止替换，异步审批/配额/探针后的过期调用拒绝派发。
+- [x] 生产装配启动健康检查、配置监听、退出清理，并注册实际 Jira REST 只读 fallback；失败事件可观测。
+- [x] 非回环明文 HTTP 为阻断错误，Vault 解析前检查 URL；legacy endpoint 必须同源。
+- [x] 非法或缺失 inputSchema 默认拒绝；受限 Schema 子集拒绝 `$ref`/`pattern`/`patternProperties`。原生 `MCP_TOOL` 审批、QPS/并发与持久化每日配额、Vault header/env/auth 注入均接入；明文凭证配置禁止保存，旧内置 header 使用受控原子迁移。
+- [x] HALF_OPEN 只准入单个受控健康探针，不用普通工具调用试探恢复。
+
+**本地验收（2026-09-11）：** MCP 包 121 项、主进程相关 67 项、存储 17 项、task-core 78 项通过；相关类型检查、ESLint、UI 构建、文档校验与 diff 检查通过。覆盖发送失败、取消/关闭、增量流/会话失效/恢复、legacy 协商、配置热替换、审批竞态、配额并发及持久化、非法 Schema、Vault 与异常流清理。
+
+**协议与验收边界：** 提供 `2025-11-25`，接受 `2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；不支持 `2026-07-28` stateless/MRTR 生命周期。REST fallback 位于 manager 路由层，不能绕过审批、配额、Schema 或已派发调用错误；`JiraMcpTicketSource` 仍要求有效 MCP 工具目录。真实远端 MCP 服务兼容性未验收，完整管理 UI/指标面仍另列计划；不宣称整个工作区测试通过。
 
 **关联：** `mcp-multi-server-design.md`、`config-schema-spec.md`
 
 ### TODO-P1-06 实现任务队列、锁和并发调度
 
-- [ ] 完成 QUEUED/RUNNING/WAITING_LOCK 全量持久化与 RUNNING 断点续跑（当前已持久化 QUEUED/RUNNING/PAUSED_BY_USER，并恢复排队任务与人工检查点）。
-- [ ] 完成全局并发槽、FIFO、手动置顶、移除和暂停队列操作（当前已落地并发槽、FIFO、暂停/恢复/中止释放槽位与终态自动补位）。
-- [ ] 实现仓库写锁和 LLM/MCP Provider 信号量。
-- [x] 暂停、中止、恢复时正确释放或重新申请全局并发槽。
-- [ ] 批量开始返回逐项成功/失败，禁止 broad catch 静默跳过。
+- [x] 完成 QUEUED/RUNNING/WAITING_LOCK 全量持久化与 RUNNING 断点续跑：v7 保存顺序、等待资源与全局暂停；扫描全部未完成任务；协议 v1 自动从检查点续跑，旧协议/未知副作用保守处理。
+- [x] 完成全局并发槽、FIFO、手动置顶、移除和暂停队列操作；贯通 IPC、安全 allowlist、preload、bridge 与任务中心。
+- [x] 实现仓库写锁和 LLM/MCP Provider 信号量：N8–N13 SQLite 事务锁，确认释放与重试；Provider 按 key FIFO、等待可取消，MCP 等待后重新校验权限与连接。
+- [x] 暂停、中止、恢复时正确释放或重新申请全局并发槽；运行节点 settle 前不提前释放。写区间 pending 恢复使用只申请锁、不重跑门禁的路径。
+- [x] 批量开始返回逐项成功/失败，禁止 broad catch 静默跳过；保留输入顺序、重复项与具体错误。
 
-**完成条件：** 并发上限、队列顺序、同仓库互斥、公平性和故障恢复压力测试通过。
+**验收（2026-09-14）：** 205 条任务全量恢复与置顶顺序、40 任务并发峰值/FIFO/故障补位、同仓库互斥与不同仓库补位、实际 SIGKILL 后 N9 检查点恢复、跨进程同时陈旧锁接管、释放 busy 重试、pending 锁恢复均已通过回归。主进程定向 9 文件 82 测试通过，UI 定向 3 文件 32 测试通过；相关 8 包 build/typecheck/lint 通过（app-main 有 1 条既有 lint warning）。
+
+**范围边界：** 任务槽/FIFO 与 Provider semaphore 为单主进程范围；仓库锁跨进程共享同一数据库，但不承诺跨进程 FIFO，不支持和旧目录锁版本混跑。PID 复用、异机或损坏 owner 不自动抢占。未扩展到磁盘水位/附件下载/索引预算。扩展全包测试仍有其他路径失败（插件沙箱 SIGABRT、duplicate 写操作旧 fixture 缺幂等键、packaging 旧版本断言、FlowPage Tool Loop UI 断言），不宣称全仓通过。
 
 **关联：** `task-queue-concurrency.md`
 
 ### TODO-P1-07 实现任务持久化和进程重启恢复
 
-- [ ] 持久化 nodeIndex、节点输出、工作区、仓库、分支、审批和副作用幂等状态。
-- [ ] 应用启动时从数据库恢复 TaskRegistry、队列和未完成任务。
-- [ ] 恢复前校验工作区、锁所有权、远端 commit/push 和 Jira 当前状态。
-- [ ] 对不可安全恢复的节点进入人工处理态，不得自动重复执行。
+- [x] 持久化 `nodeIndex`、节点输出、隔离工作区、源码仓库、分支、审批和副作用幂等状态；节点开始、完成、人工门禁与副作用 claim 都先落盘。
+- [x] 应用启动时从 SQLite 恢复 `TaskRegistry`、队列、人工门禁与未完成任务；全量扫描未完成记录，不受旧的 200 条列表限制。
+- [x] 恢复前只读校验工作区、仓库锁、commit/push 和 Jira 当前状态：worktree/source realpath、Git common-dir、branch、base HEAD、diff/commit SHA；未提交 patch 强制 `HEAD === baseHead`；commit trailer 和远端 branch 精确回读；push/回读均绑定 prepare 时捕获的 remote URL；Jira issue 可读。写区间仍先重新申请事务锁。
+- [x] 对不可安全恢复的节点转为 FAILED/manual-review，不自动执行：未知 N8 patch、无法确认的 commit/push、没有操作级因果回执的 Jira transition 都不会重复外发；恢复核对期间禁用 resume/审批/retry/调度，manual-review 禁用通用 retry 并要求人工核对后新建任务。
 
-**完成条件：** 在每个可恢复节点强制结束进程后，重启可以继续且不重复远端写操作。
+**验收（2026-09-14）：** 节点开始、完成及门禁 checkpoint 回归；N9 真实子进程 `SIGKILL` 后 stale lock 回收并从原节点续跑；`TaskEffects` 对 N8/N11/N13/N16 的独立发送进程退出逐项证明没有第二次外发；真实 Git worktree/bare remote 覆盖恢复 identity、commit-reconcile-first、patch 夹带额外 commit 拒绝、remote URL 漂移拒绝与 commit/push 回读；恢复 admission 覆盖验证等待、动作绕过拒绝、workspace 漂移人工处理与 Jira 无因果回执阻断。P1-07 定向主进程 11 文件 98 测试通过，详见 `task-recovery.test.ts`、`task-recovery-crash-matrix.test.ts`、`task-scheduling-crash.test.ts`、`task-effects.test.ts`、`repair-runtime.test.ts`。
+
+**验收边界：** 新强杀矩阵实际覆盖 N9 普通 checkpoint、N8 未知 patch 的 fail-closed，以及 N11/N13/N16 pending 外部副作用的 sender-at-most-once；尚未逐节点构建 N1–N7、N10、N12、N14、N15 的完整主链 `SIGKILL` 矩阵，也未替代真实 Jira Cloud 写入契约。因此这里不把“每个可恢复节点均经过完整进程强杀”表述为已完成。
+
+**边界：** Jira REST 当前没有操作级回执，N16 的远端成功但响应丢失保持人工核对，不能因状态相似自动完成。N8 patch 同样没有可靠完成凭证，保持人工处理。这里保证 at-most-once 外发和 fail-closed 恢复，不宣称所有第三方系统上的 exactly-once 或自动最终成功。
+
+**关联：** `task-pause-abort-resume.md`
 
 ### TODO-P1-08 实现统一 Scheduler
 
-- [ ] 实现 Scheduler 和 JobRegistry。
-- [ ] 纳入 Jira 增量拉取、MCP 健康检查、索引更新、日志/案例清理等任务。
-- [ ] 实现任务不重叠、重试、catch-up、睡眠唤醒补偿和连续失败告警。
-- [ ] 调度状态、上次运行结果和下次运行时间可观测。
+- [x] 实现主进程单例 `Scheduler` 和 `JobRegistry`：500ms 扫描、job single-flight、skip 计数、最多 3 次指数退避与可显式禁用的 blind retry。
+- [x] 注册 `mcp.health`、`jira.statusRefresh`、`ticket.pullIncremental`、`repo.sync`、`index.incremental`、`logs.rotation`、`disk.watermark`、`queue.tick`、`scheduler.watchdog`；MCP 使用单轮 health port，repo/index 仅走 `sync="schedule"` 的 service port，下载日志清理受目录边界约束。
+- [x] 实现 suspend/resume catch-up（低频补跑、高频 skip）、超过 5 分钟时钟跳变重算、连续 3 次失败与 watchdog/disk alert；用户任务 busy 与满队列会 defer 索引/同步，满队列时 ticket/repo 以 2× 周期重排。
+- [x] 通过 `scheduler.status` / `scheduler.setEnabled`、状态/告警 topic 与设置页展示 `lastRunAt`、`lastDurationMs`、failures、skipCount、nextRunAt；开关为会话级而非落盘。
+
+**验收（2026-09-14）：** `scheduler.test.ts`（7）、`scheduler-runtime.test.ts`（3）、`scheduler-ipc.test.ts`（1）、`source-index-handlers.test.ts`、`log-download-handlers.test.ts`、`main-preload.test.ts`、`SettingsPage.test.tsx` 定向通过；app-main/app-ui/core-config/shared-ipc/mcp-client typecheck 通过。
+
+**边界：** Jira 状态刷新尚无“当前打开工单 key 集合”的 service owner，注册 job 会透明记录 `no_open_ticket_keys` skip；case.distill 按设计属于任务完成事件，仓库也没有独立 case-retention 删除契约，因此不将其虚构为 Scheduler 删除 job。详细范围见 `task-scheduler-design.md`。
 
 **关联：** `task-scheduler-design.md`
 
 ### TODO-P1-09 补齐核心 UI 和 Web 形态
 
-- [ ] 修复 TicketList、TicketDetail、Flow、Skill 页面 effect 自激循环。
+- [x] 修复 TicketList、TicketDetail、Flow、Skill 页面 effect 自激循环。
 - [x] 实现任务中心页面（分组标签 / 双徽标 / 暂停·恢复·中止·重试 / 审批直达流程页 / 归档任务只读）。
-- [ ] 实现历史归档、设置等当前空壳页面（设置已实现，历史归档仍为空壳）。
+- [x] 实现历史归档与设置页面：归档可筛选、查看任务时间线或报告原文，并跳转关联工单；设置已实现。
 - [x] 队列角标接入真实计数（`queue.changed` + `task.queueCounts`，显示等待人工任务数）。
-- [ ] 实现真实 MCP 状态灯和全局应用状态。
-- [ ] 工单列表返回 localStatus，完成分组、双徽标和批量队列交互。
-- [ ] 任务详情首次加载持久化 timeline，再按游标订阅补发事件。
-- [ ] 审批、部分失败和 stale 数据向用户展示明确错误，不静默吞掉。
-- [ ] 实现可用的 Web transport，或在发布范围中明确移除 Web 目标。
+- [x] 实现真实 MCP 状态灯和全局应用状态：顶栏聚合 `mcp.list`，并在 `mcp.status_changed` 后刷新 READY/降级/失败状态。
+- [x] 工单列表返回 localStatus：本地、Jira JQL 与自然语言查询均投影 live/持久化任务的
+      `phase/status/queueState`；列表按本地分组显示 Jira/本地双徽标，批量入队只即时标记成功行并保留失败项勾选。
+- [x] 任务详情首次加载持久化 timeline，再按游标订阅补发事件：`task.timeline.get` 以
+      `audit_event.id` 提供高水位/增量页，持久化成功后发送 `task.timeline`；Flow 先订阅、缓冲、回放并按 id 去重。
+- [x] 审批、部分失败和 stale 数据向用户展示明确错误：审批过期可重试；批量排队/导入逐项回显，增量拉取中断保留已拉取结果并提示继续；详情页创建/重试失败可见，刷新 Jira 失败明确标记本地缓存可能过期。
+- [x] v1 发布范围明确移除独立 Web 目标：仅发布 Electron 与 CLI；`app-ui` 的 Vite 服务
+      只可通过 `MX_WEB_URL` 嵌入 Electron 进行热更新，浏览器独立运行明确拒绝 IPC，安装包不监听 HTTP/WebSocket。
 
 **关联：** `ui-design.md`、`ipc-protocol-spec.md`
 
 ### TODO-P1-10 实现 Application Skill Runtime v1
 
-- [ ] 新增 `skill-runtime` 深模块，定义 LocalSkillCatalog、标准/Legacy 校验、候选解析、Bundle Hash 和原子 Snapshot。
-- [ ] 在 `config.json` 增加显式 `skills.roots`，实现 user/workspace scope、priority、冲突和 Root 不可用状态。
-- [ ] 保持 Application Skill 与现有 N2/N3/N8/N12/N16 Node Skill 的类型、持久化和 UI 语义分离。
-- [ ] 实现 `list_skills`、`load_skill`、`read_skill_resource`、`run_skill_script` 渐进式工具。
-- [ ] 实现 `skill.json`、Trust Grant、Prepared Environment、trusted-local Python JSON Runner 和 Container Runner。
-- [ ] 扩展 `llm-client` 与 `agent-runtime` 的 Provider-neutral Tool Call/Tool Result，多轮限制和 Turn 持久化。
-- [ ] 在生产 `AgentService` 注入真实 Tool Loop Analyzer；本地 Analyzer 仅作为明确标注的离线降级。
+- [x] 新增 `packages/skill-runtime` 深模块：`LocalSkillCatalog`、标准/Legacy 校验、候选解析、Bundle Hash 与原子 Snapshot 已从 `app-main` 下沉；旧入口仅保留兼容重导出。
+- [x] 在 `config.json` 增加显式 `skills.roots`：`SkillRootStore` 与 `LocalSkillCatalog` 已实现 user/workspace scope、priority、冲突和 Root 不可用状态。
+- [x] 保持 Application Skill 与现有 N2/N3/N8/N12/N16 Node Skill 的类型、持久化和 UI 语义分离：前者使用 `applicationSkill.*` IPC、Root/Snapshot/Trust；后者继续使用 `skill.*` 与节点绑定 Manifest。
+- [x] 实现 `list_skills`、`load_skill`、`read_skill_resource`、`run_skill_script` 渐进式工具，并以 Activation Snapshot、schema 校验和 Tool Loop scope 限制执行。
+- [x] 实现 `skill.json`、Trust Grant、Prepared Environment、trusted-local Python JSON Runner 和 Container Runner；Windows Container 继续 fail closed，真实 Docker/Podman 验收另行保留。
+- [x] 扩展 `llm-client` 与 `agent-runtime` 的 Provider-neutral Tool Call/Tool Result、多轮限制和 Turn 持久化；默认非幂等 Tool 重启后要求人工确认。
+- [x] 在生产 `AgentService` 注入配置化真实 Tool Loop；loopback OpenAI-compatible HTTP Provider 已验证 `load_skill → Python Tool → Tool Result → AgentResult`，未配置可用 LLM 时 fail closed。
 - [ ] 实现 Pinned Skill 与自动候选的不同失败语义、环境准备、授权失效、取消和崩溃恢复。
-- [ ] 扩展 Skill 管理 UI：Sources、Discovered Skills、Trust & Permissions、Runtime、Agent Binding。
+- [x] 扩展 Skill 管理 UI：`ApplicationSkillRoots` 管理 Sources；`ApplicationSkillCatalogPanel` 展示 Discovered Skills、Trust & Permissions 与 Runtime；`AgentPage` 维护 Pinned/automatic Agent Binding。
 - [ ] 增加 Catalog/路径安全/Python Runner/Tool Loop/Electron IPC/三平台 E2E 与真实 Provider Tool Call 验证。
 
 **完成条件：** 用户只配置自有 Skill Root 即可完成 `Task → Agent Run → Skill Activation → Python Tool Call → Tool Result → AgentResult`，全链路可审计且不依赖 Codex、Claude 或外部 MCP Loader。
+
+**当前证据：** `configured-agent-tool-loop.test.ts` 已通过 loopback OpenAI-compatible HTTP transport
+验证生产 `AgentService` 的 `load_skill → run_skill_script → Tool Result → AgentResult` 三轮闭环和真实
+Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Container 的独立发布验收。
 
 **关联：** `application-skill-runtime-design.md`、`agent-routing-orchestration-design.md`、`threat-model.md`
 
@@ -276,9 +330,9 @@
 
 ### TODO-P2-01 实现 Toolbox 统一工具层
 
-- [ ] 实现并注册文档定义的 16 个只读工具。
-- [ ] 落实参数/结果 Schema、统一 ToolResult、截断、超时和错误映射。
-- [ ] 落实 Agent 工具权限矩阵、调用审计和大结果引用机制。
+- [x] 实现并注册文档定义的 16 个只读工具。
+- [x] 落实参数/结果 Schema、统一 ToolResult、截断、超时和错误映射。
+- [x] 落实 Agent 工具权限矩阵、调用审计和大结果引用机制。
 
 **关联：** `toolbox-tools-spec.md`
 

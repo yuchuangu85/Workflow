@@ -51,7 +51,13 @@
 | 渐进披露   | 默认摘要（节点一行），点击展开输入/输出/证据全量                   |
 | 人在环上   | 等待人工的节点高亮橙色，不可被跳过；写操作按钮二次确认             |
 | 可追溯     | 每条状态变化都有时间线记录与审计链接，可回放                       |
-| 同构双形态 | Electron 桌面与 Web UI 共用一套 React 组件与状态管理               |
+| 渲染组件复用 | React 组件可复用；v1 仅以 Electron 作为 UI 运行时与发布目标       |
+
+> **v1 发布边界**：只发布 Electron 桌面客户端与 CLI，不发布独立浏览器 Web UI，也不在
+> 安装包中启动 HTTP/WebSocket 后端。`app-ui` 的 Vite server 只是 Electron 开发期的热更新资源，
+> 必须通过 `MX_WEB_URL` 由带 preload 的 Electron 窗口加载；浏览器直接打开时没有可信 bridge，
+> IPC 调用会被明确拒绝。恢复 Web 目标需要单独实现认证 transport、事件重放、断线恢复与浏览器
+> 安全验收，不能复用当前 Electron IPC 作为替代。
 
 ---
 

@@ -49,13 +49,24 @@ const ALLOWED_TAGS = [
   "img",
 ];
 
+/** 图片加载占位图；真正的 Jira 图片由主进程鉴权后替换为 data URI。 */
+const IMAGE_PLACEHOLDER = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+const IMAGE_SOURCE_ATTR = "data-mx-image-url";
+
 /** 允许的属性：不含 style（内联样式统一剥离）、不含 on* 事件。 */
 // class 不放行：否则工单内容能套用应用自身的 CSS 类，伪装界面元素。
 // target/rel 由 afterSanitizeAttributes 钩子在净化后统一设置，无需放行。
-const ALLOWED_ATTR = ["href", "title", "src", "alt", "width", "height", "colspan", "rowspan"];
-
-/** 图片外链的默认文案（Jira 图片需登录态，应用内直接渲染是破图）。 */
-const IMAGE_LINK_TEXT = "🖼 在浏览器中打开图片";
+const ALLOWED_ATTR = [
+  "href",
+  "title",
+  "src",
+  "alt",
+  "width",
+  "height",
+  "colspan",
+  "rowspan",
+  IMAGE_SOURCE_ATTR,
+];
 
 /** DOMPurify 解析片段时生成的包装容器，不计入"被过滤标签"提示。 */
 const WRAPPER_TAGS = new Set(["html", "head", "body"]);
@@ -168,18 +179,34 @@ export function renderMarkdown(input: string): string {
   return blocks.join("");
 }
 
+export interface SanitizedImage {
+  url: string;
+  alt: string;
+}
+
+export interface SanitizeJiraHtmlOptions {
+  imageDataUris?: ReadonlyMap<string, string>;
+  failedImageUrls?: ReadonlySet<string>;
+}
+
+function isSafeImageDataUri(value: string | undefined): value is string {
+  return /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/]+=*$/i.test(value ?? "");
+}
+
 export interface SanitizeResult {
   html: string;
   /** 净化过程中被丢弃的标签名（去重，供界面提示"部分内容已过滤"）。 */
   removed: string[];
+  images: SanitizedImage[];
 }
 
 /**
  * 净化 Jira HTML 片段：白名单标签/属性，剥离内联 style，外链强制 target=_blank + noreferrer。
  * 相对协议以外的 href/src 只允许 http(s)/mailto/data:image。
  */
-export function sanitizeJiraHtml(input: string): SanitizeResult {
+export function sanitizeJiraHtml(input: string, options: SanitizeJiraHtmlOptions = {}): SanitizeResult {
   const removed = new Set<string>();
+  const images: SanitizedImage[] = [];
   const purify = DOMPurify as unknown as typeof DOMPurify & {
     addHook: (name: string, cb: (node: Element, data?: unknown) => void) => void;
     removeHook: (name: string) => void;
@@ -206,19 +233,29 @@ export function sanitizeJiraHtml(input: string): SanitizeResult {
   });
   purify.addHook("afterSanitizeAttributes", (node) => {
     if (node.tagName === "IMG") {
-      // Jira 图片需登录态（匿名请求 401），应用内没有 Jira 会话，直接渲染必然是破图。
-      // 统一换成外链，点开由系统浏览器带着已登录的 Jira 会话打开。
       const src = node.getAttribute("src") ?? "";
-      const doc = node.ownerDocument;
-      if (src && doc && node.parentNode) {
-        const link = doc.createElement("a");
-        link.setAttribute("href", src);
-        link.setAttribute("target", "_blank");
-        link.setAttribute("rel", "noopener noreferrer");
-        const alt = node.getAttribute("alt");
-        link.textContent = alt && alt.trim().length > 0 ? `🖼 ${alt}` : IMAGE_LINK_TEXT;
-        node.parentNode.replaceChild(link, node);
-        return;
+      if (src) {
+        const alt = node.getAttribute("alt") ?? "";
+        if (isSafeImageDataUri(src)) return;
+        const dataUri = options.imageDataUris?.get(src);
+        if (isSafeImageDataUri(dataUri)) {
+          node.setAttribute("src", dataUri);
+          node.removeAttribute(IMAGE_SOURCE_ATTR);
+        } else if (options.failedImageUrls?.has(src)) {
+          const doc = node.ownerDocument;
+          if (doc && node.parentNode) {
+            const link = doc.createElement("a");
+            link.setAttribute("href", src);
+            link.setAttribute("target", "_blank");
+            link.setAttribute("rel", "noopener noreferrer");
+            link.textContent = alt.trim() ? `🖼 ${alt}` : "🖼 在浏览器中打开图片";
+            node.parentNode.replaceChild(link, node);
+          }
+        } else {
+          node.setAttribute("src", `${IMAGE_PLACEHOLDER}#mx-${images.length}`);
+          node.setAttribute(IMAGE_SOURCE_ATTR, src);
+          images.push({ url: src, alt });
+        }
       }
     }
     if (node.tagName === "A") {
@@ -241,5 +278,5 @@ export function sanitizeJiraHtml(input: string): SanitizeResult {
   }) as unknown as string;
   purify.removeHook("uponSanitizeElement");
   purify.removeHook("afterSanitizeAttributes");
-  return { html, removed: [...removed].sort() };
+  return { html, removed: [...removed].sort(), images };
 }

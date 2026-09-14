@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { readThemePreference, saveThemePreference, type ThemePreference } from "../theme";
-import type { IpcBridge } from "../bridge";
+import type { IpcBridge, SchedulerJobStatus } from "../bridge";
 import { changeAppLanguage, normalizeLanguage, type AppLanguage } from "../i18n";
 
 type SettingsModuleId =
@@ -45,11 +45,38 @@ interface SettingsPageProps {
   onBackToFlow?: () => void;
 }
 
+interface SourceRepositoryStatus {
+  head: string | null;
+  lastFetchAt: string | null;
+  stale: boolean;
+  staleReason?: string | null;
+  staleSince?: string | null;
+}
+
+interface SourceIndexStatus {
+  head?: string | null;
+  builtAt?: string | null;
+  symbols?: number;
+  vectors?: number;
+  files?: number;
+  symbolOnly?: boolean;
+  warnings?: string[];
+}
+
 interface SourceRepository {
   id: string;
   name?: string;
-  path: string;
+  kind?: "local" | "remote";
+  path?: string;
+  url?: string;
+  branch?: string;
   enabled: boolean;
+  status?: SourceRepositoryStatus;
+  index?: SourceIndexStatus | null;
+}
+
+function displayTimestamp(value?: string | null): string {
+  return value ? value.replace("T", " ").replace(/\.\d{3}Z$/, " UTC") : "未记录";
 }
 
 interface DownloadLogConfig {
@@ -100,6 +127,7 @@ export function SettingsPage({
   const [sourceName, setSourceName] = useState("");
   const [sourceMessage, setSourceMessage] = useState("");
   const [sourceBusy, setSourceBusy] = useState(false);
+  const [sourceAction, setSourceAction] = useState<string | null>(null);
   const [downloadLogRoot, setDownloadLogRoot] = useState("");
   const [downloadLogs, setDownloadLogs] = useState<DownloadLogFile[]>([]);
   const [selectedDownloadLogs, setSelectedDownloadLogs] = useState<Set<string>>(new Set());
@@ -111,6 +139,9 @@ export function SettingsPage({
   const [reportBusy, setReportBusy] = useState(false);
   const [dataBackupMessage, setDataBackupMessage] = useState("");
   const [dataBackupBusy, setDataBackupBusy] = useState(false);
+  const [schedulerJobs, setSchedulerJobs] = useState<SchedulerJobStatus[]>([]);
+  const [schedulerMessage, setSchedulerMessage] = useState("");
+  const [schedulerBusyJobId, setSchedulerBusyJobId] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialModule) setActiveModule(initialModule);
@@ -171,9 +202,46 @@ export function SettingsPage({
     };
   }, [activeModule, bridge]);
 
+  useEffect(() => {
+    if (activeModule !== "advanced" || !bridge) return;
+    let active = true;
+    void bridge.invoke("scheduler.status", {}).then((result) => {
+      if (!active) return;
+      if (result.ok) setSchedulerJobs(result.data as SchedulerJobStatus[]);
+      else setSchedulerMessage(result.error?.message ?? "读取调度状态失败");
+    });
+    const unsubscribe = bridge.on("scheduler.status_changed", (payload) => {
+      if (!active || !payload || typeof payload !== "object") return;
+      const status = payload as SchedulerJobStatus;
+      if (typeof status.id !== "string") return;
+      setSchedulerJobs((jobs) => {
+        const index = jobs.findIndex((job) => job.id === status.id);
+        return index < 0 ? [...jobs, status] : jobs.map((job) => job.id === status.id ? status : job);
+      });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [activeModule, bridge]);
+
   const selectTheme = (preference: ThemePreference): void => {
     setTheme(preference);
     saveThemePreference(preference);
+  };
+
+  const setSchedulerEnabled = async (job: SchedulerJobStatus): Promise<void> => {
+    if (!bridge) return;
+    setSchedulerBusyJobId(job.id);
+    setSchedulerMessage("");
+    const result = await bridge.invoke("scheduler.setEnabled", { jobId: job.id, enabled: !job.enabled });
+    if (result.ok) {
+      const next = result.data as SchedulerJobStatus;
+      setSchedulerJobs((jobs) => jobs.map((item) => item.id === next.id ? next : item));
+    } else {
+      setSchedulerMessage(result.error?.message ?? "更新调度任务失败");
+    }
+    setSchedulerBusyJobId(null);
   };
 
   const module = SETTINGS_MODULES.find((item) => item.id === activeModule)!;
@@ -230,6 +298,40 @@ export function SettingsPage({
       setSourceMessage(result.error?.message ?? "移除源码路径失败");
     }
     setSourceBusy(false);
+  };
+
+  const runSourceAction = async (
+    repository: SourceRepository,
+    action: "sync" | "build",
+    allowLargeVectors = false,
+  ): Promise<void> => {
+    if (!bridge) return;
+    const actionKey = `${action}:${repository.id}`;
+    const actionLabel = action === "sync" ? "同步" : "构建索引";
+    setSourceAction(actionKey);
+    setSourceMessage("");
+    const result = await bridge.invoke(
+      action === "sync" ? "repo.sync" : "index.build",
+      action === "sync"
+        ? { id: repository.id }
+        : { repoId: repository.id, ...(allowLargeVectors ? { allowLargeVectors: true } : {}) },
+    );
+    if (result.ok) {
+      const syncStatus = result.data as { stale?: boolean; staleReason?: string | null } | undefined;
+      if (action === "sync" && syncStatus?.stale) {
+        setSourceMessage(
+          `${repository.name ?? repository.id} 同步未完成：${syncStatus.staleReason ?? "已降级到旧快照"}`,
+        );
+      } else {
+        setSourceMessage(`${repository.name ?? repository.id} ${actionLabel}完成`);
+      }
+      await loadSourceRepositories();
+    } else {
+      setSourceMessage(
+        `${repository.name ?? repository.id} ${actionLabel}失败：${result.error?.message ?? "未知错误"}`,
+      );
+    }
+    setSourceAction(null);
   };
 
   const loadDownloadLogs = async (): Promise<void> => {
@@ -372,7 +474,7 @@ export function SettingsPage({
         <section className="settings-view-card" aria-labelledby="source-heading">
           <div className="settings-view-heading">
             <h3 id="source-heading">源码路径</h3>
-            <p>配置本地源码目录。N5 源码定位会使用此处保存的路径；配置多个目录时由任务选择。</p>
+            <p>配置本地或远程源码仓库，并查看同步与索引状态。任务读取仍只使用已启用的本地源码路径。</p>
           </div>
           <div className="settings-form">
             <label>
@@ -420,21 +522,83 @@ export function SettingsPage({
             {sourceRepositories.length === 0 ? (
               <p className="muted">尚未配置源码路径。</p>
             ) : (
-              sourceRepositories.map((repository) => (
-                <div className="settings-row" key={repository.id}>
-                  <div>
-                    <strong>{repository.name ?? repository.id}</strong>
-                    <p>{repository.path}</p>
+              sourceRepositories.map((repository) => {
+                const repoStatus = repository.status;
+                const indexStatus = repository.index;
+                const syncing = sourceAction === `sync:${repository.id}`;
+                const building = sourceAction === `build:${repository.id}`;
+                return (
+                  <div className="settings-row" key={repository.id}>
+                    <div>
+                      <strong>{repository.name ?? repository.id}</strong>
+                      <p>{repository.path ?? repository.url ?? "未配置路径"}</p>
+                      <p>
+                        仓库：{repoStatus?.stale ? "已过期" : repository.kind === "remote" ? "已同步" : "本地"}
+                        {repoStatus?.head ? ` · HEAD ${repoStatus.head.slice(0, 12)}` : ""}
+                        {repoStatus?.lastFetchAt ? ` · 最近拉取 ${displayTimestamp(repoStatus.lastFetchAt)}` : ""}
+                      </p>
+                      {repoStatus?.stale && (
+                        <p role="alert">
+                          过期原因：{repoStatus.staleReason ?? "未知"} · 自 {displayTimestamp(repoStatus.staleSince)}
+                        </p>
+                      )}
+                      <p>
+                        索引：{indexStatus ? `${indexStatus.symbols ?? 0} symbols / ${indexStatus.vectors ?? 0} vectors` : "未构建"}
+                        {indexStatus?.files !== undefined ? ` · ${indexStatus.files} files` : ""}
+                        {indexStatus?.builtAt ? ` · ${displayTimestamp(indexStatus.builtAt)}` : ""}
+                        {indexStatus?.symbolOnly ? " · 仅符号索引" : ""}
+                      </p>
+                      {(indexStatus?.warnings ?? []).map((warning) => (
+                        <p role="alert" key={warning}>索引警告：{warning}</p>
+                      ))}
+                    </div>
+                    <div className="settings-actions">
+                      {repository.kind === "remote" && (
+                        <button
+                          type="button"
+                          disabled={sourceBusy || sourceAction !== null}
+                          onClick={() => void runSourceAction(repository, "sync")}
+                        >
+                          {syncing ? "同步中…" : "同步"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={sourceBusy || sourceAction !== null}
+                        onClick={() => void runSourceAction(repository, "build")}
+                      >
+                        {building ? "构建中…" : "构建索引"}
+                      </button>
+                      {indexStatus?.symbolOnly && (
+                        <button
+                          type="button"
+                          disabled={sourceBusy || sourceAction !== null}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                "大型仓库向量索引会显著增加构建时间、内存和磁盘占用。确认继续？",
+                              )
+                            ) {
+                              void runSourceAction(repository, "build", true);
+                            }
+                          }}
+                        >
+                          {building ? "构建中…" : "确认构建大型向量索引"}
+                        </button>
+                      )}
+                      {repository.kind !== "remote" && (
+                        <button
+                          type="button"
+                          disabled={sourceBusy || sourceAction !== null}
+                          onClick={() => void removeSourceRepository(repository.id)}
+                        >
+                          移除
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={sourceBusy}
-                    onClick={() => void removeSourceRepository(repository.id)}
-                  >
-                    移除
-                  </button>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </section>
@@ -688,6 +852,39 @@ export function SettingsPage({
               </div>
               <span className="settings-status">计划中</span>
             </div>
+          </div>
+          <div className="settings-view-heading">
+            <h4>统一调度器</h4>
+            <p>显示本次应用会话的周期任务状态；启用或停用不会写入配置文件。</p>
+          </div>
+          {schedulerMessage && <p className="settings-feedback" role="status">{schedulerMessage}</p>}
+          <div className="settings-row-list" aria-label="统一调度器任务">
+            {schedulerJobs.length === 0 ? (
+              <p className="muted">尚未收到调度器状态。</p>
+            ) : schedulerJobs.map((job) => (
+              <div className="settings-row" key={job.id}>
+                <div>
+                  <strong>{job.id}</strong>
+                  <p>
+                    {job.running ? "执行中" : job.enabled ? "已启用" : "已临时停用"}
+                    {` · 周期 ${Math.round(job.intervalMs / 1000)} 秒 · 失败 ${job.failures} · 跳过 ${job.skipCount}`}
+                  </p>
+                  <p>
+                    最近结果：{job.lastResult ?? "未运行"}
+                    {job.lastReason ? ` · ${job.lastReason}` : ""}
+                  </p>
+                </div>
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    disabled={schedulerBusyJobId === job.id}
+                    onClick={() => void setSchedulerEnabled(job)}
+                  >
+                    {schedulerBusyJobId === job.id ? "处理中…" : job.enabled ? "临时停用" : "恢复"}
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         </section>
       );

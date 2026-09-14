@@ -3,8 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { SkillStore } from "@mx/skill-engine";
-import type { SkillManifest } from "@mx/skill-engine";
+import { SkillStore } from "@jira/skill-engine";
+import type { SkillManifest } from "@jira/skill-engine";
 import { createSkillHandlers } from "../src/handlers";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-skill-hdl-"));
@@ -33,8 +33,9 @@ describe("IPC skill handlers（S18）", () => {
     expect(list.some((e) => e.id === "transition.default" && e.level === "builtin")).toBe(true);
   });
 
-  it("允许保存日志分析与代码修复节点的 Skill", () => {
+  it("允许保存日志下载、日志分析与代码修复节点的 Skill", () => {
     for (const [id, bindTo] of [
+      ["log.download", "n2.log-download"],
       ["log.analysis", "n3.log-analysis"],
       ["code.fix", "n8.code-fix"],
     ] as const) {
@@ -120,6 +121,65 @@ describe("IPC skill handlers（S18）", () => {
     expect(entry?.manifest.commentTemplate).toContain("Review helper");
   });
 
+  it("从 SKILL.md 文件夹导入时可绑定 N2 日志下载节点", async () => {
+    const folder = path.join(dir, "log-download-helper");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(
+      path.join(folder, "SKILL.md"),
+      "---\nname: Log download helper\n---\n收集与下载工单关联的日志文件。",
+    );
+    const folderHandlers = createSkillHandlers({
+      store,
+      selectDirectory: async () => folder,
+    });
+
+    const result = await folderHandlers.importDirectory({ bindTo: "n2.log-download" });
+
+    expect(result).toMatchObject({
+      canceled: false,
+      imported: 1,
+      id: "folder.log-download-helper",
+      bindTo: "n2.log-download",
+      sourcePath: folder,
+    });
+    expect(
+      folderHandlers.list().find((item) => item.id === "folder.log-download-helper"),
+    ).toMatchObject({ bindTo: "n2.log-download", name: "Log download helper" });
+  });
+
+  it("从 Skill 文件夹导入并保留 Python 脚本内容与哈希", async () => {
+    const folder = path.join(dir, "python-helper");
+    fs.mkdirSync(path.join(folder, "scripts"), { recursive: true });
+    fs.writeFileSync(
+      path.join(folder, "SKILL.md"),
+      "---\nname: Python helper\n---\n先读取随附脚本，再根据输入生成分析结果。",
+    );
+    fs.writeFileSync(path.join(folder, "analyze.py"), "print('root script')\n");
+    fs.writeFileSync(path.join(folder, "scripts", "helper.py"), "def run():\n    return 42\n");
+    fs.writeFileSync(path.join(folder, "scripts", "notes.txt"), "ignored");
+    const folderHandlers = createSkillHandlers({
+      store,
+      selectDirectory: async () => folder,
+    });
+
+    const result = await folderHandlers.importDirectory({ bindTo: "n3.log-analysis" });
+
+    expect(result).toMatchObject({
+      imported: 1,
+      id: "folder.python-helper",
+      scriptCount: 2,
+    });
+    const scripts = folderHandlers.list().find((item) => item.id === "folder.python-helper")
+      ?.manifest.scripts;
+    expect(scripts?.map((script) => script.path)).toEqual(["analyze.py", "scripts/helper.py"]);
+    expect(scripts?.[0]).toMatchObject({
+      language: "python",
+      content: "print('root script')\n",
+      size: 21,
+    });
+    expect(scripts?.[0].sha256).toMatch(/^[a-f0-9]{64}$/);
+  });
+
   it("文件夹包含 JSON 清单时保留清单中的绑定节点", async () => {
     const folder = path.join(dir, "manifest-skill");
     fs.mkdirSync(folder, { recursive: true });
@@ -160,4 +220,11 @@ describe("IPC skill handlers（S18）", () => {
     expect(() => h.delete({})).toThrow();
     expect(() => h.testRender({})).toThrow();
   });
+});
+
+it("testRender rejects unknown providers and invalid rules before rendering", () => {
+  const handlers = createSkillHandlers({ store, providerIds: () => ["allowed"] });
+  expect(handlers.testRender({ manifest: { ...manifest, model: { provider: "missing" } } })).toMatchObject({ ok: false, output: "", schemaIssues: [{ path: "/model/provider", message: expect.any(String) }] });
+  expect(handlers.testRender({ manifest: { ...manifest, rules: [{ field: "output", pattern: "[", message: "broken" }] } })).toMatchObject({ ok: false, output: "" });
+  expect(handlers.testRender({ manifest: { ...manifest, model: { provider: "allowed" } }, context: { plan: { summary: "real" } } })).toMatchObject({ ok: true, output: "test: real" });
 });

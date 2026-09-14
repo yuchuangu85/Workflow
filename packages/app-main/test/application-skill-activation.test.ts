@@ -2,9 +2,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { SkillRootStore } from "@mx/core-config";
-import { ApplicationSkillActivationService } from "../src/application-skill-activation";
-import type { ApplicationSkillActivationError } from "../src/application-skill-activation";
+import { SkillRootStore } from "@jira/core-config";
+import { ApplicationSkillActivationService } from "@jira/skill-runtime";
+import type { ApplicationSkillActivationError } from "@jira/skill-runtime";
 
 function writeSkill(directory: string): void {
   fs.mkdirSync(path.join(directory, "scripts"), { recursive: true });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { arbitrate } from "../src/arbitrator";
-import type { AgentResult } from "@mx/agent-runtime";
+import type { AgentResult } from "@jira/agent-runtime";
 
 const mk = (agentId: string, over: Partial<AgentResult> = {}): AgentResult => ({
   agentId,

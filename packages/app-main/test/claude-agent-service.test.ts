@@ -22,22 +22,13 @@ describe("AgentService Claude Agent SDK integration", () => {
     const agents = new AgentService(join(root, "agents"), join(root, "state.json"));
     agents.save(manifest);
 
-    const [analysis] = await agents.analyze(
+    await expect(agents.analyze(
       {
         taskId: "task-claude-auth",
         ticket: { key: "MX-CLAUDE-1", title: "ANR" },
         evidence: { summary: "main thread blocked", keywords: ["ANR"] },
       },
       [manifest.id],
-    );
-
-    expect(analysis).toMatchObject({
-      agentId: manifest.id,
-      runtime: {
-        providerId: "claude-agent-sdk",
-        status: "failed",
-      },
-    });
-    expect(analysis.evidenceRefs).toContain("runtime:E_CLAUDE_AUTH_REQUIRED");
+    )).rejects.toThrow("Agent Runtime 未成功完成: E_CLAUDE_AUTH_REQUIRED");
   });
 });

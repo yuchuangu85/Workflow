@@ -1,13 +1,13 @@
 import { createHash } from "crypto";
 import * as os from "os";
 import * as path from "path";
-import type { AgentSkillContext, EvidenceBundle } from "@mx/agent-runtime";
-import type { ToolCallRequest, ToolCallResult } from "@mx/mcp-client";
+import type { AgentSkillContext, EvidenceBundle } from "@jira/agent-runtime";
+import type { ToolCallRequest, ToolCallResult } from "@jira/mcp-client";
 import {
-  ApplicationSkillCatalog,
+  ApplicationSkillActivationService,
+  LocalSkillCatalog,
   type ApplicationSkillRootStoreReader,
-} from "./application-skill-catalog";
-import { ApplicationSkillActivationService } from "./application-skill-activation";
+} from "@jira/skill-runtime";
 
 export interface SkillCatalogEntry {
   id: string;
@@ -47,14 +47,14 @@ export interface SkillMcpClient {
  * disabled Root, a conflict, a path escape, or a changed package on disk.
  */
 export class LocalSkillRootProvider implements SkillCatalogProvider {
-  private readonly catalog: ApplicationSkillCatalog;
+  private readonly catalog: LocalSkillCatalog;
   private readonly activation: ApplicationSkillActivationService;
 
   constructor(
     roots: SkillRootStoreReader,
     options: { maxSkillBytes?: number; snapshotsRoot?: string } = {},
   ) {
-    this.catalog = new ApplicationSkillCatalog(roots, { maxSkillBytes: options.maxSkillBytes ?? DEFAULT_MAX_SKILL_BYTES });
+    this.catalog = new LocalSkillCatalog(roots, { maxSkillBytes: options.maxSkillBytes ?? DEFAULT_MAX_SKILL_BYTES });
     this.activation = new ApplicationSkillActivationService(
       roots,
       options.snapshotsRoot ?? path.join(os.tmpdir(), "mx-application-skill-activations"),
