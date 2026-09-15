@@ -100,7 +100,11 @@ describe("duplicate handlers（S20）", () => {
 
   it("confirm link：成员 duplicates 代表单（方向正确）+ 审计", async () => {
     const before = linked.length;
-    const res = await h.confirm({ groupId: "grp_MX-31_MX-32", action: "link" });
+    const res = await h.confirm({
+      groupId: "grp_MX-31_MX-32",
+      action: "link",
+      idempotencyKey: "duplicate-link-MX-31-MX-32",
+    });
     expect(res).toEqual({ ok: true });
     expect(linked.slice(before)).toEqual([{ from: "MX-32", to: "MX-31" }]);
     expect(audit.query({ action: "dup.confirmed" }).length).toBeGreaterThanOrEqual(1);
@@ -117,6 +121,7 @@ describe("duplicate handlers（S20）", () => {
     const res = await h.confirm({
       groupId: "grp_MX-31_MX-32",
       action: "clone",
+      idempotencyKey: "duplicate-clone-MX-31-MX-32",
       params: { sourceKey: "MX-31", overrides: { summary: "克隆标题" } },
     });
     expect(res).toEqual({ ok: true, newKey: "MX-99" });

@@ -65,7 +65,7 @@ describe("production source index IPC registration", () => {
     );
     fs.writeFileSync(
       path.join(home, "config.json"),
-      JSON.stringify({ repositories: [{ id: "local", kind: "local", path: source }] }),
+      JSON.stringify({ version: 1, repositories: [{ id: "local", kind: "local", path: source }] }),
     );
 
     const registered = new Map<string, (event: unknown, payload: unknown) => unknown>();
@@ -111,6 +111,7 @@ describe("production source index IPC registration", () => {
       configFile, reposRoot: path.join(home, "repos"), indexRoot: path.join(home, "index"),
     });
     fs.writeFileSync(configFile, JSON.stringify({
+      version: 1,
       repositories: [{ id: "local", kind: "local", path: source }],
     }));
     expect(restarted.status({ repoId: "local" })).toEqual({ local: null });

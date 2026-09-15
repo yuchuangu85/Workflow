@@ -16,14 +16,15 @@
     "docs:check": "node scripts/validate-docs.mjs",
     "dist:desktop": "scripts/dist-desktop.sh",
     "format": "prettier --write \"packages/**/*.{ts,tsx,json,md}\"",
-    "bootstrap:pnpm": "node -e \"console.log(require(\"pnpm/package.json\").version)\""
+    "bootstrap:pnpm": "node -e \"console.log(require(\"pnpm/package.json\").version)\"",
+    "scripts:check": "scripts/verify-scripts.sh"
   },
   "devDependencies": {
     "@eslint/js": "^9.15.0",
     "@types/node": "^22.10.0",
     "@vitest/coverage-v8": "^3.2.7",
     "eslint": "^9.15.0",
-    "pnpm": "^11.17.0",
+    "pnpm": "11.17.0",
     "prettier": "^3.4.0",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.15.0"

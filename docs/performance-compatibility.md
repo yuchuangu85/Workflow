@@ -10,15 +10,15 @@
 
 ## 1. 兼容性矩阵
 
-| 维度     | 支持范围                                                                                 | 说明                                      |
-| -------- | ---------------------------------------------------------------------------------------- | ----------------------------------------- |
-| 操作系统 | 目标：macOS 13+（x64/arm64）、Windows 10/11、Linux（主流发行版）                         | 未完成 CI 三平台矩阵验证                  |
-| 运行时   | Electron 内置 Node（≥20）；CLI 形态要求 Node ≥18                                         | 无需用户装 Node（Electron 形态）          |
-| git      | ≥2.30                                                                                    | 浅克隆/部分克隆能力需要                   |
-| Jira     | Cloud `/rest/api/3`；Server `/rest/api/2` 有界读取适配（8.20.3 只读故障回查） | 完整 Server/DC 与写入尚未验收，不属于已认证范围  |
+| 维度     | 支持范围                                                                                                                                     | 说明                                                                       |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| 操作系统 | 目标：macOS 13+（x64/arm64）、Windows 10/11、Linux（主流发行版）                                                                             | 未完成 CI 三平台矩阵验证                                                   |
+| 运行时   | Electron ≥37（内置 Node）；工作区与 CLI 宿主 Node ≥22.5                                                                                      | `@jira/core-storage` 使用 `node:sqlite`；Electron 形态无需用户另装 Node    |
+| git      | ≥2.30                                                                                                                                        | 浅克隆/部分克隆能力需要                                                    |
+| Jira     | Cloud `/rest/api/3`；Server `/rest/api/2` 有界读取适配（8.20.3 只读故障回查）                                                                | 完整 Server/DC 与写入尚未验收，不属于已认证范围                            |
 | MCP 协议 | session-family 客户端提供 `2025-11-25`，接受 `2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；stdio / Streamable HTTP / legacy SSE | 本地测试已覆盖；真实远端矩阵未验收。明确不支持 `2026-07-28` stateless/MRTR |
-| LLM      | 目标：OpenAI 兼容端点、Anthropic Messages API、本地 CLI（claude/codex/codebuddy）        | provider 降级存在设计，完整兼容矩阵未验证 |
-| 外部命令 | git、npx 必须；claude/codex/codebuddy 可选（缺失时对应 provider 置灰）                   | PATH 探测 + UI 明示                       |
+| LLM      | 目标：OpenAI 兼容端点、Anthropic Messages API、本地 CLI（claude/codex/codebuddy）                                                            | provider 降级存在设计，完整兼容矩阵未验证                                  |
+| 外部命令 | git、npx 必须；claude/codex/codebuddy 可选（缺失时对应 provider 置灰）                                                                       | PATH 探测 + UI 明示                                                        |
 
 ---
 
@@ -73,7 +73,6 @@
 ---
 
 _契约 v1。本文由 P3-14 任务产出，结论回填 refinement-backlog。_
-
 
 ## 5. Jira REST P1-04 验证范围（2026-09-11）
 

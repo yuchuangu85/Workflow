@@ -1,8 +1,15 @@
-import { createJiraRestProvider, createMcpToolAuthorizer, JIRA_REST_READ_TOOLS, SqliteMcpQuotaStore, type ConfirmMcpTool } from "./mcp-runtime";
+import {
+  createJiraRestProvider,
+  createMcpToolAuthorizer,
+  JIRA_REST_READ_TOOLS,
+  SqliteMcpQuotaStore,
+  type ConfirmMcpTool,
+} from "./mcp-runtime";
 // IPC handlers（S15/S14）：ticket.searchLocal / ticket.searchJira / app.getState + ticket 业务闭环。
 // electron 注册为薄封装；纯函数 create*Handlers 供单测。
 import { createHash } from "crypto";
 import type { IpcMainHandlePort } from "./ipc-security";
+import type { LocalAgentSourcePreflight } from "./task-runner";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -16,9 +23,10 @@ import {
   ProviderProfileStore,
 } from "@jira/core-config";
 import type {
-  AppConfig,
   ProviderProfileSnapshotService,
   RepositoryConfig,
+  Vault,
+  VaultKeyProtector,
 } from "@jira/core-config";
 import {
   ApprovalDao,
@@ -78,6 +86,7 @@ import { phaseIndexOf, TaskRegistry } from "./task-runner";
 import { RuntimeTaskRecoveryValidator } from "./task-recovery";
 import { createLogDownloadHandlers, readConfiguredDownloadRoot } from "./log-download-handlers";
 import { createDataBackupHandlers } from "./data-backup-handlers";
+import { bootstrapBuiltinCaseLibrary } from "./case-library";
 import {
   createSourceIndexHandlers,
   registerSourceIndexIpcHandlers,
@@ -91,7 +100,17 @@ import {
   createToolboxRuntime,
 } from "./toolbox-runtime";
 import { createApplicationScheduler } from "./scheduler-runtime";
+import { createDataLifecycleRuntime, createFileLifecycleHost } from "./data-lifecycle-runtime";
+import { readAppConfig, updateAppConfig } from "./app-config-store";
+import { writeStoredZip } from "./diagnostic-archive";
+import {
+  createUpgradeIpcHandlers,
+  createUpgradeRuntime,
+  type AuthorizeUpgrade,
+  type PackageActivationPort,
+} from "./upgrade-runtime";
 import { createSchedulerIpcHandlers } from "./scheduler-ipc";
+import { LogObservabilityService } from "./log-observability";
 import { Aria2Downloader } from "./aria2-downloader";
 import type { QueueCounts, QueueState, TaskRunner } from "./task-runner";
 import { renderHtml, renderMarkdown } from "@jira/report-engine";
@@ -104,7 +123,8 @@ import {
   findDuplicatesBatch,
 } from "@jira/duplicate-detector";
 import type { FindResult, TicketFeature } from "@jira/duplicate-detector";
-import { redactObject } from "@jira/shared-telemetry";
+import { redactObject, redactText } from "@jira/shared-telemetry";
+import type { FileSink } from "@jira/shared-telemetry";
 import {
   SkillStore,
   assertValidManifest,
@@ -218,10 +238,12 @@ function appendJqlClause(jql: string, clause: string): string {
   return order ? `${next} ${order}` : next;
 }
 
-function withLocalTaskStatus<T extends Omit<SearchResult, "localStatus" | "localPhase" | "localTaskStatus" | "localQueueState">>(
-  result: T,
-  deps: SearchHandlersDeps,
-): SearchResult {
+function withLocalTaskStatus<
+  T extends Omit<
+    SearchResult,
+    "localStatus" | "localPhase" | "localTaskStatus" | "localQueueState"
+  >,
+>(result: T, deps: SearchHandlersDeps): SearchResult {
   const task = deps.taskByTicket?.(result.key);
   if (!task) return result;
   return {
@@ -521,7 +543,8 @@ export interface PullResult extends PullPageResult {
 }
 
 function requireMutationKey(value: unknown): string {
-  if (typeof value !== "string" || !value.trim() || value.length > 512) throw new TypedError("E_VALIDATION", "Jira 写操作必须提供持久化的 idempotencyKey");
+  if (typeof value !== "string" || !value.trim() || value.length > 512)
+    throw new TypedError("E_VALIDATION", "Jira 写操作必须提供持久化的 idempotencyKey");
   return value;
 }
 
@@ -771,13 +794,21 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       if (!p.key || typeof p.body !== "string") {
         throw new TypedError("E_VALIDATION", "缺少工单 key 或评论内容");
       }
-      return requireWorkflow().comment(p.key, p.body, { idempotencyKey: requireMutationKey(p.idempotencyKey) });
+      return requireWorkflow().comment(p.key, p.body, {
+        idempotencyKey: requireMutationKey(p.idempotencyKey),
+      });
     },
     /** 克隆创建新单（create_issue 兜底）。 */
     async clone(payload: unknown): Promise<{ key: string; sourceKey: string }> {
-      const p = (payload ?? {}) as { sourceKey?: string; overrides?: Record<string, unknown>; idempotencyKey?: string };
+      const p = (payload ?? {}) as {
+        sourceKey?: string;
+        overrides?: Record<string, unknown>;
+        idempotencyKey?: string;
+      };
       if (!p.sourceKey) throw new TypedError("E_VALIDATION", "缺少源工单 key");
-      return requireWorkflow().clone(p.sourceKey, p.overrides ?? {}, { idempotencyKey: requireMutationKey(p.idempotencyKey) });
+      return requireWorkflow().clone(p.sourceKey, p.overrides ?? {}, {
+        idempotencyKey: requireMutationKey(p.idempotencyKey),
+      });
     },
     /** 重复确认/关联：relation=duplicate 时 fromKey duplicates toKey。 */
     async duplicateConfirm(payload: unknown): Promise<{ ok: true }> {
@@ -1004,10 +1035,7 @@ export function taskRecordView(row: AuditRow): TaskRecordView {
 
 function taskRecords(audit: AuditWriter, taskId: string): TaskRecordView[] {
   // Compatibility endpoint: records remain chronological while the cursor API powers live replay.
-  return audit
-    .query({ taskId, limit: 500 })
-    .reverse()
-    .map(taskRecordView);
+  return audit.query({ taskId, limit: 500 }).reverse().map(taskRecordView);
 }
 
 export function taskTimeline(
@@ -1137,34 +1165,11 @@ export interface SourceRepositoryView {
 }
 
 function readRepositoryConfig(configFile: string): RepositoryConfig[] {
-  try {
-    if (!fs.existsSync(configFile)) return [];
-    const value = JSON.parse(fs.readFileSync(configFile, "utf8")) as { repositories?: unknown };
-    return Array.isArray(value.repositories)
-      ? (value.repositories.filter(
-          (repo): repo is RepositoryConfig =>
-            Boolean(repo) && typeof repo === "object" && !Array.isArray(repo),
-        ) as RepositoryConfig[])
-      : [];
-  } catch {
-    return [];
-  }
+  return readAppConfig(configFile).repositories ?? [];
 }
 
 function writeRepositoryConfig(configFile: string, repositories: RepositoryConfig[]): void {
-  let config: Record<string, unknown> = {};
-  try {
-    if (fs.existsSync(configFile)) {
-      const raw = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
-      if (raw && typeof raw === "object" && !Array.isArray(raw))
-        config = raw as Record<string, unknown>;
-    }
-  } catch {
-    throw new TypedError("E_VALIDATION", "现有配置文件不是合法 JSON，无法保存源码路径");
-  }
-  config.repositories = repositories;
-  fs.mkdirSync(path.dirname(configFile), { recursive: true });
-  fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n");
+  updateAppConfig(configFile, (config) => ({ ...config, repositories }));
 }
 
 export function readConfiguredSourceRepositories(configFile: string): SourceRepositoryView[] {
@@ -1392,7 +1397,10 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       if (p.afterId !== undefined && (!Number.isInteger(p.afterId) || (p.afterId as number) < 0)) {
         throw new TypedError("E_VALIDATION", "afterId 必须是非负整数");
       }
-      if (p.limit !== undefined && (!Number.isInteger(p.limit) || (p.limit as number) < 1 || (p.limit as number) > 500)) {
+      if (
+        p.limit !== undefined &&
+        (!Number.isInteger(p.limit) || (p.limit as number) < 1 || (p.limit as number) > 500)
+      ) {
         throw new TypedError("E_VALIDATION", "limit 必须在 1 到 500 之间");
       }
       return taskTimeline(deps.audit, p.taskId, {
@@ -1603,16 +1611,15 @@ function readSkillDirectoryManifest(directory: string, fallbackBindTo: SkillBind
 }
 
 export function readConfiguredSkillProviderIds(configFile: string): string[] {
-  try {
-    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { llm?: { providers?: Array<{ id?: unknown }> } };
-    return (config.llm?.providers ?? []).flatMap(provider => typeof provider.id === "string" ? [provider.id] : []);
-  } catch { return []; }
+  return (readAppConfig(configFile).llm?.providers ?? []).map((provider) => provider.id);
 }
 
 function optionalSkillLevel(payload: unknown): SkillLevel | undefined {
-  const level = payload && typeof payload === "object" ? (payload as { level?: unknown }).level : undefined;
+  const level =
+    payload && typeof payload === "object" ? (payload as { level?: unknown }).level : undefined;
   if (level === undefined) return undefined;
-  if (level !== "builtin" && level !== "user" && level !== "project") throw new TypedError("E_VALIDATION", "无效 Skill level");
+  if (level !== "builtin" && level !== "user" && level !== "project")
+    throw new TypedError("E_VALIDATION", "无效 Skill level");
   return level;
 }
 
@@ -1712,8 +1719,14 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       const p = (payload ?? {}) as { manifest?: SkillManifest; context?: RenderContext };
       if (!p.manifest) throw new TypedError("E_VALIDATION", "缺少 manifest");
       const schemaIssues = validateManifest(p.manifest);
-      if (schemaIssues.length === 0) schemaIssues.push(...semanticValidate(p.manifest, { providerIds: deps.providerIds ? [...deps.providerIds()] : [] }));
-      if (schemaIssues.length) return { schemaIssues, output: "", warnings: [], ruleResults: [], ok: false };
+      if (schemaIssues.length === 0)
+        schemaIssues.push(
+          ...semanticValidate(p.manifest, {
+            providerIds: deps.providerIds ? [...deps.providerIds()] : [],
+          }),
+        );
+      if (schemaIssues.length)
+        return { schemaIssues, output: "", warnings: [], ruleResults: [], ok: false };
       const ctx = p.context ?? {};
       const rendered = renderAndValidate(p.manifest, ctx);
       const comment = p.manifest.commentTemplate
@@ -1747,40 +1760,14 @@ export interface ReportHandlersDeps {
   selectDirectory?: () => Promise<string | null>;
 }
 
-function readReportConfig(configFile: string): Record<string, unknown> {
-  if (!fs.existsSync(configFile)) return {};
-  try {
-    const value = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("根节点不是对象");
-    }
-    return value as Record<string, unknown>;
-  } catch {
-    throw new TypedError("E_VALIDATION", "现有配置文件不是合法 JSON，无法保存报告导出路径");
-  }
-}
-
 function configuredReportRoot(configFile?: string): string | undefined {
   if (!configFile) return undefined;
-  try {
-    const workspace = readReportConfig(configFile).workspace;
-    if (!workspace || typeof workspace !== "object" || Array.isArray(workspace)) return undefined;
-    const reports = (workspace as Record<string, unknown>).reports;
-    if (!reports || typeof reports !== "object" || Array.isArray(reports)) return undefined;
-    const root = (reports as Record<string, unknown>).root;
-    return typeof root === "string" && root.trim() ? path.resolve(root.trim()) : undefined;
-  } catch {
-    return undefined;
-  }
+  const root = readAppConfig(configFile).workspace?.reports?.root;
+  return typeof root === "string" && root.trim() ? path.resolve(root.trim()) : undefined;
 }
 
 export function readConfiguredReportRoot(configFile: string, defaultRoot: string): string {
   return configuredReportRoot(configFile) ?? defaultRoot;
-}
-
-function writeReportConfig(configFile: string, config: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(configFile), { recursive: true });
-  fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n");
 }
 
 function validateReportRoot(value: unknown): string {
@@ -1975,71 +1962,200 @@ export interface DiagHandlersDeps {
   dbPath: string;
   logsDir: string;
   diagDir: string;
+  crashDir?: string;
+  actor?: "human" | "cli";
+}
+
+export interface DiagnosticMissingItem {
+  component: "config" | "database" | "logs" | "crashDumps";
+  reason: string;
+}
+
+export interface DiagnosticExportResult {
+  path: string;
+  format: "zip";
+  manifestEntry: "manifest.json";
+  missing: DiagnosticMissingItem[];
+}
+
+const DIAG_TABLES = [
+  "ticket",
+  "task_session",
+  "analysis_report",
+  "fix_plan",
+  "commit_record",
+  "verification",
+  "approval",
+  "audit_event",
+] as const;
+
+function diagnosticStamp(): string {
+  return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+function writeDiagnosticJson(file: string, value: unknown): void {
+  fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+}
+
+function readRedactedLogTail(file: string): string[] {
+  const stat = fs.statSync(file);
+  const maxBytes = 512 * 1024;
+  const readBytes = Math.min(stat.size, maxBytes);
+  const fd = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(readBytes);
+    fs.readSync(fd, buffer, 0, readBytes, stat.size - readBytes);
+    const content = buffer.toString("utf8");
+    const complete = stat.size > readBytes ? content.slice(content.indexOf("\n") + 1) : content;
+    return complete
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .slice(-200)
+      .map((line) => redactText(line));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function createDiagHandlers(deps: DiagHandlersDeps) {
   return {
-    /** 诊断包：脱敏配置视图 + DB 表计数 + 日志尾行 + 版本，落盘 diag 目录。 */
-    export(): { path: string } {
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const dir = path.join(deps.diagDir, "diag-" + stamp);
-      fs.mkdirSync(dir, { recursive: true });
-      // 1) 脱敏配置视图（vault 引用只保留条目名，主设计 §2 D8）。
-      let configView: unknown = null;
+    /**
+     * Local-only structured diagnostic package. Binary crash dumps are inventoried rather than
+     * copied because they cannot be reliably redacted without an external symbol/minidump tool.
+     */
+    export(): DiagnosticExportResult {
+      fs.mkdirSync(deps.diagDir, { recursive: true });
+      const dir = fs.mkdtempSync(path.join(deps.diagDir, `diag-${diagnosticStamp()}-`));
+      fs.chmodSync(dir, 0o700);
+      const included: Array<{ component: string; path: string }> = [];
+      const missing: DiagnosticMissingItem[] = [];
+
+      const configFile = path.join(deps.homeRoot, "config.json");
       try {
-        const cfg = JSON.parse(
-          fs.readFileSync(path.join(deps.homeRoot, "config.json"), "utf8"),
-        ) as unknown;
-        configView = redactObject(cfg);
-      } catch {
-        configView = null;
+        if (!fs.existsSync(configFile)) throw new Error("config_not_found");
+        const loaded = readAppConfig(configFile);
+        writeDiagnosticJson(path.join(dir, "config.redacted.json"), redactObject(loaded));
+        included.push({ component: "config", path: "config.redacted.json" });
+      } catch (error) {
+        missing.push({
+          component: "config",
+          reason: fs.existsSync(configFile) ? "config_unreadable_or_invalid" : "config_not_found",
+        });
+        void error;
       }
-      // 2) DB 表计数（只读摘要）。
-      const tableCounts: Record<string, number> = {};
-      try {
-        const db = openDatabase(deps.dbPath);
-        const tables = [
-          "ticket",
-          "task_session",
-          "analysis_report",
-          "fix_plan",
-          "commit_record",
-          "verification",
-          "approval",
-          "audit_event",
-        ];
-        for (const t of tables) {
-          const row = db.prepare("SELECT COUNT(*) AS n FROM " + t).get() as { n: number };
-          tableCounts[t] = Number(row.n ?? 0);
+
+      if (!fs.existsSync(deps.dbPath)) {
+        missing.push({ component: "database", reason: "database_not_found" });
+      } else {
+        let database: ReturnType<typeof openDatabase> | undefined;
+        try {
+          database = openDatabase(deps.dbPath);
+          const tables: Record<string, number> = {};
+          for (const table of DIAG_TABLES) {
+            const row = database.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
+              n: number;
+            };
+            tables[table] = Number(row.n ?? 0);
+          }
+          writeDiagnosticJson(path.join(dir, "database-summary.json"), { tables });
+          included.push({ component: "database", path: "database-summary.json" });
+        } catch {
+          missing.push({ component: "database", reason: "database_summary_failed" });
+        } finally {
+          database?.close();
         }
-        db.close();
-      } catch {
-        // DB 打不开不阻断诊断包。
       }
-      // 3) 日志尾行（每文件最多 200 行）。
-      const logTails: Record<string, string[]> = {};
+
+      const exportedLogs: string[] = [];
       try {
-        for (const f of fs
-          .readdirSync(deps.logsDir)
-          .filter((x) => x.endsWith(".log"))
-          .slice(0, 20)) {
-          const content = fs.readFileSync(path.join(deps.logsDir, f), "utf8");
-          logTails[f] = content.split("\n").filter(Boolean).slice(-200);
+        const logFiles = fs
+          .readdirSync(deps.logsDir, { withFileTypes: true })
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".log"))
+          .map((entry) => entry.name)
+          .sort()
+          .slice(0, 20);
+        if (logFiles.length === 0) {
+          missing.push({ component: "logs", reason: "log_files_not_found" });
+        } else {
+          const outputDir = path.join(dir, "logs");
+          fs.mkdirSync(outputDir, { mode: 0o700 });
+          for (const name of logFiles) {
+            const outputName = path.basename(name);
+            fs.writeFileSync(
+              path.join(outputDir, outputName),
+              readRedactedLogTail(path.join(deps.logsDir, name)).join("\n") + "\n",
+              { mode: 0o600 },
+            );
+            exportedLogs.push(path.posix.join("logs", outputName));
+          }
+          included.push(...exportedLogs.map((logPath) => ({ component: "logTail", path: logPath })));
         }
       } catch {
-        // 无日志目录。
+        missing.push({ component: "logs", reason: "log_export_failed" });
       }
-      const summary = {
+
+      if (!deps.crashDir || !fs.existsSync(deps.crashDir)) {
+        missing.push({ component: "crashDumps", reason: "crash_dump_directory_not_found" });
+      } else {
+        try {
+          const dumps = fs
+            .readdirSync(deps.crashDir, { withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => {
+              const stat = fs.statSync(path.join(deps.crashDir!, entry.name));
+              return { name: redactText(entry.name), size: stat.size, modifiedAt: stat.mtime.toISOString() };
+            })
+            .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
+            .slice(0, 20);
+          writeDiagnosticJson(path.join(dir, "crash-inventory.json"), {
+            dumps,
+            rawDumpsIncluded: false,
+            omissionReason: "binary_minidumps_cannot_be_safely_redacted",
+          });
+          included.push({ component: "crashInventory", path: "crash-inventory.json" });
+          if (dumps.length === 0) {
+            missing.push({ component: "crashDumps", reason: "crash_dumps_not_found" });
+          }
+        } catch {
+          missing.push({ component: "crashDumps", reason: "crash_inventory_failed" });
+        }
+      }
+
+      writeDiagnosticJson(path.join(dir, "environment.json"), {
+        platform: process.platform,
+        arch: process.arch,
+        node: process.version,
+        versions: process.versions,
+      });
+      included.push({ component: "environment", path: "environment.json" });
+
+      const manifest = {
+        schemaVersion: 1,
         generatedAt: new Date().toISOString(),
-        version: "0.1.0",
-        platform: { os: process.platform, arch: process.arch, node: process.version },
-        config: configView,
-        tables: tableCounts,
-        logTails,
+        format: "zip",
+        redaction: "@jira/shared-telemetry",
+        remoteUpload: { enabled: false, policy: "local_export_only" },
+        included,
+        missing,
       };
-      fs.writeFileSync(path.join(dir, "diag.json"), JSON.stringify(summary, null, 2));
-      deps.audit.append({ actor: "human", action: "diag.exported", payload: { path: dir } });
-      return { path: dir };
+      const manifestEntry = "manifest.json" as const;
+      writeDiagnosticJson(path.join(dir, manifestEntry), manifest);
+      const archivePath = `${dir}.zip`;
+      try {
+        writeStoredZip(dir, archivePath);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+      deps.audit.append({
+        actor: deps.actor ?? "human",
+        action: "diag.exported",
+        payload: {
+          path: archivePath,
+          format: "zip",
+          missing: missing.map((item) => item.component),
+        },
+      });
+      return { path: archivePath, format: "zip", manifestEntry, missing };
     },
   };
 }
@@ -2060,21 +2176,13 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
         throw new TypedError("E_INTERNAL", "当前运行环境不支持保存报告导出路径");
       }
       const nextRoot = validateReportRoot((payload as { root?: unknown } | undefined)?.root);
-      const config = readReportConfig(deps.configFile);
-      const existingWorkspace = config.workspace;
-      const workspace =
-        existingWorkspace &&
-        typeof existingWorkspace === "object" &&
-        !Array.isArray(existingWorkspace)
-          ? { ...(existingWorkspace as Record<string, unknown>) }
-          : {};
-      const existingReports = workspace.reports;
-      workspace.reports =
-        existingReports && typeof existingReports === "object" && !Array.isArray(existingReports)
-          ? { ...(existingReports as Record<string, unknown>), root: nextRoot }
-          : { root: nextRoot };
-      config.workspace = workspace;
-      writeReportConfig(deps.configFile, config);
+      updateAppConfig(deps.configFile, (config) => ({
+        ...config,
+        workspace: {
+          ...config.workspace,
+          reports: { ...config.workspace?.reports, root: nextRoot },
+        },
+      }));
       return { root: nextRoot, configured: true };
     },
     /** 导出报告（UI §7.5）：格式单选、文件名默认 <JIRA-KEY>、默认目录 reports/<key>/。 */
@@ -2383,7 +2491,14 @@ export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
         // 成员 duplicates 代表单（重复链接方向，S14 markDuplicate）。
         const rep = members[0];
         for (const m of members.slice(1)) {
-          await wf.markDuplicate(m, rep, { idempotencyKey: operationKey + ":" + createHash("sha256").update(JSON.stringify([m, rep])).digest("hex") });
+          await wf.markDuplicate(m, rep, {
+            idempotencyKey:
+              operationKey +
+              ":" +
+              createHash("sha256")
+                .update(JSON.stringify([m, rep]))
+                .digest("hex"),
+          });
         }
         deps.audit.append({
           actor: "human",
@@ -2403,7 +2518,9 @@ export function createDuplicateHandlers(deps: DuplicateHandlersDeps) {
       }
       if (p.action === "clone") {
         if (!p.params?.sourceKey) throw new TypedError("E_VALIDATION", "克隆缺少源单号");
-        const res = await wf.clone(p.params.sourceKey, p.params.overrides ?? {}, { idempotencyKey: requireMutationKey(p.idempotencyKey) });
+        const res = await wf.clone(p.params.sourceKey, p.params.overrides ?? {}, {
+          idempotencyKey: requireMutationKey(p.idempotencyKey),
+        });
         deps.audit.append({
           actor: "human",
           action: "dup.clone",
@@ -2492,9 +2609,15 @@ export async function migrateBuiltinHeaderSecrets(
     const servers: McpServerConfig[] = [];
     for (const server of snapshot.servers) {
       const preset = builtinPreset(server.id);
-      if (!preset) { servers.push(server); continue; }
+      if (!preset) {
+        servers.push(server);
+        continue;
+      }
       const { config, migrated } = await migrateHeaderSecrets(
-        server, preset.secrets, (entry, value) => vault.set(entry, value), entries,
+        server,
+        preset.secrets,
+        (entry, value) => vault.set(entry, value),
+        entries,
       );
       servers.push(config);
       for (const item of migrated) {
@@ -2576,7 +2699,11 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
     const failed = (): void => {
       deps.manager.emit("syncFailed", new Error("MCP configuration synchronization failed"));
     };
-    try { void Promise.resolve(deps.manager.sync()).catch(failed); } catch { failed(); }
+    try {
+      void Promise.resolve(deps.manager.sync()).catch(failed);
+    } catch {
+      failed();
+    }
   };
   const assertStdioAllowed = (server: unknown): void => {
     if (
@@ -2832,12 +2959,21 @@ export function createMcpHandlers(deps: McpHandlersDeps) {
         // Draft endpoint/command must not rebind an existing Vault capability. Resolve the stored
         // snapshot only; new endpoints must first be configured through the trusted config path.
         const stored = deps.store.load().config.servers.find((item) => item.id === server.id);
-        const binding = (item: McpServerConfig): string => JSON.stringify({
-          transport: item.transport, url: item.url, command: item.command,
-          args: item.args ?? [], env: item.env ?? {}, headers: item.headers ?? {}, auth: item.auth,
-        });
+        const binding = (item: McpServerConfig): string =>
+          JSON.stringify({
+            transport: item.transport,
+            url: item.url,
+            command: item.command,
+            args: item.args ?? [],
+            env: item.env ?? {},
+            headers: item.headers ?? {},
+            auth: item.auth,
+          });
         if (!stored || binding(stored) !== binding(server)) {
-          throw new TypedError("E_PERMISSION", "草稿测试不能将 Vault 凭证绑定到新地址或命令；请使用已保存配置");
+          throw new TypedError(
+            "E_PERMISSION",
+            "草稿测试不能将 Vault 凭证绑定到新地址或命令；请使用已保存配置",
+          );
         }
         return deps.manager.test(structuredClone(stored));
       }
@@ -2930,7 +3066,7 @@ export function createJiraMcpHandlers(deps: {
 export function createMcpJiraRestClient(
   configStore: JiraMcpConfigStore,
   mcpStore: McpConfigStore,
-  vault: FileVault,
+  vault: Vault,
   idempotencyDir: string,
 ): JiraRestClient | undefined {
   const jiraConfig = configStore.load();
@@ -2958,15 +3094,12 @@ export function createMcpJiraRestClient(
 
 export function createConfiguredJiraRestClient(
   configFile: string,
-  vaultDir: string,
+  vaultSource: string | Vault,
   idempotencyDir: string,
 ): JiraRestClient | undefined {
-  if (!fs.existsSync(configFile)) return undefined;
-  const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
-    jira?: { instanceUrl?: string; deployment?: "auto" | "cloud" | "server"; auth?: { type: "bearer" } | { type: "basic"; email: string } };
-  };
+  const cfg = readAppConfig(configFile);
   if (!cfg.jira?.instanceUrl) return undefined;
-  const vault = new FileVault(vaultDir);
+  const vault = typeof vaultSource === "string" ? new FileVault(vaultSource) : vaultSource;
   const clientOptions = {
     baseUrl: cfg.jira.instanceUrl.replace(/\/$/, ""),
     idempotencyDir,
@@ -3000,14 +3133,21 @@ export interface IpcRegistrationOptions {
   repairWorkspace?: RepairWorkspace;
   validationCommands?: () => readonly ValidationCommand[];
   validationRunner?: ValidationRunner;
+  /** Host-native authorization; renderer payloads cannot approve upgrade mutations. */
+  authorizeUpgrade?: AuthorizeUpgrade;
+  /** Real local installer boundary. Omit to keep package activation disabled. */
+  packageActivation?: PackageActivationPort;
+  /** Desktop OS keychain/safeStorage boundary for the vault master key. */
+  vaultKeyProtector?: VaultKeyProtector;
+  /** Current-state hash check for imported local Codex/Claude configuration. */
+  localAgentSourcePreflight?: LocalAgentSourcePreflight;
+  /** Main-process structured log sink shared with query/stream/renderer ingest. */
+  fileSink?: FileSink;
 }
 
 function readAllowMcpStdio(configFile: string): boolean {
   try {
-    if (!fs.existsSync(configFile)) return false;
-    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
-      security?: { mcp?: { allowStdio?: unknown } };
-    };
+    const config = readAppConfig(configFile);
     return config.security?.mcp?.allowStdio === true;
   } catch {
     return false;
@@ -3016,10 +3156,7 @@ function readAllowMcpStdio(configFile: string): boolean {
 
 function readConfiguredMcpSkillCatalogServerId(configFile: string): string | undefined {
   try {
-    if (!fs.existsSync(configFile)) return undefined;
-    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
-      skills?: { catalogProviders?: { mcpSkillLoader?: { serverId?: unknown } } };
-    };
+    const config = readAppConfig(configFile);
     const serverId = config.skills?.catalogProviders?.mcpSkillLoader?.serverId;
     return typeof serverId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(serverId)
       ? serverId
@@ -3034,8 +3171,7 @@ function createProviderProfileSnapshotService(
   profilesFile: string,
 ): ProviderProfileSnapshotService | undefined {
   try {
-    if (!fs.existsSync(configFile)) return undefined;
-    const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as AppConfig;
+    const config = readAppConfig(configFile);
     const llm = config.llm;
     if (!llm?.default || !Array.isArray(llm.providers)) return undefined;
     const store = new ProviderProfileStore(profilesFile, nativeProviderProfiles(llm));
@@ -3065,37 +3201,12 @@ function createProviderProfileSnapshotService(
 }
 
 function readConfiguredValidationCommands(configFile: string): ValidationCommand[] {
-  try {
-    const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
-      workspace?: { validation?: { commands?: unknown } };
-    };
-    const commands = cfg.workspace?.validation?.commands;
-    if (!Array.isArray(commands)) return [];
-    return commands.filter((value): value is ValidationCommand => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const item = value as Record<string, unknown>;
-      return (
-        typeof item.command === "string" &&
-        item.command.trim().length > 0 &&
-        (item.args === undefined ||
-          (Array.isArray(item.args) && item.args.every((arg) => typeof arg === "string"))) &&
-        (item.label === undefined || typeof item.label === "string") &&
-        (item.timeoutMs === undefined ||
-          (typeof item.timeoutMs === "number" &&
-            Number.isInteger(item.timeoutMs) &&
-            item.timeoutMs >= 1000))
-      );
-    });
-  } catch {
-    return [];
-  }
+  return readAppConfig(configFile).workspace?.validation?.commands ?? [];
 }
 
 function readMaxConcurrentTasks(configFile: string): number {
   try {
-    const cfg = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
-      taskQueue?: { maxConcurrentTasks?: unknown };
-    };
+    const cfg = readAppConfig(configFile);
     const value = cfg.taskQueue?.maxConcurrentTasks;
     if (typeof value === "number" && Number.isFinite(value))
       return Math.min(5, Math.max(1, Math.trunc(value)));
@@ -3113,13 +3224,21 @@ export function registerIpcHandlers(
   const home = agentHome();
   const paths = workspacePaths(home);
   ensureWorkspace(paths);
+  const databaseFile = path.join(paths.root, "storage.db");
+  const upgradeRuntime = createUpgradeRuntime({
+    root: paths.root,
+    configFile: paths.userConfigFile,
+    databaseFile,
+    packageActivation: options.packageActivation,
+  });
+  const upgrade = createUpgradeIpcHandlers(upgradeRuntime, options.authorizeUpgrade);
   ensureBuiltinApplicationSkills(paths.root, paths.userConfigFile);
-  const db = openDatabase(path.join(paths.root, "storage.db"));
+  const db = openDatabase(databaseFile);
   // MCP 先于工单域初始化：工单数据读取必须通过独立 Jira MCP 配置。
   const mcpStore = new McpConfigStore(path.join(paths.root, "mcp-servers.json"));
   // 内置模板不带服务地址，因此不能在启动时播种（http 缺 url 过不了 schema）。
   // 用户在「MCP 管理 > 内置模板」填好地址后由 mcp.add 落盘。
-  const mcpVault = new FileVault(paths.vaultDir);
+  const mcpVault = new FileVault(paths.vaultDir, { keyProtector: options.vaultKeyProtector });
   const allowStdio = readAllowMcpStdio(paths.userConfigFile);
   const mcpAudit = new AuditWriter(db);
   const mcpManager = new McpManager(mcpStore, {
@@ -3127,22 +3246,44 @@ export function registerIpcHandlers(
     allowStdio,
     quotaStore: new SqliteMcpQuotaStore(db),
     authorizeToolCall: createMcpToolAuthorizer(options.confirmMcpTool, ({ action, record }) => {
-      mcpAudit.append({ actor: action === "approval.approved" || action === "approval.rejected" ? "human" : "system", action, payload: { approvalId: record?.approvalId, kind: record?.kind, payloadHash: record?.payloadHash, status: record?.status } });
+      mcpAudit.append({
+        actor:
+          action === "approval.approved" || action === "approval.rejected" ? "human" : "system",
+        action,
+        payload: {
+          approvalId: record?.approvalId,
+          kind: record?.kind,
+          payloadHash: record?.payloadHash,
+          status: record?.status,
+        },
+      });
     }),
   });
   mcpManager.on("syncFailed", () => {
     broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" });
     mcpAudit.append({ actor: "system", action: "mcp.config_sync_failed", payload: {} });
   });
-  const syncMcp = (): void => { void mcpManager.sync().catch(() => broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" })); };
+  const syncMcp = (): void => {
+    void mcpManager
+      .sync()
+      .catch(() =>
+        broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" }),
+      );
+  };
   // Health is owned by the unified Scheduler; retain only config watching here.
-  void mcpManager.startWatching().catch(() => broadcast("mcp.status_changed", { state: "FAILED", reason: "config_watch_failed" }));
+  void mcpManager
+    .startWatching()
+    .catch(() =>
+      broadcast("mcp.status_changed", { state: "FAILED", reason: "config_watch_failed" }),
+    );
   // 遗留明文 Token 迁移进 vault（异步不阻塞装配；迁移写盘后 sync 会按 diff 重建受影响连接）。
   void migrateBuiltinHeaderSecrets(mcpStore, mcpVault)
     .then((done) => {
       if (done.length > 0) syncMcp();
     })
-    .catch(() => broadcast("mcp.status_changed", { state: "FAILED", reason: "credential_migration_failed" }));
+    .catch(() =>
+      broadcast("mcp.status_changed", { state: "FAILED", reason: "credential_migration_failed" }),
+    );
   syncMcp();
   const jiraMcpStore = new JiraMcpConfigStore(path.join(paths.root, "jira-mcp.json"));
   const jiraMcpSource = options.jiraMcpSource ?? new JiraMcpTicketSource(jiraMcpStore, mcpManager);
@@ -3154,13 +3295,18 @@ export function registerIpcHandlers(
   const configFile = paths.userConfigFile;
   const jiraEffectsDir = path.join(paths.root, "jira-effects");
   // 优先使用显式 REST 配置；否则复用 Jira MCP 选中的站点地址和 vault Token。
-  const jira = createConfiguredJiraRestClient(configFile, paths.vaultDir, jiraEffectsDir);
+  const jira = createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir);
   const effectiveJira =
     jira ?? createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir);
   // Resolve configuration afresh at dispatch: rotated/removed endpoints never keep a stale credential route.
-  mcpManager.registerRestProvider(createJiraRestProvider(() =>
-    createConfiguredJiraRestClient(configFile, paths.vaultDir, jiraEffectsDir) ??
-    createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir)), JIRA_REST_READ_TOOLS);
+  mcpManager.registerRestProvider(
+    createJiraRestProvider(
+      () =>
+        createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir) ??
+        createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir),
+    ),
+    JIRA_REST_READ_TOOLS,
+  );
   const imageFetch = async (url: string): Promise<{ mimeType: string; bytes: Buffer }> => {
     if (!effectiveJira) throw new TypedError("E_AUTH", "未配置 Jira 图片访问");
     return effectiveJira.fetchImage(url);
@@ -3204,6 +3350,7 @@ export function registerIpcHandlers(
   const audit = new AuditWriter(db);
   const taskLogs = new TaskLogDao(db);
   const cases = new CaseDao(db);
+  bootstrapBuiltinCaseLibrary(cases, audit);
   const toolbox = createToolboxRuntime({
     jiraMcp: jiraMcpSource,
     jira: effectiveJira,
@@ -3328,8 +3475,8 @@ export function registerIpcHandlers(
     mcpVault,
     paths.workspaces,
     {
-      onLlmAudit: event => audit.append({ actor: "system", action: event.type, payload: event }),
-      onLlmUsage: event => audit.append({ actor: "system", action: "llm.usage", payload: event }),
+      onLlmAudit: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
+      onLlmUsage: (event) => audit.append({ actor: "system", action: "llm.usage", payload: event }),
       jiraLogDownloader: effectiveJira
         ? new JiraLogDownloader({ jira: effectiveJira, downloadRoot: downloadRootResolver })
         : undefined,
@@ -3347,7 +3494,13 @@ export function registerIpcHandlers(
       : [],
   );
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
-    onAgentEvent: event => audit.append({ actor: "system", action: event.type, taskId: "taskId" in event ? event.taskId : undefined, payload: event }),
+    onAgentEvent: (event) =>
+      audit.append({
+        actor: "system",
+        action: event.type,
+        taskId: "taskId" in event ? event.taskId : undefined,
+        payload: event,
+      }),
     // Local Roots always work independently; an MCP catalog is explicit and read-only.
     skillCatalog,
     onSkillActivation: (event) =>
@@ -3362,12 +3515,14 @@ export function registerIpcHandlers(
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
-  const repairWorkspace = options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
+  const repairWorkspace =
+    options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
   const registry = new TaskRegistry(
     {
       tickets: deps.tickets,
       tasks: taskDao,
       taskLogs,
+      cases,
       audit,
       gate,
       // 显式 REST 优先；没有 REST 时复用 Jira MCP 的站点和 Vault Token，
@@ -3393,6 +3548,9 @@ export function registerIpcHandlers(
         workflow,
       }),
       ...(providerProfile ? { providerProfile } : {}),
+      ...(options.localAgentSourcePreflight
+        ? { localAgentSources: options.localAgentSourcePreflight }
+        : {}),
       onEvent: broadcast,
       upsertTicket: (t) => deps.tickets.upsert(ticketToRow(t)),
       skillStore,
@@ -3431,6 +3589,24 @@ export function registerIpcHandlers(
     },
   });
 
+  const dataLifecycleHost = createFileLifecycleHost({
+    root: paths.root,
+    roots: {
+      logs: paths.logs,
+      workspaces: paths.workspaces,
+      "repository-clones": paths.repos,
+      reports: paths.reports,
+      backups: paths.backups,
+      diagnostics: path.join(paths.root, "diagnostics"),
+    },
+    tasks: taskDao,
+    audit,
+  });
+  const dataLifecycle = createDataLifecycleRuntime({
+    configFile,
+    ...dataLifecycleHost,
+  });
+
   // P1-08: one main-process periodic scheduler; individual services keep their own state ownership.
   const scheduler = createApplicationScheduler({
     configFile,
@@ -3439,11 +3615,30 @@ export function registerIpcHandlers(
     ticket,
     sourceIndex,
     logDownload,
+    dataLifecycle,
+    cases,
+    audit,
     registry,
     broadcast,
   });
   scheduler.start();
   const schedulerIpc = createSchedulerIpcHandlers(scheduler);
+
+  // P2-04: local-only structured diagnostics, shared by Electron IPC and CLI.
+  const diag = createDiagHandlers({
+    audit,
+    homeRoot: paths.root,
+    dbPath: path.join(paths.root, "storage.db"),
+    logsDir: paths.logs,
+    diagDir: path.join(paths.root, "diagnostics"),
+    crashDir: path.join(paths.root, "crashes"),
+  });
+
+  const logs = new LogObservabilityService({
+    logsDir: paths.logs,
+    fileSink: options.fileSink,
+    broadcast,
+  });
 
   // S19 报告导出（默认目录 reports/<key>/，UI §7.5）。
   const report = createReportHandlers({
@@ -3546,7 +3741,13 @@ export function registerIpcHandlers(
   registerSourceIndexIpcHandlers(ipcMain, sourceIndex);
   // Keep literal registrations here so the repository IPC contract audit can verify production wiring.
   ipcMain.handle("scheduler.status", () => schedulerIpc.status());
-  ipcMain.handle("scheduler.setEnabled", (_e, payload: unknown) => schedulerIpc.setEnabled(payload));
+  ipcMain.handle("scheduler.setEnabled", (_e, payload: unknown) =>
+    schedulerIpc.setEnabled(payload),
+  );
+  ipcMain.handle("upgrade.status", () => upgrade.status());
+  ipcMain.handle("upgrade.dryRun", (_e, payload: unknown) => upgrade.dryRun(payload));
+  ipcMain.handle("upgrade.apply", (_e, payload: unknown) => upgrade.upgrade(payload));
+  ipcMain.handle("upgrade.rollback", (_e, payload: unknown) => upgrade.rollback(payload));
   const download = createDownloadHandlers({
     aria2,
     downloadRootResolver,
@@ -3612,6 +3813,11 @@ export function registerIpcHandlers(
   ipcMain.handle("agent.export", (_e, payload: unknown) =>
     agents.export((payload as { id?: string })?.id ?? ""),
   );
+  ipcMain.handle("logs.query", (_e, payload: unknown) => logs.query(payload));
+  ipcMain.handle("logs.stream.subscribe", (_e, payload: unknown) => logs.subscribe(payload));
+  ipcMain.handle("logs.stream.unsubscribe", (_e, payload: unknown) => logs.unsubscribe(payload));
+  ipcMain.handle("logs.ingestRenderer", (_e, payload: unknown) => logs.ingestRenderer(payload));
+  ipcMain.handle("diag.export", () => diag.export());
   ipcMain.handle("report.getConfig", () => report.getConfig());
   ipcMain.handle("report.saveConfig", (_e, payload: unknown) => report.saveConfig(payload));
   ipcMain.handle("report.selectDirectory", () => report.selectDirectory());
@@ -3645,6 +3851,7 @@ export function registerIpcHandlers(
     suspend: () => scheduler.suspend(),
     resume: () => scheduler.resume(),
     close: async () => {
+      logs.close();
       await scheduler.stop();
       await mcpManager.closeAll();
     },

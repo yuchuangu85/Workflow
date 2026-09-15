@@ -4,6 +4,13 @@ import { describe, expect, it, vi } from "vitest";
 import type { IpcBridge, SkillEntryView } from "../src/bridge";
 import { SkillPage } from "../src/pages/SkillPage";
 
+async function actEvent(event: () => void): Promise<void> {
+  await act(async () => {
+    event();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 const entries: SkillEntryView[] = [
   {
     id: "commit.conventional",
@@ -149,16 +156,17 @@ function makeBridge(): { bridge: IpcBridge; calls: Array<{ channel: string; payl
 
 describe("SkillPage（S18）", () => {
   it("每次 list 返回新数组时只加载一次，避免 effect 自触发", async () => {
-    let listCalls = 0;
+    const initialCalls: string[] = [];
     const bridge: IpcBridge = {
       invoke: async (channel) => {
+        initialCalls.push(channel);
         if (channel === "skill.list") {
-          listCalls += 1;
           return { ok: true, data: entries.map((entry) => ({ ...entry })) };
         }
         if (channel === "skillRoot.list" || channel === "skillRoot.rescan") {
           return { ok: true, data: [] };
         }
+        if (channel === "applicationSkill.list") return { ok: true, data: [] };
         return { ok: true, data: {} };
       },
       on: () => () => undefined,
@@ -170,7 +178,9 @@ describe("SkillPage（S18）", () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
 
-    expect(listCalls).toBe(1);
+    expect(initialCalls.filter((channel) => channel === "skill.list")).toHaveLength(1);
+    expect(initialCalls.filter((channel) => channel === "skillRoot.list")).toHaveLength(1);
+    expect(initialCalls.filter((channel) => channel === "applicationSkill.list")).toHaveLength(1);
   });
 
   it("渲染分组列表与回收站", async () => {
@@ -195,7 +205,7 @@ describe("SkillPage（S18）", () => {
     const delBtns = screen.getAllByText("删除");
     fireEvent.click(delBtns[0]);
     expect(await screen.findByText("确认删除（二次确认）")).toBeTruthy();
-    fireEvent.click(screen.getByText("确认删除"));
+    await actEvent(() => fireEvent.click(screen.getByText("确认删除")));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
         channel: "skill.delete",
@@ -209,9 +219,11 @@ describe("SkillPage（S18）", () => {
     render(<SkillPage bridge={bridge} />);
     await screen.findByText("导入的审查 Skill");
 
-    fireEvent.change(screen.getByLabelText("修改 folder.review-helper 的导入节点"), {
-      target: { value: "n8.code-fix" },
-    });
+    await actEvent(() =>
+      fireEvent.change(screen.getByLabelText("修改 folder.review-helper 的导入节点"), {
+        target: { value: "n8.code-fix" },
+      }),
+    );
 
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
@@ -227,22 +239,26 @@ describe("SkillPage（S18）", () => {
 
     const userRow = (await screen.findByText("导入的审查 Skill")).closest("tr");
     expect(userRow).not.toBeNull();
-    fireEvent.click(within(userRow!).getByRole("button", { name: "设为默认" }));
-    fireEvent.click(within(userRow!).getByRole("button", { name: "禁用" }));
-    fireEvent.click(within(userRow!).getByRole("button", { name: "导出" }));
+    await actEvent(() =>
+      fireEvent.click(within(userRow!).getByRole("button", { name: "设为默认" })),
+    );
+    await actEvent(() => fireEvent.click(within(userRow!).getByRole("button", { name: "禁用" })));
+    await actEvent(() => fireEvent.click(within(userRow!).getByRole("button", { name: "导出" })));
 
     fireEvent.click(within(userRow!).getByRole("button", { name: "编辑" }));
-    fireEvent.click(await screen.findByRole("button", { name: /保存/ }));
+    await actEvent(() => fireEvent.click(screen.getByRole("button", { name: /保存/ })));
 
     const projectRow = (await screen.findByText("项目提交 Skill")).closest("tr");
     expect(projectRow).not.toBeNull();
     fireEvent.click(within(projectRow!).getByRole("button", { name: "编辑" }));
-    fireEvent.click(await screen.findByRole("button", { name: /保存/ }));
+    await actEvent(() => fireEvent.click(screen.getByRole("button", { name: /保存/ })));
 
     const trashed = screen.getByText(/已删除用户 Skill/).parentElement;
     expect(trashed).not.toBeNull();
-    fireEvent.click(within(trashed!).getByRole("button", { name: "恢复" }));
-    fireEvent.click(within(trashed!).getByRole("button", { name: "永久删除" }));
+    await actEvent(() => fireEvent.click(within(trashed!).getByRole("button", { name: "恢复" })));
+    await actEvent(() =>
+      fireEvent.click(within(trashed!).getByRole("button", { name: "永久删除" })),
+    );
 
     await vi.waitFor(() => {
       expect(calls).toEqual(
@@ -313,7 +329,7 @@ describe("SkillPage（S18）", () => {
     await screen.findByText("默认提交规范");
     fireEvent.click(screen.getByText("＋ 新建 Skill"));
     expect(await screen.findByText("新建 Skill")).toBeTruthy();
-    fireEvent.click(screen.getByText("测试渲染"));
+    await actEvent(() => fireEvent.click(screen.getByText("测试渲染")));
     await vi.waitFor(() => {
       expect(calls.some((c) => c.channel === "skill.testRender")).toBe(true);
     });

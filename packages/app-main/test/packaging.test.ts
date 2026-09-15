@@ -16,7 +16,7 @@ const dependencies = (
 
 describe("桌面应用打包配置", () => {
   it("声明 electron-builder，并在打包前构建整个工作区", () => {
-    expect(manifest.devDependencies["electron-builder"]).toBe("^25.1.8");
+    expect(manifest.devDependencies["electron-builder"]).toBe("26.15.3");
     for (const script of ["dist:mac", "dist:win", "dist:linux"]) {
       expect(manifest.scripts[script]).toContain("pnpm -r --if-present build");
       expect(manifest.scripts[script]).toContain("electron-builder");

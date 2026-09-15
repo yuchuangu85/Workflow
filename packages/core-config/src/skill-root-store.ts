@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { TypedError } from "@jira/shared-ipc";
-import { validateConfig } from "./schema";
+import { ConfigStore } from "./store";
 import type {
   AppConfig,
   ApplicationSkillsConfig,
@@ -130,22 +130,14 @@ export function parseSkillRootConfig(value: unknown): SkillRootConfig {
   };
 }
 
-function readConfig(configFile: string): Record<string, unknown> {
-  if (!fs.existsSync(configFile)) return { version: 1 };
-  let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
-  } catch {
-    throw new TypedError("E_VALIDATION", "现有 config.json 不是合法 JSON，无法更新 Skill Root");
-  }
-  const config = objectRecord(raw, "config.json");
-  if (config.version !== undefined && config.version !== 1) {
-    throw new TypedError("E_VALIDATION", "仅支持 version: 1 的 config.json");
-  }
-  return { ...config, version: 1 };
+function validationError(warnings: ReadonlyArray<{ path: string; message: string }>): TypedError {
+  return new TypedError(
+    "E_VALIDATION",
+    warnings.map((issue) => `${issue.path} ${issue.message}`).join("; ") || "配置校验失败",
+  );
 }
 
-function configuredRoots(config: Record<string, unknown>): SkillRootConfig[] {
+function configuredRoots(config: AppConfig): SkillRootConfig[] {
   const skills = config.skills;
   if (skills === undefined) return [];
   const skillConfig = objectRecord(skills, "skills");
@@ -186,10 +178,18 @@ function configuredRoot(view: SkillRootView): SkillRootConfig {
 }
 
 export class SkillRootStore {
-  constructor(private readonly configFile: string) {}
+  private readonly configStore: ConfigStore;
+
+  constructor(configFile: string) {
+    this.configStore = new ConfigStore({ userFile: configFile, defaults: { version: 1 } });
+  }
+
+  private readConfig(): AppConfig {
+    return this.configStore.load().config;
+  }
 
   list(): SkillRootView[] {
-    return configuredRoots(readConfig(this.configFile))
+    return configuredRoots(this.readConfig())
       .sort(compareRoots)
       .map((root) => ({ ...root, status: rootStatus(root.path) }));
   }
@@ -203,7 +203,7 @@ export class SkillRootStore {
 
   save(value: unknown): SkillRootView {
     const root = parseSkillRootConfig(value);
-    const config = readConfig(this.configFile);
+    const config = this.readConfig();
     const roots = configuredRoots(config);
     const nextRoots = roots.some((item) => item.id === root.id)
       ? roots.map((item) => (item.id === root.id ? root : item))
@@ -214,7 +214,7 @@ export class SkillRootStore {
 
   delete(idValue: unknown): { ok: true } {
     const id = requiredString(idValue, "Skill Root id");
-    const config = readConfig(this.configFile);
+    const config = this.readConfig();
     const roots = configuredRoots(config);
     if (!roots.some((root) => root.id === id)) {
       throw new TypedError("E_NOT_FOUND", `Skill Root 不存在: ${id}`);
@@ -226,23 +226,11 @@ export class SkillRootStore {
     return { ok: true };
   }
 
-  private write(config: Record<string, unknown>, roots: SkillRootConfig[]): void {
-    const previousSkills =
-      config.skills && typeof config.skills === "object" && !Array.isArray(config.skills)
-        ? (config.skills as Record<string, unknown>)
-        : {};
-    const skills: ApplicationSkillsConfig = { ...previousSkills, roots };
-    const validation = validateConfig({ ...config, version: 1, skills });
-    if (validation.length > 0) {
-      throw new TypedError(
-        "E_VALIDATION",
-        validation.map((issue) => `${issue.path} ${issue.message}`).join("; "),
-      );
+  private write(config: AppConfig, roots: SkillRootConfig[]): void {
+    const skills: ApplicationSkillsConfig = { ...config.skills, roots };
+    const saved = this.configStore.save({ ...config, version: 1, skills });
+    if (saved.source === "fallback" || saved.warnings.length > 0) {
+      throw validationError(saved.warnings);
     }
-    const next: AppConfig = { ...(config as unknown as AppConfig), version: 1, skills };
-    fs.mkdirSync(path.dirname(this.configFile), { recursive: true });
-    const temporary = `${this.configFile}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + "\n");
-    fs.renameSync(temporary, this.configFile);
   }
 }

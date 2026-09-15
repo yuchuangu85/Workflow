@@ -910,6 +910,11 @@ export class LocalAgentService {
     }
   }
 
+  /** Re-read source identities and hashes without mutating imported records or task snapshots. */
+  preflight(): LocalAgentRefreshDto[] {
+    return this.list().map((record) => this.refresh(record.id));
+  }
+
   list(request: LocalAgentListRequest = {}): LocalAgentRecordDto[] {
     return [...this.records.values()]
       .filter((record) => !request.kind || record.kind === request.kind)

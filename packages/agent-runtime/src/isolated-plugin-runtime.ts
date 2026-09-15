@@ -24,6 +24,7 @@ const DEFAULT_SOURCE_LIMIT_BYTES = 1024 * 1024;
 const DEFAULT_MAX_TOOL_CALLS = 32;
 const DEFAULT_MAX_INFLIGHT_TOOL_CALLS = 4;
 const SANDBOX_EXECUTABLE = "/usr/bin/sandbox-exec";
+const DYLD_SUPPORT_PROFILE = "/System/Library/Sandbox/Profiles/dyld-support.sb";
 const SYSTEM_READ_ROOTS = [
   "/Library/Apple",
   "/Library/Preferences/Logging",
@@ -128,12 +129,19 @@ function escapeProfileLiteral(value: string): string {
 }
 
 function readOnlyRoots(roots: readonly string[] | undefined): string[] {
-  return (roots ?? []).map((root) => {
+  const resolved = new Set<string>();
+  for (const root of roots ?? []) {
     if (!path.isAbsolute(root)) throw new Error(`readOnlyRoots 必须是绝对路径: ${root}`);
-    const real = fs.realpathSync(root);
+    const absolute = path.resolve(root);
+    const real = fs.realpathSync(absolute);
     if (real === path.parse(real).root) throw new Error(`拒绝暴露文件系统根目录: ${root}`);
-    return real;
-  });
+    // Preserve an absolute symlink spelling such as /var alongside its canonical
+    // /private/var target. Seatbelt evaluates traversal components before the
+    // final vnode is opened; both names still identify the same selected root.
+    resolved.add(absolute);
+    resolved.add(real);
+  }
+  return [...resolved];
 }
 
 function normalizeOptions(options: LoadPluginFileOptions): NormalizedPluginOptions {
@@ -199,9 +207,13 @@ function sandboxProfile(
   return [
     "(version 1)",
     "(deny default)",
+    // Newer Darwin dyld/libignition needs Apple's bootstrap-only syscall and
+    // Cryptex rules before the Node image can start under Seatbelt. Older hosts
+    // without this system profile retain the previous restricted profile.
+    ...(fs.existsSync(DYLD_SUPPORT_PROFILE) ? ['(import "dyld-support.sb")'] : []),
     `(allow file-read* file-test-existence ${allowedReads.join(" ")})`,
     `(allow file-map-executable ${allowedReads.filter((item) => item.includes("/System/") || item.includes("/usr/lib") || item === `(literal "${escapeProfileLiteral(nodeExecutable)}")`).join(" ")})`,
-    `(allow file-read-metadata file-test-existence (path-ancestors "${escapeProfileLiteral(snapshot.root)}") (path-ancestors "${escapeProfileLiteral(nodeExecutable)}"))`,
+    `(allow file-read-metadata file-test-existence (path-ancestors "${escapeProfileLiteral(snapshot.root)}") (path-ancestors "${escapeProfileLiteral(nodeExecutable)}") ${extraRoots.map((root) => `(path-ancestors "${escapeProfileLiteral(root)}")`).join(" ")})`,
     `(allow process-exec (literal "${escapeProfileLiteral(nodeExecutable)}"))`,
     "(allow process-info* (target self))",
     "(allow signal (target self))",
@@ -341,11 +353,11 @@ async function executeSandbox(
   child.once("close", (code, signal) => {
     setImmediate(() => {
       if (!terminal) {
-        terminalReject?.(
-          new Error(
-            `插件沙箱异常退出 code=${String(code)} signal=${String(signal)}: ${safeChildError(stderr)}`,
-          ),
-        );
+        const aborted = signal === "SIGABRT" || code === 134;
+        const reason = aborted
+          ? "Darwin Seatbelt 启动被 SIGABRT 拒绝（可能已处于嵌套沙箱或当前运行时策略不兼容）"
+          : `插件沙箱异常退出 code=${String(code)} signal=${String(signal)}`;
+        terminalReject?.(new Error(`${reason}；执行失败关闭: ${safeChildError(stderr)}`));
       }
     });
   });

@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { TypedError } from "@jira/shared-ipc";
+import { readAppConfig, updateAppConfig } from "./app-config-store";
 
 export interface DownloadLogConfigView {
   root: string;
@@ -28,31 +29,9 @@ export interface DownloadLogCleanupResult {
 
 const TICKET_DIRECTORY = /^(?:\d{4}_)?([A-Za-z][A-Za-z0-9_]*-\d+)$/;
 
-function readConfig(configFile: string): Record<string, unknown> {
-  if (!fs.existsSync(configFile)) return {};
-  try {
-    const value = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("根节点不是对象");
-    }
-    return value as Record<string, unknown>;
-  } catch {
-    throw new TypedError("E_VALIDATION", "现有配置文件不是合法 JSON，无法保存日志下载路径");
-  }
-}
-
-function writeConfig(configFile: string, config: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(configFile), { recursive: true });
-  fs.writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n");
-}
-
 function configuredRoot(configFile: string): string | undefined {
   try {
-    const workspace = readConfig(configFile).workspace;
-    if (!workspace || typeof workspace !== "object" || Array.isArray(workspace)) return undefined;
-    const downloads = (workspace as Record<string, unknown>).downloads;
-    if (!downloads || typeof downloads !== "object" || Array.isArray(downloads)) return undefined;
-    const root = (downloads as Record<string, unknown>).root;
+    const root = readAppConfig(configFile).workspace?.downloads?.root;
     return typeof root === "string" && root.trim() ? path.resolve(root.trim()) : undefined;
   } catch {
     return undefined;
@@ -149,12 +128,10 @@ function cleanupDownloadedLogs(root: string, retentionDays: number, maxDirMb: nu
 
 function readCleanupPolicy(configFile: string): { retentionDays: number; maxDirMb: number } {
   try {
-    const logging = readConfig(configFile).logging;
-    if (!logging || typeof logging !== "object" || Array.isArray(logging)) return { retentionDays: 7, maxDirMb: 500 };
-    const values = logging as Record<string, unknown>;
+    const logging = readAppConfig(configFile).logging;
     return {
-      retentionDays: typeof values.retentionDays === "number" && Number.isSafeInteger(values.retentionDays) && values.retentionDays >= 1 ? values.retentionDays : 7,
-      maxDirMb: typeof values.maxDirMb === "number" && Number.isSafeInteger(values.maxDirMb) && values.maxDirMb >= 1 ? values.maxDirMb : 500,
+      retentionDays: logging?.retentionDays ?? 7,
+      maxDirMb: logging?.maxDirMb ?? 500,
     };
   } catch {
     return { retentionDays: 7, maxDirMb: 500 };
@@ -188,19 +165,13 @@ export function createLogDownloadHandlers(deps: LogDownloadHandlersDeps) {
     },
     saveConfig(payload: unknown): DownloadLogConfigView {
       const nextRoot = validateDownloadRoot((payload as { root?: unknown } | undefined)?.root);
-      const config = readConfig(deps.configFile);
-      const existingWorkspace = config.workspace;
-      const workspace =
-        existingWorkspace && typeof existingWorkspace === "object" && !Array.isArray(existingWorkspace)
-          ? { ...(existingWorkspace as Record<string, unknown>) }
-          : {};
-      const existingDownloads = workspace.downloads;
-      workspace.downloads =
-        existingDownloads && typeof existingDownloads === "object" && !Array.isArray(existingDownloads)
-          ? { ...(existingDownloads as Record<string, unknown>), root: nextRoot }
-          : { root: nextRoot };
-      config.workspace = workspace;
-      writeConfig(deps.configFile, config);
+      updateAppConfig(deps.configFile, (config) => ({
+        ...config,
+        workspace: {
+          ...config.workspace,
+          downloads: { ...config.workspace?.downloads, root: nextRoot },
+        },
+      }));
       return { root: nextRoot, configured: true };
     },
     list(): DownloadLogFileView[] {

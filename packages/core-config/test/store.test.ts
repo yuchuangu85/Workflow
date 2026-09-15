@@ -3,6 +3,8 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { ConfigStore, projectConfigFile, semanticIssues } from "../src/store";
+import { validateConfig } from "../src/schema";
+import { DEFAULT_BUDGETS_CONFIG, DEFAULT_DATA_LIFECYCLE_CONFIG } from "../src/types";
 
 const base = {
   version: 1,
@@ -261,5 +263,150 @@ describe("ConfigStore（S1）", () => {
     const store = new ConfigStore({ userFile });
     const { warnings } = store.load();
     expect(warnings.some((w) => w.path === "/llm/default")).toBe(true);
+  });
+
+  it("语义错误 fail-safe：不激活也不覆盖持久化 last-good", () => {
+    const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mx-config-semantic-"));
+    const isolatedFile = path.join(isolatedRoot, "config.json");
+    const good = { ...base, logging: { retentionDays: 14 } };
+    write(isolatedFile, good);
+    expect(new ConfigStore({ userFile: isolatedFile }).load()).toMatchObject({ source: "loaded" });
+
+    write(isolatedFile, {
+      ...base,
+      llm: {
+        default: "missing",
+        allowExternalApi: true,
+        providers: [
+          {
+            id: "actual",
+            kind: "api",
+            protocol: "openai-compatible",
+            baseUrl: "https://api.example.com/v1",
+            apiKey: "vault://actual-key",
+          },
+        ],
+      },
+    });
+    const failed = new ConfigStore({ userFile: isolatedFile }).load();
+    expect(failed.source).toBe("fallback");
+    expect(failed.config.logging?.retentionDays).toBe(14);
+    expect(JSON.parse(fs.readFileSync(`${isolatedFile}.last-good.json`, "utf8"))).toEqual(good);
+  });
+
+  it("损坏 JSON 冷启动时回退持久化 last-good", () => {
+    const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mx-config-json-"));
+    const isolatedFile = path.join(isolatedRoot, "config.json");
+    const good = { ...base, logging: { retentionDays: 21 } };
+    write(isolatedFile, good);
+    expect(new ConfigStore({ userFile: isolatedFile }).load().source).toBe("loaded");
+
+    fs.writeFileSync(isolatedFile, '{"version": 1,');
+    const recovered = new ConfigStore({ userFile: isolatedFile }).load();
+    expect(recovered.source).toBe("fallback");
+    expect(recovered.config).toEqual(good);
+    expect(recovered.warnings).toEqual([
+      { path: isolatedFile, message: "配置文件不是合法 JSON" },
+    ]);
+  });
+
+  it("save 原子持久化配置并拒绝语义不安全配置", () => {
+    const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mx-config-save-"));
+    const isolatedFile = path.join(isolatedRoot, "config.json");
+    const store = new ConfigStore({ userFile: isolatedFile });
+    const good = { ...base, logging: { retentionDays: 9 } };
+    expect(store.save(good)).toMatchObject({ source: "loaded", warnings: [] });
+    expect(JSON.parse(fs.readFileSync(isolatedFile, "utf8"))).toEqual(good);
+    expect(fs.readdirSync(isolatedRoot).some((file) => file.endsWith(".tmp"))).toBe(false);
+
+    const bad = {
+      ...base,
+      llm: {
+        default: "missing",
+        allowExternalApi: true,
+        providers: [
+          {
+            id: "actual",
+            kind: "api",
+            protocol: "openai-compatible",
+            baseUrl: "https://api.example.com/v1",
+            apiKey: "vault://actual-key",
+          },
+        ],
+      },
+    };
+    const rejected = store.save(bad);
+    expect(rejected.source).toBe("fallback");
+    expect(rejected.warnings.some((issue) => issue.path === "/llm/default")).toBe(true);
+    expect(JSON.parse(fs.readFileSync(isolatedFile, "utf8"))).toEqual(good);
+  });
+
+  it("dataLifecycle/budgets 接受安全配置并可通过显式默认值合并", () => {
+    const configured = {
+      ...base,
+      dataLifecycle: { autoCleanup: true, workspaceRetentionDays: 14, backupsKeep: 2 },
+      budgets: {
+        freeDiskBytes: {
+          softLimit: 3 * 1024 ** 3,
+          hardLimit: 2 * 1024 ** 3,
+          softAction: "warn",
+          hardAction: "reject",
+        },
+      },
+      scheduler: { jobs: { "workspace.cleanup": { enabled: true, intervalMs: 86_400_000 } } },
+    };
+    expect(validateConfig(configured)).toEqual([]);
+
+    write(userFile, base);
+    const loaded = new ConfigStore({
+      userFile,
+      defaults: {
+        dataLifecycle: DEFAULT_DATA_LIFECYCLE_CONFIG,
+        budgets: DEFAULT_BUDGETS_CONFIG,
+      },
+    }).load();
+    expect(loaded.config.dataLifecycle).toEqual(DEFAULT_DATA_LIFECYCLE_CONFIG);
+    expect(loaded.config.budgets).toEqual({});
+  });
+
+  it("dataLifecycle/budgets 拒绝危险形状、未知预算和缺失动作", () => {
+    expect(
+      validateConfig({
+        ...base,
+        dataLifecycle: { autoCleanup: false, workspaceRetentionDays: -1 },
+      }).some((issue) => issue.path === "/dataLifecycle/workspaceRetentionDays"),
+    ).toBe(true);
+    expect(
+      validateConfig({
+        ...base,
+        budgets: { freeDiskBytes: { hardLimit: 1024 } },
+      }).some((issue) => issue.path === "/budgets/freeDiskBytes"),
+    ).toBe(true);
+    expect(
+      validateConfig({
+        ...base,
+        budgets: { unknownBudget: { softLimit: 1, softAction: "warn" } },
+      }).some((issue) => issue.path === "/budgets"),
+    ).toBe(true);
+  });
+
+  it("Schema 错误在语义校验前 fail-safe，不因畸形嵌套字段抛异常", () => {
+    const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mx-config-shape-"));
+    const isolatedFile = path.join(isolatedRoot, "config.json");
+    const good = { ...base, logging: { retentionDays: 5 } };
+    write(isolatedFile, good);
+    const store = new ConfigStore({ userFile: isolatedFile });
+    expect(store.load().source).toBe("loaded");
+
+    write(isolatedFile, {
+      ...base,
+      llm: {
+        default: "api",
+        providers: [{ id: "api", kind: "api" }],
+        fallback: { enabled: true },
+      },
+    });
+    expect(() => store.load()).not.toThrow();
+    expect(store.load()).toMatchObject({ source: "fallback", config: good });
   });
 });

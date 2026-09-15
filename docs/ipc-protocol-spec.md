@@ -20,11 +20,11 @@
 
 ## 2. v1 传输边界
 
-| 形态 | 传输 | v1 状态 |
-| ---- | ---- | ------- |
-| Electron 桌面 UI | contextBridge（preload 白名单暴露） | 发布：`ipcRenderer.invoke` / `ipcMain.handle` + `webContents.send` |
-| Vite 渲染层开发服务 | 由带 preload 的 Electron 窗口通过 `MX_WEB_URL` 加载 | 仅开发辅助，不单独发布 |
-| 独立浏览器 Web UI | 无 HTTP/WebSocket 后端、无 token 发放、无 event transport | 明确排除；`createBridge()` 返回拒绝结果 |
+| 形态                | 传输                                                      | v1 状态                                                            |
+| ------------------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
+| Electron 桌面 UI    | contextBridge（preload 白名单暴露）                       | 发布：`ipcRenderer.invoke` / `ipcMain.handle` + `webContents.send` |
+| Vite 渲染层开发服务 | 由带 preload 的 Electron 窗口通过 `MX_WEB_URL` 加载       | 仅开发辅助，不单独发布                                             |
+| 独立浏览器 Web UI   | 无 HTTP/WebSocket 后端、无 token 发放、无 event transport | 明确排除；`createBridge()` 返回拒绝结果                            |
 
 当前 renderer 侧桥接接口只提供白名单请求与事件订阅：
 
@@ -117,21 +117,21 @@ interface IpcError {
 
 ### 5.4 任务（task）与门禁
 
-| channel            | 请求                                                                     | 响应             | 说明                             |
-| ------------------ | ------------------------------------------------------------------------ | ---------------- | -------------------------------- |
-| task.create        | { key }                                                                  | { taskId }       | 开始分析                         |
-| task.queue         | { keys[] }                                                               | { queued[] }     | 批量入队                         |
-| task.list          | { filter?: { group?, ticketKey? } }                                      | TaskView[]       | 任务中心                         |
-| task.get           | { taskId }                                                               | TaskView         | 当前任务状态/节点                |
-| task.records       | { taskId }                                                               | TaskRecordView[] | 兼容读取：从持久化审计恢复记录流 |
-| task.timeline.get  | { taskId, afterId?, limit?: 1..500 }                                    | TaskTimelinePage | 首次高水位读取或按 `audit_event.id` 定向补发 |
-| task.pause         | { taskId }                                                               | { ok }           | 暂停（可暂停节点）               |
-| task.abort         | { taskId, reason? }                                                      | { ok }           | 中止并清理                       |
-| task.resume        | { taskId }                                                               | { ok }           | 恢复                             |
-| task.retry         | { taskId, nodeId? }                                                      | { ok }           | 失败重试/指定节点                |
-| task.approve       | { taskId, approvalId, decision: "approve" \| "reject", payload?, note? } | { ok }           | **G1~G4 统一审批**               |
-| task.overrideRoute | { taskId, agentIds[] }                                                   | { ok }           | 人工改派                         |
-| task.queueCounts   | {}                                                                       | QueueCounts      | 顶栏角标首帧快照                 |
+| channel            | 请求                                                                     | 响应             | 说明                                         |
+| ------------------ | ------------------------------------------------------------------------ | ---------------- | -------------------------------------------- |
+| task.create        | { key }                                                                  | { taskId }       | 开始分析                                     |
+| task.queue         | { keys[] }                                                               | { queued[] }     | 批量入队                                     |
+| task.list          | { filter?: { group?, ticketKey? } }                                      | TaskView[]       | 任务中心                                     |
+| task.get           | { taskId }                                                               | TaskView         | 当前任务状态/节点                            |
+| task.records       | { taskId }                                                               | TaskRecordView[] | 兼容读取：从持久化审计恢复记录流             |
+| task.timeline.get  | { taskId, afterId?, limit?: 1..500 }                                     | TaskTimelinePage | 首次高水位读取或按 `audit_event.id` 定向补发 |
+| task.pause         | { taskId }                                                               | { ok }           | 暂停（可暂停节点）                           |
+| task.abort         | { taskId, reason? }                                                      | { ok }           | 中止并清理                                   |
+| task.resume        | { taskId }                                                               | { ok }           | 恢复                                         |
+| task.retry         | { taskId, nodeId? }                                                      | { ok }           | 失败重试/指定节点                            |
+| task.approve       | { taskId, approvalId, decision: "approve" \| "reject", payload?, note? } | { ok }           | **G1~G4 统一审批**                           |
+| task.overrideRoute | { taskId, agentIds[] }                                                   | { ok }           | 人工改派                                     |
+| task.queueCounts   | {}                                                                       | QueueCounts      | 顶栏角标首帧快照                             |
 
 ### 5.4.1 历史归档（archive）
 
@@ -174,47 +174,48 @@ interface IpcError {
 
 ### 5.7 MCP / Skill / 报告 / 源码
 
-| channel                                                                     | 请求                                                    | 响应                                                                 | 说明                                                                          |
-| --------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| mcp.list / add / update / remove                                            | { config? }                                             | servers / { ok }                                                     | MCP 管理（MCP 分册 §10）                                                      |
-| mcp.tools                                                                   | `{}`                                                    | `{ tool, qualifiedName, serverId, description?, enabled, source }[]` | 当前已发现工具，供管理页浏览和运行时自动能力识别                              |
-| mcp.importConfig                                                            | `{ version: 1, defaults?, servers: McpServerConfig[] }` | `{ imported, updated, total, ids }`                                  | 校验后合并 JSON 配置；同 id 更新，其余保留                                    |
-| mcp.reconnect                                                               | `{ id }`                                                | `McpListItem`                                                        | 仅允许对 `FAILED` 且已启用的服务器执行手动重连                                |
-| mcp.exportConfig                                                            | `{}`                                                    | `{ content, path, fileName, count, canceled }`                       | 通过主进程原生保存对话框导出当前规范 v1 JSON，并返回内容供 UI 展示            |
-| mcp.test                                                                    | { draftConfig }                                         | { protocolVersion, tools, latencyMs }                                | 测试连接                                                                      |
-| mcp.enableTool / disableTool                                                | { serverId, tool }                                      | { ok }                                                               | 工具级开关                                                                    |
-| jiraMcp.getConfig                                                           | `{}`                                                    | `{ configured, config }`                                             | 读取独立必填配置 `jira-mcp.json`                                              |
-| jiraMcp.saveConfig                                                          | `{ version: 1, serverId }`                              | `{ ok, config }`                                                     | 校验 MCP 服务器存在后原子保存；不保存具体工具名                               |
-| jiraMcp.test                                                                | `{}`                                                    | `{ ok, count, total }`                                               | 自动发现查询工具并读取一条工单验证配置                                        |
-| skill.list / save / delete / restore                                        | { manifest? }                                           | skills / { ok }                                                      | Skill 管理（UI §10）                                                          |
-| skill.purge                                                                 | { id }                                                  | { ok }                                                               | 回收站永久删除（仅自定义 skill）                                              |
-| skill.setEnabled                                                            | { id, enabled }                                         | { ok }                                                               | 启用/禁用（新创建默认禁用，人工启用生效）                                     |
-| skill.import / export                                                       | { content? / ids? }                                     | 结果 / json                                                          | 导入导出                                                                      |
-| skill.setDefault                                                            | { node, id }                                            | { ok }                                                               | 每节点默认 skill                                                              |
-| skill.testRender                                                            | { id, sampleContext? }                                  | { output, ruleResults[] }                                            | 测试渲染                                                                      |
-| skillRoot.list / save / delete / rescan / catalog                           | { root?/id? }                                           | roots / { ok } / catalog                                             | 显式 Application Skill Root 管理                                              |
-| applicationSkill.list / load / readResource                                 | { skillId?/activationId?/path? }                        | skills / activation / resource                                       | Snapshot 只读访问；不返回本地路径，也不允许读取 `scripts/*`                   |
-| applicationSkill.reviewTrust / grantTrust / revokeTrust                     | { skillId }                                             | trust grant                                                          | Root、Bundle Hash、能力和 Runtime 绑定的信任门禁                              |
-| applicationSkill.checkPython / prepareEnvironment / testActivate / testTool | { skillId?/tool? }                                      | readiness / Tool result                                              | 受控 Runtime 与 Tool 验证；Tool Artifact 只返回 opaque handle、相对名和字节数 |
-| agent.setSkillBinding                                                       | { agentId, binding }                                    | { ok }                                                               | Agent 与 Application Skill 逻辑 ID 绑定                                       |
-| report.getConfig                                                            | {}                                                      | { root, configured }                                                 | 读取报告导出路径                                                              |
-| report.saveConfig                                                           | { root }                                                | { root, configured }                                                 | 保存报告导出路径                                                              |
-| report.selectDirectory                                                      | {}                                                      | string \| null                                                       | 调用系统目录选择器                                                            |
-| report.export                                                               | { taskId, format: "md" \| "html", fileName?, dir? }     | { path, jobId? }                                                     | 报告导出                                                                      |
-| repo.list / add / remove                                                    | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                                  |
-| repo.sync                                                                   | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                                      |
-| index.build / index.status                                                  | { repoId? }                                             | { jobId } / { repoId: {...} }                                        | 索引构建                                                                      |
+| channel                                                                     | 请求                                                    | 响应                                                                 | 说明                                                                               |
+| --------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| mcp.list / add / update / remove                                            | { config? }                                             | servers / { ok }                                                     | MCP 管理（MCP 分册 §10）                                                           |
+| mcp.tools                                                                   | `{}`                                                    | `{ tool, qualifiedName, serverId, description?, enabled, source }[]` | 当前已发现工具，供管理页浏览和运行时自动能力识别                                   |
+| mcp.importConfig                                                            | `{ version: 1, defaults?, servers: McpServerConfig[] }` | `{ imported, updated, total, ids }`                                  | 校验后合并 JSON 配置；同 id 更新，其余保留                                         |
+| mcp.reconnect                                                               | `{ id }`                                                | `McpListItem`                                                        | 仅允许对 `FAILED` 且已启用的服务器执行手动重连                                     |
+| mcp.exportConfig                                                            | `{}`                                                    | `{ content, path, fileName, count, canceled }`                       | 通过主进程原生保存对话框导出当前规范 v1 JSON，并返回内容供 UI 展示                 |
+| mcp.test                                                                    | { draftConfig }                                         | { protocolVersion, tools, latencyMs }                                | 测试连接                                                                           |
+| mcp.enableTool / disableTool                                                | { serverId, tool }                                      | { ok }                                                               | 工具级开关                                                                         |
+| jiraMcp.getConfig                                                           | `{}`                                                    | `{ configured, config }`                                             | 读取独立必填配置 `jira-mcp.json`                                                   |
+| jiraMcp.saveConfig                                                          | `{ version: 1, serverId }`                              | `{ ok, config }`                                                     | 校验 MCP 服务器存在后原子保存；不保存具体工具名                                    |
+| jiraMcp.test                                                                | `{}`                                                    | `{ ok, count, total }`                                               | 自动发现查询工具并读取一条工单验证配置                                             |
+| skill.list / save / delete / restore                                        | { manifest? }                                           | skills / { ok }                                                      | Skill 管理（UI §10）                                                               |
+| skill.purge                                                                 | { id }                                                  | { ok }                                                               | 回收站永久删除（仅自定义 skill）                                                   |
+| skill.setEnabled                                                            | { id, enabled }                                         | { ok }                                                               | 启用/禁用（新创建默认禁用，人工启用生效）                                          |
+| skill.import / export                                                       | { content? / ids? }                                     | 结果 / json                                                          | 导入导出                                                                           |
+| skill.setDefault                                                            | { node, id }                                            | { ok }                                                               | 每节点默认 skill                                                                   |
+| skill.testRender                                                            | { id, sampleContext? }                                  | { output, ruleResults[] }                                            | 测试渲染                                                                           |
+| skillRoot.list / save / delete / rescan / catalog                           | { root?/id? }                                           | roots / { ok } / catalog                                             | 显式 Application Skill Root 管理                                                   |
+| applicationSkill.list / load / readResource                                 | { skillId?/activationId?/path? }                        | skills / activation / resource                                       | Snapshot 只读访问；不返回本地路径，也不允许读取 `scripts/*`                        |
+| applicationSkill.reviewTrust / grantTrust / revokeTrust                     | { skillId }                                             | trust grant                                                          | Root、Bundle Hash、能力和 Runtime 绑定的信任门禁                                   |
+| applicationSkill.checkPython / prepareEnvironment / testActivate / testTool | { skillId?/tool? }                                      | readiness / Tool result                                              | 受控 Runtime 与 Tool 验证；Tool Artifact 只返回 opaque handle、相对名和字节数      |
+| agent.setSkillBinding                                                       | { agentId, binding }                                    | { ok }                                                               | Agent 与 Application Skill 逻辑 ID 绑定                                            |
+| report.getConfig                                                            | {}                                                      | { root, configured }                                                 | 读取报告导出路径                                                                   |
+| report.saveConfig                                                           | { root }                                                | { root, configured }                                                 | 保存报告导出路径                                                                   |
+| report.selectDirectory                                                      | {}                                                      | string \| null                                                       | 调用系统目录选择器                                                                 |
+| report.export                                                               | { taskId, format: "md" \| "html", fileName?, dir? }     | { path, jobId? }                                                     | 报告导出                                                                           |
+| repo.list / add / remove                                                    | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                                       |
+| repo.sync                                                                   | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                                           |
+| index.build / index.status                                                  | { repoId? }                                             | { jobId } / { repoId: {...} }                                        | 索引构建                                                                           |
 | scheduler.status                                                            | `{}`                                                    | `SchedulerJobStatus[]`                                               | 当前会话的统一 Scheduler 任务状态（含 lastRunAt/duration/failures/skip/nextRunAt） |
-| scheduler.setEnabled                                                        | `{ jobId, enabled }`                                    | `SchedulerJobStatus`                                                 | 临时启用/停用单个 job；只影响当前进程会话，不写入 config                     |
+| scheduler.setEnabled                                                        | `{ jobId, enabled }`                                    | `SchedulerJobStatus`                                                 | 临时启用/停用单个 job；只影响当前进程会话，不写入 config                           |
 
 ### 5.8 日志与诊断
 
-| channel                 | 请求                        | 响应         | 说明           |
-| ----------------------- | --------------------------- | ------------ | -------------- |
-| logs.stream.subscribe   | { filters?, afterEventId? } | { streamId } | 订阅实时日志流 |
-| logs.stream.unsubscribe | { streamId }                | { ok }       | —              |
-| logs.query              | { filters, range }          | entries      | 历史日志       |
-| diag.export             | {}                          | { path }     | 诊断包         |
+| channel                 | 请求                                                                                          | 响应                                                                      | 说明                         |
+| ----------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ---------------------------- |
+| logs.stream.subscribe   | `{ filters? }`                                                                                | `{ streamId }`                                                            | 订阅实时日志流               |
+| logs.stream.unsubscribe | `{ streamId }`                                                                                | `{ ok }`                                                                  | 取消订阅                     |
+| logs.query              | `{ filters?: { levels?, logger?, traceId?, taskId?, text?, kinds? }, range?, limit? }`          | `{ entries, truncated, scannedFiles, scannedBytes, invalidLines }`         | 有界、再次脱敏的历史日志查询 |
+| logs.ingestRenderer     | `{ module, level, message, meta?, traceId?, spanId?, parentSpanId?, taskId? }`                  | `{ ok, entry }`                                                           | 受限 Renderer 结构化日志写入 |
+| diag.export             | `{}`                                                                                          | `{ path, format, manifestEntry, missing }`                                 | 本地脱敏 ZIP 诊断包           |
 
 ---
 
@@ -227,18 +228,18 @@ interface IpcError {
 | task.waiting_human             | { taskId, gate: "G1"\|"G2"\|"G3"\|"G4", approvalId, payload }                                     | 审批卡弹出                          |
 | task.progress                  | { taskId?, jobId, phase, percent, message }                                                       | 进度条                              |
 | task.done                      | { taskId, summary }                                                                               | 总结页                              |
-| task.timeline                  | { taskId, record: TaskRecordView, cursor }                                                       | 流程页持久化记录流                  |
+| task.timeline                  | { taskId, record: TaskRecordView, cursor }                                                        | 流程页持久化记录流                  |
 | queue.changed                  | { queued, running }                                                                               | 队列角标                            |
 | ticket.pulled                  | { cursor, count }                                                                                 | 列表底部进度                        |
 | mcp.status_changed             | { serverId, state }                                                                               | MCP 状态灯/管理页                   |
-| logs.entry                     | { entry }                                                                                         | 日志查看器实时流                    |
+| logs.entry                     | `{ streamIds, entry }`                                                                              | 按订阅 ID 隔离的日志查看器实时流    |
 | filter.applied                 | { conditions }                                                                                    | 列表刷新                            |
 | task.agent_skill_activation    | { taskId, activation: { skillId?, activationId?, status, sha256?, errorCode? } }                  | 流程页 / Skill 运行摘要             |
 | task.agent_skill_tool_call     | { taskId, toolCall: { runId, callId, phase, status, skillId?, toolName?, backend?, errorCode? } } | 流程页 / Skill 运行摘要             |
 | task.tool_loop                 | { taskId, snapshot: { runId, state, turns, toolCalls, stopReason? } }                             | 流程页恢复摘要                      |
 | task.provider_profile.boundary | { taskId, snapshotId, profileId, profileRevision, configHash, externalDataBoundary, fallback }    | Provider/Profile 外发边界提示与审计 |
-| scheduler.status_changed      | `SchedulerJobStatus`                                                                             | 高级设置的任务状态/下一次运行时间  |
-| scheduler.alert               | `{ type: "consecutive_failures"\|"watchdog"\|"watermark", jobId, ... }`                    | toast/诊断入口                       |
+| scheduler.status_changed       | `SchedulerJobStatus`                                                                              | 高级设置的任务状态/下一次运行时间   |
+| scheduler.alert                | `{ type: "consecutive_failures"\|"watchdog"\|"watermark", jobId, ... }`                           | toast/诊断入口                      |
 
 ---
 
@@ -343,14 +344,14 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, config.get, config.set, config.test, diag.export, index.build, index.status, logs.query, logs.stream.subscribe, logs.stream.unsubscribe, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save, vault.delete, vault.list, vault.set
+- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, config.get, config.set, config.test, index.build, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save, vault.delete, vault.list, vault.set
 - 已注册但未进入 CHANNELS：无
-- TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, logs.entry, task.done
+- TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
 按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.getConfig`、`report.saveConfig`、`report.selectDirectory`、`report.export` 已注册；
-`app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`、`logs`、`diag`
-尚未注册。`scheduler.status` / `scheduler.setEnabled` 已注册，且仅暴露会话级任务控制。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
+`app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`
+尚未注册；`diag.export` 已注册并由 Electron IPC 与 CLI 共用本地诊断导出实现。`scheduler.status` / `scheduler.setEnabled` 已注册，且仅暴露会话级任务控制。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
 `task.waiting_human`、`queue.changed`、`ticket.pulled`、`mcp.status_changed`、`scheduler.status_changed`、`scheduler.alert`。
 
 `queue.changed` 由 `TaskRegistry` 在 `task.state_changed` / `task.waiting_human` 之后补发，

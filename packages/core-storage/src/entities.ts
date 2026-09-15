@@ -91,7 +91,6 @@ export interface PullStateRow {
   finished: number;
 }
 
-
 export interface TaskLogFileInput {
   sourceFile: string;
   content: string;
@@ -152,6 +151,9 @@ export interface TaskLogRawWindow {
   lines: TaskLogRawLine[];
 }
 
+export type CaseSource = "builtin" | "auto" | "manual";
+export type CaseStatus = "active" | "excluded" | "needs_review";
+
 export interface CaseSummaryInput {
   id: string;
   summary: string;
@@ -161,9 +163,31 @@ export interface CaseSummaryInput {
   tags: string[];
   createdAt: string;
   updatedAt?: string;
+  evidenceSignature?: string;
+  category?: string;
+  routeDecision?: Record<string, unknown>;
+  quality?: number;
+  source?: CaseSource;
+  status?: CaseStatus;
+  hitCount?: number;
+  lastHitAt?: string | null;
+  weight?: number;
+  reviewRequired?: boolean;
+  embedding?: number[] | null;
 }
 
 /** Redacted, read-only projection; no raw logs, user identity, or host paths are persisted. */
 export interface CaseSummary extends CaseSummaryInput {
   updatedAt: string;
+  evidenceSignature: string;
+  category: string;
+  routeDecision: Record<string, unknown>;
+  quality: number;
+  source: CaseSource;
+  status: CaseStatus;
+  hitCount: number;
+  lastHitAt: string | null;
+  weight: number;
+  reviewRequired: boolean;
+  embedding: number[] | null;
 }

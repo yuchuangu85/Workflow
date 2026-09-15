@@ -32,9 +32,14 @@ export class TicketSearch {
           "VALUES (new.rowid, new.key, new.title, new.description_md, new.labels); END;",
       );
       this.db.exec(
+        "CREATE TRIGGER IF NOT EXISTS ticket_fts_au AFTER UPDATE OF key, title, description_md, labels ON ticket BEGIN " +
+          "DELETE FROM ticket_fts WHERE rowid = old.rowid; " +
+          "INSERT INTO ticket_fts(rowid, key, title, description_md, tags) " +
+          "VALUES (new.rowid, new.key, new.title, new.description_md, new.labels); END;",
+      );
+      this.db.exec(
         "CREATE TRIGGER IF NOT EXISTS ticket_fts_ad AFTER DELETE ON ticket BEGIN " +
-          "INSERT INTO ticket_fts(ticket_fts, rowid, key, title, description_md, tags) " +
-          "VALUES ('delete', old.rowid, old.key, old.title, old.description_md, old.labels); END;",
+          "DELETE FROM ticket_fts WHERE rowid = old.rowid; END;",
       );
       // 回填存量（幂等：先清后灌，S2 规模可接受；大库切换增量同步）。
       this.db.exec("DELETE FROM ticket_fts");

@@ -21,6 +21,12 @@ export interface AgentRuntimeRecovery {
 export interface AgentRuntimeMetadata {
   providerId: string;
   sdkVersion?: string;
+  /** Host-resolved model identity; never accepted from model output. */
+  model?: string;
+  /** Actual local CLI version reported by the configured executable. */
+  cliVersion?: string;
+  /** Immutable repository HEAD captured before the runtime starts. */
+  gitHead?: string;
   sandboxMode: AgentRuntimeSandboxMode;
   workingDirectory?: string;
   configHash: string;

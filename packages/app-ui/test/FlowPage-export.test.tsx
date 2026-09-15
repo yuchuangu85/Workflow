@@ -1,8 +1,15 @@
 // FlowPage 导出对话框测试（S19：格式单选联动文件名/导出调用/总结卡）。
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { IpcBridge, TaskView } from "../src/bridge";
 import { FlowPage } from "../src/pages/FlowPage";
+
+async function actEvent(event: () => void): Promise<void> {
+  await act(async () => {
+    event();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
 
 function makeBridge(view: TaskView): {
   bridge: IpcBridge;
@@ -50,6 +57,8 @@ describe("FlowPage 导出（S19）", () => {
     const { bridge, calls } = makeBridge(baseView);
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
     await screen.findByText("⤓ 导出报告");
+    expect(calls.filter((call) => call.channel === "task.get")).toHaveLength(1);
+    expect(calls.filter((call) => call.channel === "task.timeline.get")).toHaveLength(2);
     fireEvent.click(screen.getByText("⤓ 导出报告"));
     expect(await screen.findByText("导出报告")).toBeTruthy();
     const nameInput = screen.getByLabelText("导出文件名") as HTMLInputElement;
@@ -58,7 +67,7 @@ describe("FlowPage 导出（S19）", () => {
     expect((screen.getByLabelText("导出文件名") as HTMLInputElement).value).toBe(
       "MX-1-analysis-report.html",
     );
-    fireEvent.click(screen.getByText("导出"));
+    await actEvent(() => fireEvent.click(screen.getByText("导出")));
     await vi.waitFor(() => {
       expect(calls.some((c) => c.channel === "report.export")).toBe(true);
     });
@@ -88,7 +97,7 @@ describe("FlowPage 导出（S19）", () => {
     Object.assign(navigator, { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
     render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
     expect(await screen.findByText("任务完成总结")).toBeTruthy();
-    fireEvent.click(screen.getByText("一键复制复盘报告"));
+    await actEvent(() => fireEvent.click(screen.getByText("一键复制复盘报告")));
     await vi.waitFor(() => {
       expect(navigator.clipboard.writeText).toHaveBeenCalled();
     });

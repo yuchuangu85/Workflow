@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "eval-dataset/v1",
+  "datasetVersion": "1.0.0",
+  "layer": "l1",
+  "name": "builtin-l1-ci",
+  "samples": [
+    {
+      "id": "route-crash",
+      "input": { "evidence": { "refs": ["log#1"] } },
+      "labels": { "agents": ["crash"], "refs": ["log#1"] },
+      "prediction": {
+        "primary": ["crash", "general"],
+        "evidenceRefs": ["log#1"],
+        "hypotheses": [{ "evidenceRefs": ["log#1"] }],
+        "schemaValid": true
+      }
+    },
+    {
+      "id": "route-network",
+      "input": { "evidence": { "refs": ["trace#1"] } },
+      "labels": { "agents": ["network"], "refs": ["trace#1"] },
+      "prediction": {
+        "primary": ["network", "general"],
+        "evidenceRefs": ["trace#1"],
+        "schemaValid": true
+      }
+    },
+    {
+      "id": "route-anr",
+      "input": { "evidence": { "refs": ["stack#1", "stack#2"] } },
+      "labels": { "agents": ["anr", "performance"], "refs": ["stack#1", "stack#2"] },
+      "prediction": {
+        "primary": ["anr", "performance", "general"],
+        "evidenceRefs": ["stack#1"],
+        "hypotheses": [{ "evidenceRefs": ["stack#2"] }],
+        "schemaValid": true
+      }
+    }
+  ]
+}

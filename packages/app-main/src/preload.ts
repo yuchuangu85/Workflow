@@ -131,6 +131,10 @@ const CHANNELS = new Set([
   "index.status",
   "scheduler.status",
   "scheduler.setEnabled",
+  "upgrade.status",
+  "upgrade.dryRun",
+  "upgrade.apply",
+  "upgrade.rollback",
   "download.engineStatus",
   "download.start",
   "logDownload.getConfig",
@@ -142,6 +146,7 @@ const CHANNELS = new Set([
   "logs.stream.subscribe",
   "logs.stream.unsubscribe",
   "logs.query",
+  "logs.ingestRenderer",
   "diag.export",
 ]);
 const TOPICS = new Set([
@@ -240,12 +245,20 @@ const bridge = {
     if (!CHANNELS.has(channel))
       throw new PreloadIpcError("E_CHANNEL_UNKNOWN", `IPC channel 未声明: ${channel}`);
     assertPayload(payload, MAX_IPC_PAYLOAD_BYTES, "IPC 请求载荷");
+    const id = requestId();
+    const record = payload as Record<string, unknown>;
+    const taskId = typeof record.taskId === "string" && record.taskId.length <= 256
+      ? record.taskId
+      : undefined;
+    const traceId = typeof record.traceId === "string" && record.traceId.length <= 256
+      ? record.traceId
+      : `ipc-${id}`;
     return ipcRenderer.invoke(channel, {
       kind: "req",
-      requestId: requestId(),
+      requestId: id,
       channel,
       payload,
-      meta: { ts: Date.now() },
+      meta: { ts: Date.now(), traceId, correlationId: id, ...(taskId ? { taskId } : {}) },
     }) as Promise<unknown>;
   },
   on: (topic: string, handler: (payload: unknown) => void): (() => void) => {

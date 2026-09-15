@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CHANNELS, TOPICS, TypedError, MAX_IPC_EVENT_BYTES } from "@jira/shared-ipc";
+import { currentTrace } from "@jira/shared-telemetry";
 import {
   createSecureIpcMain,
   createTrustedRendererGuard,
@@ -82,6 +83,39 @@ describe("IPC security boundary", () => {
       ),
     ).resolves.toMatchObject({ kind: "err", error: { code: "E_PERMISSION" } });
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates request trace/task metadata through the main handler and reports invocation", async () => {
+    const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>();
+    const onInvocation = vi.fn();
+    const secure = createSecureIpcMain(
+      {
+        handle: (channel, handler) =>
+          handlers.set(channel, handler as (event: unknown, payload: unknown) => Promise<unknown>),
+      },
+      { isTrustedSender: () => true, onInvocation },
+    );
+    secure.handle(CHANNELS.app.getState, () => currentTrace());
+    const response = await handlers.get(CHANNELS.app.getState)!(
+      {},
+      {
+        ...request(CHANNELS.app.getState, {}),
+        meta: { ts: Date.now(), traceId: "trace-renderer-1", taskId: "task-renderer-1" },
+      },
+    );
+    expect(response).toMatchObject({
+      kind: "res",
+      data: { traceId: "trace-renderer-1", taskId: "task-renderer-1" },
+      meta: { traceId: "trace-renderer-1", taskId: "task-renderer-1" },
+    });
+    expect(onInvocation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: CHANNELS.app.getState,
+        traceId: "trace-renderer-1",
+        taskId: "task-renderer-1",
+        status: "ok",
+      }),
+    );
   });
 
   it("returns unified validation, permission and typed-error envelopes", async () => {

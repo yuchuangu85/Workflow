@@ -1,0 +1,790 @@
+{
+  "schemaVersion": "eval-dataset/v1",
+  "datasetVersion": "1.0.0",
+  "layer": "l3",
+  "name": "builtin-l3-golden",
+  "suites": [
+    "e2e"
+  ],
+  "provenance": {
+    "fixtureId": "workflow-evaluation/l3/1.0.0",
+    "generator": "packages/evaluation/fixtures/generate.mjs",
+    "generatorVersion": "1.0.0",
+    "seed": 0,
+    "source": "golden-repository",
+    "containsProductionData": false
+  },
+  "samples": [
+    {
+      "id": "l3-crash-001",
+      "input": {
+        "ticket": {
+          "title": "L3 crash deterministic fixture 001",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-crash-001/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-001"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/crash/Case001.ts",
+              "content": "export const fixture = \"crash-fixture-root-cause-001\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l3/l3-crash-001/summary-1"
+        ],
+        "selectedReportId": "l3-crash-001-report-crash",
+        "suspectFiles": [
+          "fixtures/l3/crash/Case001.ts"
+        ],
+        "rootCause": "crash-fixture-root-cause-001"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-crash-001/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-crash-001/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-crash-001-report-crash",
+        "repeatSelectedReportId": "l3-crash-001-report-crash",
+        "suspects": [
+          {
+            "file": "fixtures/l3/crash/Case001.ts"
+          }
+        ],
+        "rootCause": "crash-fixture-root-cause-001"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-001"
+      }
+    },
+    {
+      "id": "l3-anr-002",
+      "input": {
+        "ticket": {
+          "title": "L3 anr deterministic fixture 002",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-anr-002/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-002"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/anr/Case002.ts",
+              "content": "export const fixture = \"anr-fixture-root-cause-002\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l3/l3-anr-002/summary-1"
+        ],
+        "selectedReportId": "l3-anr-002-report-anr",
+        "suspectFiles": [
+          "fixtures/l3/anr/Case002.ts"
+        ],
+        "rootCause": "anr-fixture-root-cause-002"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-anr-002/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-anr-002/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-anr-002-report-anr",
+        "repeatSelectedReportId": "l3-anr-002-report-anr",
+        "suspects": [
+          {
+            "file": "fixtures/l3/anr/Case002.ts"
+          }
+        ],
+        "rootCause": "anr-fixture-root-cause-002"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-002"
+      }
+    },
+    {
+      "id": "l3-memory-003",
+      "input": {
+        "ticket": {
+          "title": "L3 memory deterministic fixture 003",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-memory-003/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-003"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/memory/Case003.ts",
+              "content": "export const fixture = \"memory-fixture-root-cause-003\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l3/l3-memory-003/summary-1"
+        ],
+        "selectedReportId": "l3-memory-003-report-memory",
+        "suspectFiles": [
+          "fixtures/l3/memory/Case003.ts"
+        ],
+        "rootCause": "memory-fixture-root-cause-003"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-memory-003/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-memory-003/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-memory-003-report-memory",
+        "repeatSelectedReportId": "l3-memory-003-report-memory",
+        "suspects": [
+          {
+            "file": "fixtures/l3/memory/Case003.ts"
+          }
+        ],
+        "rootCause": "memory-fixture-root-cause-003"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-003"
+      }
+    },
+    {
+      "id": "l3-network-004",
+      "input": {
+        "ticket": {
+          "title": "L3 network deterministic fixture 004",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-network-004/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-004"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/network/Case004.ts",
+              "content": "export const fixture = \"network-fixture-root-cause-004\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l3/l3-network-004/summary-1"
+        ],
+        "selectedReportId": "l3-network-004-report-network",
+        "suspectFiles": [
+          "fixtures/l3/network/Case004.ts"
+        ],
+        "rootCause": "network-fixture-root-cause-004"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-network-004/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-network-004/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-network-004-report-network",
+        "repeatSelectedReportId": "l3-network-004-report-network",
+        "suspects": [
+          {
+            "file": "fixtures/l3/network/Case004.ts"
+          }
+        ],
+        "rootCause": "network-fixture-root-cause-004"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-004"
+      }
+    },
+    {
+      "id": "l3-perf-005",
+      "input": {
+        "ticket": {
+          "title": "L3 perf deterministic fixture 005",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-perf-005/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-005"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/perf/Case005.ts",
+              "content": "export const fixture = \"perf-fixture-root-cause-005\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l3/l3-perf-005/summary-1"
+        ],
+        "selectedReportId": "l3-perf-005-report-perf",
+        "suspectFiles": [
+          "fixtures/l3/perf/Case005.ts"
+        ],
+        "rootCause": "perf-fixture-root-cause-005"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-perf-005/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-perf-005/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-perf-005-report-perf",
+        "repeatSelectedReportId": "l3-perf-005-report-perf",
+        "suspects": [
+          {
+            "file": "fixtures/l3/perf/Case005.ts"
+          }
+        ],
+        "rootCause": "perf-fixture-root-cause-005"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-005"
+      }
+    },
+    {
+      "id": "l3-business-006",
+      "input": {
+        "ticket": {
+          "title": "L3 business deterministic fixture 006",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-business-006/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-006"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/business/Case006.ts",
+              "content": "export const fixture = \"business-fixture-root-cause-006\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l3/l3-business-006/summary-1"
+        ],
+        "selectedReportId": "l3-business-006-report-business",
+        "suspectFiles": [
+          "fixtures/l3/business/Case006.ts"
+        ],
+        "rootCause": "business-fixture-root-cause-006"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-business-006/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-business-006/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-business-006-report-business",
+        "repeatSelectedReportId": "l3-business-006-report-business",
+        "suspects": [
+          {
+            "file": "fixtures/l3/business/Case006.ts"
+          }
+        ],
+        "rootCause": "business-fixture-root-cause-006"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-006"
+      }
+    },
+    {
+      "id": "l3-general-007",
+      "input": {
+        "ticket": {
+          "title": "L3 general deterministic fixture 007",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-general-007/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-007"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/general/Case007.ts",
+              "content": "export const fixture = \"general-fixture-root-cause-007\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l3/l3-general-007/summary-1"
+        ],
+        "selectedReportId": "l3-general-007-report-general",
+        "suspectFiles": [
+          "fixtures/l3/general/Case007.ts"
+        ],
+        "rootCause": "general-fixture-root-cause-007"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-general-007/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-general-007/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-general-007-report-general",
+        "repeatSelectedReportId": "l3-general-007-report-general",
+        "suspects": [
+          {
+            "file": "fixtures/l3/general/Case007.ts"
+          }
+        ],
+        "rootCause": "general-fixture-root-cause-007"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-007"
+      }
+    },
+    {
+      "id": "l3-crash-008",
+      "input": {
+        "ticket": {
+          "title": "L3 crash deterministic fixture 008",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-crash-008/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-008"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/crash/Case008.ts",
+              "content": "export const fixture = \"crash-fixture-root-cause-008\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l3/l3-crash-008/summary-1"
+        ],
+        "selectedReportId": "l3-crash-008-report-crash",
+        "suspectFiles": [
+          "fixtures/l3/crash/Case008.ts"
+        ],
+        "rootCause": "crash-fixture-root-cause-008"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-crash-008/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-crash-008/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-crash-008-report-crash",
+        "repeatSelectedReportId": "l3-crash-008-report-crash",
+        "suspects": [
+          {
+            "file": "fixtures/l3/crash/Case008.ts"
+          }
+        ],
+        "rootCause": "crash-fixture-root-cause-008"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-008"
+      }
+    },
+    {
+      "id": "l3-anr-009",
+      "input": {
+        "ticket": {
+          "title": "L3 anr deterministic fixture 009",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-anr-009/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-009"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/anr/Case009.ts",
+              "content": "export const fixture = \"anr-fixture-root-cause-009\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l3/l3-anr-009/summary-1"
+        ],
+        "selectedReportId": "l3-anr-009-report-anr",
+        "suspectFiles": [
+          "fixtures/l3/anr/Case009.ts"
+        ],
+        "rootCause": "anr-fixture-root-cause-009"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-anr-009/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-anr-009/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-anr-009-report-anr",
+        "repeatSelectedReportId": "l3-anr-009-report-anr",
+        "suspects": [
+          {
+            "file": "fixtures/l3/anr/Case009.ts"
+          }
+        ],
+        "rootCause": "anr-fixture-root-cause-009"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-009"
+      }
+    },
+    {
+      "id": "l3-memory-010",
+      "input": {
+        "ticket": {
+          "title": "L3 memory deterministic fixture 010",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l3/l3-memory-010/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-010"
+          ]
+        },
+        "repository": {
+          "files": [
+            {
+              "path": "fixtures/l3/memory/Case010.ts",
+              "content": "export const fixture = \"memory-fixture-root-cause-010\";\n"
+            }
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l3/l3-memory-010/summary-1"
+        ],
+        "selectedReportId": "l3-memory-010-report-memory",
+        "suspectFiles": [
+          "fixtures/l3/memory/Case010.ts"
+        ],
+        "rootCause": "memory-fixture-root-cause-010"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l3/l3-memory-010/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l3/l3-memory-010/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l3-memory-010-report-memory",
+        "repeatSelectedReportId": "l3-memory-010-report-memory",
+        "suspects": [
+          {
+            "file": "fixtures/l3/memory/Case010.ts"
+          }
+        ],
+        "rootCause": "memory-fixture-root-cause-010"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l3-010"
+      }
+    }
+  ]
+}

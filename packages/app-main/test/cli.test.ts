@@ -2,7 +2,26 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { banner, tailLogs } from "../src/cli";
+import { banner, diagCommand, tailLogs } from "../src/cli";
+
+function storedZipEntries(file: string): Map<string, Buffer> {
+  const bytes = fs.readFileSync(file);
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 4 <= bytes.length && bytes.readUInt32LE(offset) === 0x04034b50) {
+    const method = bytes.readUInt16LE(offset + 8);
+    const size = bytes.readUInt32LE(offset + 18);
+    const nameLength = bytes.readUInt16LE(offset + 26);
+    const extraLength = bytes.readUInt16LE(offset + 28);
+    if (method !== 0) throw new Error("测试仅支持 store ZIP entry");
+    const nameStart = offset + 30;
+    const dataStart = nameStart + nameLength + extraLength;
+    const name = bytes.subarray(nameStart, nameStart + nameLength).toString("utf8");
+    entries.set(name, bytes.subarray(dataStart, dataStart + size));
+    offset = dataStart + size;
+  }
+  return entries;
+}
 
 describe("CLI（S0 + S3）", () => {
   it("banner 包含包名与版本", () => {
@@ -136,5 +155,35 @@ describe("CLI report 命令（S19）", () => {
     expect(out[0]).toContain("已导出:");
     expect(out[0]).toContain("MX-30-analysis-report.md");
     expect(fs.existsSync(out[0].replace("已导出: ", ""))).toBe(true);
+  });
+});
+
+describe("CLI diag 命令（P2-04）", () => {
+  beforeAll(() => {
+    process.env.MX_AGENT_HOME = cliHome;
+  });
+  afterAll(() => {
+    if (origHome === undefined) delete process.env.MX_AGENT_HOME;
+    else process.env.MX_AGENT_HOME = origHome;
+  });
+
+  it("export 复用本地结构化诊断包并报告缺项", () => {
+    const paths = workspacePaths(agentHome());
+    fs.mkdirSync(paths.logs, { recursive: true });
+    fs.writeFileSync(path.join(paths.logs, "main.log"), "Bearer abcdefghijklmnop\n");
+    const out: string[] = [];
+
+    diagCommand(["export"], (text) => out.push(text));
+
+    expect(out[0]).toMatch(/^已导出诊断包: /);
+    const exported = out[0]!.replace("已导出诊断包: ", "");
+    expect(exported.endsWith(".zip")).toBe(true);
+    const entries = storedZipEntries(exported);
+    const manifest = JSON.parse(entries.get("manifest.json")!.toString("utf8")) as {
+      remoteUpload: { enabled: boolean };
+    };
+    expect(manifest.remoteUpload.enabled).toBe(false);
+    expect(entries.get("logs/main.log")!.toString("utf8")).not.toContain("abcdefghijklmnop");
+    expect(out.some((line) => line.startsWith("缺项: "))).toBe(true);
   });
 });

@@ -40,7 +40,6 @@ function getPath(ctx: RenderContext, path: string): unknown {
 }
 
 function formatValue(v: unknown, path: string, warnings: string[]): string {
-  if (v === null || v === undefined) return "";
   if (typeof v === "string") return v;
   if (Array.isArray(v)) return v.map((x) => String(x)).join(", ");
   if (typeof v === "number" || typeof v === "boolean") return String(v);

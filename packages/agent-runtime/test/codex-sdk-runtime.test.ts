@@ -17,20 +17,27 @@ describe("CodexSdkRuntime", () => {
     const events: AgentRuntimeEvent[] = [];
     const startThread = vi.fn(() => ({
       id: "thread-1",
-      run: vi.fn(async (_prompt: string, options?: { outputSchema?: unknown; signal?: AbortSignal }) => {
-        expect(options?.signal).toBeInstanceOf(AbortSignal);
-        expect(options?.outputSchema).toEqual({ type: "object" });
-        return {
-          finalResponse: completed(),
-          usage: { input_tokens: 11, output_tokens: 7, reasoning_output_tokens: 3 },
-        };
-      }),
+      run: vi.fn(
+        async (_prompt: string, options?: { outputSchema?: unknown; signal?: AbortSignal }) => {
+          expect(options?.signal).toBeInstanceOf(AbortSignal);
+          expect(options?.outputSchema).toEqual({ type: "object" });
+          return {
+            finalResponse: completed(),
+            usage: { input_tokens: 11, output_tokens: 7, reasoning_output_tokens: 3 },
+          };
+        },
+      ),
     }));
     const clientFactory = vi.fn(async () => ({
       startThread,
       resumeThread: vi.fn(),
     }));
-    const runtime = new CodexSdkRuntime({ clientFactory, now: () => "2026-09-11T00:00:00.000Z" });
+    const runtime = new CodexSdkRuntime({
+      clientFactory,
+      now: () => "2026-09-11T00:00:00.000Z",
+      resolveCliVersion: (command) => (command === "codex" ? "codex-cli 1.2.3" : undefined),
+      resolveGitHead: (directory) => (directory === "/repo" ? "a".repeat(40) : undefined),
+    });
 
     const result = await runtime.execute({
       taskId: "task-1",
@@ -38,6 +45,16 @@ describe("CodexSdkRuntime", () => {
       agentId: "agent-1",
       prompt: "analyze",
       workingDirectory: "/repo",
+      providerProfileSnapshot: {
+        snapshotId: "profile-snapshot-1",
+        profileId: "codex-profile",
+        profileRevision: 1,
+        providerName: "codex-local",
+        model: "codex-model-v1",
+        transport: "none",
+        runtime: "codex-sdk",
+        configHash: "f".repeat(64),
+      },
       outputSchema: { type: "object" },
       workflowGateway: {
         id: "workflow",
@@ -79,6 +96,9 @@ describe("CodexSdkRuntime", () => {
       metadata: {
         providerId: "codex-local",
         sdkVersion: "0.154.0",
+        model: "codex-model-v1",
+        cliVersion: "codex-cli 1.2.3",
+        gitHead: "a".repeat(40),
         sandboxMode: "read-only",
         workingDirectory: "/repo",
         configHash: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -90,6 +110,14 @@ describe("CodexSdkRuntime", () => {
       "turn.completed",
       "completed",
     ]);
+    expect(events[0]).toMatchObject({
+      type: "started",
+      metadata: {
+        model: "codex-model-v1",
+        cliVersion: "codex-cli 1.2.3",
+        gitHead: "a".repeat(40),
+      },
+    });
   });
 
   it("resumes an existing local thread using the supplied run id", async () => {
@@ -111,8 +139,15 @@ describe("CodexSdkRuntime", () => {
       "thread-existing",
     );
 
-    expect(resumeThread).toHaveBeenCalledWith("thread-existing", expect.objectContaining({ sandboxMode: "read-only" }));
-    expect(result).toMatchObject({ status: "completed", threadId: "thread-existing", runId: "run-resume" });
+    expect(resumeThread).toHaveBeenCalledWith(
+      "thread-existing",
+      expect.objectContaining({ sandboxMode: "read-only" }),
+    );
+    expect(result).toMatchObject({
+      status: "completed",
+      threadId: "thread-existing",
+      runId: "run-resume",
+    });
   });
 
   it("cancels only the exact active run and preserves its thread id", async () => {
@@ -168,12 +203,14 @@ describe("CodexSdkRuntime", () => {
       }),
     });
 
-    await expect(runtime.execute({
-      taskId: "task-timeout",
-      runId: "run-timeout",
-      agentId: "agent-1",
-      prompt: "wait",
-    })).resolves.toMatchObject({
+    await expect(
+      runtime.execute({
+        taskId: "task-timeout",
+        runId: "run-timeout",
+        agentId: "agent-1",
+        prompt: "wait",
+      }),
+    ).resolves.toMatchObject({
       status: "failed",
       threadId: "thread-timeout",
       errorCode: "E_AGENT_RUNTIME_TIMEOUT",
@@ -185,13 +222,15 @@ describe("CodexSdkRuntime", () => {
       clientFactory: async () => ({ startThread: vi.fn(), resumeThread: vi.fn() }),
     });
 
-    await expect(runtime.execute({
-      taskId: "task-write",
-      runId: "run-write",
-      agentId: "agent-1",
-      prompt: "write",
-      sandboxMode: "workspace-write",
-    })).resolves.toMatchObject({
+    await expect(
+      runtime.execute({
+        taskId: "task-write",
+        runId: "run-write",
+        agentId: "agent-1",
+        prompt: "write",
+        sandboxMode: "workspace-write",
+      }),
+    ).resolves.toMatchObject({
       status: "failed",
       errorCode: "E_AGENT_RUNTIME_WRITE_SANDBOX_DENIED",
     });
@@ -200,21 +239,25 @@ describe("CodexSdkRuntime", () => {
 
 describe("buildCodexGatewayConfig", () => {
   it("rejects an empty tool allow-list", () => {
-    expect(() => buildCodexGatewayConfig({
-      id: "workflow",
-      command: "workflow-mcp",
-      args: [],
-      allowedTools: [],
-    })).toThrow("E_WORKFLOW_GATEWAY_EMPTY_ALLOWLIST");
+    expect(() =>
+      buildCodexGatewayConfig({
+        id: "workflow",
+        command: "workflow-mcp",
+        args: [],
+        allowedTools: [],
+      }),
+    ).toThrow("E_WORKFLOW_GATEWAY_EMPTY_ALLOWLIST");
   });
 
   it("rejects arbitrary environment keys that could smuggle host secrets", () => {
-    expect(() => buildCodexGatewayConfig({
-      id: "workflow",
-      command: "workflow-mcp",
-      args: [],
-      env: { JIRA_TOKEN: "secret" },
-      allowedTools: ["jira.getIssue"],
-    })).toThrow("E_WORKFLOW_GATEWAY_ENV_DENIED");
+    expect(() =>
+      buildCodexGatewayConfig({
+        id: "workflow",
+        command: "workflow-mcp",
+        args: [],
+        env: { JIRA_TOKEN: "secret" },
+        allowedTools: ["jira.getIssue"],
+      }),
+    ).toThrow("E_WORKFLOW_GATEWAY_ENV_DENIED");
   });
 });

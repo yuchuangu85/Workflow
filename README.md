@@ -6,7 +6,7 @@
 
 | 形态             | 入口                                                       | 说明                                              |
 | ---------------- | ---------------------------------------------------------- | ------------------------------------------------- |
-| 桌面（Electron） | `pnpm --filter @jira/app-main dev:electron`（构建见下）      | UI 基线：列表/筛选/流程可视化/Skill 管理/报告导出 |
+| 桌面（Electron） | `pnpm --filter @jira/app-main dev:electron`（构建见下）    | UI 基线：列表/筛选/流程可视化/Skill 管理/报告导出 |
 | CLI              | `pnpm --filter @jira/app-main dev:cli` 或 `npx jira-agent` | 脚本化：logs tail / mcp / skill / report          |
 
 **v1 不发布独立 Web 应用。** `app-ui` 的 Vite 服务只用于 Electron 渲染层热更新：先运行
@@ -53,7 +53,7 @@ jira-agent skill list | import <file> | export <id>
 jira-agent report export --format md|html --task <taskId> [--name <文件名>]
 ```
 
-目标兼容矩阵见 **docs/performance-compatibility.md**（macOS 13+/Win10/11/Linux；CLI Node ≥18；Electron 内置 Node ≥20；git ≥2.30）；完整平台与外部依赖矩阵尚未全部验证。
+目标兼容矩阵见 **docs/performance-compatibility.md**（macOS 13+/Win10/11/Linux；工作区与 CLI 宿主 Node ≥22.5；Electron ≥37（内置 Node）；git ≥2.30）；完整平台与外部依赖矩阵尚未全部验证。`@jira/core-storage` 使用 `node:sqlite`，因此运行 app-main 或全 workspace 前应使用 Node 22.5+。
 
 ## 架构
 
@@ -69,7 +69,9 @@ packages/
   llm-client        # LLM 多 Provider + 本地 CLI
   agent-runtime     # Agent SPI/路由/内置 7 Agent
   task-core         # TaskFSM/门禁/流水线/沙箱/日志分析
-  skill-engine      # Skill 三级覆盖/渲染引擎/内置 skill
+  skill-engine      # Node Skill 三级覆盖/渲染引擎/内置 skill
+  skill-runtime     # Application Skill Catalog/Snapshot/Trust/Tool 契约
+  toolbox           # 16 个受限只读 Agent 工具及结果边界
   report-engine     # 报告 md/html 渲染
   duplicate-detector# 重复问题召回/判定/聚类
   app-main          # 主进程 handlers/任务运行时/CLI
@@ -130,15 +132,15 @@ Skill 文件夹可以附带 `.py` 文件（根目录或子目录均可）。项�
 
 ## 里程碑
 
-> S0~S22 是开发计划步骤编号，不代表每一步的全部验收项均已完成。当前 `task-runner` 中路由、源码定位、方案生成、patch、commit 与 push 仍含 dev 占位逻辑；`e2e-main-path.test.ts` 是真实 handler 装配配合 mock IPC/Jira HTTP 的集成测试，不是 Electron UI、真实仓库、真实 LLM 或真实 Jira 的端到端验收。
+> S0~S22 是开发计划步骤编号，不代表每一步的全部验收项均已完成。当前 `task-runner` 已接入 Agent Router、源码定位、方案校验、隔离 patch、真实 Git commit/push 与 Jira 走单门禁；但 `e2e-main-path.test.ts` 仍是 handler 装配配合 mock IPC/Jira HTTP 的集成测试，不是 Electron UI、真实仓库、真实 LLM 或真实 Jira 的端到端验收。
 
-| 里程碑      | 步骤        | 当前状态                                                            |
-| ----------- | ----------- | ------------------------------------------------------------------- |
-| M1 地基     | S0~S6       | 基础代码与仓库内测试已具备；外部 MCP/Jira 兼容仍需专项验证          |
-| M2 分析     | S7~S11      | 基础模块已具备；task-runner 的实际路由、定位与方案生成仍为 dev 占位 |
-| M3 修复闭环 | S12~S17     | FSM、审批和 handler 骨架已具备；patch/commit/push 真实执行尚未闭环  |
-| M4 走单闭环 | S14+S18+S21 | handler 级 mock 集成测试已覆盖走单主路径；不等同真实环境 E2E        |
-| M5 规模化   | S19~S22     | 报告、重复检测与分发基线已具备；队列锁、生产门禁和规模化使用未验收  |
+| 里程碑      | 步骤        | 当前状态                                                                   |
+| ----------- | ----------- | -------------------------------------------------------------------------- |
+| M1 地基     | S0~S6       | 基础代码与仓库内测试已具备；外部 MCP/Jira 兼容仍需专项验证                 |
+| M2 分析     | S7~S11      | Agent 路由、源码定位与方案校验已接入；真实 LLM/仓库环境仍需专项验收        |
+| M3 修复闭环 | S12~S17     | FSM、审批、隔离 patch、验证与 Git commit/push 门禁已接入；生产门禁仍未验收 |
+| M4 走单闭环 | S14+S18+S21 | handler 级 mock 集成测试已覆盖走单主路径；不等同真实环境 E2E               |
+| M5 规模化   | S19~S22     | 报告、重复检测与分发基线已具备；队列锁、生产门禁和规模化使用未验收         |
 
 ## 文档
 

@@ -1,8 +1,14 @@
 # 代码实现 TODO 清单
 
-> 状态：持续维护　基线日期：2026-08-24
+> 状态：持续维护　基线日期：2026-09-15
 >
 > 本清单根据当前文档、生产代码调用关系和仓库内验证结果整理，只跟踪“代码实现与验收是否完成”。`[x]` 必须同时满足实现、自动化测试和对应验收证据，不得仅因设计文档已经产出而勾选。
+
+## 当前剩余（2026-09-15）
+
+- 原始审计识别出 56 条未完成需求；经过本轮实现与验收，当前仍有 21 条未完成。
+- 21 条未完成项中，6 条属于 P3-06 明确延期能力，不纳入 v1 验收；因此 **v1 范围内剩余 15 条**。
+- “完成判定规则”的 6 个总体验收复选框用于最终收口，不重复计入上述功能需求数量。
 
 ## 最近完成
 
@@ -17,6 +23,10 @@
 - [x] 工单中心使用独立、必填的 Jira MCP 配置；搜索、拉取、导入和状态刷新不再通过 Jira REST 读取。
 - [x] MCP 管理页新增 Jira MCP 配置，仅选择服务器即可；搜索/单条读取能力与参数由 `list_tools`、`inputSchema` 自动识别，并可测试连接。
 - [x] 工单列表查询和增量拉取强制输入模块名称，渲染层与主进程双重校验并将其作为 Jira 项目标识固定写入 JQL。
+
+## 最近完成
+
+- [x] P2-01 Toolbox 统一工具层已完成：注册 16 个只读 Jira / Source / Logs / Git / Memory 工具，统一参数与结果 Schema、超时/取消、截断、错误映射、权限矩阵、调用审计和大结果引用；app-main 已接入生产工具端口和 Agent Tool Loop。验证：`@jira/toolbox` 7 项测试、Toolbox/app-main 集成测试 12 项、Toolbox 与 app-main typecheck 均通过（2026-09-15）。
 
 ## 1. 完成判定规则
 
@@ -255,7 +265,7 @@
 - [x] 实现 `skill.json`、Trust Grant、Prepared Environment、trusted-local Python JSON Runner 和 Container Runner；Windows Container 继续 fail closed，真实 Docker/Podman 验收另行保留。
 - [x] 扩展 `llm-client` 与 `agent-runtime` 的 Provider-neutral Tool Call/Tool Result、多轮限制和 Turn 持久化；默认非幂等 Tool 重启后要求人工确认。
 - [x] 在生产 `AgentService` 注入配置化真实 Tool Loop；loopback OpenAI-compatible HTTP Provider 已验证 `load_skill → Python Tool → Tool Result → AgentResult`，未配置可用 LLM 时 fail closed。
-- [ ] 实现 Pinned Skill 与自动候选的不同失败语义、环境准备、授权失效、取消和崩溃恢复。
+- [x] 实现 Pinned Skill 与自动候选的不同失败语义、环境准备、授权失效、取消和崩溃恢复。
 - [x] 扩展 Skill 管理 UI：`ApplicationSkillRoots` 管理 Sources；`ApplicationSkillCatalogPanel` 展示 Discovered Skills、Trust & Permissions 与 Runtime；`AgentPage` 维护 Pinned/automatic Agent Binding。
 - [ ] 增加 Catalog/路径安全/Python Runner/Tool Loop/Electron IPC/三平台 E2E 与真实 Provider Tool Call 验证。
 
@@ -263,7 +273,7 @@
 
 **当前证据：** `configured-agent-tool-loop.test.ts` 已通过 loopback OpenAI-compatible HTTP transport
 验证生产 `AgentService` 的 `load_skill → run_skill_script → Tool Result → AgentResult` 三轮闭环和真实
-Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Container 的独立发布验收。
+Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Container 的独立发布验收。Pinned/automatic readiness 回归、真实 trusted-local Python 授权失效与进程树取消、Activation 崩溃遗留清理已于 2026-09-15 分别通过 `agent-service.test.ts`、`application-skill-runtime-e2e.test.ts`、`agent-provider-cancel-p1.test.ts` 和 `@jira/skill-runtime` 测试。
 
 **关联：** `application-skill-runtime-design.md`、`agent-routing-orchestration-design.md`、`threat-model.md`
 
@@ -276,15 +286,15 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 新增独立的 `codex-sdk` Agent Runtime 插件/Provider，使用官方 Codex SDK 程序化启动、继续和恢复本地 Thread。
 - [x] 将 Codex Runtime 接入 `AgentRuntimeRegistry`/`AgentService`，动态 Agent 可通过配置选择 `codex-local`，而不是把 Codex 当作普通 HTTP LLM Provider。
 - [x] 支持任务级 `runId`、Thread ID、取消、超时、恢复和异常终止；已记录 SDK 版本、Provider、Sandbox 和配置 Hash，并将 Runtime 事件写入任务检查点和审计。
-- [ ] 补齐模型、实际 Codex CLI 版本和工作区 Git HEAD 的任务级持久化。
+- [x] 补齐模型、实际 Codex CLI 版本和工作区 Git HEAD 的任务级持久化。
 - [x] 默认使用只读 Sandbox，并在 Host Runtime 层拒绝未授权的 `workspace-write`。
-- [ ] 将 `workspace-write`、命令执行、网络和其他高风险能力完整映射到 Workflow Capability、人工审批和 G1~G4 门禁。
+- [x] 将 `workspace-write`、命令执行、网络和其他高风险能力完整映射到 Workflow Capability、人工审批和 G1~G4 门禁。
 - [x] 接入任务级 Workflow Tool/MCP Gateway 配置边界和工具 allow-list；Codex SDK 不直接读取 Workflow Vault、数据库或任意 Skill Root。
-- [ ] 实现独立 Gateway Server 进程及其 Jira、Skill、Python、源码工具 RPC 路由。
+- [x] 实现独立 Gateway Server 进程及其 Jira、Skill、Python、源码工具 RPC 路由。
 - [x] 增加 Codex SDK 本地契约、Provider 路由、取消、恢复、只读 Sandbox 和 Gateway 配置测试。
 - [ ] 增加真实 Tool/MCP 调用和只读工作区 E2E。
 
-> **阶段进度（2026-09-11）：** Codex SDK Runtime、Registry/AgentService 接线、runId/Thread 恢复、取消/超时、默认只读策略、任务审计和测试已完成；真实 MCP Gateway Server、完整高风险权限映射、模型/CLI/Git 元数据持久化和真实 E2E 保留为后续工作。
+> **阶段进度（2026-09-15）：** Codex SDK Runtime、Registry/AgentService 接线、runId/Thread 恢复、取消/超时、默认只读策略、任务审计、模型/实际 CLI/Git HEAD 宿主元数据和独立 Gateway Server 已完成；Gateway 真实 child MCP `source.read` 已通过。高风险路由已落实 Host capability、任务批准 capability 与 G1~G4/VERIFY gate 三层交集，Agent manifest 不能自行授予权限。真实外部 Codex/Claude Tool/MCP E2E 仍保留为后续工作。
 
 #### 2. Claude Agent SDK Runtime
 
@@ -315,10 +325,10 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 可导入模型、Provider、Base URL、Sandbox、Approval Policy、Profile 名称及 MCP/Plugin/Skill 名称等非敏感元数据；API Key、OAuth/Session、Bearer Token、Vault 内容和明文环境变量不得复制。
 - [x] Hooks、Plugins、MCP 命令、MCP 环境变量、项目 trust、危险权限和本地 `permissions.allow` 默认不导入；仅允许脱敏展示并逐项确认，且不能绕过 Workflow 权限策略。
 - [x] 导入结果保存来源路径、真实路径、文件 Hash、修改时间、运行时版本、凭证状态和用户确认记录；检测符号链接、配置权限过宽、文件损坏和来源变化。
-- [ ] 监听或按任务启动时检查外部配置 Hash；当前已提供显式 `refresh`、`test` 和导入时的来源检查，运行中快照不变；TaskRunner 自动刷新提示仍待接线。
+- [x] 监听或按任务启动时检查外部配置 Hash；TaskRunner 在创建和重试新任务代际前自动检查来源，运行中快照保持不变。
 - [x] 增加 `local-agent.discover`、`local-agent.preview-import`、`local-agent.import`、`local-agent.refresh`、`local-agent.remove`、`local-agent.test`、`local-agent.list` 主进程 IPC，Renderer 只接收脱敏 DTO。
 
-> **阶段进度（2026-09-11）：** 已完成本地 Codex/Claude 可执行文件与配置发现、TOML/JSON 脱敏解析、配置优先级合并、三种导入模式、来源完整性检查、独立持久化和七个类型化 IPC；TaskRunner 自动 Hash 监听/刷新提示仍属于后续接线，不会影响已经创建的任务快照。
+> **阶段进度（2026-09-15）：** 已完成本地 Codex/Claude 可执行文件与配置发现、TOML/JSON 脱敏解析、配置优先级合并、三种导入模式、来源完整性检查、独立持久化和七个类型化 IPC。TaskRunner 在任务创建及失败任务重试前重新读取路径、真实路径、Hash 和 mtime；来源变化、损坏或不可用时写入 `local-agent.source-refresh-required` 审计并 fail closed，要求用户刷新后重新确认。已创建任务继续使用不可变快照，不被后续外部变化替换。
 
 **完成条件：** 用户可在 Workflow 中发现本机 Codex/Claude，经过脱敏预览和明确确认后引用或导入安全配置；可选择 Codex SDK 或 Claude Agent SDK 运行只读 Agent，安全调用 Workflow Skill/Python/MCP Tool，并完成任务级快照、取消、恢复、审计和权限拒绝 E2E；不复制凭证、不静默激活本地 Hook/Plugin/MCP、不继承危险权限，外部配置变化不影响进行中的任务。
 
@@ -340,35 +350,43 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 - [ ] 建立种子案例、任务完成蒸馏、质量评分和向量检索。
 - [ ] 实现过期、污染、降权、清理、备份和恢复任务。
-- [ ] 案例召回进入 Router/Arbitrator，并记录命中和影响证据。
+- [x] 案例召回进入 Router/Arbitrator，并记录命中和影响证据。
 
 **关联：** `case-library-governance.md`
 
 ### TODO-P2-03 实现 AI 评测体系
 
-- [ ] 建立 L1/L2/L3 数据集及版本治理。
-- [ ] 实现 route、hallucination、arbitration、e2e eval CLI。
-- [ ] 生成 JSON/HTML 报告、失败样本和趋势记录。
-- [ ] 将路由准确率、证据真实性和仲裁一致性门禁接入 CI。
+- [x] 建立 L1/L2/L3 数据集及版本治理。
+- [x] 实现 route、hallucination、arbitration、e2e eval CLI。
+- [x] 生成 JSON/HTML 报告、失败样本和趋势记录。
+- [x] 将路由准确率、证据真实性和仲裁一致性门禁接入 CI。
+
+**验证证据（2026-09-15）：** `@jira/evaluation` 的 L1 200、L2 50、L3 10 条版本化 fixture 通过 digest/双人标注治理；route、hallucination/schema、arbitration 和 L3 e2e CLI 门禁本地通过，17/17 测试通过。Hosted CI 仍属于发布验证，不改变本地实现完成状态。
 
 **关联：** `evaluation-benchmark.md`
 
 ### TODO-P2-04 完成日志、追踪和诊断能力
 
-- [ ] 修复 Error 凭证脱敏、嵌套 Error 丢失、8KB 截断和 FileSink 级别过滤。
-- [ ] 在 app-main 接入文件日志、trace/span 和跨进程关联。
-- [ ] 实现日志查看器、过滤、span 树和审计跳转。
-- [ ] 注册诊断包 IPC/UI/CLI，生成脱敏 zip 和缺项清单。
-- [ ] 接入 crashReporter、watchdog；远程 OTLP/上传保持显式 opt-in。
+- [x] 修复 Error 凭证脱敏、嵌套 Error 丢失、8KB 截断和 FileSink 级别过滤。
+- [x] 在 app-main 接入文件日志、trace/span 和跨进程关联。
+- [x] 实现日志查看器、过滤、span 树和审计跳转。
+- [x] 注册诊断包 IPC/UI/CLI，生成脱敏 zip 和缺项清单。
+- [x] 接入 crashReporter、watchdog；远程 OTLP/上传保持显式 opt-in。
+
+**验证证据（2026-09-15）：** app-main 已用同一 `FileSink` 落盘主进程日志、Renderer IPC 边界日志和 span；preload 为每次调用生成 trace/correlation 元数据，安全 IPC 在 `AsyncLocalStorage` 中传播 trace/task，并把成功或失败、耗时和 channel 写入 `renderer.log`。`logs.query` 以 64 文件、16 MiB、500 结果硬上限查询 JSONL，拒绝符号链接和非法过滤、读取时再次脱敏；`logs.stream.*` 通过 stream ID 过滤实时 `logs.entry`，`logs.ingestRenderer` 限制模块名、级别、消息和 8 KiB 元数据且只能写 `renderer.*`。左侧“日志查看”页已支持级别/logger/trace/task/文本/类型过滤、实时流、span 父子树、属性展开和跳转现有 durable task audit。日志主进程定向 21 项与 UI 定向 17 项测试、两侧 typecheck/lint 均通过。
+
+`diag.export` 已由 Electron IPC、设置页“高级”模块和 `jira-agent diag export` 共用；导出为权限 0600 的本地 ZIP，包含脱敏配置、数据库表计数、日志尾部、环境信息、崩溃文件清单、`manifest.json` 和机器可读缺项列表。ZIP 使用内置 ZIP32 store writer，不执行 shell、不增加依赖，路径按字典序归档并限制文件数/总大小；系统 `unzip -t` smoke 和 UI/主进程测试通过。远程上传继续永久关闭。
 
 **关联：** `client-logging-tracing-design.md`
 
 ### TODO-P2-05 完成数据生命周期和资源预算
 
-- [ ] 将 `dataLifecycle` 和 `budgets` 加入 Schema、类型、迁移和运行时逻辑。
+- [x] 将 `dataLifecycle` 和 `budgets` 加入 Schema、类型、迁移和运行时逻辑。
 - [ ] 实现日志、附件、索引、报告、案例和审计数据的保留与删除任务。
-- [ ] 实现“抹除全部数据”、预览、审计和失败恢复。
+- [x] 实现“抹除全部数据”、预览、审计和失败恢复。
 - [ ] 对磁盘、内存、网络、LLM 上下文落实软限/硬限行为。
+
+**验证证据（2026-09-15）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。`@jira/data-lifecycle` 18 项测试和 app-main 集成测试通过。所有数据类型的生产删除端口，以及内存、网络、LLM 上下文预算仍未完成。
 
 **关联：** `data-lifecycle.md`、`resource-budgets.md`
 
@@ -378,30 +396,38 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ### TODO-P3-01 修复存储与配置可靠性
 
-- [ ] 为 ticket FTS 增加 UPDATE 同步，覆盖标题、描述和标签更新。
-- [ ] 未知更高 SQLite `user_version` 必须拒绝启动。
-- [ ] JSON 读取/解析失败进入 last-good fail-safe，写配置采用原子替换。
-- [ ] 语义安全错误阻止配置生效；修复 MCP 标量深合并。
-- [ ] Electron 主进程统一使用 ConfigStore，禁止直接 `JSON.parse` 绕过校验。
-- [ ] 使用系统钥匙串或 Electron safeStorage 保护主密钥。
+- [x] 为 ticket FTS 增加 UPDATE 同步，覆盖标题、描述和标签更新。
+- [x] 未知更高 SQLite `user_version` 必须拒绝启动。
+- [x] JSON 读取/解析失败进入 last-good fail-safe，写配置采用原子替换。
+- [x] 语义安全错误阻止配置生效；修复 MCP 标量深合并。
+- [x] Electron 主进程统一使用 ConfigStore，禁止直接 `JSON.parse` 绕过校验。
+- [x] 使用系统钥匙串或 Electron safeStorage 保护主密钥。
+
+**验证证据（2026-09-15）：** 语义不安全配置现在 fail-safe，不会激活或覆盖持久化 last-good；MCP 标量覆盖保持替换语义。app-main 对应用 `config.json` 的生产读取和写入已统一经 `ConfigStore`，覆盖损坏/语义非法热更新、原子保存和 last-good 回退。Electron 主进程通过 `safeStorage` 封装 32 字节 Vault 主密钥，自动迁移并移除旧 `vault.key`；安全后端不可用、Linux `basic_text` 或解密损坏时 fail closed，CLI/非 Electron 进程不能读取受保护 Vault。Core Config 49 项、app-main 432 项测试通过。独立 MCP/Jira MCP 配置继续使用各自受控 Store。
 
 ### TODO-P3-02 完成升级和迁移闭环
 
-- [ ] 升级前快照并保留最近版本备份。
-- [ ] 实现迁移 dry-run、逐版本 rollback、迁移后校验和审计。
-- [ ] 实现配置文件版本迁移和失败回退。
-- [ ] 实现安装包更新失败回滚和队列/任务恢复验证。
+- [x] 升级前快照并保留最近版本备份。
+- [x] 实现迁移 dry-run、逐版本 rollback、迁移后校验和审计。
+- [x] 实现配置文件版本迁移和失败回退。
+- [x] 实现安装包更新失败回滚和队列/任务恢复验证。
+
+**验证证据（2026-09-15）：** app-main 已生产装配升级主机层，升级前快照配置、SQLite/WAL/SHM、任务/队列和 host 版本并保留最近 3 份；支持 dry-run、逐版本迁移/rollback、校验、审计、journal 和启动恢复。已校验本地安装包在 activation 失败时回滚主机并恢复快照；跨平台真实安装器、签名、下载和分发仍归 P3-04 验收。Upgrade Manager 18 项及 app-main 升级集成测试通过。
 
 **关联：** `upgrade-migration.md`
 
 ### TODO-P3-03 补齐自动化测试和 CI 门禁
 
-- [ ] 将核心包 coverage threshold 从 0 改为文档要求，并补足分支覆盖。
-- [ ] 修复 UI 测试中的 React `act(...)` 警告，增加首次加载调用次数断言。
+- [x] 将核心包 coverage threshold 从 0 改为文档要求，并补足分支覆盖。
+- [x] 修复 UI 测试中的 React `act(...)` 警告，增加首次加载调用次数断言。
 - [ ] 增加安全、并发、重启、路径、网络失败和真实协议契约测试。
 - [ ] 建立 Playwright Electron E2E、MCP stub、Jira WireMock 和本地 Git fixture。
 - [ ] CI 在无 `dist` 的干净 checkout 中执行 docs、lint、typecheck、test、coverage、build、E2E。
-- [ ] 禁止脚本通过 `|| true` 吞掉编译、打包或 smoke test 失败。
+- [x] 禁止脚本通过 `|| true` 吞掉编译、打包或 smoke test 失败。
+
+**验证证据（2026-09-15）：** 核心包 coverage threshold 已从 0 提升为非零基线；`task-core/src/fsm.ts`、`shared-telemetry/src/redact.ts`、`agent-runtime/src/match.ts`、`agent-runtime/src/router.ts`、`skill-engine/src/render.ts` 均达到四项 100%。新增 FileSink 实时监听、logger 双写/trace 注入、span 文件映射和 crash-test 原子 marker 回归后，`pnpm -r --if-present test:coverage` 全量通过；当前 app-main 为 statements 85.74%、branches 73.68%、functions 90.11%、lines 85.74%，shared-telemetry 为 statements/lines 95.21%、branches 87.40%、functions 100%。
+
+app-ui 29 个文件 177 项全量测试通过，完整输出中的 React `act(...)` warning 已从 35 次降为 0；AgentPage 首次 `agent.list`/`applicationSkill.list`、SkillPage 首次 `skill.list`/`skillRoot.list`/`applicationSkill.list`、FlowPage 首次 task/timeline 读取均有精确调用次数断言，操作后刷新也禁止重复调用。
 
 **关联：** `test-case-catalog.md`、`coding-conventions.md`
 
@@ -409,7 +435,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 - [x] 修复 workspace `dist` 入口的干净构建顺序，禁止测试旧产物。
 - [x] 补齐 electron-builder 依赖、app-ui 产物和安装包资源。
-- [ ] 提供可移植的开发启动脚本，移除固定 `/tmp` Electron 包路径和无条件不安全参数。
+- [x] 提供可移植的开发启动脚本，移除固定 `/tmp` Electron 包路径和无条件不安全参数。
 - [ ] 验证 npm/npx CLI 分发和 Electron 安装包升级。
 - [ ] 完成 macOS、Windows、Linux，以及目标 Git/Jira/MCP/LLM 版本矩阵。
 - [ ] 建立性能基准并接入发版门禁。
@@ -418,10 +444,10 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ### TODO-P3-05 完成扩展平台集成
 
-- [ ] 按明确产品范围实现或移除 GitLab REST 目标。
-- [ ] 按明确产品范围实现或移除 GitHub REST 目标。
-- [ ] 按明确产品范围实现或移除 Gerrit 提交链路。
-- [ ] 对每个平台补认证、分页、错误、幂等和真实环境测试。
+- [x] 按明确产品范围实现或移除 GitLab REST 目标（ADR-018：从 v1 移除）。
+- [x] 按明确产品范围实现或移除 GitHub REST 目标（ADR-018：从 v1 移除）。
+- [x] 按明确产品范围实现或移除 Gerrit 提交链路（ADR-018：从 v1 移除）。
+- [x] 扩展平台已整体移出 v1；重新引入时必须按 ADR-018 补认证、分页、错误、幂等和真实环境测试。
 
 **关联：** `rest-api-endpoints.md`
 
@@ -463,10 +489,10 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ## 7. 当前验证基线
 
-- 仓库内 docs 检查、lint、typecheck 和现有 Vitest 测试可以通过。
-- 当前测试不等于真实 Electron/Jira/MCP/LLM/Git E2E。
-- 核心包 coverage threshold 仍为 0，不能作为发布门禁。
-- UI 测试仍存在异步 `act(...)` 警告。
-- 尚未完成三平台安装包、真实外部服务、性能和安全渗透验证。
+- 2026-09-15 当前工作树已重新通过 `pnpm docs:check`、`pnpm scripts:check`、`pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm -r --if-present test:coverage` 和 `pnpm -r --if-present build`；evaluation fixture、独立 typecheck、lint、17 项测试及 route/hallucination/arbitration/e2e 本地 gate 也已通过。
+- 当前测试不等于真实 Electron/Jira/MCP/LLM/Git E2E；本地 evaluation 使用 builtin fixture，不替代真实 Provider 或外部服务契约。
+- 核心包 coverage threshold 已为非零发布基线，但 CI clean-checkout、Playwright Electron E2E、MCP stub、Jira WireMock 和真实协议契约仍未在本地 dirty tree 上宣称完成。
+- app-ui 的 React `act(...)` 警告已从 35 次降为 0；AgentPage、SkillPage 和 FlowPage 的首次加载调用次数已有精确回归断言。
+- 尚未完成三平台安装包、真实外部服务、性能基准、Darwin 插件 sandbox 回归、真实 Provider Tool Call 及安全渗透验证。
 
 完成本清单中的条目时，应在对应条目下追加验证命令、测试名称、环境和结果日期，再将复选框改为 `[x]`。

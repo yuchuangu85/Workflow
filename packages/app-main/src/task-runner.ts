@@ -5,12 +5,14 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import * as zlib from "node:zlib";
+import { createHash } from "node:crypto";
 import { RepositoryWriteLocks } from "./repository-write-lock";
 import { TOPICS, TypedError } from "@jira/shared-ipc";
 import type { ProviderProfileSnapshot, ProviderProfileSnapshotService } from "@jira/core-config";
 import { createLogger } from "@jira/shared-telemetry";
 import type {
   AuditWriter,
+  CaseDao,
   TaskDao,
   TaskLogDao,
   TaskLogEvidenceInput,
@@ -19,7 +21,15 @@ import type {
   TicketDao,
 } from "@jira/core-storage";
 import type { JiraAttachment, JiraRestClient, JiraTicket } from "@jira/jira-client";
-import { arbitrate, analyzeLogs, approvalPayloadHash, createTask, downloadLogs, Pipeline, TaskFSM } from "@jira/task-core";
+import {
+  arbitrate,
+  analyzeLogs,
+  approvalPayloadHash,
+  createTask,
+  downloadLogs,
+  Pipeline,
+  TaskFSM,
+} from "@jira/task-core";
 import type {
   GateKind,
   GateManager,
@@ -141,6 +151,8 @@ export interface TaskRuntimeDeps {
   tasks: TaskDao;
   /** Durable, task-scoped raw-log/evidence storage for Toolbox reads. */
   taskLogs?: TaskLogDao;
+  /** Redacted long-term case memory used by routing, arbitration, distillation, and governance. */
+  cases?: CaseDao;
   audit: AuditWriter;
   gate: GateManager;
   jira?: JiraRestClient;
@@ -169,6 +181,8 @@ export interface TaskRuntimeDeps {
   validationLogRoot?: string;
   /** Captures one immutable Provider/Profile boundary for each task generation. */
   providerProfile?: ProviderProfileSnapshotService;
+  /** Re-hashes imported local Codex/Claude sources before a new task generation starts. */
+  localAgentSources?: LocalAgentSourcePreflight;
   /** 调度器回调：任务从暂停/排队变为可调度时触发。 */
   onQueueStateChanged?: (taskId: string) => void;
   /** 调度器回调：一次 pipeline 运行轮结束后触发，用于补位。 */
@@ -177,6 +191,37 @@ export interface TaskRuntimeDeps {
   beforeTaskNode?: (runner: TaskRunner) => boolean;
   /** Read-only preflight before an interrupted protocol-v1 checkpoint is admitted again. */
   recoveryValidator?: TaskRecoveryValidator;
+}
+
+export interface LocalAgentSourcePreflightResult {
+  id: string;
+  sourceStatus: "unchanged" | "changed" | "invalid" | "unavailable";
+}
+
+export interface LocalAgentSourcePreflight {
+  check(): readonly LocalAgentSourcePreflightResult[];
+}
+
+function assertLocalAgentSourcesCurrent(
+  deps: Pick<TaskRuntimeDeps, "audit" | "localAgentSources">,
+  context: { ticketKey: string; taskId?: string },
+): void {
+  const changed = (deps.localAgentSources?.check() ?? []).filter(
+    (source) => source.sourceStatus !== "unchanged",
+  );
+  if (changed.length === 0) return;
+  const sources = changed.map((source) => ({ id: source.id, status: source.sourceStatus }));
+  deps.audit.append({
+    actor: "system",
+    action: "local-agent.source-refresh-required",
+    taskId: context.taskId,
+    payload: { ticketKey: context.ticketKey, sources },
+  });
+  throw new TypedError(
+    "E_VALIDATION",
+    "本地 Codex/Claude 配置来源已变化或不可用，请在本地 Agent 设置中刷新并重新确认",
+    sources.map((source) => `${source.id}:${source.status}`).join(","),
+  );
 }
 
 export interface PendingApproval {
@@ -248,13 +293,22 @@ function parseOutput(json: string | undefined): Record<string, unknown> {
   }
 }
 
-function assertSuspectsInRepository(suspects: AgentResult["suspects"], repository: SourceRepository): void {
+function assertSuspectsInRepository(
+  suspects: AgentResult["suspects"],
+  repository: SourceRepository,
+): void {
   const lexicalRoot = path.resolve(repository.path);
   const realRoot = fs.realpathSync(lexicalRoot);
   for (const suspect of suspects) {
     const full = path.resolve(lexicalRoot, suspect.file);
     const lexicalRelative = path.relative(lexicalRoot, full);
-    if (lexicalRelative === ".." || lexicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(lexicalRelative) || suspect.file === ".git" || suspect.file.startsWith(".git/")) {
+    if (
+      lexicalRelative === ".." ||
+      lexicalRelative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(lexicalRelative) ||
+      suspect.file === ".git" ||
+      suspect.file.startsWith(".git/")
+    ) {
       throw new TypedError("E_VALIDATION", `源码嫌疑点越过仓库边界: ${suspect.file}`);
     }
     let stat: fs.Stats;
@@ -266,12 +320,20 @@ function assertSuspectsInRepository(suspects: AgentResult["suspects"], repositor
       throw new TypedError("E_NOT_FOUND", `源码嫌疑文件不存在: ${suspect.file}`);
     }
     const realRelative = path.relative(realRoot, realFile);
-    if (realRelative === ".." || realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) {
+    if (
+      realRelative === ".." ||
+      realRelative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(realRelative)
+    ) {
       throw new TypedError("E_VALIDATION", `源码嫌疑点通过符号链接越过仓库边界: ${suspect.file}`);
     }
     if (!stat.isFile()) throw new TypedError("E_VALIDATION", `源码嫌疑点不是文件: ${suspect.file}`);
     const lineCount = fs.readFileSync(realFile, "utf8").split("\n").length;
-    if (suspect.line > lineCount) throw new TypedError("E_VALIDATION", `源码嫌疑行号超出文件范围: ${suspect.file}:${suspect.line}`);
+    if (suspect.line > lineCount)
+      throw new TypedError(
+        "E_VALIDATION",
+        `源码嫌疑行号超出文件范围: ${suspect.file}:${suspect.line}`,
+      );
   }
 }
 
@@ -371,7 +433,12 @@ export class TaskRunner {
     if (!taskLogs) return;
     const relativeFile = (file: string): string => {
       const relative = path.relative(downloadDir, file).split(path.sep).join("/");
-      if (!relative || relative.startsWith("../") || path.isAbsolute(relative) || relative.includes("\\"))
+      if (
+        !relative ||
+        relative.startsWith("../") ||
+        path.isAbsolute(relative) ||
+        relative.includes("\\")
+      )
         throw new TypedError("E_VALIDATION", "日志文件不在任务下载目录内");
       return relative;
     };
@@ -388,8 +455,21 @@ export class TaskRunner {
     const sourceFile = files[0]?.sourceFile ?? "analysis/summary.log";
     const ts = updatedAt;
     const evidence: TaskLogEvidenceInput[] = [];
-    const add = (type: string, ref: string, excerpt: string, extra: Partial<TaskLogEvidenceInput> = {}) => {
-      evidence.push({ type, ref, line: 1, sourceFile, ts, excerpt: excerpt.slice(0, 2_000), ...extra });
+    const add = (
+      type: string,
+      ref: string,
+      excerpt: string,
+      extra: Partial<TaskLogEvidenceInput> = {},
+    ) => {
+      evidence.push({
+        type,
+        ref,
+        line: 1,
+        sourceFile,
+        ts,
+        excerpt: excerpt.slice(0, 2_000),
+        ...extra,
+      });
     };
     for (const [index, value] of (result.evidence.exceptionType ?? []).entries())
       add("exception", `exception:${value}:${index}`, value, { exceptionType: value });
@@ -403,19 +483,169 @@ export class TaskRunner {
     taskLogs.replaceTaskEvidence(this.state.id, evidence);
   }
 
+  /** Recall at most three redacted cases. Raw logs, host paths, and user identity never enter case memory. */
+  private recallCases(): Array<{
+    id: string;
+    category: string;
+    rootCause: string;
+    solution: string;
+    outcome: string;
+    routeDecision: Record<string, unknown>;
+  }> {
+    const cached = this.output.caseMemory;
+    if (Array.isArray(cached))
+      return cached as Array<{
+        id: string;
+        category: string;
+        rootCause: string;
+        solution: string;
+        outcome: string;
+        routeDecision: Record<string, unknown>;
+      }>;
+    if (!this.deps.cases) return [];
+    const ticket = this.output.ticket as JiraTicket | undefined;
+    const evidence = this.output.evidence as EvidenceBundle | undefined;
+    const query = [
+      ticket?.title,
+      ticket?.type,
+      evidence?.summary,
+      ...(evidence?.exceptionType ?? []),
+      ...(evidence?.errorCodes ?? []),
+      ...(evidence?.keywords ?? []),
+    ]
+      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+      .join(" ")
+      .slice(0, 200);
+    const recalled = this.deps.cases
+      .searchRanked(query, { topK: 3, threshold: 0.1 })
+      .map((item) => ({
+        id: item.id,
+        category: item.category,
+        rootCause: item.rootCause,
+        solution: item.solution,
+        outcome: item.outcome,
+        routeDecision: item.routeDecision,
+      }));
+    const now = new Date().toISOString();
+    for (const item of recalled) this.deps.cases.recordHit(item.id, now);
+    this.output.caseMemory = recalled;
+    this.deps.audit.append({
+      actor: "system",
+      action: "case.recalled",
+      taskId: this.state.id,
+      payload: {
+        queryTerms: query.split(/\s+/).length,
+        caseIds: recalled.map((item) => item.id),
+        count: recalled.length,
+      },
+    });
+    return recalled;
+  }
+
+  private distillCompletedCase(): void {
+    if (!this.deps.cases) return;
+    const plan = this.output.plan as Record<string, unknown> | undefined;
+    const validation = this.output.validation as { passed?: unknown } | undefined;
+    if (!plan || validation?.passed !== true) return;
+    const summary = typeof plan.summary === "string" ? plan.summary : "Verified repair";
+    const rootCause = typeof plan.rootCause === "string" ? plan.rootCause : summary;
+    const strategy = typeof plan.strategy === "string" ? plan.strategy : summary;
+    const route = this.output.route as { agents?: unknown; evidenceRefs?: unknown } | undefined;
+    const agents = Array.isArray(route?.agents)
+      ? route.agents.filter((value): value is string => typeof value === "string")
+      : [];
+    const evidence = this.output.evidence as EvidenceBundle | undefined;
+    const signatureParts = [
+      ...(evidence?.exceptionType ?? []),
+      ...(evidence?.errorCodes ?? []),
+      ...(evidence?.source ?? []),
+      ...(evidence?.refs ?? []),
+    ].slice(0, 20);
+    const evidenceSignature = createHash("sha256")
+      .update(signatureParts.sort().join("\n") || summary)
+      .digest("hex");
+    const id = `case-${createHash("sha256").update(this.state.id).digest("hex").slice(0, 24)}`;
+    const createdAt = new Date().toISOString();
+    const caseId = this.deps.cases.distill({
+      id,
+      evidenceSignature,
+      category: agents[0] ?? "general",
+      summary: summary.slice(0, 1_000),
+      rootCause: rootCause.slice(0, 4_000),
+      solution: strategy.slice(0, 4_000),
+      outcome: "verified",
+      tags: [...new Set(agents)].slice(0, 20),
+      routeDecision: {
+        primary: agents,
+        evidenceRefs: Array.isArray(route?.evidenceRefs) ? route.evidenceRefs : [],
+      },
+      createdAt,
+    });
+    const stored = this.deps.cases.adjustQuality(caseId, 3, createdAt);
+    this.deps.audit.append({
+      actor: "system",
+      action: "case.saved",
+      taskId: this.state.id,
+      payload: {
+        caseId,
+        quality: stored?.quality ?? 3,
+        source: "auto",
+        evidenceSignature,
+        distilledFromTask: this.state.id,
+      },
+    });
+  }
+
   /** Every analysis path, including human feedback, uses the same repair boundary. */
-  private acceptAgentResults(results: AgentResult[], sourceRepository: SourceRepository): AgentResult {
+  private acceptAgentResults(
+    results: AgentResult[],
+    sourceRepository: SourceRepository,
+  ): AgentResult {
     const rawEvidence = (this.output.evidence ?? {}) as EvidenceBundle;
-    const evidence = { ...rawEvidence, refs: [...new Set([...(rawEvidence.refs ?? []), ...(this.deps.agentExecution?.evidenceRefs?.(this.state.id) ?? [])])] };
-    const validResults = results.map(result => validateAgentResult(result, {
-      repositoryId: sourceRepository.id, evidence, ticket: { key: this.state.ticketKey },
-    }));
-    for (const result of validResults) assertSuspectsInRepository(result.suspects, sourceRepository);
-    const arbitration = arbitrate({ results: validResults });
+    const evidence = {
+      ...rawEvidence,
+      refs: [
+        ...new Set([
+          ...(rawEvidence.refs ?? []),
+          ...(this.deps.agentExecution?.evidenceRefs?.(this.state.id) ?? []),
+        ]),
+      ],
+    };
+    const validResults = results.map((result) =>
+      validateAgentResult(result, {
+        repositoryId: sourceRepository.id,
+        evidence,
+        ticket: { key: this.state.ticketKey },
+      }),
+    );
+    for (const result of validResults)
+      assertSuspectsInRepository(result.suspects, sourceRepository);
+    const recalled = this.recallCases();
+    const caseSimilarity = new Map<string, number>();
+    for (const result of validResults) {
+      let score = 0;
+      for (const item of recalled) {
+        const primary = Array.isArray(item.routeDecision.primary) ? item.routeDecision.primary : [];
+        if (primary.includes(result.agentId)) score = Math.max(score, 1);
+        else if (item.category === result.agentId || result.agentId.includes(item.category))
+          score = Math.max(score, 0.7);
+      }
+      caseSimilarity.set(result.agentId, score);
+    }
+    const arbitration = arbitrate({ results: validResults, caseSimilarity });
     if (!arbitration.winner) throw new TypedError("E_VALIDATION", "Agent 仲裁没有可用结果");
     this.output.evidence = evidence;
-    this.output.arbitration = { scores: arbitration.scores, reason: arbitration.reason };
-    this.deps.audit.append({ actor: "system", action: "agent.arbitrated", taskId: this.state.id, payload: this.output.arbitration });
+    this.output.arbitration = {
+      scores: arbitration.scores,
+      reason: arbitration.reason,
+      caseIds: recalled.map((item) => item.id),
+    };
+    this.deps.audit.append({
+      actor: "system",
+      action: "agent.arbitrated",
+      taskId: this.state.id,
+      payload: this.output.arbitration,
+    });
     this.output.agentResults = validResults;
     this.output.agentResult = arbitration.winner;
     this.output.suspects = arbitration.winner.suspects;
@@ -427,9 +657,18 @@ export class TaskRunner {
     history?: AgentExecutionInput["history"],
   ): AgentExecutionInput {
     const ticket = this.output.ticket as JiraTicket | undefined;
-    const evidence = (this.output.evidence ?? {
+    const baseEvidence = (this.output.evidence ?? {
       summary: "尚未收集到日志证据，依据工单描述进行源码分析。",
     }) as EvidenceBundle;
+    const recalled = this.recallCases();
+    const memorySummary =
+      recalled.length === 0
+        ? ""
+        : `\n历史案例（仅脱敏摘要）:\n${recalled.map((item) => `- ${item.id}: 根因 ${item.rootCause}; 方案 ${item.solution}; 结果 ${item.outcome}`).join("\n")}`;
+    const evidence: EvidenceBundle = {
+      ...baseEvidence,
+      summary: `${baseEvidence.summary ?? ""}${memorySummary}`.slice(0, 8_000),
+    };
     const runtimeCheckpoint = this.output.agentRuntime as
       { runId?: unknown; threadId?: unknown; status?: unknown } | undefined;
     const runtimeRecovery =
@@ -501,17 +740,30 @@ export class TaskRunner {
       this.output.effectProtocolVersion = 1;
       this.output.effectAttempt = 0;
     }
-    if (this.output.controlRequest === "abort" && state.phase !== "DONE" && state.phase !== "FAILED") {
+    if (
+      this.output.controlRequest === "abort" &&
+      state.phase !== "DONE" &&
+      state.phase !== "FAILED"
+    ) {
       state.status = "ABORTED";
       this.queueState = "PAUSED_BY_USER";
     }
-    if (this.output.controlRequest === "pause" && state.status === "RUNNING" && state.phase !== "DONE" && state.phase !== "FAILED") {
+    if (
+      this.output.controlRequest === "pause" &&
+      state.status === "RUNNING" &&
+      state.phase !== "DONE" &&
+      state.phase !== "FAILED"
+    ) {
       state.status = "PAUSED";
       this.queueState = "PAUSED_BY_USER";
     }
     delete this.output.controlRequest;
     const restoredWalkOrder = this.output.walkOrderRequest ?? this.output.walkOrder;
-    if (restoredWalkOrder && typeof restoredWalkOrder === "object" && !Array.isArray(restoredWalkOrder)) {
+    if (
+      restoredWalkOrder &&
+      typeof restoredWalkOrder === "object" &&
+      !Array.isArray(restoredWalkOrder)
+    ) {
       this.walkOrder = restoredWalkOrder as WalkOrderRequest;
     }
     this.pending = checkpoint.pending ?? null;
@@ -597,7 +849,8 @@ export class TaskRunner {
       // 否则重启后归档行会被误还原成 PAUSED。
       queue_state: this.state.status === "ABORTED" ? "ABORTED" : this.queueState,
       workspace:
-        typeof (this.output.repairWorkspace as { workspace?: unknown } | undefined)?.workspace === "string"
+        typeof (this.output.repairWorkspace as { workspace?: unknown } | undefined)?.workspace ===
+        "string"
           ? (this.output.repairWorkspace as { workspace: string }).workspace
           : null,
       source_repos: JSON.stringify(
@@ -606,7 +859,8 @@ export class TaskRunner {
           : [],
       ),
       branch:
-        typeof (this.output.repairWorkspace as { branch?: unknown } | undefined)?.branch === "string"
+        typeof (this.output.repairWorkspace as { branch?: unknown } | undefined)?.branch ===
+        "string"
           ? (this.output.repairWorkspace as { branch: string }).branch
           : null,
       node_index: this.state.nodeIndex,
@@ -652,13 +906,26 @@ export class TaskRunner {
     return value;
   }
 
-  private effect<T>(kind: string, request: unknown, execute: (key: string) => Promise<T>, reconcile?: (key: string) => Promise<T | null>): Promise<T> {
+  private effect<T>(
+    kind: string,
+    request: unknown,
+    execute: (key: string) => Promise<T>,
+    reconcile?: (key: string) => Promise<T | null>,
+  ): Promise<T> {
     if (this.output.effectProtocolVersion !== 1) {
-      return Promise.reject(new TypedError("E_TASK_STATE", "旧任务缺少持久化副作用协议标记，无法排除历史写入；已阻止自动发送，请人工核对"));
+      return Promise.reject(
+        new TypedError(
+          "E_TASK_STATE",
+          "旧任务缺少持久化副作用协议标记，无法排除历史写入；已阻止自动发送，请人工核对",
+        ),
+      );
     }
     this.persist();
     return new TaskEffects(this.deps.tasks, this.state.id, this.effectAttempt).run({
-      kind, request, execute, reconcile,
+      kind,
+      request,
+      execute,
+      reconcile,
       checkpoint: { phase: this.state.phase, nodeIndex: this.state.nodeIndex },
     });
   }
@@ -668,7 +935,9 @@ export class TaskRunner {
       this.state.id,
       kind,
       payload,
-      bindingPayload === undefined ? undefined : { taskId: this.state.id, kind, payload: bindingPayload },
+      bindingPayload === undefined
+        ? undefined
+        : { taskId: this.state.id, kind, payload: bindingPayload },
     );
     const pending = { approvalId: rec.approvalId, gate: kind, payload } satisfies PendingApproval;
     this.pending = pending;
@@ -691,7 +960,9 @@ export class TaskRunner {
         ? (approvedGates as Record<string, unknown>)[kind]
         : undefined;
     const approvalId =
-      marker && typeof marker === "object" && typeof (marker as { approvalId?: unknown }).approvalId === "string"
+      marker &&
+      typeof marker === "object" &&
+      typeof (marker as { approvalId?: unknown }).approvalId === "string"
         ? (marker as { approvalId: string }).approvalId
         : undefined;
     if (!approvalId) {
@@ -703,7 +974,11 @@ export class TaskRunner {
       });
       throw new TypedError("E_GATE_REQUIRED", `缺少 ${kind} 审批凭证`);
     }
-    this.deps.gate.consume(approvalId, { taskId: this.state.id, kind, payloadHash: approvalPayloadHash(payload) });
+    this.deps.gate.consume(approvalId, {
+      taskId: this.state.id,
+      kind,
+      payloadHash: approvalPayloadHash(payload),
+    });
   }
 
   private planApprovalPayload(): Record<string, unknown> {
@@ -753,8 +1028,15 @@ export class TaskRunner {
         rootCause: typeof plan?.rootCause === "string" ? plan.rootCause : "",
         files: plan?.files ?? [],
       },
-      evidence: { summary: evidence?.summary ?? "", refs: (this.output.evidence as { refs?: unknown } | undefined)?.refs ?? [] },
-      verify: { verifier: "workflow", testResult: "", passed: Boolean((this.output.validation as { passed?: unknown } | undefined)?.passed) },
+      evidence: {
+        summary: evidence?.summary ?? "",
+        refs: (this.output.evidence as { refs?: unknown } | undefined)?.refs ?? [],
+      },
+      verify: {
+        verifier: "workflow",
+        testResult: "",
+        passed: Boolean((this.output.validation as { passed?: unknown } | undefined)?.passed),
+      },
       commit: commit ?? {},
       runtime: { now: new Date().toISOString(), user: "dev", clientVersion: "0.1.0" },
       // 提交规则字段（commit skill rules 引用 subject）
@@ -951,7 +1233,8 @@ export class TaskRunner {
             this.agentInput(sourceRepository),
             [...new Set(agentIds)],
           );
-          if (results.length === 0) throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
+          if (results.length === 0)
+            throw new TypedError("E_NOT_FOUND", "未找到可执行的已启用 Agent");
           const winner = this.acceptAgentResults(results, sourceRepository);
           const validResults = this.output.agentResults as AgentResult[];
           this.deps.audit.append({
@@ -982,7 +1265,8 @@ export class TaskRunner {
         run: async () => {
           const sourceRepository = this.output.sourceRepository as SourceRepository | undefined;
           const agentResult = this.output.agentResult as AgentResult | undefined;
-          if (!sourceRepository || !agentResult) throw new TypedError("E_VALIDATION", "缺少源码仓库或 AgentResult");
+          if (!sourceRepository || !agentResult)
+            throw new TypedError("E_VALIDATION", "缺少源码仓库或 AgentResult");
           const validated = validateAgentResult(agentResult, {
             repositoryId: sourceRepository.id,
             ticket: { key: this.state.ticketKey },
@@ -1004,13 +1288,22 @@ export class TaskRunner {
             revision: 1,
           };
           this.output.planConversation = [
-            { role: "assistant", content: planDraft.summary, revision: 1, createdAt: new Date().toISOString() } satisfies PlanConversationMessage,
+            {
+              role: "assistant",
+              content: planDraft.summary,
+              revision: 1,
+              createdAt: new Date().toISOString(),
+            } satisfies PlanConversationMessage,
           ];
           this.deps.audit.append({
             actor: "system",
             action: "agent.plan.validated",
             taskId: this.state.id,
-            payload: { agentId: validated.agentId, files: planDraft.files, evidenceRefs: validated.evidenceRefs },
+            payload: {
+              agentId: validated.agentId,
+              files: planDraft.files,
+              evidenceRefs: validated.evidenceRefs,
+            },
           });
           this.requestPlanApproval();
           return { nextPhase: "PLAN_READY", waitingHuman: true };
@@ -1028,18 +1321,29 @@ export class TaskRunner {
           const repair = this.deps.repairWorkspace;
           const repository = this.output.sourceRepository as SourceRepository | undefined;
           const plan = this.output.plan as { files?: unknown; patch?: unknown } | undefined;
-          if (!repair || !repository) throw new TypedError("E_AUTH", "未配置隔离修复工作区或源码仓库");
-          const files = Array.isArray(plan?.files) ? plan.files.filter((file): file is string => typeof file === "string") : [];
+          if (!repair || !repository)
+            throw new TypedError("E_AUTH", "未配置隔离修复工作区或源码仓库");
+          const files = Array.isArray(plan?.files)
+            ? plan.files.filter((file): file is string => typeof file === "string")
+            : [];
           if (!files.length || typeof plan?.patch !== "string" || !plan.patch.trim()) {
             throw new TypedError("E_VALIDATION", "修复方案缺少真实文件范围或 patch");
           }
           const patch = plan.patch;
-          const { workspace, diff } = await this.effect("repair-patch", { repository, files, patch }, async () => {
-            this.consumeApprovedGate("G1", this.planApprovalPayload());
-            const workspace = await repair.prepare({ taskId: this.state.id, repository, allowedFiles: files });
-            const diff = await repair.applyPatch({ workspace, patch, allowedFiles: files });
-            return { workspace, diff };
-          });
+          const { workspace, diff } = await this.effect(
+            "repair-patch",
+            { repository, files, patch },
+            async () => {
+              this.consumeApprovedGate("G1", this.planApprovalPayload());
+              const workspace = await repair.prepare({
+                taskId: this.state.id,
+                repository,
+                allowedFiles: files,
+              });
+              const diff = await repair.applyPatch({ workspace, patch, allowedFiles: files });
+              return { workspace, diff };
+            },
+          );
           this.output.repairWorkspace = workspace;
           this.output.patch = diff;
           this.output.diffStat = diff.stat;
@@ -1048,7 +1352,14 @@ export class TaskRunner {
             actor: "system",
             action: "repair.patch.applied",
             taskId: this.state.id,
-            payload: { workspace: workspace.workspace, branch: workspace.branch, baseHead: workspace.baseHead, files: diff.files, sha256: diff.sha256, stat: diff.stat },
+            payload: {
+              workspace: workspace.workspace,
+              branch: workspace.branch,
+              baseHead: workspace.baseHead,
+              files: diff.files,
+              sha256: diff.sha256,
+              stat: diff.stat,
+            },
           });
           return { nextPhase: "FIXING" };
         },
@@ -1061,11 +1372,15 @@ export class TaskRunner {
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
           const plan = this.output.plan as { files?: unknown } | undefined;
           if (!repair || !workspace) throw new TypedError("E_VALIDATION", "缺少隔离工作区检查点");
-          const allowed = Array.isArray(plan?.files) ? plan.files.filter((file): file is string => typeof file === "string") : [];
+          const allowed = Array.isArray(plan?.files)
+            ? plan.files.filter((file): file is string => typeof file === "string")
+            : [];
           const diff = await repair.diff({ workspace });
-          if (!diff.files.length || diff.patch.trim().length === 0) throw new TypedError("E_VALIDATION", "修复未产生真实 diff");
+          if (!diff.files.length || diff.patch.trim().length === 0)
+            throw new TypedError("E_VALIDATION", "修复未产生真实 diff");
           const allowedSet = new Set(allowed);
-          if (diff.files.some((file) => !allowedSet.has(file))) throw new TypedError("E_VALIDATION", "修复 diff 超出批准文件范围");
+          if (diff.files.some((file) => !allowedSet.has(file)))
+            throw new TypedError("E_VALIDATION", "修复 diff 超出批准文件范围");
           this.output.patch = diff;
           this.output.diffStat = diff.stat;
           this.output.fileChanges = diff.files;
@@ -1078,7 +1393,8 @@ export class TaskRunner {
         run: async () => {
           const diff = this.output.patch as RepairDiff | undefined;
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
-          if (!diff?.patch || !diff.files.length || !workspace) throw new TypedError("E_VALIDATION", "没有可供 G2 审批的真实 diff");
+          if (!diff?.patch || !diff.files.length || !workspace)
+            throw new TypedError("E_VALIDATION", "没有可供 G2 审批的真实 diff");
           const bindingPayload = {
             gate: "G2",
             taskId: this.state.id,
@@ -1091,7 +1407,13 @@ export class TaskRunner {
           };
           this.gateRequest(
             "G2",
-            { ...bindingPayload, title: "确认提交", diffStat: diff.stat, diffPreview: diff.patch, plan: this.output.plan },
+            {
+              ...bindingPayload,
+              title: "确认提交",
+              diffStat: diff.stat,
+              diffPreview: diff.patch,
+              plan: this.output.plan,
+            },
             bindingPayload,
           );
           return { nextPhase: "COMMITTED", waitingHuman: true };
@@ -1105,35 +1427,61 @@ export class TaskRunner {
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
           const plan = this.output.plan as { files?: unknown } | undefined;
           if (!repair || !workspace) throw new TypedError("E_VALIDATION", "缺少隔离工作区");
-          const files = Array.isArray(plan?.files) ? plan.files.filter((file): file is string => typeof file === "string") : [];
+          const files = Array.isArray(plan?.files)
+            ? plan.files.filter((file): file is string => typeof file === "string")
+            : [];
           const ctx = this.skillContext();
           const skill = this.deps.skillStore?.resolve("n12.commit");
           let message: string;
           if (skill) {
             const rendered = renderAndValidate(skill, ctx);
-            this.output.commitSkill = { id: skill.id, ok: rendered.ok, attempts: rendered.attempts, errors: rendered.errors };
-            if (!rendered.ok) throw new TypedError("E_VALIDATION", "commit skill 校验失败: " + rendered.errors.map((e) => e.field + ":" + e.message).join("; "));
+            this.output.commitSkill = {
+              id: skill.id,
+              ok: rendered.ok,
+              attempts: rendered.attempts,
+              errors: rendered.errors,
+            };
+            if (!rendered.ok)
+              throw new TypedError(
+                "E_VALIDATION",
+                "commit skill 校验失败: " +
+                  rendered.errors.map((e) => e.field + ":" + e.message).join("; "),
+              );
             message = rendered.output;
           } else {
-            const summary = typeof (this.output.plan as { summary?: unknown } | undefined)?.summary === "string" ? (this.output.plan as { summary: string }).summary : "修复";
+            const summary =
+              typeof (this.output.plan as { summary?: unknown } | undefined)?.summary === "string"
+                ? (this.output.plan as { summary: string }).summary
+                : "修复";
             message = `fix(${key}): ${summary}`;
           }
           const currentDiff = this.output.patch as RepairDiff;
-          const commit = await this.effect("commit", { workspace, message, files, patchSha256: currentDiff.sha256 }, async (operationKey) => {
-            this.consumeApprovedGate("G2", {
-              gate: "G2",
-              taskId: this.state.id,
-              repositoryId: workspace.repositoryId,
-              workspace: workspace.workspace,
-              baseHead: workspace.baseHead,
-              branch: workspace.branch,
-              files: currentDiff.files,
-              patchSha256: currentDiff.sha256,
-            });
-            return repair.commit({ workspace, message, allowedFiles: files, operationKey });
-          }, (operationKey) => repair.reconcileCommit?.({ workspace, operationKey }) ?? Promise.resolve(null));
+          const commit = await this.effect(
+            "commit",
+            { workspace, message, files, patchSha256: currentDiff.sha256 },
+            async (operationKey) => {
+              this.consumeApprovedGate("G2", {
+                gate: "G2",
+                taskId: this.state.id,
+                repositoryId: workspace.repositoryId,
+                workspace: workspace.workspace,
+                baseHead: workspace.baseHead,
+                branch: workspace.branch,
+                files: currentDiff.files,
+                patchSha256: currentDiff.sha256,
+              });
+              return repair.commit({ workspace, message, allowedFiles: files, operationKey });
+            },
+            (operationKey) =>
+              repair.reconcileCommit?.({ workspace, operationKey }) ?? Promise.resolve(null),
+          );
           this.output.commit = commit;
-          this.deps.audit.append({ actor: "system", action: "repair.commit.created", taskId: this.state.id, payload: commit });
+          this.deps.audit.append({
+            actor: "system",
+            action: "repair.commit.created",
+            taskId: this.state.id,
+            payload: commit,
+          });
           return { nextPhase: "PUSHED" };
         },
         retries: 0,
@@ -1144,9 +1492,11 @@ export class TaskRunner {
         run: async () => {
           const commit = this.output.commit as RepairCommit | undefined;
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
-          if (!commit || !/^[0-9a-f]{40}$/.test(commit.hash) || commit.hash.startsWith("dev-")) throw new TypedError("E_VALIDATION", "缺少真实 commit，不能请求 G3");
+          if (!commit || !/^[0-9a-f]{40}$/.test(commit.hash) || commit.hash.startsWith("dev-"))
+            throw new TypedError("E_VALIDATION", "缺少真实 commit，不能请求 G3");
           if (!workspace) throw new TypedError("E_VALIDATION", "缺少隔离工作区，不能请求 G3");
-          if (!workspace.remoteUrl) throw new TypedError("E_VALIDATION", "隔离工作区缺少持久化 remote URL，不能请求 G3");
+          if (!workspace.remoteUrl)
+            throw new TypedError("E_VALIDATION", "隔离工作区缺少持久化 remote URL，不能请求 G3");
           const bindingPayload = {
             gate: "G3",
             taskId: this.state.id,
@@ -1166,22 +1516,39 @@ export class TaskRunner {
           const repair = this.deps.repairWorkspace;
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
           const commit = this.output.commit as RepairCommit | undefined;
-          if (!repair || !workspace || !commit) throw new TypedError("E_VALIDATION", "缺少推送前置结果");
-          if (!workspace.remoteUrl) throw new TypedError("E_VALIDATION", "隔离工作区缺少持久化 remote URL，不能推送");
-          const request = { workspace, remote: workspace.remote, branch: workspace.branch, commitHash: commit.hash };
-          const pushed = await this.effect("push", request, async () => {
-            this.consumeApprovedGate("G3", {
-              gate: "G3",
-              taskId: this.state.id,
-              commitHash: commit.hash,
-              remote: workspace.remote,
-              remoteUrl: workspace.remoteUrl,
-              branch: workspace.branch,
-            });
-            return repair.push(request);
-          }, () => repair.reconcilePush?.(request) ?? Promise.resolve(null));
+          if (!repair || !workspace || !commit)
+            throw new TypedError("E_VALIDATION", "缺少推送前置结果");
+          if (!workspace.remoteUrl)
+            throw new TypedError("E_VALIDATION", "隔离工作区缺少持久化 remote URL，不能推送");
+          const request = {
+            workspace,
+            remote: workspace.remote,
+            branch: workspace.branch,
+            commitHash: commit.hash,
+          };
+          const pushed = await this.effect(
+            "push",
+            request,
+            async () => {
+              this.consumeApprovedGate("G3", {
+                gate: "G3",
+                taskId: this.state.id,
+                commitHash: commit.hash,
+                remote: workspace.remote,
+                remoteUrl: workspace.remoteUrl,
+                branch: workspace.branch,
+              });
+              return repair.push(request);
+            },
+            () => repair.reconcilePush?.(request) ?? Promise.resolve(null),
+          );
           this.output.push = pushed;
-          this.deps.audit.append({ actor: "system", action: "repair.push.completed", taskId: this.state.id, payload: pushed });
+          this.deps.audit.append({
+            actor: "system",
+            action: "repair.push.completed",
+            taskId: this.state.id,
+            payload: pushed,
+          });
           return { nextPhase: "VERIFYING" };
         },
         retries: 0,
@@ -1194,17 +1561,49 @@ export class TaskRunner {
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
           const commands = this.deps.validationCommands?.() ?? [];
           if (!runner || !workspace) throw new TypedError("E_AUTH", "未配置验证执行器或隔离工作区");
-          const result = await runner.run({ taskId: this.state.id, cwd: workspace.workspace, commands, logRoot: this.deps.validationLogRoot ?? this.downloadRoot() });
+          const result = await runner.run({
+            taskId: this.state.id,
+            cwd: workspace.workspace,
+            commands,
+            logRoot: this.deps.validationLogRoot ?? this.downloadRoot(),
+          });
           this.output.validation = result;
           this.output.verify = {
             verifier: "configured-command",
             passed: result.passed,
             commands: result.commands,
-            testResult: result.commands.map((command) => `${command.command} exit=${command.exitCode}`).join("; "),
+            testResult: result.commands
+              .map((command) => `${command.command} exit=${command.exitCode}`)
+              .join("; "),
           };
-          this.deps.audit.append({ actor: "system", action: "repair.validation.completed", taskId: this.state.id, payload: { passed: result.passed, commands: result.commands.map((command) => ({ command: command.command, args: command.args, cwd: command.cwd, exitCode: command.exitCode, durationMs: command.durationMs, logFile: command.logFile, passed: command.passed })) } });
+          this.deps.audit.append({
+            actor: "system",
+            action: "repair.validation.completed",
+            taskId: this.state.id,
+            payload: {
+              passed: result.passed,
+              commands: result.commands.map((command) => ({
+                command: command.command,
+                args: command.args,
+                cwd: command.cwd,
+                exitCode: command.exitCode,
+                durationMs: command.durationMs,
+                logFile: command.logFile,
+                passed: command.passed,
+              })),
+            },
+          });
           if (!result.passed) throw new TypedError("E_VALIDATION", "自动验证命令失败，不能进入 G4");
-          this.pending = { approvalId: "verify_" + this.state.id, gate: "VERIFY", payload: { gate: "VERIFY", title: "人工验证", automated: result, checklist: ["配置验证命令通过", "检查真实 diff 和运行结果"] } };
+          this.pending = {
+            approvalId: "verify_" + this.state.id,
+            gate: "VERIFY",
+            payload: {
+              gate: "VERIFY",
+              title: "人工验证",
+              automated: result,
+              checklist: ["配置验证命令通过", "检查真实 diff 和运行结果"],
+            },
+          };
           return { nextPhase: "VERIFIED", waitingHuman: true };
         },
       },
@@ -1215,8 +1614,16 @@ export class TaskRunner {
           const validation = this.output.validation as { passed?: unknown } | undefined;
           const commit = this.output.commit as RepairCommit | undefined;
           const pushed = this.output.push as { commitHash?: unknown } | undefined;
-          if (validation?.passed !== true || !commit || !pushed || pushed.commitHash !== commit.hash) {
-            throw new TypedError("E_GATE_REQUIRED", "真实验证、commit 和 push 未全部成功，不能请求 G4");
+          if (
+            validation?.passed !== true ||
+            !commit ||
+            !pushed ||
+            pushed.commitHash !== commit.hash
+          ) {
+            throw new TypedError(
+              "E_GATE_REQUIRED",
+              "真实验证、commit 和 push 未全部成功，不能请求 G4",
+            );
           }
           const transitions = await jira().getTransitions(key);
           const skill = this.deps.skillStore?.resolve("n16.transition");
@@ -1253,15 +1660,31 @@ export class TaskRunner {
           }
           const order = this.walkOrder;
           const signal = this.activeRunAbortController?.signal;
-          const request = { key: order.key, transitionId: order.transitionId, resolution: order.resolution, comment: order.comment, fixVersions: order.fixVersions };
-          const result = await this.effect("jira-transition", request, async (idempotencyKey) => {
-            const transitioned = await this.deps.workflow!.transition({ ...order, idempotencyKey, signal });
-            if (signal?.aborted || this.controlRequest === "abort") {
-              throw new DOMException("The operation was aborted", "AbortError");
-            }
-            return transitioned;
-          }, () => this.deps.workflow!.reconcileTransition({ ...order, signal }));
+          const request = {
+            key: order.key,
+            transitionId: order.transitionId,
+            resolution: order.resolution,
+            comment: order.comment,
+            fixVersions: order.fixVersions,
+          };
+          const result = await this.effect(
+            "jira-transition",
+            request,
+            async (idempotencyKey) => {
+              const transitioned = await this.deps.workflow!.transition({
+                ...order,
+                idempotencyKey,
+                signal,
+              });
+              if (signal?.aborted || this.controlRequest === "abort") {
+                throw new DOMException("The operation was aborted", "AbortError");
+              }
+              return transitioned;
+            },
+            () => this.deps.workflow!.reconcileTransition({ ...order, signal }),
+          );
           this.output.walkOrder = result;
+          this.distillCompletedCase();
           return { nextPhase: "DONE" };
         },
         retries: 0,
@@ -1281,33 +1704,41 @@ export class TaskRunner {
     // Install the run-scoped controller before invoking nodes or synchronous event callbacks.
     const abortController = new AbortController();
     this.activeRunAbortController = abortController;
-    const flight = Promise.resolve().then(async () => {
-      try {
-        await this.pipeline.run();
-        return this.state;
-      } finally {
-        if (!this.isTerminal) {
-          if (this.controlRequest === "abort") this.fsm.abort(this.abortReason);
-          else if (this.controlRequest === "pause" && this.state.status !== "PAUSED") this.fsm.pause();
+    const flight = Promise.resolve()
+      .then(async () => {
+        try {
+          await this.pipeline.run();
+          return this.state;
+        } finally {
+          if (!this.isTerminal) {
+            if (this.controlRequest === "abort") this.fsm.abort(this.abortReason);
+            else if (this.controlRequest === "pause" && this.state.status !== "PAUSED")
+              this.fsm.pause();
+          }
+          if (this.state.status !== "RUNNING") this.queueState = "PAUSED_BY_USER";
+          this.controlRequest = null;
+          delete this.output.controlRequest;
+          this.persist();
         }
-        if (this.state.status !== "RUNNING") this.queueState = "PAUSED_BY_USER";
-        this.controlRequest = null;
-        delete this.output.controlRequest;
-        this.persist();
-      }
-    }).finally(() => {
-      if (this.activeFlight === flight) {
-        this.activeFlight = null;
-        if (this.activeRunAbortController === abortController) this.activeRunAbortController = null;
-      }
-      this.deps.onTaskRunSettled?.(this.state.id);
-    });
+      })
+      .finally(() => {
+        if (this.activeFlight === flight) {
+          this.activeFlight = null;
+          if (this.activeRunAbortController === abortController)
+            this.activeRunAbortController = null;
+        }
+        this.deps.onTaskRunSettled?.(this.state.id);
+      });
     this.activeFlight = flight;
     return flight;
   }
 
   private get isTerminal(): boolean {
-    return this.state.phase === "DONE" || this.state.phase === "FAILED" || this.state.status === "ABORTED";
+    return (
+      this.state.phase === "DONE" ||
+      this.state.phase === "FAILED" ||
+      this.state.status === "ABORTED"
+    );
   }
 
   private requireControllable(): void {
@@ -1367,30 +1798,52 @@ export class TaskRunner {
     if (generation !== this.recoveryValidationGeneration || !this.isRecoveryChecking) return;
     if (this.isTerminal) return;
     this.state.status = "RUNNING";
-    const mustQueue = this.recoveryQueueState === "QUEUED" || this.recoveryQueueState === "WAITING_LOCK" ||
+    const mustQueue =
+      this.recoveryQueueState === "QUEUED" ||
+      this.recoveryQueueState === "WAITING_LOCK" ||
       (this.pending !== null && this.state.nodeIndex >= 7 && this.state.nodeIndex <= 12);
     this.queueState = mustQueue ? "QUEUED" : "RUNNING";
     this.recoveryQueueState = null;
     delete this.output.recovery;
     this.persist();
-    this.deps.audit.append({ actor: "system", action: "recovery.verified", taskId: this.state.id, payload: this.recoveryCheckpoint() });
+    this.deps.audit.append({
+      actor: "system",
+      action: "recovery.verified",
+      taskId: this.state.id,
+      payload: this.recoveryCheckpoint(),
+    });
     this.deps.onQueueStateChanged?.(this.state.id);
   }
 
   blockRecovery(error: unknown, generation: number): void {
-    if (generation !== this.recoveryValidationGeneration || !this.isRecoveryChecking || this.isTerminal) return;
+    if (
+      generation !== this.recoveryValidationGeneration ||
+      !this.isRecoveryChecking ||
+      this.isTerminal
+    )
+      return;
     const reason = error instanceof Error ? error.message : String(error);
     this.fsm.fail(`恢复需要人工处理：${reason}`);
     this.recoveryQueueState = null;
     this.queueState = "PAUSED_BY_USER";
-    this.output.recovery = { state: "manual_required", checkedAt: new Date().toISOString(), reason };
+    this.output.recovery = {
+      state: "manual_required",
+      checkedAt: new Date().toISOString(),
+      reason,
+    };
     this.persist();
-    this.deps.audit.append({ actor: "system", action: "recovery.blocked", taskId: this.state.id, payload: { reason, checkpoint: this.recoveryCheckpoint() } });
+    this.deps.audit.append({
+      actor: "system",
+      action: "recovery.blocked",
+      taskId: this.state.id,
+      payload: { reason, checkpoint: this.recoveryCheckpoint() },
+    });
   }
 
   pause(): void {
     this.requireControllable();
-    if (this.controlRequest === "abort") throw new TypedError("E_TASK_STATE", "中止正在等待节点完成");
+    if (this.controlRequest === "abort")
+      throw new TypedError("E_TASK_STATE", "中止正在等待节点完成");
     if (this.activeFlight) {
       this.controlRequest = "pause";
       this.output.controlRequest = "pause";
@@ -1406,7 +1859,8 @@ export class TaskRunner {
   async resume(): Promise<void> {
     this.requireRecoveryActionable("继续执行");
     this.requireControllable();
-    if (this.controlRequest === "abort") throw new TypedError("E_TASK_STATE", "中止正在等待节点完成");
+    if (this.controlRequest === "abort")
+      throw new TypedError("E_TASK_STATE", "中止正在等待节点完成");
     if (this.activeFlight) {
       // Last pause/resume intent wins; never enter another pipeline while a node is alive.
       this.controlRequest = null;
@@ -1415,7 +1869,8 @@ export class TaskRunner {
       return;
     }
     if (this.pending) {
-      if (this.state.status !== "PAUSED") throw new TypedError("E_GATE_REQUIRED", "当前任务正在等待人工处理，请先完成当前节点操作");
+      if (this.state.status !== "PAUSED")
+        throw new TypedError("E_GATE_REQUIRED", "当前任务正在等待人工处理，请先完成当前节点操作");
       this.fsm.resume();
       this.queueState = "QUEUED";
       this.persist();
@@ -1466,8 +1921,10 @@ export class TaskRunner {
     if (this.activeFlight && this.pending) await this.activeFlight;
     this.requireRecoveryActionable("审批续跑");
     this.requireControllable();
-    if (this.controlRequest || this.state.status === "PAUSED") throw new TypedError("E_TASK_STATE", "暂停或中止期间不能审批续跑");
-    if (this.queueState === "WAITING_LOCK" || this.queueState === "QUEUED") throw new TypedError("E_TASK_STATE", "等待调度或仓库锁恢复期间不能审批");
+    if (this.controlRequest || this.state.status === "PAUSED")
+      throw new TypedError("E_TASK_STATE", "暂停或中止期间不能审批续跑");
+    if (this.queueState === "WAITING_LOCK" || this.queueState === "QUEUED")
+      throw new TypedError("E_TASK_STATE", "等待调度或仓库锁恢复期间不能审批");
     const pending = this.pending;
     if (!pending || pending.approvalId !== approvalId) {
       this.deps.audit.append({
@@ -1752,7 +2209,8 @@ export class TaskRunner {
           ? p.fixVersions.filter((item): item is string => typeof item === "string")
           : undefined,
       };
-      const pendingTransitions = (pending.payload as { transitions?: unknown } | undefined)?.transitions;
+      const pendingTransitions = (pending.payload as { transitions?: unknown } | undefined)
+        ?.transitions;
       const selectedTransition = Array.isArray(pendingTransitions)
         ? pendingTransitions.find((item) => {
             if (!item || typeof item !== "object") return false;
@@ -1768,7 +2226,9 @@ export class TaskRunner {
         });
         throw new TypedError("E_GATE_REQUIRED", "G4 只能批准当前 Jira 可达的 transition");
       }
-      const requiredFields = Array.isArray((selectedTransition as { requiredFields?: unknown }).requiredFields)
+      const requiredFields = Array.isArray(
+        (selectedTransition as { requiredFields?: unknown }).requiredFields,
+      )
         ? (selectedTransition as { requiredFields: unknown[] }).requiredFields.filter(
             (field): field is string => typeof field === "string",
           )
@@ -1860,6 +2320,10 @@ export class TaskRunner {
 
   retry(): void {
     this.requireRecoveryActionable("重试");
+    assertLocalAgentSourcesCurrent(this.deps, {
+      ticketKey: this.state.ticketKey,
+      taskId: this.state.id,
+    });
     if (this.activeFlight) throw new TypedError("E_TASK_STATE", "节点仍在执行，不能重试");
     const retryable = this.state.phase === "FAILED" || this.state.status === "ABORTED";
     if (!retryable) throw new TypedError("E_TASK_STATE", "仅失败或已中止任务可重试");
@@ -1883,7 +2347,11 @@ export class TaskRunner {
     const approvedGates = this.output.approvedGates;
     if (approvedGates && typeof approvedGates === "object" && !Array.isArray(approvedGates)) {
       for (const marker of Object.values(approvedGates as Record<string, unknown>)) {
-        if (marker && typeof marker === "object" && typeof (marker as { approvalId?: unknown }).approvalId === "string") {
+        if (
+          marker &&
+          typeof marker === "object" &&
+          typeof (marker as { approvalId?: unknown }).approvalId === "string"
+        ) {
           revoke((marker as { approvalId: string }).approvalId);
         }
       }
@@ -1892,8 +2360,15 @@ export class TaskRunner {
     const effects = this.deps.tasks.effects(this.state.id, this.effectAttempt);
     if (effects.length > 0) {
       const effect = effects.find((entry) => entry.status === "pending");
-      const checkpoint = (effect ? JSON.parse(effect.checkpoint_json) : this.output.nodeCheckpoint) as { phase: TaskPhase; nodeIndex: number } | undefined;
-      if (!checkpoint || !LINEAR_PHASES.includes(checkpoint.phase) || !Number.isInteger(checkpoint.nodeIndex) || checkpoint.nodeIndex < 0) {
+      const checkpoint = (
+        effect ? JSON.parse(effect.checkpoint_json) : this.output.nodeCheckpoint
+      ) as { phase: TaskPhase; nodeIndex: number } | undefined;
+      if (
+        !checkpoint ||
+        !LINEAR_PHASES.includes(checkpoint.phase) ||
+        !Number.isInteger(checkpoint.nodeIndex) ||
+        checkpoint.nodeIndex < 0
+      ) {
         throw new TypedError("E_TASK_STATE", "缺少当前轮次恢复检查点，不能跳回历史副作用");
       }
       this.state.phase = checkpoint.phase;
@@ -1904,8 +2379,17 @@ export class TaskRunner {
       this.controlRequest = null;
       delete this.output.controlRequest;
       this.queueState = "QUEUED";
-      this.deps.audit.append({ actor: "human", action: "task.retry.reconcile", taskId: this.state.id,
-        payload: { attempt: this.effectAttempt, operationKey: effect?.operation_key, kind: effect?.kind, status: effect?.status } });
+      this.deps.audit.append({
+        actor: "human",
+        action: "task.retry.reconcile",
+        taskId: this.state.id,
+        payload: {
+          attempt: this.effectAttempt,
+          operationKey: effect?.operation_key,
+          kind: effect?.kind,
+          status: effect?.status,
+        },
+      });
       this.persist();
       this.deps.onQueueStateChanged?.(this.state.id);
       return;
@@ -1996,7 +2480,9 @@ export class TaskRegistry {
   ) {
     this.maxConcurrentTasks = normalizeMaxConcurrentTasks(options.maxConcurrentTasks);
     this.queuePaused = deps.tasks.getQueuePaused();
-    this.repositoryLocks = new RepositoryWriteLocks(deps.repositoryLockRoot ?? path.join(os.tmpdir(), "jira-agent-repository-locks"));
+    this.repositoryLocks = new RepositoryWriteLocks(
+      deps.repositoryLockRoot ?? path.join(os.tmpdir(), "jira-agent-repository-locks"),
+    );
     this.runnerDeps = {
       ...deps,
       onEvent: (topic, payload) => {
@@ -2011,7 +2497,12 @@ export class TaskRegistry {
       onTaskRunSettled: (taskId) => {
         const runner = this.runners.get(taskId);
         if (runner) {
-          if (runner.state.status !== "RUNNING" || runner.state.phase === "DONE" || runner.state.phase === "FAILED") this.releaseLock(taskId);
+          if (
+            runner.state.status !== "RUNNING" ||
+            runner.state.phase === "DONE" ||
+            runner.state.phase === "FAILED"
+          )
+            this.releaseLock(taskId);
           if (runner.queueState === "WAITING_LOCK") this.enqueue(runner);
         }
         this.schedule();
@@ -2025,7 +2516,12 @@ export class TaskRegistry {
     let waitingHuman = 0;
     let paused = 0;
     for (const r of this.runners.values()) {
-      if (r.queueState === "QUEUED" || r.queueState === "WAITING_LOCK" || r.state.status === "ABORTED") continue;
+      if (
+        r.queueState === "QUEUED" ||
+        r.queueState === "WAITING_LOCK" ||
+        r.state.status === "ABORTED"
+      )
+        continue;
       if (r.state.status === "PAUSED" || r.queueState === "PAUSED_BY_USER") paused += 1;
       else if (r.pending) waitingHuman += 1;
       else if (this.occupiesSlot(r)) running += 1;
@@ -2059,8 +2555,14 @@ export class TaskRegistry {
   }
 
   private waiting(runner: TaskRunner): boolean {
-    return !runner.isRecoveryChecking && !runner.isRecoveryBlocked &&
-      (runner.queueState === "QUEUED" || runner.queueState === "WAITING_LOCK") && runner.state.status === "RUNNING" && runner.state.phase !== "DONE" && runner.state.phase !== "FAILED";
+    return (
+      !runner.isRecoveryChecking &&
+      !runner.isRecoveryBlocked &&
+      (runner.queueState === "QUEUED" || runner.queueState === "WAITING_LOCK") &&
+      runner.state.status === "RUNNING" &&
+      runner.state.phase !== "DONE" &&
+      runner.state.phase !== "FAILED"
+    );
   }
 
   private enqueue(runner: TaskRunner): void {
@@ -2078,14 +2580,27 @@ export class TaskRegistry {
   }
 
   private auditQueue(action: string, taskId?: string, payload?: Record<string, unknown>): void {
-    this.deps.audit.append({ actor: "system", action, ...(taskId ? { taskId } : {}), payload: payload ?? {} });
+    this.deps.audit.append({
+      actor: "system",
+      action,
+      ...(taskId ? { taskId } : {}),
+      payload: payload ?? {},
+    });
   }
 
-  queueSnapshot(): { paused: boolean; maxConcurrentTasks: number; queued: string[]; waitingLock: string[] } {
+  queueSnapshot(): {
+    paused: boolean;
+    maxConcurrentTasks: number;
+    queued: string[];
+    waitingLock: string[];
+  } {
     return {
-      paused: this.queuePaused, maxConcurrentTasks: this.maxConcurrentTasks,
+      paused: this.queuePaused,
+      maxConcurrentTasks: this.maxConcurrentTasks,
       queued: [...this.queuedIds],
-      waitingLock: this.queuedIds.filter((id) => this.runners.get(id)?.queueState === "WAITING_LOCK"),
+      waitingLock: this.queuedIds.filter(
+        (id) => this.runners.get(id)?.queueState === "WAITING_LOCK",
+      ),
     };
   }
 
@@ -2110,7 +2625,8 @@ export class TaskRegistry {
 
   private requireWaiting(taskId: string): TaskRunner {
     const runner = this.runners.get(taskId);
-    if (!runner || !this.waiting(runner) || runner.isRunning) throw new TypedError("E_TASK_STATE", "任务不在等待队列");
+    if (!runner || !this.waiting(runner) || runner.isRunning)
+      throw new TypedError("E_TASK_STATE", "任务不在等待队列");
     return runner;
   }
 
@@ -2123,8 +2639,13 @@ export class TaskRegistry {
     this.schedule();
   }
 
-  removeQueued(taskId: string): void { this.requireWaiting(taskId).abort("从队列移除"); this.auditQueue("queue.remove", taskId); }
-  pauseInQueue(taskId: string): void { this.requireWaiting(taskId).pause(); }
+  removeQueued(taskId: string): void {
+    this.requireWaiting(taskId).abort("从队列移除");
+    this.auditQueue("queue.remove", taskId);
+  }
+  pauseInQueue(taskId: string): void {
+    this.requireWaiting(taskId).pause();
+  }
 
   private releaseLock(taskId: string): boolean {
     const lease = this.heldLocks.get(taskId);
@@ -2141,11 +2662,18 @@ export class TaskRegistry {
   }
 
   private shouldRelease(runner: TaskRunner): boolean {
-    return !runner.isRunning && (runner.state.status !== "RUNNING" || runner.state.phase === "DONE" || runner.state.phase === "FAILED" || !this.repositoryPath(runner));
+    return (
+      !runner.isRunning &&
+      (runner.state.status !== "RUNNING" ||
+        runner.state.phase === "DONE" ||
+        runner.state.phase === "FAILED" ||
+        !this.repositoryPath(runner))
+    );
   }
 
   private parkForLock(runner: TaskRunner, resource: string): false {
-    if (runner.queueState !== "WAITING_LOCK") this.auditQueue("lock.wait", runner.state.id, { resource });
+    if (runner.queueState !== "WAITING_LOCK")
+      this.auditQueue("lock.wait", runner.state.id, { resource });
     runner.queueState = "WAITING_LOCK";
     runner.persist();
     this.enqueue(runner);
@@ -2159,7 +2687,11 @@ export class TaskRegistry {
     if (runner.state.nodeIndex < 7 || runner.state.nodeIndex > 12) return undefined;
     const repo = runner.output.sourceRepository as SourceRepository | undefined;
     const workspace = runner.output.repairWorkspace as PreparedRepairWorkspace | undefined;
-    return typeof repo?.path === "string" && repo.path ? repo.path : typeof workspace?.sourcePath === "string" && workspace.sourcePath ? workspace.sourcePath : undefined;
+    return typeof repo?.path === "string" && repo.path
+      ? repo.path
+      : typeof workspace?.sourcePath === "string" && workspace.sourcePath
+        ? workspace.sourcePath
+        : undefined;
   }
 
   private admitRepository(runner: TaskRunner): boolean {
@@ -2183,7 +2715,9 @@ export class TaskRegistry {
       const otherPath = other && this.waiting(other) ? this.repositoryPath(other) : undefined;
       return otherPath !== undefined && this.repositoryLocks.keyFor(otherPath) === key;
     });
-    const lease = blockedByEarlier ? null : this.repositoryLocks.tryAcquire(repository, runner.state.id);
+    const lease = blockedByEarlier
+      ? null
+      : this.repositoryLocks.tryAcquire(repository, runner.state.id);
     if (lease) {
       this.heldLocks.set(runner.state.id, lease);
       this.auditQueue("lock.acquire", runner.state.id, { resource: key });
@@ -2203,7 +2737,11 @@ export class TaskRegistry {
     if (this.waiting(runner)) this.enqueue(runner);
     else {
       this.removeFromQueue(taskId);
-      this.deps.tasks.setQueueMetadata(taskId, { order: null, queuedAt: null, waitingResource: null });
+      this.deps.tasks.setQueueMetadata(taskId, {
+        order: null,
+        queuedAt: null,
+        waitingResource: null,
+      });
     }
     this.schedule();
   }
@@ -2217,34 +2755,42 @@ export class TaskRegistry {
         if (!runner || this.shouldRelease(runner)) this.releaseLock(id);
       }
       let active = this.activeCount();
-      if (!this.queuePaused) for (const taskId of [...this.queuedIds]) {
-        const runner = this.runners.get(taskId);
-        if (!runner || !this.waiting(runner)) { this.removeFromQueue(taskId); continue; }
-        if (runner.isRunning || (!runner.pending && active >= this.maxConcurrentTasks)) continue;
-        try {
-          if (!this.admitRepository(runner)) continue;
-          this.removeFromQueue(taskId);
-          this.deps.tasks.setQueueMetadata(taskId, { order: null, queuedAt: null, waitingResource: null });
-          runner.queueState = "RUNNING";
-          runner.persist();
-          this.auditQueue("queue.schedule", taskId);
-          // Lock-only admission preserves the existing human gate and never re-executes it.
-          if (runner.pending) continue;
-          active += 1;
-          void runner.start().catch((err) => {
-            log.error({ taskId, err }, "任务运行失败");
+      if (!this.queuePaused)
+        for (const taskId of [...this.queuedIds]) {
+          const runner = this.runners.get(taskId);
+          if (!runner || !this.waiting(runner)) {
+            this.removeFromQueue(taskId);
+            continue;
+          }
+          if (runner.isRunning || (!runner.pending && active >= this.maxConcurrentTasks)) continue;
+          try {
+            if (!this.admitRepository(runner)) continue;
+            this.removeFromQueue(taskId);
+            this.deps.tasks.setQueueMetadata(taskId, {
+              order: null,
+              queuedAt: null,
+              waitingResource: null,
+            });
+            runner.queueState = "RUNNING";
+            runner.persist();
+            this.auditQueue("queue.schedule", taskId);
+            // Lock-only admission preserves the existing human gate and never re-executes it.
+            if (runner.pending) continue;
+            active += 1;
+            void runner.start().catch((err) => {
+              log.error({ taskId, err }, "任务运行失败");
+              runner.fsm.fail(err instanceof Error ? err.message : String(err));
+              runner.persist();
+              this.releaseLock(taskId);
+              this.schedule();
+            });
+          } catch (err) {
+            this.removeFromQueue(taskId);
+            this.releaseLock(taskId);
             runner.fsm.fail(err instanceof Error ? err.message : String(err));
             runner.persist();
-            this.releaseLock(taskId);
-            this.schedule();
-          });
-        } catch (err) {
-          this.removeFromQueue(taskId);
-          this.releaseLock(taskId);
-          runner.fsm.fail(err instanceof Error ? err.message : String(err));
-          runner.persist();
+          }
         }
-      }
     } finally {
       this.scheduling = false;
       this.deps.onEvent("queue.changed", this.queueCounts());
@@ -2254,8 +2800,15 @@ export class TaskRegistry {
         const runner = this.runners.get(id);
         return !runner || this.shouldRelease(runner);
       });
-      if (pendingRelease || (!this.queuePaused && this.queuedIds.some((id) => this.runners.get(id)?.queueState === "WAITING_LOCK"))) {
-        this.lockPoll = setTimeout(() => { this.lockPoll = undefined; this.schedule(); }, 100);
+      if (
+        pendingRelease ||
+        (!this.queuePaused &&
+          this.queuedIds.some((id) => this.runners.get(id)?.queueState === "WAITING_LOCK"))
+      ) {
+        this.lockPoll = setTimeout(() => {
+          this.lockPoll = undefined;
+          this.schedule();
+        }, 100);
         this.lockPoll.unref();
       }
     }
@@ -2278,14 +2831,21 @@ export class TaskRegistry {
       // 失败/中止任务不自动重跑，但恢复为暂停 runner，让流程页可以点击“重试”重新开始分析。
       if (!queueState && !isRetryableFailure && !isAborted) continue;
       const output = parseOutput(row.output_json);
-      const needsManualContinue = !isRetryableFailure && !isAborted &&
-        (queueState === "RUNNING" || queueState === "WAITING_LOCK") && !pending && output.effectProtocolVersion !== 1;
+      const needsManualContinue =
+        !isRetryableFailure &&
+        !isAborted &&
+        (queueState === "RUNNING" || queueState === "WAITING_LOCK") &&
+        !pending &&
+        output.effectProtocolVersion !== 1;
       const restoredQueueState: QueueState =
         isRetryableFailure || isAborted
           ? "PAUSED_BY_USER"
           : needsManualContinue
             ? "PAUSED_BY_USER"
-            : queueState === "RUNNING" && (!pending || ((row.node_index ?? 0) >= 7 && (row.node_index ?? 0) <= 12)) ? "QUEUED" : queueState!;
+            : queueState === "RUNNING" &&
+                (!pending || ((row.node_index ?? 0) >= 7 && (row.node_index ?? 0) <= 12))
+              ? "QUEUED"
+              : queueState!;
       const state = taskStateFromRow(row, restoredQueueState);
       if (!state) continue;
       if (isAborted) state.status = "ABORTED";
@@ -2297,13 +2857,16 @@ export class TaskRegistry {
       });
       this.runners.set(state.id, runner);
       runner.persist();
-      const requiresPreflight = Boolean(this.runnerDeps.recoveryValidator) &&
+      const requiresPreflight =
+        Boolean(this.runnerDeps.recoveryValidator) &&
         output.effectProtocolVersion === 1 &&
         (queueState === "QUEUED" || queueState === "RUNNING" || queueState === "WAITING_LOCK") &&
-        !isRetryableFailure && !isAborted;
+        !isRetryableFailure &&
+        !isAborted;
       if (requiresPreflight) {
         const recoveryGeneration = runner.beginRecoveryValidation();
-        if (recoveryGeneration !== null) void this.validateRecoveredRunner(runner, recoveryGeneration);
+        if (recoveryGeneration !== null)
+          void this.validateRecoveredRunner(runner, recoveryGeneration);
       } else if (this.waiting(runner)) {
         this.enqueue(runner);
       }
@@ -2311,7 +2874,10 @@ export class TaskRegistry {
     this.schedule();
   }
 
-  private async validateRecoveredRunner(runner: TaskRunner, recoveryGeneration: number): Promise<void> {
+  private async validateRecoveredRunner(
+    runner: TaskRunner,
+    recoveryGeneration: number,
+  ): Promise<void> {
     try {
       await this.runnerDeps.recoveryValidator?.verify(runner.recoveryCheckpoint());
       runner.completeRecoveryValidation(recoveryGeneration);
@@ -2325,6 +2891,7 @@ export class TaskRegistry {
 
   // 创建任务前确保本地库已有该单（task_session 外键约束；缺失时远程兜底拉取）。
   async create(ticketKey: string): Promise<TaskRunner> {
+    assertLocalAgentSourcesCurrent(this.runnerDeps, { ticketKey });
     if (!this.deps.tickets.get(ticketKey)) {
       // REST 实例优先；没配时退到 Jira MCP 取单，避免"只配了 MCP 就无法开始分析"。
       const source = this.deps.jira ?? this.deps.ticketSource;
@@ -2346,7 +2913,8 @@ export class TaskRegistry {
     ) {
       throw new TypedError("E_CONFLICT", "工单已有任务在队列或运行中: " + existing.state.id);
     }
-    if (existing?.isRunning) throw new TypedError("E_CONFLICT", "旧任务仍在等待节点结束: " + existing.state.id);
+    if (existing?.isRunning)
+      throw new TypedError("E_CONFLICT", "旧任务仍在等待节点结束: " + existing.state.id);
     if (existing) this.runners.delete(existing.state.id);
     const state = createTask(ticketKey);
     const providerProfileSnapshot = this.runnerDeps.providerProfile?.capture();

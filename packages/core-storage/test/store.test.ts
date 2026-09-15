@@ -89,7 +89,13 @@ describe("core-storage（S2）", () => {
       expires_at: "9999999999999",
     });
     expect(approvals.get("ap-1")?.kind).toBe("G4");
-    const expected = { taskId: "task-1", kind: "G4", ticketKey: "MX-1234", transitionId: "21", payloadHash: "hash-1" };
+    const expected = {
+      taskId: "task-1",
+      kind: "G4",
+      ticketKey: "MX-1234",
+      transitionId: "21",
+      payloadHash: "hash-1",
+    };
     expect(approvals.consume("ap-1", expected, 2000)).toBe(true);
     expect(approvals.consume("ap-1", expected, 2000)).toBe(false);
     expect(approvals.get("ap-1")?.status).toBe("consumed");
@@ -116,8 +122,16 @@ describe("core-storage（S2）", () => {
     const audit = new AuditWriter(db);
     const seen: number[] = [];
     audit.onAppended((row) => seen.push(row.id));
-    const first = audit.append({ actor: "system", action: "timeline.first", taskId: "timeline-task" });
-    const second = audit.append({ actor: "system", action: "timeline.second", taskId: "timeline-task" });
+    const first = audit.append({
+      actor: "system",
+      action: "timeline.first",
+      taskId: "timeline-task",
+    });
+    const second = audit.append({
+      actor: "system",
+      action: "timeline.second",
+      taskId: "timeline-task",
+    });
     audit.append({ actor: "system", action: "timeline.other", taskId: "other-task" });
 
     const initial = audit.timeline("timeline-task", { limit: 1 });
@@ -126,7 +140,11 @@ describe("core-storage（S2）", () => {
     expect(initial.nextCursor).toBe(second.id);
     expect(seen).toEqual(expect.arrayContaining([first.id, second.id]));
 
-    const third = audit.append({ actor: "system", action: "timeline.third", taskId: "timeline-task" });
+    const third = audit.append({
+      actor: "system",
+      action: "timeline.third",
+      taskId: "timeline-task",
+    });
     const replay = audit.timeline("timeline-task", { afterId: initial.highWatermark, limit: 10 });
     expect(replay.rows.map((row) => row.id)).toEqual([third.id]);
     expect(replay.rows[0].action).toBe("timeline.third");
@@ -137,6 +155,23 @@ describe("core-storage（S2）", () => {
     const search = new TicketSearch(db);
     const results = search.search("启动崩溃");
     expect(results.some((r) => r.key === "MX-1234")).toBe(true);
+  });
+
+  it("本地搜索在 ticket UPDATE 后同步标题、描述和标签", () => {
+    const ticketDao = new TicketDao(db);
+    const search = new TicketSearch(db);
+    if (!search.supportsFts) return;
+    const row = ticketDao.get("MX-1234")!;
+    ticketDao.upsert({
+      ...row,
+      title: "更新后的渲染冻结",
+      description_md: "新的描述包含像素错位",
+      labels: JSON.stringify(["render-freeze"]),
+      updated_at: new Date().toISOString(),
+    });
+    expect(search.search("渲染冻结").map((item) => item.key)).toContain("MX-1234");
+    expect(search.search("像素错位").map((item) => item.key)).toContain("MX-1234");
+    expect(search.search("启动崩溃").map((item) => item.key)).not.toContain("MX-1234");
   });
 
   it("本地搜索：带连字符的工单号按字面量匹配，不触发 FTS5 列语法", () => {

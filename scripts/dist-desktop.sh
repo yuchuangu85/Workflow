@@ -6,7 +6,7 @@
 # package.json 固定的 packageManager(11.17) 冲突会直接报错。这里统一走仓库内
 # node_modules/.bin/pnpm（即固定的 11.17），彻底绕开版本坑。
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 PNPM="$ROOT/node_modules/.bin/pnpm"
 
 # 1) 选择目标平台。
@@ -43,13 +43,13 @@ echo "==> electron-builder 出包（${TARGET}）…"
 RELEASE="$ROOT/packages/app-main/release"
 echo "==> 校验产物…"
 if [ "$TARGET" = "mac" ]; then
-  APP="$(find "$RELEASE" -maxdepth 2 -name '*.app' -type d 2>/dev/null | head -1)"
+  APP="$(find "$RELEASE" -maxdepth 2 -name '*.app' -type d -print -quit)"
   if [ -z "$APP" ]; then
     echo "未找到打包出的 .app，出包可能失败。" >&2
     exit 1
   fi
   # asar:false 下应用在 Contents/Resources/app/ 普通目录；搜整个 Resources 子树以兼容布局变化。
-  ARIA2="$(find "$APP/Contents/Resources" \( -name 'aria2c' -o -name 'aria2c.exe' \) 2>/dev/null | head -1)"
+  ARIA2="$(find "$APP/Contents/Resources" \( -name 'aria2c' -o -name 'aria2c.exe' \) -print -quit)"
   if [ -z "$ARIA2" ]; then
     echo "✗ 未在应用资源里找到 aria2c——@naria2 二进制没进包，大文件下载会退回内存下载。" >&2
     echo "  检查 @naria2/node 是否为 app-main 生产依赖，以及打包是否包含 node_modules。" >&2
@@ -60,5 +60,5 @@ if [ "$TARGET" = "mac" ]; then
 fi
 
 echo "==> 完成。产物目录：$RELEASE"
-find "$RELEASE" -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.AppImage' \) 2>/dev/null || true
+find "$RELEASE" -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.AppImage' \)
 

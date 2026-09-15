@@ -599,9 +599,7 @@ export class TaskLogDao {
     const offset = requireInteger(options.offset ?? 0, "offset", 0, 1_000_000);
     const limit = requireInteger(options.limit ?? 100, "limit", 1, MAX_TASK_LOG_RAW_LIMIT);
     const file = this.db
-      .prepare(
-        "SELECT line_count FROM task_log_file WHERE task_id = ? AND source_file = ?",
-      )
+      .prepare("SELECT line_count FROM task_log_file WHERE task_id = ? AND source_file = ?")
       .get(taskId, sourceFile) as { line_count: number } | undefined;
     if (!file) return undefined;
     const rows = this.db
@@ -620,18 +618,10 @@ export class TaskLogDao {
     };
   }
 
-  timeline(
-    taskId: string,
-    options: { afterId?: number; limit?: number } = {},
-  ): TaskLogEvidence[] {
+  timeline(taskId: string, options: { afterId?: number; limit?: number } = {}): TaskLogEvidence[] {
     requireTaskId(taskId);
     const afterId = requireInteger(options.afterId ?? 0, "afterId", 0, Number.MAX_SAFE_INTEGER);
-    const limit = requireInteger(
-      options.limit ?? 100,
-      "limit",
-      1,
-      MAX_TASK_LOG_TIMELINE_LIMIT,
-    );
+    const limit = requireInteger(options.limit ?? 100, "limit", 1, MAX_TASK_LOG_TIMELINE_LIMIT);
     const rows = this.db
       .prepare(
         `SELECT * FROM task_log_evidence
@@ -724,6 +714,43 @@ interface CaseSummaryDbRow {
   tags: string;
   created_at: string;
   updated_at: string;
+  evidence_signature?: string;
+  category?: string;
+  route_decision?: string;
+  quality?: number;
+  source?: string;
+  status?: string;
+  hit_count?: number;
+  last_hit_at?: string | null;
+  weight?: number;
+  review_required?: number;
+  embedding?: string | null;
+}
+
+function parseVector(value: string | null | undefined): number[] | null {
+  if (!value) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) &&
+      parsed.length > 0 &&
+      parsed.every((item) => typeof item === "number" && Number.isFinite(item))
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseObject(value: string | null | undefined): Record<string, unknown> {
+  if (!value) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function toCaseSummary(row: CaseSummaryDbRow): CaseSummary {
@@ -731,6 +758,8 @@ function toCaseSummary(row: CaseSummaryDbRow): CaseSummary {
   if (!Array.isArray(tags) || !tags.every((tag) => typeof tag === "string")) {
     throw new TypeError("stored case tags are invalid");
   }
+  const source = row.source === "builtin" || row.source === "manual" ? row.source : "auto";
+  const status = row.status === "excluded" || row.status === "needs_review" ? row.status : "active";
   return {
     id: row.id,
     summary: row.summary,
@@ -740,7 +769,46 @@ function toCaseSummary(row: CaseSummaryDbRow): CaseSummary {
     tags,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    evidenceSignature: row.evidence_signature ?? "",
+    category: row.category ?? "unknown",
+    routeDecision: parseObject(row.route_decision),
+    quality: Number.isFinite(row.quality) ? Number(row.quality) : 0,
+    source,
+    status,
+    hitCount: Number.isSafeInteger(row.hit_count) ? Number(row.hit_count) : 0,
+    lastHitAt: row.last_hit_at ?? null,
+    weight: Number.isFinite(row.weight) ? Number(row.weight) : 1,
+    reviewRequired: row.review_required === 1,
+    embedding: parseVector(row.embedding),
   };
+}
+
+export interface CaseSearchOptions {
+  topK?: number;
+  threshold?: number;
+  embedding?: number[];
+  now?: string;
+}
+
+export interface CaseDistillationInput {
+  id: string;
+  evidenceSignature: string;
+  category: string;
+  summary: string;
+  rootCause: string;
+  solution: string;
+  outcome: string;
+  tags: string[];
+  routeDecision?: Record<string, unknown>;
+  embedding?: number[];
+  createdAt: string;
+}
+
+export interface CaseGovernanceResult {
+  downgraded: string[];
+  excluded: string[];
+  reviewRequired: string[];
+  contradictions: string[];
 }
 
 export class CaseDao {
@@ -758,37 +826,304 @@ export class CaseDao {
     const tags = input.tags.map((tag, index) => requireString(tag, `tags[${index}]`, 100));
     const createdAt = requireTimestamp(input.createdAt, "createdAt");
     const updatedAt = requireTimestamp(input.updatedAt ?? input.createdAt, "updatedAt");
+    const quality = input.quality ?? 0;
+    if (!Number.isSafeInteger(quality) || quality < -100 || quality > 100)
+      throw new RangeError("quality must be an integer between -100 and 100");
+    const weight = input.weight ?? 1;
+    if (!Number.isFinite(weight) || weight < 0 || weight > 1)
+      throw new RangeError("weight must be between 0 and 1");
+    const source = input.source ?? "auto";
+    if (source !== "builtin" && source !== "auto" && source !== "manual")
+      throw new RangeError("invalid case source");
+    const status = quality < 0 ? "excluded" : (input.status ?? "active");
+    if (status !== "active" && status !== "excluded" && status !== "needs_review")
+      throw new RangeError("invalid case status");
+    const embedding = input.embedding ?? null;
+    if (
+      embedding !== null &&
+      (!Array.isArray(embedding) ||
+        embedding.length > 2_048 ||
+        !embedding.every((value) => typeof value === "number" && Number.isFinite(value)))
+    ) {
+      throw new RangeError("embedding must contain at most 2048 finite numbers");
+    }
     this.db
       .prepare(
         `INSERT INTO case_summary
-         (id, summary, root_cause, solution, outcome, tags, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           summary=excluded.summary, root_cause=excluded.root_cause,
-           solution=excluded.solution, outcome=excluded.outcome, tags=excluded.tags,
-           updated_at=excluded.updated_at`,
+       (id, summary, root_cause, solution, outcome, tags, created_at, updated_at,
+        evidence_signature, category, route_decision, quality, source, status, hit_count,
+        last_hit_at, weight, review_required, embedding)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         summary=excluded.summary, root_cause=excluded.root_cause,
+         solution=excluded.solution, outcome=excluded.outcome, tags=excluded.tags,
+         updated_at=excluded.updated_at, evidence_signature=excluded.evidence_signature,
+         category=excluded.category, route_decision=excluded.route_decision,
+         quality=excluded.quality, source=excluded.source, status=excluded.status,
+         weight=excluded.weight, review_required=excluded.review_required, embedding=excluded.embedding`,
       )
-      .run(id, summary, rootCause, solution, outcome, JSON.stringify(tags), createdAt, updatedAt);
+      .run(
+        id,
+        summary,
+        rootCause,
+        solution,
+        outcome,
+        JSON.stringify(tags),
+        createdAt,
+        updatedAt,
+        input.evidenceSignature ?? "",
+        input.category ?? "unknown",
+        JSON.stringify(input.routeDecision ?? {}),
+        quality,
+        source,
+        status,
+        input.hitCount ?? 0,
+        input.lastHitAt ?? null,
+        weight,
+        input.reviewRequired ? 1 : 0,
+        embedding === null ? null : JSON.stringify(embedding),
+      );
+  }
+
+  seed(cases: readonly CaseSummaryInput[]): number {
+    let inserted = 0;
+    for (const input of cases) {
+      const existing = this.db.prepare("SELECT id FROM case_summary WHERE id = ?").get(input.id) as
+        { id: string } | undefined;
+      if (existing) continue;
+      this.upsert({ ...input, source: "builtin" });
+      inserted += 1;
+    }
+    return inserted;
+  }
+
+  distill(input: CaseDistillationInput): string {
+    if (
+      input.outcome !== "verified" &&
+      input.outcome !== "rejected" &&
+      input.outcome !== "aborted"
+    ) {
+      throw new RangeError("invalid distilled case outcome");
+    }
+    const signature = requireString(input.evidenceSignature, "evidenceSignature", 1_000);
+    const normalizedRootCause = input.rootCause.trim().toLowerCase();
+    const candidates = this.db
+      .prepare(
+        "SELECT * FROM case_summary WHERE evidence_signature = ? AND status != 'excluded' ORDER BY quality DESC, updated_at DESC",
+      )
+      .all(signature) as unknown as CaseSummaryDbRow[];
+    const duplicate = candidates
+      .map(toCaseSummary)
+      .find((item) => item.rootCause.trim().toLowerCase() === normalizedRootCause);
+    if (duplicate) {
+      this.upsert({
+        ...input,
+        id: duplicate.id,
+        createdAt: duplicate.createdAt,
+        updatedAt: input.createdAt,
+        source: "auto",
+        quality: Math.max(0, duplicate.quality),
+        status: "active",
+        hitCount: duplicate.hitCount,
+        lastHitAt: duplicate.lastHitAt,
+        weight: Math.max(duplicate.weight, 0.5),
+        reviewRequired: false,
+      });
+      return duplicate.id;
+    }
+    this.upsert({ ...input, source: "auto", quality: 0, status: "active" });
+    return input.id;
+  }
+
+  adjustQuality(
+    id: string,
+    delta: number,
+    now = new Date().toISOString(),
+  ): CaseSummary | undefined {
+    if (!Number.isSafeInteger(delta) || delta < -10 || delta > 10)
+      throw new RangeError("quality delta must be an integer between -10 and 10");
+    requireTimestamp(now, "now");
+    this.db
+      .prepare(
+        "UPDATE case_summary SET quality = quality + ?, status = CASE WHEN quality + ? < 0 THEN 'excluded' ELSE status END, updated_at = ? WHERE id = ?",
+      )
+      .run(delta, delta, now, id);
+    return this.get(id);
+  }
+
+  markExcluded(id: string, now = new Date().toISOString()): boolean {
+    requireTimestamp(now, "now");
+    const result = this.db
+      .prepare(
+        "UPDATE case_summary SET status = 'excluded', weight = 0, review_required = 1, updated_at = ? WHERE id = ?",
+      )
+      .run(now, id);
+    return Number(result.changes) === 1;
+  }
+
+  markPolluted(id: string, now = new Date().toISOString()): boolean {
+    requireTimestamp(now, "now");
+    const result = this.db
+      .prepare(
+        "UPDATE case_summary SET quality = MIN(quality, -1), status = 'excluded', weight = 0, review_required = 1, updated_at = ? WHERE id = ?",
+      )
+      .run(now, id);
+    return Number(result.changes) === 1;
+  }
+
+  markSourceChanged(id: string, now = new Date().toISOString()): boolean {
+    requireTimestamp(now, "now");
+    const result = this.db
+      .prepare(
+        "UPDATE case_summary SET weight = weight * 0.5, status = 'needs_review', review_required = 1, updated_at = ? WHERE id = ? AND status != 'excluded'",
+      )
+      .run(now, id);
+    return Number(result.changes) === 1;
+  }
+
+  recordHit(id: string, now = new Date().toISOString()): void {
+    requireTimestamp(now, "now");
+    this.db
+      .prepare(
+        "UPDATE case_summary SET hit_count = hit_count + 1, last_hit_at = ?, updated_at = ? WHERE id = ? AND status = 'active'",
+      )
+      .run(now, now, id);
+  }
+
+  get(id: string): CaseSummary | undefined {
+    const row = this.db.prepare("SELECT * FROM case_summary WHERE id = ?").get(id) as
+      CaseSummaryDbRow | undefined;
+    return row ? toCaseSummary(row) : undefined;
   }
 
   search(query: string, topK = 5): CaseSummary[] {
+    return this.searchRanked(query, { topK });
+  }
+
+  searchRanked(query: string, options: CaseSearchOptions = {}): CaseSummary[] {
     requireString(query, "query", 200, true);
+    const topK = options.topK ?? 5;
     requireInteger(topK, "topK", 1, MAX_CASE_RESULTS);
-    const trimmed = query.trim();
-    const rows =
-      trimmed.length === 0
-        ? (this.db
-            .prepare("SELECT * FROM case_summary ORDER BY created_at DESC, id ASC LIMIT ?")
-            .all(topK) as unknown as CaseSummaryDbRow[])
-        : (this.db
-            .prepare(
-              `SELECT * FROM case_summary
-               WHERE summary LIKE ? ESCAPE '\\' OR root_cause LIKE ? ESCAPE '\\'
-                 OR solution LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'
-               ORDER BY created_at DESC, id ASC LIMIT ?`,
-            )
-            .all(...Array(4).fill(`%${escapeLike(trimmed)}%`), topK) as unknown as CaseSummaryDbRow[]);
-    return rows.map(toCaseSummary);
+    const threshold = options.threshold ?? 0;
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1)
+      throw new RangeError("threshold must be between 0 and 1");
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM case_summary WHERE status != 'excluded' ORDER BY created_at DESC, id ASC",
+      )
+      .all() as unknown as CaseSummaryDbRow[];
+    const trimmed = query.trim().toLowerCase();
+    const queryTerms = new Set(trimmed.split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+    const queryVector = options.embedding;
+    const cosine = (left: number[], right: number[]): number => {
+      if (left.length !== right.length || left.length === 0) return 0;
+      let dot = 0,
+        a = 0,
+        b = 0;
+      for (let i = 0; i < left.length; i += 1) {
+        dot += left[i] * right[i];
+        a += left[i] ** 2;
+        b += right[i] ** 2;
+      }
+      return a === 0 || b === 0 ? 0 : Math.max(0, Math.min(1, dot / Math.sqrt(a * b)));
+    };
+    return rows
+      .map((row, index) => {
+        const item = toCaseSummary(row);
+        const haystack = [item.summary, item.rootCause, item.solution, ...item.tags]
+          .join(" ")
+          .toLowerCase();
+        const terms = new Set(haystack.split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+        const lexical =
+          queryTerms.size === 0
+            ? 1
+            : [...queryTerms].filter((term) => terms.has(term)).length / queryTerms.size;
+        const semantic =
+          queryVector && item.embedding ? cosine(queryVector, item.embedding) : lexical;
+        return { item, score: Math.max(semantic, lexical) * item.weight, index };
+      })
+      .filter((entry) => entry.score >= threshold && (queryTerms.size === 0 || entry.score > 0))
+      .sort((a, b) => b.score - a.score || a.index - b.index)
+      .slice(0, topK)
+      .map((entry) => entry.item);
+  }
+
+  govern(now = new Date().toISOString(), staleDays = 180): CaseGovernanceResult {
+    requireTimestamp(now, "now");
+    if (!Number.isSafeInteger(staleDays) || staleDays < 1 || staleDays > 3650)
+      throw new RangeError("staleDays out of range");
+    const cutoff = Date.parse(now) - staleDays * 24 * 60 * 60 * 1000;
+    const rows = this.db
+      .prepare("SELECT * FROM case_summary WHERE status != 'excluded'")
+      .all() as unknown as CaseSummaryDbRow[];
+    const result: CaseGovernanceResult = {
+      downgraded: [],
+      excluded: [],
+      reviewRequired: [],
+      contradictions: [],
+    };
+    const active = rows.map(toCaseSummary);
+    for (const item of active) {
+      if (item.quality < 0) {
+        this.markExcluded(item.id, now);
+        result.excluded.push(item.id);
+        continue;
+      }
+      const stale = item.lastHitAt
+        ? Date.parse(item.lastHitAt) < cutoff
+        : Date.parse(item.createdAt) < cutoff;
+      if (stale && item.status === "active" && item.weight > 0) {
+        this.markSourceChanged(item.id, now);
+        result.downgraded.push(item.id);
+        result.reviewRequired.push(item.id);
+      }
+    }
+
+    const bySignature = new Map<string, CaseSummary[]>();
+    for (const item of active) {
+      if (!item.evidenceSignature || result.excluded.includes(item.id)) continue;
+      const group = bySignature.get(item.evidenceSignature) ?? [];
+      group.push(item);
+      bySignature.set(item.evidenceSignature, group);
+    }
+    for (const group of bySignature.values()) {
+      const rootCauses = new Set(group.map((item) => item.rootCause.trim().toLowerCase()));
+      if (group.length < 2 || rootCauses.size < 2) continue;
+      for (const item of group) {
+        this.db
+          .prepare(
+            "UPDATE case_summary SET weight = CASE WHEN status = 'active' THEN weight * 0.5 ELSE weight END, status = 'needs_review', review_required = 1, updated_at = ? WHERE id = ? AND status != 'excluded'",
+          )
+          .run(now, item.id);
+        if (!result.downgraded.includes(item.id)) result.downgraded.push(item.id);
+        if (!result.reviewRequired.includes(item.id)) result.reviewRequired.push(item.id);
+        result.contradictions.push(item.id);
+      }
+    }
+    return result;
+  }
+
+  exportJson(): string {
+    const rows = this.db
+      .prepare("SELECT * FROM case_summary ORDER BY id ASC")
+      .all() as unknown as CaseSummaryDbRow[];
+    return JSON.stringify(rows.map(toCaseSummary));
+  }
+
+  importJson(serialized: string, now = new Date().toISOString()): number {
+    requireTimestamp(now, "now");
+    const parsed: unknown = JSON.parse(serialized);
+    if (!Array.isArray(parsed) || parsed.length > 10_000)
+      throw new RangeError("invalid case backup");
+    let count = 0;
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        throw new TypeError("invalid case backup entry");
+      const value = item as CaseSummary;
+      this.upsert({ ...value, updatedAt: now });
+      count += 1;
+    }
+    return count;
   }
 }
 

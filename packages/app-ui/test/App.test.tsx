@@ -264,4 +264,69 @@ describe("App 壳（S15/S16）", () => {
     // 任务中心挂载后还有一次 task.list 落地，等它结束再收尾。
     await act(async () => {});
   });
+
+  it("侧边栏进入日志查看，并从日志审计返回日志页", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "logs.query") {
+        return {
+          ok: true,
+          data: {
+            entries: [{
+              id: "log-task-7",
+              kind: "log",
+              ts: "2026-09-15T01:00:00.000Z",
+              level: "error",
+              logger: "workflow.task",
+              taskId: "task-7",
+              message: "task failed",
+              sourceFile: "workflow.log",
+            }],
+            truncated: false,
+            scannedFiles: 1,
+            scannedBytes: 128,
+            invalidLines: 0,
+          },
+        };
+      }
+      if (channel === "logs.stream.subscribe") return { ok: true, data: { streamId: "app-log-stream" } };
+      if (channel === "logs.stream.unsubscribe") return { ok: true, data: { ok: true } };
+      if (channel === "task.get") {
+        return {
+          ok: true,
+          data: {
+            taskId: "task-7",
+            ticketKey: "MX-7",
+            phase: "DONE",
+            status: "COMPLETED",
+            nodeIndex: 16,
+            updatedAt: "2026-09-15T01:01:00.000Z",
+            output: {},
+            pending: null,
+            group: "done",
+            live: true,
+          },
+        };
+      }
+      if (channel === "task.timeline.get") {
+        return { ok: true, data: { items: [], nextCursor: 0, highWatermark: 0 } };
+      }
+      if (channel === "task.queueSnapshot") return { ok: true, data: emptyQueueSnapshot };
+      if (channel === "task.queueCounts") {
+        return { ok: true, data: { queued: 0, running: 0, waitingHuman: 0, paused: 0 } };
+      }
+      if (channel === "mcp.list") return { ok: true, data: [] };
+      return { ok: true, data: [] };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<App bridge={bridge} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "日志查看" }));
+    expect(await screen.findByRole("heading", { name: "日志查看" })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "查看任务审计" }));
+    expect(await screen.findByRole("heading", { name: "MX-7 分析流程" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "← 回列表" }));
+    expect(await screen.findByRole("heading", { name: "日志查看" })).toBeTruthy();
+  });
+
 });

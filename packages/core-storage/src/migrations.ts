@@ -209,4 +209,20 @@ export const MIGRATIONS: string[] = [
     ");",
     "CREATE INDEX idx_case_summary_created ON case_summary(created_at DESC, id);",
   ].join("\n"),
+  // v9（P2-02）：案例治理元数据、质量/命中状态和可选向量。
+  [
+    "ALTER TABLE case_summary ADD COLUMN evidence_signature TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE case_summary ADD COLUMN category TEXT NOT NULL DEFAULT 'unknown';",
+    "ALTER TABLE case_summary ADD COLUMN route_decision TEXT NOT NULL DEFAULT '{}';",
+    "ALTER TABLE case_summary ADD COLUMN quality INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE case_summary ADD COLUMN source TEXT NOT NULL DEFAULT 'auto';",
+    "ALTER TABLE case_summary ADD COLUMN status TEXT NOT NULL DEFAULT 'active';",
+    "ALTER TABLE case_summary ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE case_summary ADD COLUMN last_hit_at TEXT;",
+    "ALTER TABLE case_summary ADD COLUMN weight REAL NOT NULL DEFAULT 1.0;",
+    "ALTER TABLE case_summary ADD COLUMN review_required INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE case_summary ADD COLUMN embedding TEXT;",
+    "CREATE INDEX idx_case_summary_signature ON case_summary(evidence_signature);",
+    "CREATE INDEX idx_case_summary_governance ON case_summary(status, weight, last_hit_at);",
+  ].join("\n"),
 ];

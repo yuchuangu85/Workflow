@@ -18,6 +18,7 @@ import {
   toIpcError,
 } from "@jira/shared-ipc";
 import type { IpcEnvelope } from "@jira/shared-ipc";
+import { runWithTrace } from "@jira/shared-telemetry";
 
 export interface IpcMainHandlePort {
   handle(
@@ -26,10 +27,21 @@ export interface IpcMainHandlePort {
   ): void;
 }
 
+export interface IpcInvocationRecord {
+  channel: string;
+  requestId: string;
+  traceId: string;
+  taskId?: string;
+  durationMs: number;
+  status: "ok" | "failed";
+  errorCode?: string;
+}
+
 export interface SecureIpcMainOptions {
   isTrustedSender: (event: unknown) => boolean;
   maxPayloadBytes?: number;
   maxResponseBytes?: number;
+  onInvocation?: (record: IpcInvocationRecord) => void;
 }
 
 function requestIdOf(value: unknown): string {
@@ -78,20 +90,50 @@ export function createSecureIpcMain(
           if (!limiter.tryConsume())
             return makeError(requestId, "E_CONFLICT", "IPC 请求过于频繁", request.meta);
         }
+        const meta = safeMeta(request.meta);
+        const traceId = meta.traceId ?? `ipc-${request.requestId}`;
+        const startedAt = Date.now();
+        const report = (record: IpcInvocationRecord): void => {
+          try {
+            options.onInvocation?.(record);
+          } catch {
+            // Telemetry must never change IPC behavior.
+          }
+        };
         try {
           assertIpcPayloadSchema(request.payload);
           assertJsonSize(request.payload, maxPayloadBytes, "IPC 请求载荷");
-          const data = await listener(event, request.payload);
+          const data = await runWithTrace(
+            { traceId, ...(meta.taskId ? { taskId: meta.taskId } : {}) },
+            () => Promise.resolve(listener(event, request.payload)),
+          );
           assertJsonSize(data, maxResponseBytes, "IPC 响应载荷");
-          return makeResponse(request.requestId, data, request.meta);
+          report({
+            channel,
+            requestId: request.requestId,
+            traceId,
+            ...(meta.taskId ? { taskId: meta.taskId } : {}),
+            durationMs: Date.now() - startedAt,
+            status: "ok",
+          });
+          return makeResponse(request.requestId, data, { ...meta, traceId });
         } catch (error) {
           const ipcError = toIpcError(error);
+          report({
+            channel,
+            requestId: request.requestId,
+            traceId,
+            ...(meta.taskId ? { taskId: meta.taskId } : {}),
+            durationMs: Date.now() - startedAt,
+            status: "failed",
+            errorCode: ipcError.code,
+          });
           return {
             kind: "err",
             requestId,
             ok: false,
             error: ipcError,
-            meta: safeMeta(request.meta),
+            meta: safeMeta({ ...meta, traceId }),
           } satisfies IpcEnvelope;
         }
       });

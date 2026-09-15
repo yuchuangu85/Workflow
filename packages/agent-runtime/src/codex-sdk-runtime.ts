@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import type {
   AgentRuntimeEvent,
@@ -43,6 +44,10 @@ export interface CodexSdkRuntimeOptions {
   allowWriteSandbox?: boolean;
   clientFactory?: (options: Record<string, unknown>) => Promise<CodexClientLike>;
   now?: () => string;
+  /** Host/test seam; defaults to invoking the configured Codex executable with --version. */
+  resolveCliVersion?: (command: string) => string | undefined;
+  /** Host/test seam; defaults to resolving the immutable Git HEAD for the task workspace. */
+  resolveGitHead?: (workingDirectory: string) => string | undefined;
 }
 
 interface ActiveRun {
@@ -95,7 +100,9 @@ function usageOf(value: CodexTurnLike): AgentRuntimeUsage | undefined {
 }
 
 function isAbortError(error: unknown): boolean {
-  return error instanceof Error && (error.name === "AbortError" || /aborted|abort/i.test(error.message));
+  return (
+    error instanceof Error && (error.name === "AbortError" || /aborted|abort/i.test(error.message))
+  );
 }
 
 function stableJson(value: unknown): string {
@@ -111,6 +118,48 @@ function stableJson(value: unknown): string {
 
 function configHash(value: unknown): string {
   return createHash("sha256").update(stableJson(value)).digest("hex");
+}
+
+function probeEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "PATHEXT"] as const) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function defaultCliVersion(command: string): string | undefined {
+  try {
+    const result = spawnSync(command, ["--version"], {
+      encoding: "utf8",
+      timeout: 2_000,
+      windowsHide: true,
+      shell: false,
+      env: probeEnvironment(),
+    });
+    if (result.status !== 0 || result.error) return undefined;
+    const value = `${result.stdout ?? ""}`.trim().split(/\r?\n/, 1)[0]?.trim();
+    return value && value.length <= 128 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function defaultGitHead(workingDirectory: string): string | undefined {
+  try {
+    const result = spawnSync("git", ["-C", workingDirectory, "rev-parse", "--verify", "HEAD"], {
+      encoding: "utf8",
+      timeout: 2_000,
+      windowsHide: true,
+      shell: false,
+      env: probeEnvironment(),
+    });
+    if (result.status !== 0 || result.error) return undefined;
+    const value = `${result.stdout ?? ""}`.trim();
+    return /^[a-f0-9]{40,64}$/i.test(value) ? value.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export class CodexSdkRuntime implements AgentRuntimeProvider {
@@ -211,7 +260,10 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
     active.controller.abort();
   }
 
-  private async cancelled(input: AgentRuntimeInput, threadId?: string): Promise<AgentRuntimeResult> {
+  private async cancelled(
+    input: AgentRuntimeInput,
+    threadId?: string,
+  ): Promise<AgentRuntimeResult> {
     await this.emit(input, {
       type: "cancelled",
       taskId: input.taskId,
@@ -254,9 +306,18 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
   }
 
   private metadata(input: AgentRuntimeInput) {
+    const command = this.options.codexPathOverride ?? "codex";
+    const cliVersion = (this.options.resolveCliVersion ?? defaultCliVersion)(command);
+    const gitHead = input.workingDirectory
+      ? (this.options.resolveGitHead ?? defaultGitHead)(input.workingDirectory)
+      : undefined;
+    const model = input.providerProfileSnapshot?.model;
     return {
       providerId: this.id,
       sdkVersion: this.options.sdkVersion ?? "0.154.0",
+      ...(model ? { model } : {}),
+      ...(cliVersion ? { cliVersion } : {}),
+      ...(gitHead ? { gitHead } : {}),
       sandboxMode: input.sandboxMode ?? "read-only",
       ...(input.workingDirectory ? { workingDirectory: input.workingDirectory } : {}),
       configHash: configHash({
@@ -309,7 +370,7 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
     const config = {
       ...(this.options.config ?? {}),
       ...(gatewayConfig ?? {}),
-      ...((this.options.config?.mcp_servers || gatewayConfig?.mcp_servers)
+      ...(this.options.config?.mcp_servers || gatewayConfig?.mcp_servers
         ? {
             mcp_servers: {
               ...((this.options.config?.mcp_servers as Record<string, unknown> | undefined) ?? {}),
@@ -319,7 +380,9 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
         : {}),
     };
     const codexOptions: Record<string, unknown> = {
-      ...(this.options.codexPathOverride ? { codexPathOverride: this.options.codexPathOverride } : {}),
+      ...(this.options.codexPathOverride
+        ? { codexPathOverride: this.options.codexPathOverride }
+        : {}),
       ...(this.options.baseUrl ? { baseUrl: this.options.baseUrl } : {}),
       ...(this.options.apiKey ? { apiKey: this.options.apiKey } : {}),
       ...(Object.keys(config).length > 0 ? { config } : {}),

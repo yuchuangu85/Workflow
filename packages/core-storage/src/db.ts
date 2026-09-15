@@ -16,7 +16,13 @@ export function openDatabase(file: string): Db {
 export function migrate(db: Db): void {
   const current = (db.prepare("PRAGMA user_version").get() as { user_version: number })
     .user_version;
-  if (current >= MIGRATIONS.length) return;
+  if (current > MIGRATIONS.length) {
+    db.close();
+    throw new Error(
+      `Database schema version ${current} is newer than supported version ${MIGRATIONS.length}`,
+    );
+  }
+  if (current === MIGRATIONS.length) return;
   db.exec("BEGIN");
   try {
     for (let v = current; v < MIGRATIONS.length; v += 1) {

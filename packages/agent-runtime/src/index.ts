@@ -13,6 +13,8 @@ export * from "./router";
 export * from "./builtin/prompts";
 export * from "./builtin/agents";
 export * from "./runtime";
+export * from "./gateway-protocol";
+export * from "./gateway-server";
 export * from "./codex-sdk-runtime";
 export * from "./claude-agent-sdk-runtime";
 

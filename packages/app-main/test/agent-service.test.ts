@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Analyzer } from "@jira/agent-runtime";
 import {
   AgentService,
@@ -169,6 +169,100 @@ describe("AgentService", () => {
         skillId: entry.id,
         errorCode: "E_SKILL_NOT_FOUND",
         repairAction: "rescan_or_fix_root",
+      }),
+    ]);
+  });
+
+  it("automatic 不执行 Pinned readiness preflight，而 Pinned 授权失效必须阻断且不调用 Provider", async () => {
+    const entry = {
+      id: "checkout-recovery",
+      name: "checkout-recovery",
+      description: "定位结算失败与订单状态问题",
+      source: "application-skill:checkout-recovery",
+    };
+    const catalog: SkillCatalogProvider = {
+      list: async () => [entry],
+      load: async () => ({
+        ...entry,
+        instructions: "Use the immutable snapshot.",
+        sha256: "b".repeat(64),
+      }),
+    };
+    const providerResult = {
+      agentId: manifest.id,
+      hypotheses: [],
+      suspects: [],
+      confidence: 0.8,
+      evidenceRefs: ["summary"],
+      planDraft: {
+        strategy: "read-only",
+        summary: "continue without executing a pinned dependency",
+        rootCause: "pending",
+        files: [],
+        risk: "low",
+        testPlan: "verify evidence",
+      },
+    };
+    const provider = {
+      nextTurn: vi.fn(async () => ({
+        assistantText: JSON.stringify(providerResult),
+        toolCalls: [],
+        finishReason: "stop" as const,
+      })),
+    };
+    const executor = { execute: vi.fn() };
+    const preflightPinnedSkill = vi.fn((scope) => {
+      throw new AgentSkillBlockedError({
+        agentId: scope.agentId,
+        skillId: scope.pinnedSkillId!,
+        reasonCode: "E_SKILL_GRANT_INVALID",
+        repairAction: "grant_trust",
+        selection: scope,
+      });
+    });
+    const input = {
+      taskId: "task-skill-readiness",
+      ticket: { key: "MX-4", title: "结算失败" },
+      evidence: { summary: "结算失败", keywords: ["结算失败"] },
+    };
+
+    const automatic = service({
+      skillCatalog: catalog,
+      toolLoop: { provider, executor, preflightPinnedSkill },
+    });
+    automatic.save(manifest);
+    await expect(automatic.analyze(input, [manifest.id])).resolves.toHaveLength(1);
+    expect(preflightPinnedSkill).not.toHaveBeenCalled();
+    expect(provider.nextTurn).toHaveBeenCalledTimes(1);
+
+    provider.nextTurn.mockClear();
+    const pinnedEvents: AgentSkillActivationEvent[] = [];
+    const pinned = service({
+      skillCatalog: catalog,
+      toolLoop: { provider, executor, preflightPinnedSkill },
+      onSkillActivation: (event) => pinnedEvents.push(event),
+    });
+    pinned.save(manifest);
+    pinned.setSkillBinding(manifest.id, { mode: "pinned", pinnedSkillId: entry.id });
+
+    await expect(pinned.analyze(input, [manifest.id])).rejects.toMatchObject({
+      name: AgentSkillBlockedError.name,
+      details: {
+        skillId: entry.id,
+        reasonCode: "E_SKILL_GRANT_INVALID",
+        repairAction: "grant_trust",
+      },
+    });
+    expect(preflightPinnedSkill).toHaveBeenCalledTimes(1);
+    expect(provider.nextTurn).not.toHaveBeenCalled();
+    expect(executor.execute).not.toHaveBeenCalled();
+    expect(pinnedEvents).toEqual([
+      expect.objectContaining({
+        status: "failed",
+        mode: "pinned",
+        skillId: entry.id,
+        errorCode: "E_SKILL_GRANT_INVALID",
+        repairAction: "grant_trust",
       }),
     ]);
   });

@@ -23,6 +23,7 @@ function fixture() {
   fs.writeFileSync(
     configFile,
     JSON.stringify({
+      version: 1,
       repositories: [
         { id: "local", name: "Local", kind: "local", path: path.join(root, "local") },
         { id: "remote", name: "Remote", kind: "remote", url: remoteUrl, clone: "none" },
@@ -214,13 +215,14 @@ describe("source index production IPC", () => {
     ).rejects.toThrow("allowLargeVectors 必须是布尔值");
     expect(() => f.handlers.status("local")).toThrow("请求载荷必须是对象");
 
+    const lastGoodIds = f.handlers.list().map((repository) => repository.id);
     for (const invalid of [
       { id: "bad-enabled", kind: "local", path: "/tmp/source", enabled: "yes" },
       { id: "bad-branch", kind: "local", path: "/tmp/source", branch: 7 },
       { id: "bad-clone", kind: "remote", url: "https://example.test/repo.git", clone: "deep" },
     ]) {
-      fs.writeFileSync(f.configFile, JSON.stringify({ repositories: [invalid] }));
-      expect(() => f.handlers.list()).toThrow(/不合法/);
+      fs.writeFileSync(f.configFile, JSON.stringify({ version: 1, repositories: [invalid] }));
+      expect(f.handlers.list().map((repository) => repository.id)).toEqual(lastGoodIds);
     }
   });
 

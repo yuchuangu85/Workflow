@@ -1,5 +1,4 @@
 /** Production assembly for the LLM-backed, host-owned Application Skill Tool Loop. */
-import * as fs from "fs";
 import * as path from "path";
 import {
   FileVault,
@@ -25,6 +24,8 @@ import {
   ApplicationSkillRuntimeService,
 } from "./application-skill-runtime";
 import { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
+import { AppMainWorkflowGatewayRuntime } from "./workflow-gateway-runtime";
+import { readAppConfig } from "./app-config-store";
 import {
   ApplicationSkillScopedToolExecutor,
   APPLICATION_SKILL_TOOL_DEFINITIONS,
@@ -157,6 +158,13 @@ export function createConfiguredAgentToolLoop(
       path.join(root, "application-skill-environments"),
     );
     const runner = new ApplicationSkillToolRunner(runtime, path.join(root, "task-artifacts"));
+    const workflowGatewayRuntime = nativeTools.toolbox
+      ? new AppMainWorkflowGatewayRuntime({
+          toolbox: nativeTools.toolbox.ports,
+          skills: activation,
+          python: runner,
+        })
+      : undefined;
     return {
       llm: client,
       provider: createLlmToolLoopProvider({
@@ -168,6 +176,7 @@ export function createConfiguredAgentToolLoop(
         providerId: llm.default,
       }),
       providerId: llm.default,
+      ...(workflowGatewayRuntime ? { workflowGatewayRuntime } : {}),
       executorFactory: (scope) => {
         const applicationSkills = new ApplicationSkillScopedToolExecutor(activation, runner, {
           allowedSkillIds: scope.allowedSkillIds,
@@ -229,11 +238,8 @@ export function createConfiguredAgentToolLoopFromFile(
   nativeTools: ConfiguredAgentNativeTools = {},
 ): AgentToolLoopOptions | undefined {
   try {
-    if (!fs.existsSync(configFile)) return undefined;
-    const parsed = JSON.parse(fs.readFileSync(configFile, "utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
     return createConfiguredAgentToolLoop(
-      parsed as AppConfig,
+      readAppConfig(configFile),
       configFile,
       vault,
       snapshotsRoot,

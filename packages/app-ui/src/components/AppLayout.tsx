@@ -21,6 +21,7 @@ const NAV = [
   { id: "tickets", label: "工单中心", icon: "▤" },
   { id: "tasks", label: "任务中心", icon: "◷" },
   { id: "history", label: "历史归档", icon: "▣" },
+  { id: "logs", label: "日志查看", icon: "≡" },
   { id: "mcp", label: "MCP 管理", icon: "⌘" },
   { id: "skills", label: "Skill 管理", icon: "◇" },
   { id: "agents", label: "Agent 管理", icon: "◈" },

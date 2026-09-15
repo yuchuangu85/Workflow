@@ -1,20 +1,46 @@
 // Electron 主进程：窗口安全策略与 IPC 安全边界。
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from "electron";
+import { app, BrowserWindow, crashReporter, dialog, ipcMain, powerMonitor, safeStorage, shell } from "electron";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TypedError } from "@jira/shared-ipc";
+import { FileSink, createLogger, runWithTrace, setSpanEmitter, withSpan } from "@jira/shared-telemetry";
 import { registerIpcHandlers } from "./handlers";
+import { createElectronVaultKeyProtector } from "./electron-vault";
 import { agentHome, workspacePaths } from "@jira/core-config";
 import { registerSkillRootIpcHandlers } from "./skill-root-ipc";
 import { registerApplicationSkillActivationIpcHandlers } from "./application-skill-activation-ipc";
 import { registerApplicationSkillRuntimeIpcHandlers } from "./application-skill-runtime-ipc";
 import { registerApplicationSkillToolIpcHandlers } from "./application-skill-tool-ipc";
 import { registerLocalAgentIpcHandlers } from "./local-agent-ipc";
+import { LocalAgentService } from "./local-agent-service";
 import {
   createSecureBroadcast,
   createSecureIpcMain,
   createTrustedRendererGuard,
 } from "./ipc-security";
+
+const observabilityPaths = workspacePaths(agentHome());
+let fileSink: FileSink | undefined;
+try {
+  fileSink = new FileSink({ dir: observabilityPaths.logs });
+  fs.mkdirSync(path.join(observabilityPaths.root, "crashes"), { recursive: true });
+  app.setPath("crashDumps", path.join(observabilityPaths.root, "crashes"));
+  crashReporter.start({
+    productName: "MX Jira Agent",
+    uploadToServer: false,
+    compress: true,
+    globalExtra: { diagnosticsPolicy: "local-only" },
+  });
+  // Defense in depth: no environment variable or renderer input can enable uploads.
+  crashReporter.setUploadToServer(false);
+} catch (error) {
+  console.error("Observability initialization failed", error);
+}
+const logger = createLogger("app.main", { fileSink });
+setSpanEmitter(fileSink ? { emit: (span) => fileSink?.span({ ...span }) } : undefined);
+process.on("uncaughtExceptionMonitor", (error, origin) => {
+  logger.fatal({ err: error, origin }, "Uncaught main-process exception");
+});
 
 function cspFor(devUrl?: string): string {
   let connect = "connect-src 'self'";
@@ -79,6 +105,11 @@ function createWindow(): void {
     event.preventDefault();
     if (/^https?:\/\//i.test(url) || /^mailto:/i.test(url)) void shell.openExternal(url);
   });
+  win.on("unresponsive", () => logger.warn("Renderer window became unresponsive"));
+  win.on("responsive", () => logger.info("Renderer window recovered responsiveness"));
+  win.webContents.on("render-process-gone", (_event, details) => {
+    logger.error({ reason: details.reason, exitCode: details.exitCode }, "Renderer process exited");
+  });
 
   if (devUrl) void win.loadURL(devUrl);
   else void win.loadFile(path.join(__dirname, "../../app-ui/dist/index.html"));
@@ -117,15 +148,32 @@ app.on("before-quit", (event) => {
   }).finally(() => { mcpShutdownFinished = true; app.quit(); });
 });
 
-void app.whenReady().then(() => {
+async function startApplication(): Promise<void> {
   const trustedRenderer = createTrustedRendererGuard({
     trustedWebContentsIds: () =>
       new Set(BrowserWindow.getAllWindows().map((win) => win.webContents.id)),
     developmentUrl: process.env.MX_WEB_URL,
   });
-  const secureIpcMain = createSecureIpcMain(ipcMain, { isTrustedSender: trustedRenderer });
+  const secureIpcMain = createSecureIpcMain(ipcMain, {
+    isTrustedSender: trustedRenderer,
+    onInvocation: (record) =>
+      fileSink?.write("renderer.ipc", {
+        ts: new Date().toISOString(),
+        level: record.status === "ok" ? "info" : "warn",
+        logger: "renderer.ipc",
+        msg: "Renderer IPC invocation",
+        ...record,
+      }),
+  });
   const broadcast = createBroadcast();
+  const appPaths = workspacePaths(agentHome());
+  const localAgentService = new LocalAgentService({
+    storageFile: path.join(appPaths.root, "local-agents.json"),
+  });
   const runtime = registerIpcHandlers(secureIpcMain, broadcast, {
+    fileSink,
+    vaultKeyProtector: createElectronVaultKeyProtector(safeStorage),
+    localAgentSourcePreflight: { check: () => localAgentService.preflight() },
     confirmMcpTool: async (request) => {
       const result = await dialog.showMessageBox({
         type: "warning", title: "MCP 工具调用审批",
@@ -193,13 +241,13 @@ void app.whenReady().then(() => {
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
   });
-  const appPaths = workspacePaths(agentHome());
   closeMcpRuntime = () => runtime.close();
   suspendScheduler = () => runtime.suspend();
   resumeScheduler = () => runtime.resume();
   registerSkillRootIpcHandlers(secureIpcMain, appPaths.userConfigFile, broadcast);
   registerLocalAgentIpcHandlers(secureIpcMain, {
     storageFile: path.join(appPaths.root, "local-agents.json"),
+    service: localAgentService,
   });
   registerApplicationSkillActivationIpcHandlers(
     secureIpcMain,
@@ -247,6 +295,21 @@ void app.whenReady().then(() => {
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+  logger.info({ remoteCrashUpload: false }, "Main process ready");
+}
+
+void app
+  .whenReady()
+  .then(() =>
+    runWithTrace({ traceId: `app-start-${process.pid}-${Date.now()}` }, () =>
+      withSpan("app.bootstrap", async () => startApplication()),
+    ),
+  )
+  .catch((error: unknown) => logger.fatal({ err: error }, "Main process startup failed"));
+
+app.on("will-quit", () => {
+  setSpanEmitter(undefined);
+  fileSink?.close();
 });
 
 app.on("window-all-closed", () => {

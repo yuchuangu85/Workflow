@@ -36,6 +36,8 @@ import type {
   ToolLoopRecoveryPlan,
   AgentRuntimeEvent,
   AgentRuntimeRecovery,
+  WorkflowGatewayApprovalGate,
+  WorkflowGatewayCapability,
   WorkflowToolGateway,
 } from "@jira/agent-runtime";
 import type {
@@ -51,6 +53,10 @@ import {
   type SkillCatalogEntry,
   type SkillCatalogProvider,
 } from "./agent-skill-catalog";
+import type {
+  AgentWorkflowGatewayRuntime,
+  WorkflowGatewayLease,
+} from "./workflow-gateway-runtime";
 
 const log = createLogger("app.agent-service");
 
@@ -114,6 +120,10 @@ export interface AgentExecutionInput {
   applicationSkillTaskCapabilities?: readonly ApplicationSkillCapability[];
   /** Host-attested, run-scoped approval for exceptional read tools (for example git.diff). */
   approvedReadTools?: readonly string[];
+  /** Host-attested elevated Workflow capabilities; model/Agent declarations never grant these. */
+  workflowGatewayTaskCapabilities?: readonly WorkflowGatewayCapability[];
+  /** Approved Workflow task gates used to authorize the capability-to-gate matrix. */
+  workflowGatewayApprovedGates?: readonly WorkflowGatewayApprovalGate[];
   /** The TaskRunner persists each loop event before the Provider can receive a later Turn. */
   onToolLoopEvent?: (
     event: ToolLoopEvent,
@@ -211,6 +221,8 @@ export interface AgentToolLoopOptions {
   executorFactory?: (scope: AgentToolLoopScope) => ToolLoopExecutor | Promise<ToolLoopExecutor>;
   /** Runs before the first Provider turn for pinned Skills only; it must never prepare/install. */
   preflightPinnedSkill?: (scope: AgentToolLoopScope) => void | Promise<void>;
+  /** Production task-scoped gateway for SDK runtimes; it never enters Provider prompts. */
+  workflowGatewayRuntime?: AgentWorkflowGatewayRuntime;
   maxTurns?: number;
   maxCallsPerTool?: number;
 }
@@ -231,6 +243,8 @@ export interface AgentServiceOptions {
         input: AgentExecutionInput,
         policy?: AgentDescriptor["tools"],
       ) => WorkflowToolGateway | undefined);
+  /** Preferred production seam. The legacy static gateway above remains test-compatible. */
+  workflowGatewayRuntime?: AgentWorkflowGatewayRuntime;
   onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }
 
@@ -893,11 +907,51 @@ export class AgentService implements AgentExecutionService {
     if (!gateway) return undefined;
     const profileTools = input.providerProfileSnapshot?.mcpTools;
     const allowedTools = gateway.allowedTools.filter(
-      (name) => this.toolAllowed(agent, name) && (!profileTools || profileTools.includes(name)),
+      (name) =>
+        this.toolAllowed(agent, name, input.approvedReadTools) &&
+        (!profileTools || profileTools.includes(name)),
     );
     return allowedTools.length
       ? { ...gateway, args: [...gateway.args], env: { ...gateway.env }, allowedTools }
       : undefined;
+  }
+
+  private workflowGatewayRuntime(): AgentWorkflowGatewayRuntime | undefined {
+    return this.options.workflowGatewayRuntime ?? this.options.toolLoop?.workflowGatewayRuntime;
+  }
+
+  private async openRuntimeGateway(
+    input: AgentExecutionInput,
+    agent: Agent,
+    runId: string,
+  ): Promise<{ gateway?: WorkflowToolGateway; lease?: WorkflowGatewayLease }> {
+    const runtime = this.workflowGatewayRuntime();
+    if (!runtime) return { gateway: this.runtimeGatewayFor(input, agent) };
+    const profileTools = input.providerProfileSnapshot?.mcpTools;
+    const allowedTools = runtime.tools.filter(
+      (name) => this.toolDeclared(agent, name) && (!profileTools || profileTools.includes(name)),
+    );
+    if (allowedTools.length === 0) return {};
+    const lease = await runtime.open({
+      taskId: input.taskId,
+      runId,
+      agentId: agent.descriptor.id,
+      allowedTools,
+      capabilityAuthority: this.applicationSkillCapabilityAuthority(agent, input),
+      workflowAuthority: {
+        approvedCapabilities: ["read", ...(input.workflowGatewayTaskCapabilities ?? [])],
+        approvedGates: input.workflowGatewayApprovedGates ?? [],
+        approvalRequiredTools: allowedTools.filter((name) =>
+          this.toolRequiresApproval(agent, name),
+        ),
+        approvedTools: allowedTools.filter((name) =>
+          (input.approvedReadTools ?? []).some((pattern) =>
+            this.toolPatternMatches(pattern, name),
+          ),
+        ),
+      },
+    });
+    return { gateway: lease.gateway, lease };
   }
 
   private runtimeProfileSnapshot(
@@ -933,9 +987,10 @@ export class AgentService implements AgentExecutionService {
       throw new TypedError("E_NOT_FOUND", `Agent Runtime 不可用: ${runtimeConfig.provider}`);
     }
     const runtimeProfileSnapshot = this.runtimeProfileSnapshot(input, provider.id);
-    const workflowGateway = this.runtimeGatewayFor(input, agent);
     const recovery = input.runtimeRecovery;
     const runId = recovery?.runId ?? `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
+    const openedGateway = await this.openRuntimeGateway(input, agent, runId);
+    const workflowGateway = openedGateway.gateway;
     const runtimeInput = {
       taskId: input.taskId,
       runId,
@@ -1002,13 +1057,13 @@ export class AgentService implements AgentExecutionService {
         "tool-input",
       ] as Array<"ticket-metadata" | "evidence-summary" | "source-metadata" | "tool-input">,
     };
-    await this.emitRuntimeEvent(input, {
-      type: "egress.requested",
-      ...egressBase,
-      at: new Date().toISOString(),
-    });
     let result;
     try {
+      await this.emitRuntimeEvent(input, {
+        type: "egress.requested",
+        ...egressBase,
+        at: new Date().toISOString(),
+      });
       await this.emitRuntimeEvent(input, {
         type: "egress.sent",
         ...egressBase,
@@ -1033,6 +1088,7 @@ export class AgentService implements AgentExecutionService {
     } finally {
       controls.delete(control);
       if (controls.size === 0) this.activeRuntimes.delete(input.taskId);
+      await openedGateway.lease?.close();
     }
     const runtime = {
       providerId: provider.id,
@@ -1225,14 +1281,31 @@ export class AgentService implements AgentExecutionService {
       );
   }
 
-  private toolAllowed(agent: Agent, name: string, approvedReadTools: readonly string[] = []): boolean {
+  private toolPatternMatches(pattern: string, name: string): boolean {
+    return pattern === name || (pattern.endsWith(".*") && name.startsWith(pattern.slice(0, -1)));
+  }
+
+  private toolDeclared(agent: Agent, name: string): boolean {
     const policy = agent.descriptor.tools;
-    const matches = (pattern: string) =>
-      pattern === name || (pattern.endsWith(".*") && name.startsWith(pattern.slice(0, -1)));
     return (
-      Boolean(policy?.allow?.some(matches)) &&
-      !policy?.deny?.some(matches) &&
-      (!policy?.requiresApproval?.some(matches) || approvedReadTools.some(matches))
+      Boolean(policy?.allow?.some((pattern) => this.toolPatternMatches(pattern, name))) &&
+      !policy?.deny?.some((pattern) => this.toolPatternMatches(pattern, name))
+    );
+  }
+
+  private toolRequiresApproval(agent: Agent, name: string): boolean {
+    return Boolean(
+      agent.descriptor.tools?.requiresApproval?.some((pattern) =>
+        this.toolPatternMatches(pattern, name),
+      ),
+    );
+  }
+
+  private toolAllowed(agent: Agent, name: string, approvedReadTools: readonly string[] = []): boolean {
+    return (
+      this.toolDeclared(agent, name) &&
+      (!this.toolRequiresApproval(agent, name) ||
+        approvedReadTools.some((pattern) => this.toolPatternMatches(pattern, name)))
     );
   }
 

@@ -22,20 +22,39 @@ export function redactText(text: string): string {
   return out;
 }
 
+function redactValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === "string") return redactText(value);
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[Circular]";
+  seen.add(value);
+
+  if (value instanceof Error) {
+    const error: Record<string, unknown> = {
+      name: redactText(value.name),
+      message: redactText(value.message),
+    };
+    if (value.stack) error.stack = redactText(value.stack);
+    if ("cause" in value && value.cause !== undefined) {
+      error.cause = redactValue(value.cause, seen);
+    }
+    seen.delete(value);
+    return error;
+  }
+  if (Array.isArray(value)) {
+    const out = value.map((entry) => redactValue(entry, seen));
+    seen.delete(value);
+    return out;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = isSensitiveKey(key) ? REDACTED : redactValue(entry, seen);
+  }
+  seen.delete(value);
+  return out;
+}
+
 // 递归脱敏对象中敏感键的值；返回深拷贝，不改原对象。
 export function redactObject<T>(value: T): T {
-  if (Array.isArray(value)) return value.map((v) => redactObject(v)) as unknown as T;
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (isSensitiveKey(k) && typeof v === "string") {
-        out[k] = REDACTED;
-      } else {
-        out[k] = redactObject(v);
-      }
-    }
-    return out as unknown as T;
-  }
-  if (typeof value === "string") return redactText(value) as unknown as T;
-  return value;
+  return redactValue(value, new WeakSet<object>()) as T;
 }

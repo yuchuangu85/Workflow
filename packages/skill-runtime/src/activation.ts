@@ -28,7 +28,8 @@ export type ApplicationSkillActivationErrorCode =
   | "E_SKILL_LIMIT"
   | "E_SKILL_ACTIVATION_NOT_FOUND"
   | "E_SKILL_NOT_FOUND"
-  | "E_SKILL_RESOURCE_NOT_FOUND";
+  | "E_SKILL_RESOURCE_NOT_FOUND"
+  | "E_SKILL_ACTIVATION_FAILED";
 
 /** Stable, caller-visible activation failures. The code deliberately does not include a source path. */
 export class ApplicationSkillActivationError extends Error {
@@ -159,6 +160,7 @@ export class ApplicationSkillActivationService {
   ) {
     this.catalog = new LocalSkillCatalog(roots);
     this.maxBundleBytes = options.maxBundleBytes ?? DEFAULT_MAX_BUNDLE_BYTES;
+    this.recoverStagingDirectories();
   }
 
   /** `list_skills`: discovery metadata only, with no source body or path. */
@@ -180,8 +182,8 @@ export class ApplicationSkillActivationService {
     const finalRoot = path.join(skillsRoot, activationId);
     let attempts = 0;
 
-    fs.mkdirSync(stagingRoot, { recursive: true });
     try {
+      fs.mkdirSync(stagingRoot, { recursive: true });
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         attempts = attempt;
         const staging = path.join(stagingRoot, activationId);
@@ -231,17 +233,47 @@ export class ApplicationSkillActivationService {
         }
       }
     } catch (error) {
-      this.writeAudit({
+      this.activations.delete(activationId);
+      try {
+        fs.rmSync(finalRoot, { recursive: true, force: true });
+      } catch {
+        // Preserve the stable activation failure when cleanup itself is unavailable.
+      }
+      const normalized =
+        error instanceof ApplicationSkillActivationError
+          ? error
+          : new ApplicationSkillActivationError("E_SKILL_ACTIVATION_FAILED", "Skill 快照激活失败");
+      this.writeFailureAudit({
         activationId,
         rootId: candidate.rootId,
         skillId: candidate.id,
         snapshotStatus: "failed",
         attempts,
-        ...(error instanceof ApplicationSkillActivationError ? { errorCode: error.code } : {}),
+        errorCode: normalized.code,
       });
-      throw error;
+      throw normalized;
     }
-    throw new ApplicationSkillActivationError("E_SKILL_SOURCE_CHANGED", "Skill 快照发布失败");
+    throw new ApplicationSkillActivationError("E_SKILL_ACTIVATION_FAILED", "Skill 快照激活失败");
+  }
+
+  /** Remove only abandoned staging directories left by an interrupted activation. */
+  private recoverStagingDirectories(): void {
+    let scopes: fs.Dirent[];
+    try {
+      scopes = fs.readdirSync(this.snapshotsRoot, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const scope of scopes) {
+      if (!scope.isDirectory() || scope.isSymbolicLink() || !SCOPE_ID_PATTERN.test(scope.name)) continue;
+      const stagingRoot = path.join(this.snapshotsRoot, scope.name, "skills", ".staging");
+      try {
+        const stat = fs.lstatSync(stagingRoot);
+        if (stat.isDirectory() && !stat.isSymbolicLink()) fs.rmSync(stagingRoot, { recursive: true, force: true });
+      } catch {
+        // Recovery is best effort; a later activation will report a stable failure if its root is unusable.
+      }
+    }
   }
 
   /** UI-only activation diagnostic; a unique scope prevents replacing a prior test snapshot. */
@@ -434,6 +466,21 @@ export class ApplicationSkillActivationService {
       resources,
       tools: candidate.tools.map((tool) => ({ ...tool })),
     };
+  }
+
+  private writeFailureAudit(record: {
+    activationId: string;
+    rootId: string;
+    skillId: string;
+    snapshotStatus: "failed";
+    attempts: number;
+    errorCode: ApplicationSkillActivationErrorCode;
+  }): void {
+    try {
+      this.writeAudit(record);
+    } catch {
+      // Failure-audit errors must not replace the activation's stable domain error.
+    }
   }
 
   private writeAudit(record: {

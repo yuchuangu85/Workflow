@@ -7,6 +7,7 @@ import { AgentPage } from "./pages/AgentPage";
 import { ArchivePage } from "./pages/ArchivePage";
 import { FlowPage } from "./pages/FlowPage";
 import { McpPage } from "./pages/McpPage";
+import { LogViewerPage } from "./pages/LogViewerPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SkillPage } from "./pages/SkillPage";
 import { TaskCenterPage } from "./pages/TaskCenterPage";
@@ -87,6 +88,8 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
         />
       ) : page === "历史归档" ? (
         <ArchivePage bridge={bridge} onOpenTicket={(key) => openTicket(key, "历史归档")} />
+      ) : page === "日志查看" ? (
+        <LogViewerPage bridge={bridge} onOpenTask={(taskId) => openFlow(taskId, "日志查看")} />
       ) : page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (

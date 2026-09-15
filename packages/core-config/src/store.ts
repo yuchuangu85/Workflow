@@ -238,18 +238,71 @@ export function semanticIssues(config: AppConfig): ValidationIssue[] {
   return issues;
 }
 
+function configIssues(config: unknown): ValidationIssue[] {
+  const schemaIssues = validateConfig(config);
+  return schemaIssues.length > 0 ? schemaIssues : semanticIssues(config as AppConfig);
+}
+
+/** Write JSON so readers see either the old complete file or the new complete file. */
+export function atomicWriteJson(file: string, value: unknown): void {
+  const directory = path.dirname(file);
+  fs.mkdirSync(directory, { recursive: true });
+  const temporary = path.join(
+    directory,
+    `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
+  );
+  let descriptor: number | undefined;
+  try {
+    descriptor = fs.openSync(temporary, "w", 0o600);
+    fs.writeFileSync(descriptor, JSON.stringify(value, null, 2) + "\n");
+    fs.fsyncSync(descriptor);
+    fs.closeSync(descriptor);
+    descriptor = undefined;
+    fs.renameSync(temporary, file);
+    // Best-effort directory durability; rename is the atomic visibility boundary.
+    try {
+      const directoryDescriptor = fs.openSync(directory, "r");
+      try {
+        fs.fsyncSync(directoryDescriptor);
+      } finally {
+        fs.closeSync(directoryDescriptor);
+      }
+    } catch {
+      // Some platforms/filesystems do not allow fsync on directories.
+    }
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 export class ConfigStore extends EventEmitter {
   private lastGood: AppConfig | null = null;
   private readonly defaults: Partial<AppConfig>;
+  private readonly lastGoodFile: string;
 
   constructor(private readonly options: ConfigStoreOptions) {
     super();
     this.defaults = options.defaults ?? {};
+    this.lastGoodFile = `${options.projectFile ?? options.userFile}.last-good.json`;
   }
 
-  private readFile(file: string): unknown | null {
-    if (!fs.existsSync(file)) return null;
-    return JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  private readFile(file: string): { value: unknown | null; issue?: ValidationIssue } {
+    if (!fs.existsSync(file)) return { value: null };
+    try {
+      return { value: JSON.parse(fs.readFileSync(file, "utf8")) as unknown };
+    } catch {
+      return {
+        value: null,
+        issue: { path: file, message: "配置文件不是合法 JSON" },
+      };
+    }
+  }
+
+  private readLastGood(): AppConfig | null {
+    const { value: candidate } = this.readFile(this.lastGoodFile);
+    if (!candidate || configIssues(candidate).length > 0) return null;
+    return candidate as AppConfig;
   }
 
   private mergeWithDefaults(cfg: unknown): AppConfig {
@@ -257,25 +310,69 @@ export class ConfigStore extends EventEmitter {
   }
 
   load(): ConfigLoadResult {
-    const userRaw = this.readFile(this.options.userFile);
-    const projectRaw = this.options.projectFile ? this.readFile(this.options.projectFile) : null;
+    const user = this.readFile(this.options.userFile);
+    const project = this.options.projectFile
+      ? this.readFile(this.options.projectFile)
+      : { value: null };
+    const readIssues = [user.issue, project.issue].filter(
+      (issue): issue is ValidationIssue => issue !== undefined,
+    );
+    const userRaw = user.value;
+    const projectRaw = project.value;
+    if (readIssues.length > 0) {
+      const lastGood = this.lastGood ?? this.readLastGood();
+      return {
+        config: lastGood ?? this.mergeWithDefaults({}),
+        warnings: readIssues,
+        source: "fallback",
+      };
+    }
     if (!userRaw && !projectRaw) {
       const fallback = this.mergeWithDefaults({});
+      const issues = configIssues(fallback);
+      if (issues.length > 0) {
+        const lastGood = this.lastGood ?? this.readLastGood();
+        return {
+          config: lastGood ?? fallback,
+          warnings: issues,
+          source: "fallback",
+        };
+      }
+      this.lastGood = fallback;
       return { config: fallback, warnings: [], source: "loaded" };
     }
+
     const merged = this.mergeWithDefaults(deepMerge(userRaw ?? {}, projectRaw ?? {}));
-    const schemaIssues = validateConfig(merged);
-    if (schemaIssues.length > 0) {
-      log.warn({ schemaIssues }, "配置校验失败，回退上次可用配置（fail-safe）");
-      if (this.lastGood) {
-        return { config: this.lastGood, warnings: schemaIssues, source: "fallback" };
-      }
-      const fallback = this.mergeWithDefaults({});
-      return { config: fallback, warnings: schemaIssues, source: "fallback" };
+    const issues = configIssues(merged);
+    if (issues.length > 0) {
+      log.warn({ issues }, "配置校验失败，回退上次可用配置（fail-safe）");
+      const lastGood = this.lastGood ?? this.readLastGood();
+      return {
+        config: lastGood ?? this.mergeWithDefaults({}),
+        warnings: issues,
+        source: "fallback",
+      };
     }
-    const sem = semanticIssues(merged);
+
     this.lastGood = merged;
-    return { config: merged, warnings: sem, source: "loaded" };
+    atomicWriteJson(this.lastGoodFile, merged);
+    return { config: merged, warnings: [], source: "loaded" };
+  }
+
+  /** Validate before activation, then persist the user configuration atomically. */
+  save(config: AppConfig): ConfigLoadResult {
+    const issues = configIssues(config);
+    if (issues.length > 0) {
+      return {
+        config: this.lastGood ?? this.readLastGood() ?? this.mergeWithDefaults({}),
+        warnings: issues,
+        source: "fallback",
+      };
+    }
+    atomicWriteJson(this.options.userFile, config);
+    atomicWriteJson(this.lastGoodFile, config);
+    this.lastGood = config;
+    return { config, warnings: [], source: "loaded" };
   }
 
   reload(): { result: ConfigLoadResult; diff: string[] } {

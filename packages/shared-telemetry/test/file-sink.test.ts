@@ -30,4 +30,14 @@ describe("FileSink（S3）", () => {
     sink.close();
     expect(fs.existsSync(old)).toBe(false);
   });
+
+  it("span 使用独立日志文件", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-span-sink-"));
+    const sink = new FileSink({ dir });
+    sink.span({ type: "span", name: "locate" });
+    sink.close();
+
+    expect(fs.existsSync(path.join(dir, "spans.log"))).toBe(true);
+    expect(fs.readFileSync(path.join(dir, "spans.log"), "utf8")).toContain('"name":"locate"');
+  });
 });

@@ -2347,3 +2347,126 @@ button.archive-item.selected {
     animation-iteration-count: 1 !important;
   }
 }
+
+/* P2-04 日志查看器：筛选器保持紧凑，表格在桌面窗口内横向滚动。 */
+.log-filter-panel {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.log-filter-panel > label,
+.log-filter-options {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--mac-text-secondary);
+  font-size: 12px;
+}
+
+.log-filter-options {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.log-filter-options legend {
+  grid-column: 1 / -1;
+  padding: 0;
+  font-weight: 600;
+}
+
+.log-filter-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mac-text);
+}
+
+.log-query-stats {
+  max-width: min(52vw, 620px);
+}
+
+.log-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: 10px;
+}
+
+.log-table {
+  min-width: 1120px;
+  table-layout: fixed;
+}
+
+.log-table th:nth-child(1),
+.log-table td:nth-child(1) { width: 190px; }
+.log-table th:nth-child(2),
+.log-table td:nth-child(2) { width: 110px; }
+.log-table th:nth-child(3),
+.log-table td:nth-child(3) { width: 190px; }
+.log-table th:nth-child(4),
+.log-table td:nth-child(4) { width: 280px; }
+.log-table th:nth-child(5),
+.log-table td:nth-child(5) { width: 130px; }
+.log-table th:nth-child(6),
+.log-table td:nth-child(6) { width: 150px; }
+.log-table th:nth-child(7),
+.log-table td:nth-child(7) { width: 190px; }
+
+.log-kind {
+  display: inline-flex;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--mac-fill);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.log-kind-span {
+  color: var(--mac-purple);
+  background: color-mix(in srgb, var(--mac-purple), transparent 90%);
+}
+
+.log-tree-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-message-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-actions {
+  white-space: nowrap;
+}
+
+.log-attributes-row:hover {
+  background: transparent;
+}
+
+.log-attributes-row pre {
+  max-height: 260px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--mac-fill);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.log-cell-secondary {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--mac-text-tertiary);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -104,6 +104,13 @@ interface ReportConfig {
   configured: boolean;
 }
 
+interface DiagnosticExportResult {
+  path: string;
+  format: "zip";
+  manifestEntry: "manifest.json";
+  missing: Array<{ component: string; reason: string }>;
+}
+
 export function SettingsPage({
   bridge,
   onNavigate,
@@ -142,6 +149,9 @@ export function SettingsPage({
   const [schedulerJobs, setSchedulerJobs] = useState<SchedulerJobStatus[]>([]);
   const [schedulerMessage, setSchedulerMessage] = useState("");
   const [schedulerBusyJobId, setSchedulerBusyJobId] = useState<string | null>(null);
+  const [diagnosticBusy, setDiagnosticBusy] = useState(false);
+  const [diagnosticMessage, setDiagnosticMessage] = useState("");
+  const [diagnosticPath, setDiagnosticPath] = useState("");
 
   useEffect(() => {
     if (initialModule) setActiveModule(initialModule);
@@ -435,6 +445,34 @@ export function SettingsPage({
       setDataBackupMessage(result.error?.message ?? "导入数据备份失败");
     }
     setDataBackupBusy(false);
+  };
+
+  const exportDiagnostics = async (): Promise<void> => {
+    if (!bridge) return;
+    setDiagnosticBusy(true);
+    setDiagnosticMessage("");
+    const result = await bridge.invoke("diag.export", {});
+    if (result.ok) {
+      const data = result.data as DiagnosticExportResult;
+      setDiagnosticPath(data.path);
+      setDiagnosticMessage(
+        data.missing.length === 0
+          ? `已导出脱敏诊断包：${data.path}`
+          : `已导出脱敏诊断包：${data.path}；缺项：${data.missing
+              .map((item) => `${item.component}(${item.reason})`)
+              .join("、")}`,
+      );
+    } else {
+      setDiagnosticPath("");
+      setDiagnosticMessage(result.error?.message ?? "导出诊断包失败");
+    }
+    setDiagnosticBusy(false);
+  };
+
+  const revealDiagnostic = async (): Promise<void> => {
+    if (!bridge || !diagnosticPath) return;
+    const result = await bridge.invoke("app.openPath", { path: diagnosticPath, reveal: true });
+    if (!result.ok) setDiagnosticMessage(result.error?.message ?? "无法显示诊断包位置");
   };
 
   const selectReportDirectory = async (): Promise<void> => {
@@ -848,9 +886,26 @@ export function SettingsPage({
             <div className="settings-row">
               <div>
                 <strong>诊断包</strong>
-                <p>诊断导出入口将在日志与诊断模块完成后提供。</p>
+                <p>导出本地脱敏 ZIP，包含配置摘要、数据库计数、日志尾部、环境和崩溃清单。</p>
+                {diagnosticMessage && (
+                  <p className="settings-feedback" role="status">{diagnosticMessage}</p>
+                )}
               </div>
-              <span className="settings-status">计划中</span>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={diagnosticBusy || !bridge}
+                  onClick={() => void exportDiagnostics()}
+                >
+                  {diagnosticBusy ? "导出中…" : "导出诊断包"}
+                </button>
+                {diagnosticPath && (
+                  <button type="button" onClick={() => void revealDiagnostic()}>
+                    在文件夹中显示
+                  </button>
+                )}
+              </div>
             </div>
           </div>
           <div className="settings-view-heading">

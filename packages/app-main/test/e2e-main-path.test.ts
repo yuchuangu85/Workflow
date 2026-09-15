@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FileVault } from "@jira/core-config";
+import { FileVault, type VaultKeyProtector } from "@jira/core-config";
 import { registerIpcHandlers } from "../src/handlers";
 import type { JiraTicketSource } from "../src/jira-mcp-source";
 import type { AgentExecutionService } from "../src/agent-service";
@@ -19,6 +19,11 @@ const origHome = process.env.MX_AGENT_HOME;
 let server: http.Server;
 let baseUrl = "";
 const jiraState = { status: "Open" } as { status: string };
+const vaultKeyProtector: VaultKeyProtector = {
+  name: "e2e-system-keychain",
+  protect: (key) => Buffer.concat([Buffer.from("safe:"), key]),
+  unprotect: (protectedKey) => protectedKey.subarray(Buffer.from("safe:").length),
+};
 
 function jiraTicket(key: string): Record<string, unknown> {
   return {
@@ -175,7 +180,14 @@ describe("E2E 主路径（S21）", () => {
       async push(input) { return { remote: input.remote, branch: input.branch, commitHash: input.commitHash, pushedAt: new Date().toISOString() }; },
     };
     const validationRunner: ValidationRunner = { async run(input) { return { passed: true, commands: [{ command: "e2e", args: [], cwd: input.cwd, exitCode: 0, durationMs: 1, stdout: "ok", stderr: "", logFile: path.join(home, "e2e.log"), passed: true }] }; } };
-    registerIpcHandlers(ipcMain, (topic) => events.push({ topic }), { jiraMcpSource, agentExecution, repairWorkspace, validationRunner, validationCommands: () => [{ command: "e2e" }] });
+    registerIpcHandlers(ipcMain, (topic) => events.push({ topic }), {
+      jiraMcpSource,
+      agentExecution,
+      repairWorkspace,
+      validationRunner,
+      validationCommands: () => [{ command: "e2e" }],
+      vaultKeyProtector,
+    });
     const invoke = async <T>(channel: string, payload: unknown): Promise<T> => {
       const fn = handlers.get(channel);
       if (!fn) throw new Error("channel 未注册: " + channel);
@@ -286,5 +298,7 @@ describe("E2E 主路径（S21）", () => {
     expect(content).toContain("# MX-1 分析报告");
     expect(content).toContain("## 7. 走单结果");
     expect(content).toContain("Resolved");
+    expect(fs.existsSync(path.join(home, "vault", "vault.key"))).toBe(false);
+    expect(fs.existsSync(path.join(home, "vault", "vault.key.safe"))).toBe(true);
   }, 30000);
 });

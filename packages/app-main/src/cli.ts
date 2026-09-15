@@ -7,10 +7,15 @@ import { agentHome, workspacePaths } from "@jira/core-config";
 import { McpConfigStore, McpManager } from "@jira/mcp-client";
 import type { McpServerConfig } from "@jira/mcp-client";
 import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import { FileSink, createLogger, runWithTrace, setSpanEmitter, withSpan } from "@jira/shared-telemetry";
 import { renderHtml, renderMarkdown } from "@jira/report-engine";
 import { defaultReportFileName } from "@jira/report-engine";
 import { SkillStore } from "@jira/skill-engine";
-import { buildReportDataFromDb, readConfiguredSkillProviderIds } from "./handlers";
+import {
+  buildReportDataFromDb,
+  createDiagHandlers,
+  readConfiguredSkillProviderIds,
+} from "./handlers";
 import * as pkg from "../package.json";
 
 export function banner(): string {
@@ -188,7 +193,39 @@ export function reportCommand(args: string[], print: (t: string) => void): void 
   db.close();
 }
 
-function main(args: string[]): void {
+// P2-04 CLI：与 Electron 的 diag.export 复用同一个本地结构化诊断包实现。
+export function diagCommand(args: string[], print: (t: string) => void): void {
+  if (args[0] !== "export") {
+    print("用法：jira-agent diag export");
+    return;
+  }
+  const home = agentHome();
+  const paths = workspacePaths(home);
+  fs.mkdirSync(paths.logs, { recursive: true });
+  const db = openDatabase(path.join(paths.root, "storage.db"));
+  try {
+    const result = createDiagHandlers({
+      audit: new AuditWriter(db),
+      homeRoot: paths.root,
+      dbPath: path.join(paths.root, "storage.db"),
+      logsDir: paths.logs,
+      diagDir: path.join(paths.root, "diagnostics"),
+      crashDir: path.join(paths.root, "crashes"),
+      actor: "cli",
+    }).export();
+    print("已导出诊断包: " + result.path);
+    if (result.missing.length > 0) {
+      print(
+        "缺项: " +
+          result.missing.map((item) => `${item.component}(${item.reason})`).join(", "),
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function dispatch(args: string[]): void {
   if (args[0] === "mcp") {
     mcpCommand(args.slice(1), (t) => console.log(t));
     return;
@@ -201,6 +238,10 @@ function main(args: string[]): void {
     reportCommand(args.slice(1), (t) => console.log(t));
     return;
   }
+  if (args[0] === "diag") {
+    diagCommand(args.slice(1), (t) => console.log(t));
+    return;
+  }
   if (args[0] === "logs" && args[1] === "tail") {
     const linesIdx = args.indexOf("--lines");
     const lines = linesIdx >= 0 ? Number(args[linesIdx + 1] ?? "20") : 20;
@@ -211,10 +252,29 @@ function main(args: string[]): void {
   }
   console.log(banner());
   console.log(
-    "用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f] · jira-agent skill list|import <file>|export <id> · jira-agent report export --format md|html --task <taskId>",
+    "用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f] · jira-agent skill list|import <file>|export <id> · jira-agent report export --format md|html --task <taskId> · jira-agent diag export",
   );
 }
 
 if (typeof require !== "undefined" && require.main === module) {
-  main(process.argv.slice(2));
+  const paths = workspacePaths(agentHome());
+  const sink = new FileSink({ dir: paths.logs });
+  const logger = createLogger("app.cli", { fileSink: sink });
+  setSpanEmitter({ emit: (span) => sink.span({ ...span }) });
+  const traceId = `cli-${process.pid}-${Date.now()}`;
+  void runWithTrace({ traceId }, () =>
+    withSpan("cli.command", async (span) => {
+      span.setAttribute("command", process.argv[2] ?? "help");
+      dispatch(process.argv.slice(2));
+      logger.info({ command: process.argv[2] ?? "help" }, "CLI command completed");
+    }),
+  )
+    .catch((error: unknown) => {
+      logger.error({ err: error }, "CLI command failed");
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      setSpanEmitter(undefined);
+      sink.close();
+    });
 }

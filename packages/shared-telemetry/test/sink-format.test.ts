@@ -68,3 +68,50 @@ describe("format 边界（S21）", () => {
     expect(out.apiKey).toContain("[REDACTED]");
   });
 });
+
+it("FileSink 按最低级别过滤日志", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-level-"));
+  const sink = new FileSink({ dir, level: "warn" });
+  sink.write("main.test", { level: "debug", msg: "hidden-debug" });
+  sink.write("main.test", { level: "info", msg: "hidden-info" });
+  sink.write("main.test", { level: "warn", msg: "visible-warn" });
+  sink.write("main.test", { level: "error", msg: "visible-error" });
+  sink.close();
+
+  const content = fs.readFileSync(path.join(dir, "main.log"), "utf8");
+  expect(content).not.toContain("hidden-debug");
+  expect(content).not.toContain("hidden-info");
+  expect(content).toContain("visible-warn");
+  expect(content).toContain("visible-error");
+});
+
+it("formatForLog 对对象序列化结果执行 8KB 截断", () => {
+  const out = formatForLog({ payload: "x".repeat(9000) });
+  expect(out).toBeTypeOf("string");
+  expect(out).toContain("…[截断]");
+});
+
+it("FileSink onEntry 在落盘后通知、隔离监听器异常并支持取消订阅", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-entry-listener-"));
+  const sink = new FileSink({ dir, level: "trace" });
+  const received: Array<{ module: string; file: string; entry: Record<string, unknown> }> = [];
+  sink.onEntry(() => {
+    throw new Error("listener failure must be isolated");
+  });
+  const unsubscribe = sink.onEntry((event) => received.push(event));
+
+  sink.write("renderer.ui", { level: "info", logger: "renderer.ui", msg: "first" });
+  expect(received).toEqual([
+    expect.objectContaining({
+      module: "renderer.ui",
+      file: "renderer.log",
+      entry: expect.objectContaining({ msg: "first" }),
+    }),
+  ]);
+
+  unsubscribe();
+  sink.write("renderer.ui", { level: "info", logger: "renderer.ui", msg: "second" });
+  expect(received).toHaveLength(1);
+  sink.close();
+  expect(() => sink.onEntry(() => undefined)()).not.toThrow();
+});

@@ -208,4 +208,36 @@ describe("设置 > 高级 > 统一调度器", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("scheduler.setEnabled", { jobId: "mcp.health", enabled: false }));
     expect(await screen.findByRole("button", { name: "恢复" })).toBeTruthy();
   });
+  it("导出脱敏 ZIP、展示缺项并在文件夹中定位", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "scheduler.status") return { ok: true, data: [] };
+      if (channel === "diag.export") {
+        return {
+          ok: true,
+          data: {
+            path: "/tmp/diag-test.zip",
+            format: "zip",
+            manifestEntry: "manifest.json",
+            missing: [{ component: "crashDumps", reason: "crash_dumps_not_found" }],
+          },
+        };
+      }
+      if (channel === "app.openPath") return { ok: true, data: { ok: true } };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<SettingsPage bridge={bridge} initialModule="advanced" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "导出诊断包" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("diag.export", {}));
+    expect(await screen.findByText(/crashDumps\(crash_dumps_not_found\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "在文件夹中显示" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("app.openPath", {
+        path: "/tmp/diag-test.zip",
+        reveal: true,
+      }),
+    );
+  });
+
 });

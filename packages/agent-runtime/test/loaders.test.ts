@@ -338,6 +338,26 @@ describe("isolated plugin loader", () => {
     }
   });
 
+  darwinIt("fails closed with an explicit error when Seatbelt aborts at startup", async () => {
+    const { dir, file } = writePlugin(
+      pluginSource(`
+      return { agentId: "sandbox-agent", hypotheses: [], suspects: [], confidence: 1, evidenceRefs: ["summary"] };
+    `),
+    );
+    const sandboxExecutable = path.join(dir, "sandbox-exec-abort");
+    fs.writeFileSync(sandboxExecutable, "#!/bin/sh\nexit 134\n", { mode: 0o700 });
+    try {
+      await expect(
+        loadPluginFile(file, {
+          expectedAgentId: "sandbox-agent",
+          sandboxExecutable,
+        }),
+      ).rejects.toThrow(/Seatbelt.*SIGABRT.*失败关闭/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed when sandbox-exec is unavailable", async () => {
     const { dir, file } = writePlugin(
       pluginSource(`

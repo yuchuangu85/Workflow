@@ -26,10 +26,24 @@ function fixture(config: Record<string, unknown> = {}) {
   };
   const registry = {
     queueCounts: vi.fn(() => ({ queued: 0, running: 0, waitingHuman: 0, paused: 0 })),
-    queueSnapshot: vi.fn(() => ({ paused: false, maxConcurrentTasks: 3, queued: [], waitingLock: [] })),
+    queueSnapshot: vi.fn(() => ({
+      paused: false,
+      maxConcurrentTasks: 3,
+      queued: [],
+      waitingLock: [],
+    })),
     tick: vi.fn(),
   };
   const logDownload = { cleanup: vi.fn(() => ({ deleted: 0, reclaimedBytes: 0 })) };
+  const cases = {
+    govern: vi.fn(() => ({
+      downgraded: ["case-stale", "case-conflict"],
+      excluded: ["case-polluted"],
+      reviewRequired: ["case-stale", "case-conflict"],
+      contradictions: ["case-conflict"],
+    })),
+  };
+  const audit = { append: vi.fn() };
   const broadcast = vi.fn();
   return {
     root,
@@ -39,6 +53,8 @@ function fixture(config: Record<string, unknown> = {}) {
     sourceIndex,
     registry,
     logDownload,
+    cases,
+    audit,
     broadcast,
     scheduler: createApplicationScheduler({
       configFile,
@@ -47,6 +63,8 @@ function fixture(config: Record<string, unknown> = {}) {
       ticket,
       sourceIndex,
       logDownload,
+      cases,
+      audit,
       registry,
       broadcast,
     }),
@@ -56,7 +74,7 @@ function fixture(config: Record<string, unknown> = {}) {
 describe("application Scheduler runtime", () => {
   it("registers all design jobs and honors config defaults without persisting session toggles", async () => {
     const f = fixture({
-      jira: { defaultProject: "MX" },
+      jira: { instanceUrl: "https://jira.example", defaultProject: "MX" },
       scheduler: {
         jobs: {
           "ticket.pullIncremental": { enabled: true, intervalMs: 600_000 },
@@ -66,17 +84,31 @@ describe("application Scheduler runtime", () => {
     });
 
     expect(f.scheduler.status().map((job) => job.id)).toEqual(SCHEDULED_JOB_IDS);
-    expect(f.scheduler.status("ticket.pullIncremental")).toMatchObject({ enabled: true, intervalMs: 600_000 });
+    expect(f.scheduler.status("ticket.pullIncremental")).toMatchObject({
+      enabled: true,
+      intervalMs: 600_000,
+    });
     expect(f.scheduler.status("mcp.health")).toMatchObject({ intervalMs: 1_000 });
 
     await f.scheduler.runNow("mcp.health");
     await f.scheduler.runNow("ticket.pullIncremental");
     await f.scheduler.runNow("queue.tick");
     await f.scheduler.runNow("logs.rotation");
+    await f.scheduler.runNow("case.governance");
     expect(f.mcpManager.runHealthCheck).toHaveBeenCalledTimes(1);
     expect(f.ticket.pull).toHaveBeenCalledWith({ projectName: "MX", pageSize: 100 });
     expect(f.registry.tick).toHaveBeenCalledTimes(1);
     expect(f.logDownload.cleanup).toHaveBeenCalledTimes(1);
+    expect(f.cases.govern).toHaveBeenCalledTimes(1);
+    expect(f.audit.append).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "case.downgraded", payload: expect.objectContaining({ caseId: "case-conflict", reason: "contradiction" }) }),
+    );
+    expect(f.audit.append).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "case.excluded", payload: expect.objectContaining({ caseId: "case-polluted" }) }),
+    );
+    expect(f.audit.append).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "case.governance" }),
+    );
 
     f.scheduler.setEnabled("mcp.health", false);
     expect(f.scheduler.status("mcp.health")).toMatchObject({ enabled: false });
@@ -85,17 +117,38 @@ describe("application Scheduler runtime", () => {
 
   it("defers repository work when user tasks are busy and doubles its cadence only at saturation", async () => {
     const f = fixture();
-    vi.mocked(f.registry.queueCounts).mockReturnValue({ queued: 0, running: 1, waitingHuman: 0, paused: 0 });
-    vi.mocked(f.registry.queueSnapshot).mockReturnValue({ paused: false, maxConcurrentTasks: 3, queued: [], waitingLock: [] });
+    vi.mocked(f.registry.queueCounts).mockReturnValue({
+      queued: 0,
+      running: 1,
+      waitingHuman: 0,
+      paused: 0,
+    });
+    vi.mocked(f.registry.queueSnapshot).mockReturnValue({
+      paused: false,
+      maxConcurrentTasks: 3,
+      queued: [],
+      waitingLock: [],
+    });
 
     await f.scheduler.runNow("repo.sync");
     await f.scheduler.runNow("index.incremental");
     expect(f.sourceIndex.scheduledSync).not.toHaveBeenCalled();
     expect(f.sourceIndex.scheduledIndex).not.toHaveBeenCalled();
-    expect(f.scheduler.status("repo.sync")).toMatchObject({ lastResult: "skipped", lastReason: "user_task_running" });
-    expect(f.scheduler.status("index.incremental")).toMatchObject({ lastResult: "skipped", lastReason: "user_task_running" });
+    expect(f.scheduler.status("repo.sync")).toMatchObject({
+      lastResult: "skipped",
+      lastReason: "user_task_running",
+    });
+    expect(f.scheduler.status("index.incremental")).toMatchObject({
+      lastResult: "skipped",
+      lastReason: "user_task_running",
+    });
 
-    vi.mocked(f.registry.queueCounts).mockReturnValue({ queued: 0, running: 3, waitingHuman: 0, paused: 0 });
+    vi.mocked(f.registry.queueCounts).mockReturnValue({
+      queued: 0,
+      running: 3,
+      waitingHuman: 0,
+      paused: 0,
+    });
     await f.scheduler.runNow("repo.sync");
     expect(f.scheduler.status("repo.sync")).toMatchObject({ lastReason: "task_queue_saturated" });
   });
@@ -104,10 +157,24 @@ describe("application Scheduler runtime", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-scheduler-config-"));
     roots.push(root);
     const configFile = path.join(root, "config.json");
-    fs.writeFileSync(configFile, JSON.stringify({
-      version: 1,
-      scheduler: { jobs: { "mcp.health": { enabled: true, intervalMs: 0 }, unknown: { enabled: true } } },
-    }));
-    expect(readSchedulerConfig(configFile)).toEqual({ jobs: { "mcp.health": { enabled: true } } });
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({
+        version: 1,
+        scheduler: { jobs: { "mcp.health": { enabled: true, intervalMs: 1_000 } } },
+      }),
+    );
+    const lastGood = { jobs: { "mcp.health": { enabled: true, intervalMs: 1_000 } } };
+    expect(readSchedulerConfig(configFile)).toEqual(lastGood);
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({
+        version: 1,
+        scheduler: {
+          jobs: { "mcp.health": { enabled: true, intervalMs: 0 }, unknown: { enabled: true } },
+        },
+      }),
+    );
+    expect(readSchedulerConfig(configFile)).toEqual(lastGood);
   });
 });

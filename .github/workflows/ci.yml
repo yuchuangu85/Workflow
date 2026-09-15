@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+
+jobs:
+  verify:
+    name: Verify clean checkout and workspace
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Verify scripts and clean checkout
+        run: |
+          scripts/verify-scripts.sh
+          scripts/ci-clean-checkout.sh
+      - name: Install workspace dependencies
+        run: corepack pnpm install --frozen-lockfile
+      - name: Documentation check
+        run: ./node_modules/.bin/pnpm docs:check
+      - name: Lint
+        run: ./node_modules/.bin/pnpm lint
+      - name: Typecheck
+        run: ./node_modules/.bin/pnpm typecheck
+      - name: Test
+        run: ./node_modules/.bin/pnpm test
+      - name: Test with coverage
+        run: ./node_modules/.bin/pnpm -r --if-present test:coverage
+      - name: Build
+        run: ./node_modules/.bin/pnpm -r --if-present build
+      - name: Evaluation checks and fixture gates
+        run: |
+          node packages/evaluation/fixtures/generate.mjs --check
+          ./node_modules/.bin/tsc -p packages/evaluation/tsconfig.json --noEmit
+          ./node_modules/.bin/eslint packages/evaluation/src packages/evaluation/test
+          ./node_modules/.bin/vitest run --config packages/evaluation/vitest.config.ts packages/evaluation/test
+          ./node_modules/.bin/tsc -p packages/evaluation/tsconfig.json
+          eval_dir="$(mktemp -d)"
+          trap 'rm -rf "$eval_dir"' EXIT
+          scripts/eval-run.sh run --suite route \
+            --dataset l1 \
+            --output "$eval_dir/route.json" \
+            --html "$eval_dir/route.html" \
+            --history "$eval_dir/history.jsonl" \
+            --min-dataset-version 1.0.0 \
+            --gate --model-version builtin-fixture/1.0.0 --git-commit "$GITHUB_SHA" --seed 0
+          scripts/eval-run.sh run --suite hallucination \
+            --dataset l1 \
+            --output "$eval_dir/hallucination.json" \
+            --html "$eval_dir/hallucination.html" \
+            --history "$eval_dir/history.jsonl" \
+            --min-dataset-version 1.0.0 \
+            --gate --model-version builtin-fixture/1.0.0 --git-commit "$GITHUB_SHA" --seed 0
+          scripts/eval-run.sh run --suite arbitration \
+            --dataset l1 \
+            --output "$eval_dir/arbitration.json" \
+            --html "$eval_dir/arbitration.html" \
+            --history "$eval_dir/history.jsonl" \
+            --min-dataset-version 1.0.0 \
+            --gate --model-version builtin-fixture/1.0.0 --git-commit "$GITHUB_SHA" --seed 0
+          scripts/eval-run.sh run --suite e2e \
+            --dataset l3 \
+            --output "$eval_dir/e2e.json" \
+            --html "$eval_dir/e2e.html" \
+            --history "$eval_dir/history.jsonl" \
+            --min-dataset-version 1.0.0 \
+            --model-version builtin-fixture/1.0.0 --git-commit "$GITHUB_SHA" --seed 0

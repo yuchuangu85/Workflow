@@ -3,12 +3,21 @@
 import * as fs from "fs";
 import * as path from "path";
 import { formatForLog } from "./format";
+import type { LogLevel } from "./logger";
+
+export interface FileSinkEntry {
+  module: string;
+  file: string;
+  entry: Record<string, unknown>;
+}
 
 export interface FileSinkOptions {
   dir: string;
   maxFileBytes?: number;
   retentionDays?: number;
   maxDirMb?: number;
+  /** Minimum severity written to disk (inclusive). */
+  level?: LogLevel;
 }
 
 const MODULE_FILE: Array<[RegExp, (m: string[]) => string]> = [
@@ -26,12 +35,15 @@ export class FileSink {
   private readonly maxBytes: number;
   private readonly retentionDays: number;
   private readonly maxDirMb: number;
+  private readonly level: LogLevel;
   private closed = false;
+  private readonly listeners = new Set<(event: FileSinkEntry) => void>();
 
   constructor(private readonly options: FileSinkOptions) {
     this.maxBytes = options.maxFileBytes ?? 20 * 1024 * 1024;
     this.retentionDays = options.retentionDays ?? 7;
     this.maxDirMb = options.maxDirMb ?? 500;
+    this.level = options.level ?? "info";
     fs.mkdirSync(options.dir, { recursive: true });
     this.cleanup();
   }
@@ -78,16 +90,46 @@ export class FileSink {
   }
 
   write(module: string, obj: Record<string, unknown>): void {
-    if (this.closed) return;
+    if (this.closed || !this.accepts(obj.level)) return;
     const file = this.fileFor(module);
     this.ensure(file);
-    const line = JSON.stringify(formatForLog(obj)) + "\n";
+    const formatted = formatForLog(obj);
+    const line = JSON.stringify(formatted) + "\n";
     fs.appendFileSync(this.fullPath(file), line);
     this.sizes.set(file, (this.sizes.get(file) ?? 0) + Buffer.byteLength(line));
+    if (formatted && typeof formatted === "object" && !Array.isArray(formatted)) {
+      const event = { module, file, entry: formatted as Record<string, unknown> };
+      for (const listener of this.listeners) {
+        try {
+          listener(event);
+        } catch {
+          // Observability listeners must never break the production write path.
+        }
+      }
+    }
+  }
+
+  private accepts(level: unknown): boolean {
+    const weights: Record<LogLevel, number> = {
+      trace: 10,
+      debug: 20,
+      info: 30,
+      warn: 40,
+      error: 50,
+      fatal: 60,
+    };
+    if (level === undefined) return true; // span records may not carry a log severity.
+    return typeof level === "string" && level in weights && weights[level as LogLevel] >= weights[this.level];
   }
 
   span(span: Record<string, unknown>): void {
     this.write("span", span);
+  }
+
+  onEntry(listener: (event: FileSinkEntry) => void): () => void {
+    if (this.closed) return () => undefined;
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   cleanup(): void {
@@ -133,5 +175,6 @@ export class FileSink {
   close(): void {
     this.closed = true;
     this.sizes.clear();
+    this.listeners.clear();
   }
 }

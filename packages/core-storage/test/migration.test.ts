@@ -18,6 +18,16 @@ describe("迁移（S2）", () => {
     again.close();
   });
 
+  it("拒绝打开高于当前程序支持版本的数据库", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-mig-future-"));
+    const file = path.join(dir, "future.db");
+    const future = new DatabaseSync(file);
+    future.exec(`PRAGMA user_version = ${MIGRATIONS.length + 1}`);
+    future.close();
+
+    expect(() => openDatabase(file)).toThrow(/newer than supported/);
+  });
+
   it("从 v2 升级时添加流程检查点字段", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-mig-v2-"));
     const file = path.join(dir, "v2.db");

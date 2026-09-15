@@ -24,6 +24,7 @@
     "@jira/agent-runtime": "workspace:*",
     "@jira/core-config": "workspace:*",
     "@jira/core-storage": "workspace:*",
+    "@jira/data-lifecycle": "workspace:*",
     "@jira/duplicate-detector": "workspace:*",
     "@jira/jira-client": "workspace:*",
     "@jira/llm-client": "workspace:*",
@@ -36,6 +37,7 @@
     "@jira/source-index": "workspace:*",
     "@jira/task-core": "workspace:*",
     "@jira/toolbox": "workspace:*",
+    "@jira/upgrade-manager": "workspace:*",
     "@naria2/node": "^0.1.2",
     "ajv": "^8.20.0"
   },

@@ -1,7 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { runWithTrace, setSpanEmitter, withSpan, type SpanRecord } from "../src/trace";
+import {
+  childTrace,
+  currentTrace,
+  runWithTrace,
+  setSpanEmitter,
+  withSpan,
+  type SpanRecord,
+} from "../src/trace";
 
 describe("TraceContext（S3）", () => {
+  it("在上下文外安全读取并合并 child trace", async () => {
+    expect(currentTrace()).toBeUndefined();
+    expect(childTrace({ taskId: "outside" })).toEqual({ taskId: "outside" });
+
+    await runWithTrace({ traceId: "t-child", taskId: "parent" }, async () => {
+      expect(currentTrace()).toMatchObject({ traceId: "t-child", taskId: "parent" });
+      expect(childTrace({ phase: "N7" })).toEqual({
+        traceId: "t-child",
+        taskId: "parent",
+        phase: "N7",
+      });
+    });
+  });
+
   it("withSpan 产出带计时的 span 树", async () => {
     const spans: SpanRecord[] = [];
     setSpanEmitter({ emit: (s) => spans.push(s) });

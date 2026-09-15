@@ -167,4 +167,44 @@ describe("SkillRootStore", () => {
     expect(store.delete("user-skills")).toEqual({ ok: true });
     expect(store.list()).toEqual([]);
   });
+
+  it("损坏或语义非法热更新时保留 last-good，并通过 ConfigStore 原子恢复保存", () => {
+    const { dir, configFile, store } = fixture();
+    const firstPath = path.join(dir, "first");
+    const secondPath = path.join(dir, "second");
+    fs.mkdirSync(firstPath);
+    fs.mkdirSync(secondPath);
+    store.save({
+      id: "first",
+      path: firstPath,
+      scope: "user",
+      enabled: true,
+      priority: 1,
+      trustLevel: "read-only",
+      runtime: { backend: "trusted-local" },
+    });
+
+    fs.writeFileSync(configFile, '{"version":1,');
+    expect(store.list().map((root) => root.id)).toEqual(["first"]);
+
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({ version: 1, llm: { default: "missing", providers: [] } }),
+    );
+    expect(store.list().map((root) => root.id)).toEqual(["first"]);
+
+    store.save({
+      id: "second",
+      path: secondPath,
+      scope: "workspace",
+      enabled: true,
+      priority: 2,
+      trustLevel: "read-only",
+      runtime: { backend: "trusted-local" },
+    });
+    expect(store.list().map((root) => root.id)).toEqual(["second", "first"]);
+    expect(validateConfig(JSON.parse(fs.readFileSync(configFile, "utf8")))).toEqual([]);
+    expect(fs.readdirSync(dir).some((name) => name.endsWith(".tmp"))).toBe(false);
+  });
+
 });

@@ -1,6 +1,6 @@
-import * as fs from "node:fs";
 import type { RepositoryConfig } from "@jira/core-config";
 import { TypedError } from "@jira/shared-ipc";
+import { readAppConfig } from "./app-config-store";
 import {
   RepoManager,
   SourceIndexService,
@@ -104,14 +104,7 @@ export interface SourceIndexHandlers {
 }
 
 function readEnabledRepositories(configFile: string): RepositoryConfig[] {
-  if (!fs.existsSync(configFile)) return [];
-  let value: unknown;
-  try {
-    value = JSON.parse(fs.readFileSync(configFile, "utf8"));
-  } catch {
-    throw new TypedError("E_VALIDATION", "源码仓库配置不是合法 JSON");
-  }
-  const repositories = (value as { repositories?: unknown } | null)?.repositories;
+  const repositories = readAppConfig(configFile).repositories;
   if (repositories === undefined) return [];
   if (!Array.isArray(repositories)) {
     throw new TypedError("E_VALIDATION", "repositories 必须是数组");

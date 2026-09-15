@@ -166,6 +166,12 @@ export const CHANNELS = {
     status: "scheduler.status",
     setEnabled: "scheduler.setEnabled",
   },
+  upgrade: {
+    status: "upgrade.status",
+    dryRun: "upgrade.dryRun",
+    apply: "upgrade.apply",
+    rollback: "upgrade.rollback",
+  },
   download: {
     engineStatus: "download.engineStatus",
     start: "download.start",
@@ -184,9 +190,69 @@ export const CHANNELS = {
     streamSubscribe: "logs.stream.subscribe",
     streamUnsubscribe: "logs.stream.unsubscribe",
     query: "logs.query",
+    ingestRenderer: "logs.ingestRenderer",
   },
   diag: { export: "diag.export" },
 } as const;
+
+export type LogEntryKind = "log" | "span";
+
+export interface LogQueryFilters {
+  levels?: string[];
+  logger?: string;
+  traceId?: string;
+  taskId?: string;
+  text?: string;
+  kinds?: LogEntryKind[];
+}
+
+export interface LogQueryRequest {
+  filters?: LogQueryFilters;
+  range?: { from?: string; to?: string };
+  limit?: number;
+}
+
+export interface LogEntryView {
+  id: string;
+  kind: LogEntryKind;
+  ts: string;
+  level?: string;
+  logger?: string;
+  traceId?: string;
+  spanId?: string;
+  parentSpanId?: string;
+  taskId?: string;
+  message?: string;
+  name?: string;
+  durationMs?: number;
+  status?: string;
+  attributes?: Record<string, unknown>;
+  sourceFile: string;
+}
+
+export interface LogQueryResponse {
+  entries: LogEntryView[];
+  truncated: boolean;
+  scannedFiles: number;
+  scannedBytes: number;
+  invalidLines: number;
+}
+
+export interface RendererLogIngestRequest {
+  module: string;
+  level: string;
+  message: string;
+  meta?: Record<string, unknown>;
+  traceId?: string;
+  spanId?: string;
+  parentSpanId?: string;
+  taskId?: string;
+}
+
+export interface LogEntryEvent {
+  streamIds: string[];
+  entry: LogEntryView;
+}
 
 export type TaskQueueState = "QUEUED" | "WAITING_LOCK" | "RUNNING" | "PAUSED_BY_USER";
 

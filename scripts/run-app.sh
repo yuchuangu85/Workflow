@@ -1,34 +1,45 @@
 #!/usr/bin/env bash
-# 启动桌面应用：检查/解压 electron 二进制 → 构建 → 启动 Electron。
+# 启动桌面应用：可选解压本地 Electron 包 → 构建 → 启动 Electron。
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ZIP=/tmp/electron-v37.10.3-darwin-arm64.zip
-DIST="$ROOT/packages/app-main/node_modules/electron/dist"
 
-# 1) 解压 electron（若 dist 缺失且 zip 就绪）
-if [ ! -f "$DIST/Electron.app/Contents/MacOS/Electron" ]; then
-  if [ ! -f "$ZIP" ]; then
-    echo "electron zip 尚未下载完成（$ZIP），稍后重试"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+PNPM="$ROOT/node_modules/.bin/pnpm"
+ELECTRON_ARCHIVE="${MX_ELECTRON_ZIP:-}"
+DIST="$ROOT/packages/app-main/node_modules/electron/dist"
+ELECTRON_BIN="${MX_ELECTRON_BIN:-$ROOT/packages/app-main/node_modules/.bin/electron}"
+
+[[ -x "$PNPM" ]] || { echo "未找到仓库内 pnpm：$PNPM" >&2; exit 1; }
+
+if [[ ! -x "$DIST/Electron.app/Contents/MacOS/Electron" && ! -x "$ELECTRON_BIN" ]]; then
+  [[ -n "$ELECTRON_ARCHIVE" && -f "$ELECTRON_ARCHIVE" ]] || {
+    echo "未找到已安装的 Electron；请安装依赖，或通过 MX_ELECTRON_ZIP 指定本地 macOS Electron 包。" >&2
     exit 1
-  fi
-  echo "解压 electron..."
+  }
+  command -v unzip >/dev/null || { echo "需要 unzip 才能解压 Electron 包" >&2; exit 1; }
+  echo "解压 Electron：$ELECTRON_ARCHIVE"
   rm -rf "$DIST"
   mkdir -p "$DIST"
-  unzip -q "$ZIP" -d "$DIST"
-  printf 'Electron.app/Contents/MacOS/Electron' > "$ROOT/packages/app-main/node_modules/electron/path.txt"
-  echo "解压完成"
+  unzip -q "$ELECTRON_ARCHIVE" -d "$DIST"
+  printf 'Electron.app/Contents/MacOS/Electron\n' > "$ROOT/packages/app-main/node_modules/electron/path.txt"
 fi
 
-# 2) 构建 main + ui
 echo "构建 app-main + app-ui..."
-(cd "$ROOT" && ./node_modules/.bin/pnpm --filter @jira/app-main build >/dev/null)
-(cd "$ROOT" && ./node_modules/.bin/pnpm --filter @jira/app-ui build >/dev/null)
+(cd "$ROOT" && "$PNPM" --filter @jira/app-main build >/dev/null)
+(cd "$ROOT" && "$PNPM" --filter @jira/app-ui build >/dev/null)
 
-# 3) 启动 Electron（受限环境/无 GPU 时降级：--no-sandbox --disable-gpu 仅本地开发）
-echo "启动 Jira 故障自愈 Agent..."
-cd "$ROOT/packages/app-main"
-# 开发模式应用数据目录放工作区内（正式安装用 ~/.mx-jira-agent）
-if [ -z "${MX_AGENT_HOME:-}" ]; then
+if [[ ! -x "$ELECTRON_BIN" ]]; then
+  ELECTRON_BIN="$DIST/Electron.app/Contents/MacOS/Electron"
+fi
+[[ -x "$ELECTRON_BIN" ]] || { echo "未找到 Electron 可执行文件：$ELECTRON_BIN" >&2; exit 1; }
+
+if [[ -z "${MX_AGENT_HOME:-}" ]]; then
   export MX_AGENT_HOME="$ROOT/.mx-agent-home"
 fi
-exec node_modules/.bin/electron --no-sandbox --disable-gpu --disable-crash-reporter --user-data-dir="$MX_AGENT_HOME/chromium-data" dist/main.js
+mkdir -p "$MX_AGENT_HOME/chromium-data"
+echo "启动 Jira 故障自愈 Agent..."
+cd "$ROOT/packages/app-main"
+ELECTRON_ARGS=()
+if [[ "${MX_ELECTRON_UNSAFE:-0}" == "1" ]]; then
+  ELECTRON_ARGS+=(--no-sandbox --disable-gpu --disable-crash-reporter)
+fi
+exec "$ELECTRON_BIN" "${ELECTRON_ARGS[@]}" --user-data-dir="$MX_AGENT_HOME/chromium-data" dist/main.js

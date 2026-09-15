@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { openDatabase, TicketDao } from "@jira/core-storage";
-import { TypedError } from "@jira/shared-ipc";
+import type { TypedError } from "@jira/shared-ipc";
 import { createTicketHandlers } from "../src/handlers";
 
 describe("Jira 内嵌图片 IPC", () => {

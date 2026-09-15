@@ -21,8 +21,8 @@ importers:
         specifier: ^9.15.0
         version: 9.39.5(jiti@2.7.0)(supports-color@7.2.0)
       pnpm:
-        specifier: ^11.17.0
-        version: 11.22.0
+        specifier: 11.17.0
+        version: 11.17.0
       prettier:
         specifier: ^3.4.0
         version: 3.9.6
@@ -69,6 +69,9 @@ importers:
       '@jira/core-storage':
         specifier: workspace:*
         version: link:../core-storage
+      '@jira/data-lifecycle':
+        specifier: workspace:*
+        version: link:../data-lifecycle
       '@jira/duplicate-detector':
         specifier: workspace:*
         version: link:../duplicate-detector
@@ -105,6 +108,9 @@ importers:
       '@jira/toolbox':
         specifier: workspace:*
         version: link:../toolbox
+      '@jira/upgrade-manager':
+        specifier: workspace:*
+        version: link:../upgrade-manager
       '@naria2/node':
         specifier: ^0.1.2
         version: 0.1.2(supports-color@7.2.0)
@@ -198,6 +204,12 @@ importers:
       '@jira/shared-telemetry':
         specifier: workspace:*
         version: link:../shared-telemetry
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.7.0)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/data-lifecycle:
     devDependencies:
       vitest:
         specifier: ^3.0.0
@@ -327,19 +339,6 @@ importers:
         specifier: ^8.17.1
         version: 8.20.0
 
-  packages/toolbox:
-    dependencies:
-      '@jira/agent-runtime':
-        specifier: workspace:*
-        version: link:../agent-runtime
-      ajv:
-        specifier: ^8.17.1
-        version: 8.20.0
-    devDependencies:
-      vitest:
-        specifier: ^3.0.0
-        version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.7.0)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
-
   packages/source-index:
     dependencies:
       '@jira/core-config':
@@ -370,6 +369,25 @@ importers:
       '@jira/shared-telemetry':
         specifier: workspace:*
         version: link:../shared-telemetry
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.7.0)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/toolbox:
+    dependencies:
+      '@jira/agent-runtime':
+        specifier: workspace:*
+        version: link:../agent-runtime
+      ajv:
+        specifier: ^8.17.1
+        version: 8.20.0
+    devDependencies:
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.7.0)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/upgrade-manager:
     devDependencies:
       vitest:
         specifier: ^3.0.0
@@ -2908,8 +2926,8 @@ packages:
     resolution: {integrity: sha512-uysumyrvkUX0rX/dEVqt8gC3sTBzd4zoWfLeS29nb53imdaXVvLINYXTI2GNqzaMuvacNx4uJQ8+b3zXR0pkgQ==}
     engines: {node: '>=10.4.0'}
 
-  pnpm@11.22.0:
-    resolution: {integrity: sha512-H/hwxMYTPf2I+yr8Rt0T1H8JyXlLQ4xv20fKmMrzvBY4HuC+k6CRuOOCTPAfiJ9G19niCRD7C+GrD7W6qA3WIQ==}
+  pnpm@11.17.0:
+    resolution: {integrity: sha512-zKPOozKtJUu4QUX5ZtGfSHlhUhA0b8kseaBH8joNezzKPDeS8AdrofGDHSd++88KkRmzGppg7Kf7PWIx8zHvcg==}
     engines: {node: '>=22.13'}
     hasBin: true
 
@@ -6276,7 +6294,7 @@ snapshots:
       base64-js: 1.5.1
       xmlbuilder: 15.1.1
 
-  pnpm@11.22.0: {}
+  pnpm@11.17.0: {}
 
   postcss@8.5.26:
     dependencies:

@@ -1,0 +1,303 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as lifecycleCore from "../../data-lifecycle/src";
+import {
+  createDataLifecycleRuntime,
+  createFileLifecycleHost,
+  resolveLifecycleConfiguration,
+  type HostLifecycleResource,
+  type LifecycleExecutionPorts,
+} from "../src/data-lifecycle-runtime";
+import { createApplicationScheduler } from "../src/scheduler-runtime";
+
+const roots: string[] = [];
+const NOW = new Date("2026-09-15T00:00:00.000Z");
+
+function config(value: unknown = { version: 1 }): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-config-"));
+  roots.push(root);
+  const file = path.join(root, "config.json");
+  fs.writeFileSync(file, JSON.stringify(value));
+  return file;
+}
+
+function resource(
+  id: string,
+  kind: HostLifecycleResource["kind"],
+  overrides: Partial<HostLifecycleResource> = {},
+): HostLifecycleResource {
+  return {
+    id,
+    kind,
+    bytes: 10,
+    createdAt: "2026-07-01T00:00:00.000Z",
+    managed: true,
+    ...overrides,
+  };
+}
+
+function memoryPorts(resources: HostLifecycleResource[]): LifecycleExecutionPorts & {
+  erased: string[];
+  backups: string[];
+  audits: string[];
+} {
+  const journals = new Map<string, Record<string, unknown>>();
+  const erased: string[] = [];
+  const backups: string[] = [];
+  const audits: string[] = [];
+  return {
+    erased,
+    backups,
+    audits,
+    inventory: { listResources: async () => resources },
+    journal: {
+      load: async (planId) => journals.get(planId) as never,
+      save: async (journal) => {
+        journals.set(journal.planId, structuredClone(journal));
+      },
+    },
+    backup: {
+      createBackup: async (_plan, key) => {
+        if (!backups.includes(key)) backups.push(key);
+      },
+    },
+    erasure: {
+      erase: async (target) => {
+        erased.push(target.id);
+      },
+    },
+    audit: {
+      record: async (event) => {
+        audits.push(event.type);
+      },
+    },
+    clock: { now: () => NOW },
+  };
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe("data lifecycle runtime configuration", () => {
+  it("uses deletion-safe defaults and package budget defaults", () => {
+    const resolved = resolveLifecycleConfiguration(config(), lifecycleCore as never) as {
+      policy: { autoCleanup: boolean; rules: { workspaces: { retentionDays: number } } };
+      budgets: { freeDiskBytes: { softLimit?: number; hardLimit?: number } };
+    };
+    expect(resolved.policy.autoCleanup).toBe(false);
+    expect(resolved.policy.rules.workspaces.retentionDays).toBe(30);
+    expect(resolved.budgets.freeDiskBytes).toMatchObject({
+      softLimit: 2 * 1024 ** 3,
+      hardLimit: 1024 ** 3,
+    });
+  });
+
+  it("rejects semantically inverted budget thresholds", () => {
+    expect(() =>
+      resolveLifecycleConfiguration(
+        config({
+          version: 1,
+          budgets: {
+            freeDiskBytes: {
+              softLimit: 512 * 1024 ** 2,
+              hardLimit: 1024 ** 3,
+              softAction: "warn",
+              hardAction: "reject",
+            },
+          },
+        }),
+        lifecycleCore as never,
+      ),
+    ).toThrow("out of order");
+  });
+});
+
+describe("scheduler budget enforcement", () => {
+  it("warns on a soft disk budget but only the hard budget blocks new ticket pulls", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-scheduler-"));
+    roots.push(root);
+    const configFile = path.join(root, "config.json");
+    const observed = (() => {
+      const stat = fs.statfsSync(root);
+      return Number(stat.bavail) * Number(stat.bsize);
+    })();
+    const writeBudget = (hard: boolean): void => {
+      fs.writeFileSync(
+        configFile,
+        JSON.stringify({
+          version: 1,
+          jira: { instanceUrl: "https://jira.example", defaultProject: "MX" },
+          scheduler: { jobs: { "ticket.pullIncremental": { enabled: true } } },
+          budgets: {
+            freeDiskBytes: {
+              softLimit: observed + 10 * 1024 ** 3,
+              hardLimit: hard ? observed + 5 * 1024 ** 3 : Math.max(0, observed - 10 * 1024 ** 3),
+              softAction: "warn-low-disk",
+              hardAction: "reject-new-task",
+            },
+          },
+        }),
+      );
+    };
+    writeBudget(false);
+    const ports = memoryPorts([]);
+    const dataLifecycle = createDataLifecycleRuntime({
+      configFile,
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const ticket = { pull: vi.fn(async () => undefined) };
+    const scheduler = createApplicationScheduler({
+      configFile,
+      workspaceRoot: root,
+      mcpManager: { runHealthCheck: vi.fn(async () => undefined) },
+      ticket,
+      sourceIndex: {
+        scheduledSync: vi.fn(async () => ({ performed: false, repositoryIds: [] })),
+        scheduledIndex: vi.fn(async () => ({ performed: false, repositoryIds: [] })),
+      },
+      logDownload: { cleanup: vi.fn(() => ({ deleted: 0, reclaimedBytes: 0 })) },
+      dataLifecycle,
+      cases: {
+        govern: vi.fn(() => ({ downgraded: [], excluded: [], reviewRequired: [] })),
+      },
+      registry: {
+        queueCounts: vi.fn(() => ({ queued: 0, running: 0, waitingHuman: 0, paused: 0 })),
+        queueSnapshot: vi.fn(() => ({
+          paused: false,
+          maxConcurrentTasks: 3,
+          queued: [],
+          waitingLock: [],
+        })),
+        tick: vi.fn(),
+      },
+      broadcast: vi.fn(),
+    });
+
+    expect(scheduler.status("ticket.pullIncremental")).toMatchObject({ enabled: true });
+    await scheduler.runNow("disk.watermark");
+    await scheduler.runNow("ticket.pullIncremental");
+    expect(ticket.pull).toHaveBeenCalledTimes(1);
+    expect(scheduler.status("disk.watermark")).toMatchObject({ lastReason: "soft:warn-low-disk" });
+
+    writeBudget(true);
+    await scheduler.runNow("disk.watermark");
+    await scheduler.runNow("ticket.pullIncremental");
+    expect(ticket.pull).toHaveBeenCalledTimes(1);
+    expect(scheduler.status("disk.watermark")).toMatchObject({ lastReason: "hard:reject-new-task" });
+    expect(scheduler.status("ticket.pullIncremental")).toMatchObject({
+      lastResult: "skipped",
+      lastReason: "disk_watermark",
+    });
+  });
+});
+
+describe("data lifecycle runtime safety and recovery", () => {
+  it("does not delete by default and excludes active or unmanaged resources from erasure", async () => {
+    const ports = memoryPorts([
+      resource("old-log", "logs"),
+      resource("running", "workspaces", { taskState: "RUNNING", terminalAt: undefined }),
+      resource("external", "repository-clones", { managed: false }),
+    ]);
+    const runtime = createDataLifecycleRuntime({
+      configFile: config(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+
+    const scheduled = await runtime.runScheduledRetention(NOW);
+    expect(scheduled.preview.items.find((item) => item.resource.id === "old-log")).toMatchObject({
+      decision: "retain",
+      reason: "manual-only",
+    });
+    expect(ports.erased).toEqual([]);
+
+    const preview = await runtime.previewErasure("all");
+    expect(preview.targets.map((target) => target.id)).toEqual(["old-log"]);
+    expect(preview.excluded.map((entry) => entry.id).sort()).toEqual(["external", "running"]);
+  });
+
+  it("resumes a failed explicit erase without replaying completed steps", async () => {
+    const ports = memoryPorts([resource("a", "logs"), resource("b", "logs")]);
+    let failed = false;
+    const erase = ports.erasure.erase;
+    ports.erasure.erase = vi.fn(async (target, key) => {
+      if (target.id === "b" && !failed) {
+        failed = true;
+        throw new Error("busy");
+      }
+      await erase(target, key);
+    });
+    const runtime = createDataLifecycleRuntime({
+      configFile: config(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const request = {
+      mode: "selected" as const,
+      selectedIds: ["a", "b"],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    };
+
+    await expect(runtime.executeErasure(request)).rejects.toThrow("erasure step");
+    await expect(runtime.executeErasure(request)).resolves.toMatchObject({ status: "completed" });
+    expect(ports.erased).toEqual(["a", "b"]);
+    expect(ports.audits.filter((event) => event === "resource-erased")).toHaveLength(2);
+  });
+
+  it("soft-deletes managed workspaces and refuses an out-of-root erasure target", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-host-"));
+    roots.push(root);
+    const workspaces = path.join(root, "workspaces");
+    const backups = path.join(root, "backups");
+    const workspace = path.join(workspaces, "MX-1");
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "file.txt"), "data");
+    const host = createFileLifecycleHost({
+      root,
+      roots: { workspaces, backups },
+      tasks: {
+        list: () => [
+          {
+            id: "task",
+            phase: "DONE",
+            queue_state: "RUNNING",
+            workspace,
+            created_at: "2026-07-01T00:00:00.000Z",
+            updated_at: "2026-07-02T00:00:00.000Z",
+          },
+        ],
+      },
+      audit: { append: vi.fn() },
+      clock: { now: () => NOW },
+    });
+
+    await expect(
+      host.erasure.erase(
+        {
+          id: "outside",
+          kind: "workspaces",
+          bytes: 1,
+          metadata: { path: path.join(root, "outside") },
+        },
+        "outside",
+      ),
+    ).rejects.toThrow("unmanaged");
+
+    await host.erasure.erase(
+      {
+        id: "workspace",
+        kind: "workspaces",
+        bytes: 4,
+        metadata: { path: workspace },
+      },
+      "workspace",
+    );
+    expect(fs.existsSync(workspace)).toBe(false);
+    expect(fs.readdirSync(path.join(root, "lifecycle-trash"))).toHaveLength(1);
+  });
+});

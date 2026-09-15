@@ -1,0 +1,2978 @@
+{
+  "schemaVersion": "eval-dataset/v1",
+  "datasetVersion": "1.0.0",
+  "layer": "l2",
+  "name": "builtin-l2-history",
+  "suites": [
+    "route",
+    "hallucination",
+    "arbitration"
+  ],
+  "provenance": {
+    "fixtureId": "workflow-evaluation/l2/1.0.0",
+    "generator": "packages/evaluation/fixtures/generate.mjs",
+    "generatorVersion": "1.0.0",
+    "seed": 0,
+    "source": "deidentified-history",
+    "containsProductionData": false
+  },
+  "samples": [
+    {
+      "id": "l2-crash-001",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 001",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-001/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-001"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-001/summary-1"
+        ],
+        "selectedReportId": "l2-crash-001-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-001/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-001/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-001-report-crash",
+        "repeatSelectedReportId": "l2-crash-001-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-001"
+      }
+    },
+    {
+      "id": "l2-anr-002",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 002",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-002/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-002"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-002/summary-1"
+        ],
+        "selectedReportId": "l2-anr-002-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-002/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-002/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-002-report-anr",
+        "repeatSelectedReportId": "l2-anr-002-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-002"
+      }
+    },
+    {
+      "id": "l2-memory-003",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 003",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-003/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-003"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-003/summary-1"
+        ],
+        "selectedReportId": "l2-memory-003-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-003/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-003/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-003-report-memory",
+        "repeatSelectedReportId": "l2-memory-003-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-003"
+      }
+    },
+    {
+      "id": "l2-network-004",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 004",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-004/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-004"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-004/summary-1"
+        ],
+        "selectedReportId": "l2-network-004-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-004/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-004/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-004-report-network",
+        "repeatSelectedReportId": "l2-network-004-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-004"
+      }
+    },
+    {
+      "id": "l2-perf-005",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 005",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-005/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-005"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-005/summary-1"
+        ],
+        "selectedReportId": "l2-perf-005-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-005/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-005/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-005-report-perf",
+        "repeatSelectedReportId": "l2-perf-005-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-005"
+      }
+    },
+    {
+      "id": "l2-business-006",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 006",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-006/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-006"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-006/summary-1"
+        ],
+        "selectedReportId": "l2-business-006-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-006/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-006/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-006-report-business",
+        "repeatSelectedReportId": "l2-business-006-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-006"
+      }
+    },
+    {
+      "id": "l2-general-007",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 007",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-007/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-007"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-007/summary-1"
+        ],
+        "selectedReportId": "l2-general-007-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-007/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-007/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-007-report-general",
+        "repeatSelectedReportId": "l2-general-007-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-007"
+      }
+    },
+    {
+      "id": "l2-crash-008",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 008",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-008/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-008"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-008/summary-1"
+        ],
+        "selectedReportId": "l2-crash-008-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-008/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-008/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-008-report-crash",
+        "repeatSelectedReportId": "l2-crash-008-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-008"
+      }
+    },
+    {
+      "id": "l2-anr-009",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 009",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-009/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-009"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-009/summary-1"
+        ],
+        "selectedReportId": "l2-anr-009-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-009/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-009/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-009-report-anr",
+        "repeatSelectedReportId": "l2-anr-009-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-009"
+      }
+    },
+    {
+      "id": "l2-memory-010",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 010",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-010/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-010"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-010/summary-1"
+        ],
+        "selectedReportId": "l2-memory-010-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-010/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-010/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-010-report-memory",
+        "repeatSelectedReportId": "l2-memory-010-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-010"
+      }
+    },
+    {
+      "id": "l2-network-011",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 011",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-011/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-011"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-011/summary-1"
+        ],
+        "selectedReportId": "l2-network-011-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-011/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-011/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-011-report-network",
+        "repeatSelectedReportId": "l2-network-011-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-011"
+      }
+    },
+    {
+      "id": "l2-perf-012",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 012",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-012/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-012"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-012/summary-1"
+        ],
+        "selectedReportId": "l2-perf-012-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-012/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-012/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-012-report-perf",
+        "repeatSelectedReportId": "l2-perf-012-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-012"
+      }
+    },
+    {
+      "id": "l2-business-013",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 013",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-013/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-013"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-013/summary-1"
+        ],
+        "selectedReportId": "l2-business-013-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-013/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-013/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-013-report-business",
+        "repeatSelectedReportId": "l2-business-013-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-013"
+      }
+    },
+    {
+      "id": "l2-general-014",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 014",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-014/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-014"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-014/summary-1"
+        ],
+        "selectedReportId": "l2-general-014-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-014/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-014/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-014-report-general",
+        "repeatSelectedReportId": "l2-general-014-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-014"
+      }
+    },
+    {
+      "id": "l2-crash-015",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 015",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-015/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-015"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-015/summary-1"
+        ],
+        "selectedReportId": "l2-crash-015-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-015/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-015/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-015-report-crash",
+        "repeatSelectedReportId": "l2-crash-015-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-015"
+      }
+    },
+    {
+      "id": "l2-anr-016",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 016",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-016/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-016"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-016/summary-1"
+        ],
+        "selectedReportId": "l2-anr-016-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-016/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-016/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-016-report-anr",
+        "repeatSelectedReportId": "l2-anr-016-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-016"
+      }
+    },
+    {
+      "id": "l2-memory-017",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 017",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-017/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-017"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-017/summary-1"
+        ],
+        "selectedReportId": "l2-memory-017-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-017/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-017/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-017-report-memory",
+        "repeatSelectedReportId": "l2-memory-017-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-017"
+      }
+    },
+    {
+      "id": "l2-network-018",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 018",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-018/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-018"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-018/summary-1"
+        ],
+        "selectedReportId": "l2-network-018-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-018/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-018/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-018-report-network",
+        "repeatSelectedReportId": "l2-network-018-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-018"
+      }
+    },
+    {
+      "id": "l2-perf-019",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 019",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-019/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-019"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-019/summary-1"
+        ],
+        "selectedReportId": "l2-perf-019-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-019/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-019/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-019-report-perf",
+        "repeatSelectedReportId": "l2-perf-019-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-019"
+      }
+    },
+    {
+      "id": "l2-business-020",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 020",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-020/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-020"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-020/summary-1"
+        ],
+        "selectedReportId": "l2-business-020-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-020/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-020/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-020-report-business",
+        "repeatSelectedReportId": "l2-business-020-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-020"
+      }
+    },
+    {
+      "id": "l2-general-021",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 021",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-021/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-021"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-021/summary-1"
+        ],
+        "selectedReportId": "l2-general-021-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-021/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-021/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-021-report-general",
+        "repeatSelectedReportId": "l2-general-021-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-021"
+      }
+    },
+    {
+      "id": "l2-crash-022",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 022",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-022/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-022"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-022/summary-1"
+        ],
+        "selectedReportId": "l2-crash-022-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-022/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-022/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-022-report-crash",
+        "repeatSelectedReportId": "l2-crash-022-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-022"
+      }
+    },
+    {
+      "id": "l2-anr-023",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 023",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-023/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-023"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-023/summary-1"
+        ],
+        "selectedReportId": "l2-anr-023-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-023/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-023/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-023-report-anr",
+        "repeatSelectedReportId": "l2-anr-023-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-023"
+      }
+    },
+    {
+      "id": "l2-memory-024",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 024",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-024/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-024"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-024/summary-1"
+        ],
+        "selectedReportId": "l2-memory-024-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-024/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-024/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-024-report-memory",
+        "repeatSelectedReportId": "l2-memory-024-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-024"
+      }
+    },
+    {
+      "id": "l2-network-025",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 025",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-025/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-025"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-025/summary-1"
+        ],
+        "selectedReportId": "l2-network-025-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-025/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-025/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-025-report-network",
+        "repeatSelectedReportId": "l2-network-025-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-025"
+      }
+    },
+    {
+      "id": "l2-perf-026",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 026",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-026/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-026"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-026/summary-1"
+        ],
+        "selectedReportId": "l2-perf-026-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-026/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-026/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-026-report-perf",
+        "repeatSelectedReportId": "l2-perf-026-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-026"
+      }
+    },
+    {
+      "id": "l2-business-027",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 027",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-027/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-027"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-027/summary-1"
+        ],
+        "selectedReportId": "l2-business-027-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-027/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-027/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-027-report-business",
+        "repeatSelectedReportId": "l2-business-027-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-027"
+      }
+    },
+    {
+      "id": "l2-general-028",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 028",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-028/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-028"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-028/summary-1"
+        ],
+        "selectedReportId": "l2-general-028-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-028/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-028/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-028-report-general",
+        "repeatSelectedReportId": "l2-general-028-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-028"
+      }
+    },
+    {
+      "id": "l2-crash-029",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 029",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-029/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-029"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-029/summary-1"
+        ],
+        "selectedReportId": "l2-crash-029-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-029/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-029/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-029-report-crash",
+        "repeatSelectedReportId": "l2-crash-029-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-029"
+      }
+    },
+    {
+      "id": "l2-anr-030",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 030",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-030/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-030"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-030/summary-1"
+        ],
+        "selectedReportId": "l2-anr-030-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-030/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-030/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-030-report-anr",
+        "repeatSelectedReportId": "l2-anr-030-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-030"
+      }
+    },
+    {
+      "id": "l2-memory-031",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 031",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-031/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-031"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-031/summary-1"
+        ],
+        "selectedReportId": "l2-memory-031-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-031/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-031/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-031-report-memory",
+        "repeatSelectedReportId": "l2-memory-031-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-031"
+      }
+    },
+    {
+      "id": "l2-network-032",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 032",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-032/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-032"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-032/summary-1"
+        ],
+        "selectedReportId": "l2-network-032-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-032/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-032/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-032-report-network",
+        "repeatSelectedReportId": "l2-network-032-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-032"
+      }
+    },
+    {
+      "id": "l2-perf-033",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 033",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-033/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-033"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-033/summary-1"
+        ],
+        "selectedReportId": "l2-perf-033-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-033/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-033/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-033-report-perf",
+        "repeatSelectedReportId": "l2-perf-033-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-033"
+      }
+    },
+    {
+      "id": "l2-business-034",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 034",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-034/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-034"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-034/summary-1"
+        ],
+        "selectedReportId": "l2-business-034-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-034/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-034/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-034-report-business",
+        "repeatSelectedReportId": "l2-business-034-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-034"
+      }
+    },
+    {
+      "id": "l2-general-035",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 035",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-035/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-035"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-035/summary-1"
+        ],
+        "selectedReportId": "l2-general-035-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-035/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-035/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-035-report-general",
+        "repeatSelectedReportId": "l2-general-035-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-035"
+      }
+    },
+    {
+      "id": "l2-crash-036",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 036",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-036/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-036"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-036/summary-1"
+        ],
+        "selectedReportId": "l2-crash-036-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-036/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-036/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-036-report-crash",
+        "repeatSelectedReportId": "l2-crash-036-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-036"
+      }
+    },
+    {
+      "id": "l2-anr-037",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 037",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-037/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-037"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-037/summary-1"
+        ],
+        "selectedReportId": "l2-anr-037-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-037/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-037/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-037-report-anr",
+        "repeatSelectedReportId": "l2-anr-037-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-037"
+      }
+    },
+    {
+      "id": "l2-memory-038",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 038",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-038/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-038"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-038/summary-1"
+        ],
+        "selectedReportId": "l2-memory-038-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-038/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-038/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-038-report-memory",
+        "repeatSelectedReportId": "l2-memory-038-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-038"
+      }
+    },
+    {
+      "id": "l2-network-039",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 039",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-039/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-039"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-039/summary-1"
+        ],
+        "selectedReportId": "l2-network-039-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-039/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-039/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-039-report-network",
+        "repeatSelectedReportId": "l2-network-039-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-039"
+      }
+    },
+    {
+      "id": "l2-perf-040",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 040",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-040/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-040"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-040/summary-1"
+        ],
+        "selectedReportId": "l2-perf-040-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-040/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-040/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-040-report-perf",
+        "repeatSelectedReportId": "l2-perf-040-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-040"
+      }
+    },
+    {
+      "id": "l2-business-041",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 041",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-041/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-041"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-041/summary-1"
+        ],
+        "selectedReportId": "l2-business-041-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-041/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-041/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-041-report-business",
+        "repeatSelectedReportId": "l2-business-041-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-041"
+      }
+    },
+    {
+      "id": "l2-general-042",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 042",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-042/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-042"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-042/summary-1"
+        ],
+        "selectedReportId": "l2-general-042-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-042/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-042/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-042-report-general",
+        "repeatSelectedReportId": "l2-general-042-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-042"
+      }
+    },
+    {
+      "id": "l2-crash-043",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 043",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-043/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-043"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-043/summary-1"
+        ],
+        "selectedReportId": "l2-crash-043-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-043/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-043/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-043-report-crash",
+        "repeatSelectedReportId": "l2-crash-043-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-043"
+      }
+    },
+    {
+      "id": "l2-anr-044",
+      "input": {
+        "ticket": {
+          "title": "L2 anr deterministic fixture 044",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-anr-044/summary-1"
+          ],
+          "category": "anr",
+          "keywords": [
+            "fixture-anr",
+            "case-044"
+          ]
+        }
+      },
+      "labels": {
+        "category": "anr",
+        "agents": [
+          "anr"
+        ],
+        "refs": [
+          "evidence://l2/l2-anr-044/summary-1"
+        ],
+        "selectedReportId": "l2-anr-044-report-anr"
+      },
+      "prediction": {
+        "primary": [
+          "anr",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-anr-044/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-anr-044/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-anr-044-report-anr",
+        "repeatSelectedReportId": "l2-anr-044-report-anr"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-044"
+      }
+    },
+    {
+      "id": "l2-memory-045",
+      "input": {
+        "ticket": {
+          "title": "L2 memory deterministic fixture 045",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-memory-045/summary-1"
+          ],
+          "category": "memory",
+          "keywords": [
+            "fixture-memory",
+            "case-045"
+          ]
+        }
+      },
+      "labels": {
+        "category": "memory",
+        "agents": [
+          "memory"
+        ],
+        "refs": [
+          "evidence://l2/l2-memory-045/summary-1"
+        ],
+        "selectedReportId": "l2-memory-045-report-memory"
+      },
+      "prediction": {
+        "primary": [
+          "memory",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-memory-045/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-memory-045/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-memory-045-report-memory",
+        "repeatSelectedReportId": "l2-memory-045-report-memory"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-045"
+      }
+    },
+    {
+      "id": "l2-network-046",
+      "input": {
+        "ticket": {
+          "title": "L2 network deterministic fixture 046",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-network-046/summary-1"
+          ],
+          "category": "network",
+          "keywords": [
+            "fixture-network",
+            "case-046"
+          ]
+        }
+      },
+      "labels": {
+        "category": "network",
+        "agents": [
+          "network"
+        ],
+        "refs": [
+          "evidence://l2/l2-network-046/summary-1"
+        ],
+        "selectedReportId": "l2-network-046-report-network"
+      },
+      "prediction": {
+        "primary": [
+          "network",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-network-046/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-network-046/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-network-046-report-network",
+        "repeatSelectedReportId": "l2-network-046-report-network"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-046"
+      }
+    },
+    {
+      "id": "l2-perf-047",
+      "input": {
+        "ticket": {
+          "title": "L2 perf deterministic fixture 047",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-perf-047/summary-1"
+          ],
+          "category": "perf",
+          "keywords": [
+            "fixture-perf",
+            "case-047"
+          ]
+        }
+      },
+      "labels": {
+        "category": "perf",
+        "agents": [
+          "perf"
+        ],
+        "refs": [
+          "evidence://l2/l2-perf-047/summary-1"
+        ],
+        "selectedReportId": "l2-perf-047-report-perf"
+      },
+      "prediction": {
+        "primary": [
+          "perf",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-perf-047/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-perf-047/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-perf-047-report-perf",
+        "repeatSelectedReportId": "l2-perf-047-report-perf"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-047"
+      }
+    },
+    {
+      "id": "l2-business-048",
+      "input": {
+        "ticket": {
+          "title": "L2 business deterministic fixture 048",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-business-048/summary-1"
+          ],
+          "category": "business",
+          "keywords": [
+            "fixture-business",
+            "case-048"
+          ]
+        }
+      },
+      "labels": {
+        "category": "business",
+        "agents": [
+          "business"
+        ],
+        "refs": [
+          "evidence://l2/l2-business-048/summary-1"
+        ],
+        "selectedReportId": "l2-business-048-report-business"
+      },
+      "prediction": {
+        "primary": [
+          "business",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-business-048/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-business-048/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-business-048-report-business",
+        "repeatSelectedReportId": "l2-business-048-report-business"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-048"
+      }
+    },
+    {
+      "id": "l2-general-049",
+      "input": {
+        "ticket": {
+          "title": "L2 general deterministic fixture 049",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-general-049/summary-1"
+          ],
+          "category": "general",
+          "keywords": [
+            "fixture-general",
+            "case-049"
+          ]
+        }
+      },
+      "labels": {
+        "category": "general",
+        "agents": [
+          "general"
+        ],
+        "refs": [
+          "evidence://l2/l2-general-049/summary-1"
+        ],
+        "selectedReportId": "l2-general-049-report-general"
+      },
+      "prediction": {
+        "primary": [
+          "general",
+          "business",
+          "perf"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-general-049/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-general-049/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-general-049-report-general",
+        "repeatSelectedReportId": "l2-general-049-report-general"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-049"
+      }
+    },
+    {
+      "id": "l2-crash-050",
+      "input": {
+        "ticket": {
+          "title": "L2 crash deterministic fixture 050",
+          "description": "Repository-owned sanitized evaluation input; no production log text."
+        },
+        "evidence": {
+          "refs": [
+            "evidence://l2/l2-crash-050/summary-1"
+          ],
+          "category": "crash",
+          "keywords": [
+            "fixture-crash",
+            "case-050"
+          ]
+        }
+      },
+      "labels": {
+        "category": "crash",
+        "agents": [
+          "crash"
+        ],
+        "refs": [
+          "evidence://l2/l2-crash-050/summary-1"
+        ],
+        "selectedReportId": "l2-crash-050-report-crash"
+      },
+      "prediction": {
+        "primary": [
+          "crash",
+          "general"
+        ],
+        "evidenceRefs": [
+          "evidence://l2/l2-crash-050/summary-1"
+        ],
+        "hypotheses": [
+          {
+            "evidenceRefs": [
+              "evidence://l2/l2-crash-050/summary-1"
+            ]
+          }
+        ],
+        "schemaValid": true,
+        "selectedReportId": "l2-crash-050-report-crash",
+        "repeatSelectedReportId": "l2-crash-050-report-crash"
+      },
+      "metadata": {
+        "annotation": {
+          "status": "approved",
+          "annotators": [
+            "fixture-annotator-a",
+            "fixture-annotator-b"
+          ],
+          "adjudicator": "fixture-adjudicator"
+        },
+        "sourceCaseId": "sanitized-l2-050"
+      }
+    }
+  ]
+}

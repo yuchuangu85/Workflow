@@ -46,6 +46,7 @@ function providerResult(
 ) {
   return {
     model: "mock-tool-agent",
+              apiKey: "vault://mock-key",
     choices: [{ finish_reason: "stop", message: { content } }],
     usage,
   };
@@ -54,6 +55,7 @@ function providerResult(
 function toolCall(id: string, name: string, argumentsValue: unknown) {
   return {
     model: "mock-tool-agent",
+              apiKey: "vault://mock-key",
     choices: [
       {
         finish_reason: "tool_calls",
@@ -244,6 +246,7 @@ describe("configured Agent Tool Loop", () => {
               protocol: "openai-compatible",
               baseUrl: base + "/v1",
               model: "mock-tool-agent",
+              apiKey: "vault://mock-key",
             },
           ],
         },
@@ -263,10 +266,12 @@ describe("configured Agent Tool Loop", () => {
       }),
     );
     const config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+    const vault = new FileVault(path.join(directory, "vault"));
+    await vault.set("mock-key", "test-key");
     const toolLoop = createConfiguredAgentToolLoop(
       config,
       configFile,
-      new FileVault(path.join(directory, "vault")),
+      vault,
       path.join(directory, "snapshots"),
     );
     expect(toolLoop).toBeDefined();
@@ -438,6 +443,7 @@ describe("configured Agent Tool Loop", () => {
                 protocol: "openai-compatible",
                 baseUrl: base + "/v1",
                 model: "mock-tool-agent",
+              apiKey: "vault://mock-key",
               },
             ],
           },
@@ -463,10 +469,12 @@ describe("configured Agent Tool Loop", () => {
         runtime.grant({ skillId: "workspace/log-analysis", capabilities: ["python"] });
         runtime.prepareEnvironment({ skillId: "workspace/log-analysis" });
         const config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+        const vault = new FileVault(path.join(directory, "vault"));
+        await vault.set("mock-key", "test-key");
         const toolLoop = createConfiguredAgentToolLoop(
           config,
           configFile,
-          new FileVault(path.join(directory, "vault")),
+          vault,
           snapshots,
         );
         expect(toolLoop).toBeDefined();

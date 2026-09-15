@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it } from "vitest";
-import { openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import { CaseDao, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import { createDataBackupHandlers } from "../src/data-backup-handlers";
 
 function createWorkspace(prefix: string): { root: string; db: ReturnType<typeof openDatabase> } {
@@ -63,6 +63,20 @@ describe("完整数据备份", () => {
     const exportParent = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-backup-export-"));
     upsertTicket(source.db, "MX-IMPORT", "来自备份");
     upsertTicket(source.db, "MX-SHARED", "备份更新");
+    new CaseDao(source.db).seed([
+      {
+        id: "builtin-backup-case",
+        summary: "备份案例",
+        rootCause: "历史原因",
+        solution: "恢复方案",
+        outcome: "verified",
+        tags: ["backup"],
+        createdAt: "2026-09-15T00:00:00.000Z",
+        evidenceSignature: "backup:case",
+        category: "data",
+        quality: 3,
+      },
+    ]);
     fs.writeFileSync(
       path.join(source.root, "config.json"),
       JSON.stringify({
@@ -132,6 +146,10 @@ describe("完整数据备份", () => {
     expect(tickets.get("MX-LOCAL")?.title).toBe("本机保留");
     expect(tickets.get("MX-IMPORT")?.title).toBe("来自备份");
     expect(tickets.get("MX-SHARED")?.title).toBe("备份更新");
+    expect(new CaseDao(target.db).get("builtin-backup-case")).toMatchObject({
+      summary: "备份案例",
+      source: "builtin",
+    });
     const config = JSON.parse(fs.readFileSync(path.join(target.root, "config.json"), "utf8"));
     expect(config.repositories.map((item: { id: string }) => item.id).sort()).toEqual(["backup", "local"]);
     expect(fs.existsSync(path.join(target.root, "skills", "backup.json"))).toBe(true);

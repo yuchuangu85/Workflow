@@ -6,7 +6,8 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "lint": "eslint src",
+    "test": "vitest run test",
+    "lint": "eslint src test",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

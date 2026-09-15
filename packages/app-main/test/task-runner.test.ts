@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import { AuditWriter, CaseDao, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import type { JiraRestClient } from "@jira/jira-client";
 import { GateManager } from "@jira/task-core";
 import type { JiraWorkflowService } from "@jira/task-core";
@@ -40,6 +40,23 @@ fs.writeFileSync(path.join(dir, "CheckoutViewModel.kt"), "class CheckoutViewMode
 const db = openDatabase(path.join(dir, "t.db"));
 const tickets = new TicketDao(db);
 const tasks = new TaskDao(db);
+const cases = new CaseDao(db);
+cases.seed([
+  {
+    id: "case-builtin-test",
+    summary: "工单 MX-1 启动崩溃",
+    rootCause: "历史初始化顺序错误",
+    solution: "增加初始化状态保护",
+    outcome: "verified",
+    tags: ["test-agent", "crash"],
+    evidenceSignature: "fixture",
+    category: "test-agent",
+    routeDecision: { primary: ["test-agent"] },
+    quality: 3,
+    source: "builtin",
+    createdAt: "2026-01-01T00:00:00.000Z",
+  },
+]);
 const audit = new AuditWriter(db);
 const gate = new GateManager();
 const events: Array<{ topic: string; payload: Record<string, unknown> }> = [];
@@ -60,58 +77,171 @@ const workflow = {
 
 const testAgentExecution: AgentExecutionService = {
   async route() {
-    return { primary: ["test-agent"], confidence: 0.9, reason: "测试路由", source: "l1", evidenceRefs: ["summary"] };
+    return {
+      primary: ["test-agent"],
+      confidence: 0.9,
+      reason: "测试路由",
+      source: "l1",
+      evidenceRefs: ["summary"],
+    };
   },
   async analyze(input) {
+    await input.onRuntimeEvent?.({
+      type: "started",
+      taskId: input.taskId,
+      runId: `runtime-${input.taskId}`,
+      agentId: "test-agent",
+      metadata: {
+        providerId: "codex-local",
+        sdkVersion: "0.154.0",
+        model: "codex-model-v1",
+        cliVersion: "codex-cli 1.2.3",
+        gitHead: "d".repeat(40),
+        sandboxMode: "read-only",
+        workingDirectory: input.sourceRepository?.path,
+        configHash: "e".repeat(64),
+      },
+      at: "2026-09-15T00:00:00.000Z",
+    });
+    await input.onRuntimeEvent?.({
+      type: "thread",
+      taskId: input.taskId,
+      runId: `runtime-${input.taskId}`,
+      threadId: `thread-${input.taskId}`,
+      at: "2026-09-15T00:00:01.000Z",
+    });
     const repoId = input.sourceRepository?.id ?? "source-main";
     const revised = input.history?.some((entry) => entry.note.includes("空指针防护"));
-    return [{
-      agentId: "test-agent",
-      hypotheses: [{ id: "H1", statement: "测试根因", confidence: 0.9, evidenceRefs: ["summary"], excluded: false }],
-      suspects: [{ repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 0.9, evidence: "Main.main" }],
-      planDraft: { strategy: "测试修复", summary: revised ? "测试方案：空指针防护" : "测试方案", rootCause: "测试根因", files: ["Main.kt"], risk: "低", testPlan: "测试", patch: "real test patch" },
-      confidence: 0.9,
-      evidenceRefs: ["summary"],
-    }];
+    return [
+      {
+        agentId: "test-agent",
+        hypotheses: [
+          {
+            id: "H1",
+            statement: "测试根因",
+            confidence: 0.9,
+            evidenceRefs: ["summary"],
+            excluded: false,
+          },
+        ],
+        suspects: [
+          { repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 0.9, evidence: "Main.main" },
+        ],
+        planDraft: {
+          strategy: "测试修复",
+          summary: revised ? "测试方案：空指针防护" : "测试方案",
+          rootCause: "测试根因",
+          files: ["Main.kt"],
+          risk: "低",
+          testPlan: "测试",
+          patch: "real test patch",
+        },
+        confidence: 0.9,
+        evidenceRefs: ["summary"],
+      },
+    ];
   },
 };
 const testRepairWorkspace: RepairWorkspace = {
-  async prepare(input) { return { repositoryId: input.repository.id, sourcePath: input.repository.path, workspace: input.repository.path, branch: "fix/test", baseHead: "a".repeat(40), remote: "origin", remoteUrl: "file:///test-origin.git" }; },
-  async applyPatch() { return { patch: "real test patch", stat: " Main.kt | 1 +", files: ["Main.kt"], nameStatus: "M\tMain.kt", sha256: "b".repeat(64) }; },
-  async diff() { return { patch: "real test patch", stat: " Main.kt | 1 +", files: ["Main.kt"], nameStatus: "M\tMain.kt", sha256: "b".repeat(64) }; },
-  async commit(input) { return { hash: "c".repeat(40), shortHash: "c".repeat(8), subject: input.message.split("\n")[0]!, message: input.message, branch: "fix/test" }; },
-  async push(input) { return { remote: input.remote, branch: input.branch, commitHash: input.commitHash, pushedAt: new Date().toISOString() }; },
+  async prepare(input) {
+    return {
+      repositoryId: input.repository.id,
+      sourcePath: input.repository.path,
+      workspace: input.repository.path,
+      branch: "fix/test",
+      baseHead: "a".repeat(40),
+      remote: "origin",
+      remoteUrl: "file:///test-origin.git",
+    };
+  },
+  async applyPatch() {
+    return {
+      patch: "real test patch",
+      stat: " Main.kt | 1 +",
+      files: ["Main.kt"],
+      nameStatus: "M\tMain.kt",
+      sha256: "b".repeat(64),
+    };
+  },
+  async diff() {
+    return {
+      patch: "real test patch",
+      stat: " Main.kt | 1 +",
+      files: ["Main.kt"],
+      nameStatus: "M\tMain.kt",
+      sha256: "b".repeat(64),
+    };
+  },
+  async commit(input) {
+    return {
+      hash: "c".repeat(40),
+      shortHash: "c".repeat(8),
+      subject: input.message.split("\n")[0]!,
+      message: input.message,
+      branch: "fix/test",
+    };
+  },
+  async push(input) {
+    return {
+      remote: input.remote,
+      branch: input.branch,
+      commitHash: input.commitHash,
+      pushedAt: new Date().toISOString(),
+    };
+  },
 };
 const testValidationRunner: ValidationRunner = {
-  async run(input) { return { passed: true, commands: [{ command: "test", args: [], cwd: input.cwd, exitCode: 0, durationMs: 1, stdout: "ok", stderr: "", logFile: path.join(input.logRoot, "test.log"), passed: true }] }; },
+  async run(input) {
+    return {
+      passed: true,
+      commands: [
+        {
+          command: "test",
+          args: [],
+          cwd: input.cwd,
+          exitCode: 0,
+          durationMs: 1,
+          stdout: "ok",
+          stderr: "",
+          logFile: path.join(input.logRoot, "test.log"),
+          passed: true,
+        },
+      ],
+    };
+  },
 };
 
-const registry = new TaskRegistry({
-  tickets,
-  tasks,
-  audit,
-  gate,
-  jira: fakeJira,
-  workflow,
-  downloadRoot: path.join(dir, "downloads"),
-  sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-  agentExecution: testAgentExecution,
-  repairWorkspace: testRepairWorkspace,
-  validationCommands: () => [{ command: "test" }],
-  validationRunner: testValidationRunner,
-  onEvent: (topic, payload) => events.push({ topic, payload: payload as Record<string, unknown> }),
-  upsertTicket: (t) =>
-    tickets.upsert({
-      ...t,
-      components: JSON.stringify(t.components),
-      labels: JSON.stringify(t.labels),
-      fix_versions: JSON.stringify(t.fixVersions),
-      affects_versions: JSON.stringify(t.affectsVersions),
-      description_md: t.descriptionMd,
-      created_at: t.createdAt,
-      updated_at: t.updatedAt,
-    }),
-}, { maxConcurrentTasks: 5 });
+const registry = new TaskRegistry(
+  {
+    tickets,
+    tasks,
+    cases,
+    audit,
+    gate,
+    jira: fakeJira,
+    workflow,
+    downloadRoot: path.join(dir, "downloads"),
+    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+    agentExecution: testAgentExecution,
+    repairWorkspace: testRepairWorkspace,
+    validationCommands: () => [{ command: "test" }],
+    validationRunner: testValidationRunner,
+    onEvent: (topic, payload) =>
+      events.push({ topic, payload: payload as Record<string, unknown> }),
+    upsertTicket: (t) =>
+      tickets.upsert({
+        ...t,
+        components: JSON.stringify(t.components),
+        labels: JSON.stringify(t.labels),
+        fix_versions: JSON.stringify(t.fixVersions),
+        affects_versions: JSON.stringify(t.affectsVersions),
+        description_md: t.descriptionMd,
+        created_at: t.createdAt,
+        updated_at: t.updatedAt,
+      }),
+  },
+  { maxConcurrentTasks: 5 },
+);
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -145,33 +275,36 @@ function createBlockingN1Registry(ticketKey: string) {
     created_at: "2026-02-03T00:00:00.000Z",
     updated_at: "2026-02-04T00:00:00.000Z",
   });
-  const blockingRegistry = new TaskRegistry({
-    tickets,
-    tasks,
-    audit,
-    gate: new GateManager(),
-    jira: undefined,
-    ticketSource: source,
-    workflow,
-    downloadRoot: path.join(dir, `downloads-${ticketKey}`),
-    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+  const blockingRegistry = new TaskRegistry(
+    {
+      tickets,
+      tasks,
+      audit,
+      gate: new GateManager(),
+      jira: undefined,
+      ticketSource: source,
+      workflow,
+      downloadRoot: path.join(dir, `downloads-${ticketKey}`),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
       agentExecution: testAgentExecution,
       repairWorkspace: testRepairWorkspace,
       validationCommands: () => [{ command: "test" }],
       validationRunner: testValidationRunner,
-    onEvent: () => undefined,
-    upsertTicket: (t) =>
-      tickets.upsert({
-        ...t,
-        components: JSON.stringify(t.components),
-        labels: JSON.stringify(t.labels),
-        fix_versions: JSON.stringify(t.fixVersions),
-        affects_versions: JSON.stringify(t.affectsVersions),
-        description_md: t.descriptionMd,
-        created_at: t.createdAt,
-        updated_at: t.updatedAt,
-      }),
-  }, { maxConcurrentTasks: 1 });
+      onEvent: () => undefined,
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    },
+    { maxConcurrentTasks: 1 },
+  );
   return { registry: blockingRegistry, calls: () => calls, resolveFirst };
 }
 
@@ -238,7 +371,8 @@ describe("日志下载来源扫描", () => {
   it("N2 把扫描结果持久化到日志下载确认检查点", async () => {
     const ticket = {
       ...fakeTicket("MX-LOG-SOURCES"),
-      descriptionMd: "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
+      descriptionMd:
+        "分享文件：SOC17MT6878NA-21680.zip\n云盘链接：https://pan.tcl.com/s/HvkmKrEYTq0",
     };
     const sourceRegistry = new TaskRegistry({
       tickets,
@@ -310,6 +444,26 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(JSON.parse(checkpoint?.output_json ?? "{}")).toMatchObject({ ticket: { key: "MX-1" } });
     expect(runner.output.ticket).toMatchObject({ key: "MX-1" });
     expect(runner.output.evidence).toBeDefined();
+    expect(runner.output.caseMemory).toEqual([
+      expect.objectContaining({ id: "case-builtin-test" }),
+    ]);
+    expect(runner.output.arbitration).toMatchObject({ caseIds: ["case-builtin-test"] });
+    expect(runner.output.agentRuntime).toMatchObject({
+      runId: `runtime-${runner.state.id}`,
+      threadId: `thread-${runner.state.id}`,
+      metadata: {
+        model: "codex-model-v1",
+        cliVersion: "codex-cli 1.2.3",
+        gitHead: "d".repeat(40),
+      },
+    });
+    expect(JSON.parse(checkpoint?.output_json ?? "{}").agentRuntime).toMatchObject({
+      metadata: {
+        model: "codex-model-v1",
+        cliVersion: "codex-cli 1.2.3",
+        gitHead: "d".repeat(40),
+      },
+    });
     expect(events.some((e) => e.topic === "task.node" && e.payload.nodeId === "N1 拉取工单")).toBe(
       true,
     );
@@ -341,8 +495,14 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(transitionCalls).toHaveLength(1);
     expect(transitionCalls[0]).toMatchObject({ key: "MX-1", transitionId: "21" });
     expect(runner!.output.walkOrder).toMatchObject({ status: "Resolved" });
-    // 任务入库
+    // 任务入库，并蒸馏为不含原始日志/宿主路径的长期案例。
     expect(tasks.get(runner!.state.id)?.phase).toBe("DONE");
+    const distilled = cases.search("测试方案", 10).find((item) => item.source === "auto");
+    expect(distilled).toMatchObject({ outcome: "verified", quality: 3, status: "active" });
+    expect(distilled?.evidenceSignature).toMatch(/^[0-9a-f]{64}$/);
+    expect(audit.query({ taskId: runner!.state.id }).map((row) => row.action)).toEqual(
+      expect.arrayContaining(["case.recalled", "case.saved", "agent.arbitrated"]),
+    );
   });
 
   it("验证驳回回 ANALYZING 重分析", async () => {
@@ -357,7 +517,9 @@ describe("TaskRunner（S17 全流程）", () => {
     await waitFor(() => runner.state.phase === "VERIFIED" && runner.pending?.gate === "VERIFY");
     // 验证不通过 → 回 ANALYZING（FSM 回退路径）
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
@@ -371,7 +533,9 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "方案不可行");
     expect(runner.state.phase).toBe("FAILED");
     runner.retry();
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY");
@@ -400,9 +564,11 @@ describe("TaskRunner（S17 全流程）", () => {
     const race = createBlockingN1Registry("MX-PAUSE-WAIT");
     const runner = await race.registry.create("MX-PAUSE-WAIT");
     await waitFor(() => race.calls() === 1);
-    const flight = runner.start(); runner.pause();
+    const flight = runner.start();
+    runner.pause();
     expect(runner.queueState).toBe("RUNNING");
-    race.resolveFirst(fakeTicket("MX-PAUSE-WAIT")); await flight;
+    race.resolveFirst(fakeTicket("MX-PAUSE-WAIT"));
+    await flight;
     expect(runner.state).toMatchObject({ phase: "FETCHED", nodeIndex: 1, status: "PAUSED" });
     expect(runner.queueState).toBe("PAUSED_BY_USER");
     await runner.resume();
@@ -414,11 +580,13 @@ describe("TaskRunner（S17 全流程）", () => {
     const race = createBlockingN1Registry("MX-ABORT-RETRY");
     const runner = await race.registry.create("MX-ABORT-RETRY");
     await waitFor(() => race.calls() === 1);
-    const flight = runner.start(); runner.abort("用户中止");
+    const flight = runner.start();
+    runner.abort("用户中止");
     expect(() => runner.retry()).toThrow(/仍在执行/);
     await expect(runner.resume()).rejects.toThrow(/中止/);
     expect(race.calls()).toBe(1);
-    race.resolveFirst(fakeTicket("MX-ABORT-RETRY")); await flight;
+    race.resolveFirst(fakeTicket("MX-ABORT-RETRY"));
+    await flight;
     expect(runner.state.status).toBe("ABORTED");
     runner.retry();
     expect(() => runner.retry()).toThrow();
@@ -432,7 +600,9 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(recoveryGeneration).not.toBeNull();
     expect(runner.isRecoveryChecking).toBe(true);
     await expect(runner.resume()).rejects.toThrow(/恢复预检尚未完成/);
-    await expect(runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" })).rejects.toThrow(/恢复预检尚未完成/);
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" }),
+    ).rejects.toThrow(/恢复预检尚未完成/);
 
     // Defence in depth: an invalid scheduler state cannot start a preflight-held runner.
     runner.state.status = "RUNNING";
@@ -605,7 +775,9 @@ describe("TaskRunner N5 源码配置门禁", () => {
     fs.writeFileSync(path.join(sourcePath, "Main.kt"), "fun main() {}\n");
     sources.push({ id: "configured", name: "已配置源码", path: sourcePath });
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "retry" });
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -655,7 +827,9 @@ describe("TaskRunner N5 源码配置门禁", () => {
     expect(runner.pending?.gate).toBe("SOURCE_SELECT");
 
     await runner.decide(runner.pending!.approvalId, "approve", { repositoryId: "library" });
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -695,7 +869,7 @@ describe("TaskRunner G1 修复方案多轮人机确认", () => {
       }),
       expect.objectContaining({ role: "assistant", revision: 2 }),
     ]);
-    expect((tasks.get(runner.state.id)?.output_json ?? "")).toContain("空指针防护");
+    expect(tasks.get(runner.state.id)?.output_json ?? "").toContain("空指针防护");
     expect(
       events.some(
         (event) =>
@@ -768,7 +942,14 @@ describe("TaskRunner Agent 分析集成", () => {
                 },
               ],
               suspects: [
-                { repoId: "source-agent", file: "CheckoutViewModel.kt", line: 1, hitBy: "symbol", score: 0.88, evidence: "CheckoutViewModel" },
+                {
+                  repoId: "source-agent",
+                  file: "CheckoutViewModel.kt",
+                  line: 1,
+                  hitBy: "symbol",
+                  score: 0.88,
+                  evidence: "CheckoutViewModel",
+                },
               ],
               planDraft: {
                 strategy: "修正结算状态同步",

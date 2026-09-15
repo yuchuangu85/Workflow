@@ -55,7 +55,7 @@
 
 | #   | 决策点        | 方案                                                                                                                                                                                                                                                                       | 备选 / 说明                                                                                              |
 | --- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| D1  | 客户端形态    | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI**。v1 的 Vite renderer 仅作 Electron 热更新资源，不发布本地 Web UI。                                                                                       | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git，且不在 v1 范围）              |
+| D1  | 客户端形态    | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI**。v1 的 Vite renderer 仅作 Electron 热更新资源，不发布本地 Web UI。                                                                                      | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git，且不在 v1 范围）               |
 | D2  | 分发方式      | npm 包 @jira/jira-agent-client，npm i -g 安装；Electron 壳用 electron-builder 打安装包                                                                                                                                                                                     | npx @jira/jira-agent-client 即开即用                                                                     |
 | D3  | Jira 查询通道 | **MCP 客户端**：stdio 拉起本地服务器；当前 HTTP 仅为 JSON-RPC POST（可解析 JSON/缓冲 SSE 响应）；基础 SSE 用于兼容旧网关                                                                                                                                                   | 完整 Streamable HTTP 会话/增量流式/恢复及 legacy SSE 握手均 planned；附件下载用 **Jira REST + PAT** 兜底 |
 | D4  | LLM 接入      | 多形态 Provider 注册表（多种可选）：① **本地 CLI 调起**（claude / codex / codebuddy，headless json 输出）；② **打包 SDK + 配置 key**（@anthropic-ai/sdk、@openai/codex、openai SDK）；③ 内网网关 / 本地推理（OpenAI 兼容 / Anthropic）；支持默认 + 运行期切换 + 故障降级链 | 不允许把源码/日志发送到外部 SaaS；官方 API 直连默认关闭、需显式同意（见 §10.4）                          |
@@ -125,7 +125,7 @@ flowchart TB
     subgraph EXT["外部系统"]
         E1["Jira（MCP Server / REST API）"]
         E2["LLM 网关 / 本地模型"]
-        E3["Git 远端（GitLab / GitHub / Gerrit）"]
+        E3["Git 远端（平台无关的普通分支推送）"]
     end
 
     UI --> ORCH
@@ -466,7 +466,7 @@ flowchart TD
 | 处理 | 确认对话框展示：远端、分支名、将推送的 commit 列表、diff stat；确认后 git push；推送成功后记录 pushRemote 与结果 |
 | 输出 | COMMIT_RECORD.pushed=true                                                                                        |
 | 异常 | 远端已存在分支/冲突 → 提示拉取并 rebase（rebase 冲突转人工处理，AI 不自动解冲突）；权限不足 → 提示换凭据         |
-| 备注 | 可选扩展：项目配置为「PR 工作流」时，推送后自动创建 Merge Request 并回填链接到 Jira 评论                         |
+| 备注 | v1 只推送普通 `refs/heads/*` 分支并回读 commit；不调用 GitLab/GitHub API，也不支持 Gerrit 评审提交（ADR-018）    |
 
 ### N14 客户端标记已解决（本地）
 
@@ -729,10 +729,10 @@ flowchart LR
     C1 --> C2["预检通过"]
     C2 --> C3["commit(模板渲染)"]
     C3 --> C4["push"]
-    C4 --> C5["(可选) 创建 MR/PR"]
+    C4 --> C5["回读远端分支 commit"]
 ```
 
-- 分支名默认 fix/{KEY}-{short-slug}，项目配置可改（如 Gerrit 单 commit 工作流）。
+- 分支名默认 fix/{KEY}-{short-slug}，项目配置可改；v1 目标必须是普通远端分支。
 - 一个工单一个工作副本，隔离互不干扰。
 
 ### 12.2 Commit 模板（Skill 驱动，动态可配置）
@@ -787,8 +787,9 @@ Closes MX-1234
 
 ### 12.3 推送与远端集成
 
-- push 走 G3 门禁；支持 GitLab/GitHub/Gerrit（Gerrit 时用 git push origin HEAD:refs/for/{branch} + Change-Id 钩子，模板自动附 Change-Id）。
-- 项目配置为 PR 工作流时，push 后调 GitLab/GitHub API 创建 MR，并把 MR 链接回写 Jira 评论（可选开关）。
+- v1 的 push 走 G3 门禁，只执行平台无关的 `git push <remote> HEAD:refs/heads/<branch>`，随后用远端分支回读确认目标 commit；远端服务品牌不进入产品能力判断。
+- v1 不调用 GitLab/GitHub REST，不自动创建或查询 MR/PR，也不执行 Gerrit `refs/for/*` 推送或 Change-Id 管理。源码审计与范围决策见 [REST 端点清单 §3](./rest-api-endpoints.md#3-v1-不包含代码托管平台-api) 和 [ADR-018](./adr/0018-v1-code-hosting-integration-scope.md)。
+- 未来重新引入任一平台时，必须先完成最小权限认证、完整分页、写操作幂等/未知结果对账和真实平台沙箱测试；在这些门槛通过前，不增加配置开关、空适配器或模拟成功路径。
 
 ### 12.4 Skill 动态配置机制（通用）
 
@@ -946,11 +947,11 @@ sequenceDiagram
 
 ### 安装形态
 
-| 形态       | 命令                                          | 适用                             |
-| ---------- | --------------------------------------------- | -------------------------------- |
-| 全局 CLI   | npm i -g @jira/jira-agent-client → jira-agent | 命令行驱动；不启动 Web UI 端点    |
-| npx 即用   | npx @jira/jira-agent-client                   | 不落地安装                       |
-| 桌面安装包 | electron-builder 产出 dmg/exe                 | GUI 体验完整（通知/托盘）        |
+| 形态       | 命令                                          | 适用                           |
+| ---------- | --------------------------------------------- | ------------------------------ |
+| 全局 CLI   | npm i -g @jira/jira-agent-client → jira-agent | 命令行驱动；不启动 Web UI 端点 |
+| npx 即用   | npx @jira/jira-agent-client                   | 不落地安装                     |
+| 桌面安装包 | electron-builder 产出 dmg/exe                 | GUI 体验完整（通知/托盘）      |
 
 - 首次运行自动执行：npm exec jira-mcp-server --version 探测，缺失则引导安装（或自动安装到用户级目录）。
 - 升级：npm update -g；MCP 服务器版本与客户端版本兼容矩阵随发布说明维护。
@@ -959,13 +960,13 @@ sequenceDiagram
 
 ## 17. 实施里程碑
 
-| 阶段        | 范围                                                                                | 目标验收标准                 | 当前状态                                                |
-| ----------- | ----------------------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------- |
-| M1 地基     | npm 包骨架、配置/凭证/工作区、MCP Client、Jira REST Client、审计                    | 能查单、能下附件、全程审计   | 基础实现；外部系统未全量验证                            |
-| M2 分析     | Log Analyzer、Router、GeneralAgent、源码 AST 索引                                   | 单号 → 报告 + 嫌疑点         | 模块基线已具备；task-runner 路由/定位/方案已接入 AgentResult 严格校验 |
-| M3 修复闭环 | 专用 Agent（Crash/ANR 先行）、方案/diff、G1、Sandbox 写、预检、commit/push（G2/G3） | 单号 → 人工确认 → 代码进远端 | FSM/审批骨架已具备；patch/commit/push 真实执行未闭环    |
-| M4 走单闭环 | 验证清单、G4、transition、评论/字段回写、复盘页                                     | 全链路走通一个真实工单       | handler 级 mock 集成路径通过；真实工单 E2E 未验收       |
-| M5 规模化   | 其余 Agent、向量检索、多 Agent 仲裁、PR 工作流、Gerrit 支持、批量队列               | 团队内 10+ 人日常使用        | 部分实现；批量队列、PR/Gerrit 与团队规模化未验收        |
+| 阶段        | 范围                                                                                | 目标验收标准                 | 当前状态                                                                |
+| ----------- | ----------------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------- |
+| M1 地基     | npm 包骨架、配置/凭证/工作区、MCP Client、Jira REST Client、审计                    | 能查单、能下附件、全程审计   | 基础实现；真实 Jira 环境未全量验证                                      |
+| M2 分析     | Log Analyzer、Router、GeneralAgent、源码 AST 索引                                   | 单号 → 报告 + 嫌疑点         | 模块基线已具备；task-runner 路由/定位/方案已接入 AgentResult 严格校验   |
+| M3 修复闭环 | 专用 Agent（Crash/ANR 先行）、方案/diff、G1、Sandbox 写、预检、commit/push（G2/G3） | 单号 → 人工确认 → 代码进远端 | FSM/审批骨架已具备；patch/commit/push 真实执行未闭环                    |
+| M4 走单闭环 | 验证清单、G4、transition、评论/字段回写、复盘页                                     | 全链路走通一个真实工单       | handler 级 mock 集成路径通过；真实工单 E2E 未验收                       |
+| M5 规模化   | 其余 Agent、向量检索、多 Agent 仲裁、批量队列                                       | 团队内 10+ 人日常使用        | 部分实现；批量队列与团队规模化未验收；平台 API 集成不属于 v1（ADR-018） |
 
 ---
 

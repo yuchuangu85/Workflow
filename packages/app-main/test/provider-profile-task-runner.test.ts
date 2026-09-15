@@ -13,6 +13,8 @@ const db = openDatabase(path.join(dir, "task.db"));
 const tickets = new TicketDao(db);
 const tasks = new TaskDao(db);
 const audit = new AuditWriter(db);
+let localSourceStatus: "unchanged" | "changed" | "invalid" | "unavailable" = "unchanged";
+
 const profileStore = new ProviderProfileStore(path.join(dir, "provider-profiles.json"), [{
   id: "primary",
   name: "Primary",
@@ -60,6 +62,9 @@ function deps() {
     gate: new GateManager(),
     jira,
     downloadRoot: path.join(dir, "downloads"),
+    localAgentSources: {
+      check: () => [{ id: "local-codex", sourceStatus: localSourceStatus }],
+    },
     providerProfile: {
       capture: () => profileStore.createSnapshot("primary", {
         permissions: ["read"],
@@ -103,11 +108,25 @@ describe("Task Provider/Profile snapshot", () => {
     });
     expect(changed.revision).toBe(2);
     expect((runner.output.providerProfileSnapshot as { model?: string }).model).toBe("model-v1");
+    localSourceStatus = "changed";
+    expect((runner.output.providerProfileSnapshot as { model?: string }).model).toBe("model-v1");
 
     const restored = new TaskRegistry(deps(), { maxConcurrentTasks: 1 });
     restored.restorePersisted();
     const restoredRunner = restored.get(runner.state.id)!;
     expect((restoredRunner.output.providerProfileSnapshot as { snapshotId: string }).snapshotId).toBe(snapshot.snapshotId);
     expect((restoredRunner.output.providerProfileSnapshot as { model?: string }).model).toBe("model-v1");
+    localSourceStatus = "unchanged";
+  });
+
+  it("re-hashes imported local Agent sources before task creation and fails closed on drift", async () => {
+    localSourceStatus = "changed";
+    const registry = new TaskRegistry(deps(), { maxConcurrentTasks: 1 });
+    await expect(registry.create("MX-SOURCE-DRIFT")).rejects.toThrow(/刷新并重新确认/);
+    const records = audit.query({ action: "local-agent.source-refresh-required" });
+    expect(records.at(-1)?.payload).toContain('"local-codex"');
+    expect(records.at(-1)?.payload).toContain('"changed"');
+    expect(profileStore.get("primary")?.revision).toBe(2);
+    localSourceStatus = "unchanged";
   });
 });

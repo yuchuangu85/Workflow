@@ -148,20 +148,80 @@ export interface SchedulerJobConfig {
   intervalMs?: number;
 }
 
+export interface DataLifecycleConfig {
+  /** Automatic deletion is opt-in; preview and audit remain available while disabled. */
+  autoCleanup?: boolean;
+  workspaceRetentionDays?: number;
+  backupsKeep?: number;
+  /** Zero means permanent retention. */
+  ticketRetentionDays?: number;
+  eraseAllConfirmationPhrase?: string;
+}
+
+export type BudgetKey =
+  | "attachmentBytes"
+  | "attachmentConfirmationBytes"
+  | "extractedBytes"
+  | "extractedFiles"
+  | "logBytes"
+  | "logLines"
+  | "repositoryFiles"
+  | "indexBuildMs"
+  | "indexBuildRssBytes"
+  | "indexDiskRatio"
+  | "symbolLocateMs"
+  | "semanticLocateMs"
+  | "chatInputRatio"
+  | "toolResultTokens"
+  | "taskTokens"
+  | "caseInjectionCount"
+  | "sourceContextLines"
+  | "freeDiskBytes"
+  | "workspaceBytes"
+  | "mainProcessRssBytes"
+  | "rendererRssBytes"
+  | "attachmentBytesPerSecond"
+  | "incrementalPages";
+
+export interface BudgetRuleConfig {
+  softLimit?: number;
+  hardLimit?: number;
+  consecutiveSoftLimit?: number;
+  softAction?: string;
+  hardAction?: string;
+}
+
+export type BudgetsConfig = Partial<Record<BudgetKey, BudgetRuleConfig>>;
+
+export const DEFAULT_DATA_LIFECYCLE_CONFIG: Required<DataLifecycleConfig> = {
+  autoCleanup: false,
+  workspaceRetentionDays: 30,
+  backupsKeep: 3,
+  ticketRetentionDays: 0,
+  eraseAllConfirmationPhrase: "ERASE ALL DATA",
+};
+
+/** An empty override map selects the @jira/data-lifecycle package defaults. */
+export const DEFAULT_BUDGETS_CONFIG: Readonly<BudgetsConfig> = {};
+
 export interface SchedulerConfig {
   enabled?: boolean;
-  jobs?: Partial<Record<
-    | "mcp.health"
-    | "jira.statusRefresh"
-    | "ticket.pullIncremental"
-    | "repo.sync"
-    | "index.incremental"
-    | "logs.rotation"
-    | "disk.watermark"
-    | "queue.tick"
-    | "scheduler.watchdog",
-    SchedulerJobConfig
-  >>;
+  jobs?: Partial<
+    Record<
+      | "mcp.health"
+      | "jira.statusRefresh"
+      | "ticket.pullIncremental"
+      | "repo.sync"
+      | "index.incremental"
+      | "logs.rotation"
+      | "workspace.cleanup"
+      | "case.governance"
+      | "disk.watermark"
+      | "queue.tick"
+      | "scheduler.watchdog",
+      SchedulerJobConfig
+    >
+  >;
 }
 
 export interface AppConfig {
@@ -174,6 +234,8 @@ export interface AppConfig {
   routing?: RoutingConfig;
   gate?: GateConfig;
   taskQueue?: { maxConcurrentTasks?: number };
+  dataLifecycle?: DataLifecycleConfig;
+  budgets?: BudgetsConfig;
   scheduler?: SchedulerConfig;
   security?: { mcp?: { allowStdio?: boolean } };
   workspace?: WorkspaceConfig;

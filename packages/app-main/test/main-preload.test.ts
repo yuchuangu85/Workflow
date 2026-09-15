@@ -8,6 +8,8 @@ vi.mock("electron", () => {
   const openHandlers: Array<(d: { url: string }) => unknown> = [];
   class FakeWindow {
     webContents = {
+      id: 7,
+      getURL: () => "file:///app/index.html",
       send: vi.fn(),
       setWindowOpenHandler: (fn: (d: { url: string }) => unknown) => {
         openHandlers.push(fn);
@@ -16,6 +18,7 @@ vi.mock("electron", () => {
         navHandlers.set(event, fn);
       },
     };
+    on = vi.fn();
     loadURL = vi.fn().mockResolvedValue(undefined);
     loadFile = vi.fn().mockResolvedValue(undefined);
     static getAllWindows(): FakeWindow[] {
@@ -26,11 +29,24 @@ vi.mock("electron", () => {
     app: {
       whenReady: vi.fn().mockResolvedValue(undefined),
       getPath: vi.fn(() => "/tmp"),
+      setPath: vi.fn(),
       on: vi.fn(),
       quit: vi.fn(),
     },
+    crashReporter: {
+      start: vi.fn(),
+      setUploadToServer: vi.fn(),
+    },
+    safeStorage: {
+      isEncryptionAvailable: vi.fn(() => true),
+      encryptString: vi.fn((plain: string) => Buffer.from(`safe:${plain}`)),
+      decryptString: vi.fn((encrypted: Buffer) => encrypted.toString().slice(5)),
+      getSelectedStorageBackend: vi.fn(() => "gnome_libsecret"),
+    },
     dialog: {
       showSaveDialog: vi.fn().mockResolvedValue({ canceled: true }),
+      showOpenDialog: vi.fn().mockResolvedValue({ canceled: true, filePaths: [] }),
+      showMessageBox: vi.fn().mockResolvedValue({ response: 0 }),
     },
     powerMonitor: { on: vi.fn() },
     shell: {
@@ -108,6 +124,51 @@ describe("main.ts 装配（S21）", () => {
     const powerMonitor = electron as unknown as { powerMonitor: { on: ReturnType<typeof vi.fn> } };
     expect(powerMonitor.powerMonitor.on).toHaveBeenCalledWith("suspend", expect.any(Function));
     expect(powerMonitor.powerMonitor.on).toHaveBeenCalledWith("resume", expect.any(Function));
+    const crashReporter = (electron as unknown as {
+      crashReporter: { start: ReturnType<typeof vi.fn>; setUploadToServer: ReturnType<typeof vi.fn> };
+    }).crashReporter;
+    expect(crashReporter.start).toHaveBeenCalledWith(
+      expect.objectContaining({ uploadToServer: false }),
+    );
+    expect(crashReporter.setUploadToServer).toHaveBeenCalledWith(false);
+    expect(map.has("logs.query")).toBe(true);
+    expect(map.has("logs.stream.subscribe")).toBe(true);
+    expect(map.has("logs.stream.unsubscribe")).toBe(true);
+    expect(map.has("logs.ingestRenderer")).toBe(true);
+    expect(map.has("diag.export")).toBe(true);
+    const getState = map.get("app.getState") as (event: unknown, request: unknown) => Promise<unknown>;
+    await expect(
+      getState(
+        {
+          sender: { id: 7, getURL: () => "file:///app/index.html" },
+          senderFrame: { url: "file:///app/index.html", parent: null },
+        },
+        {
+          kind: "req",
+          requestId: "renderer-request-1",
+          channel: "app.getState",
+          payload: {},
+          meta: { ts: Date.now(), traceId: "renderer-trace-1", taskId: "renderer-task-1" },
+        },
+      ),
+    ).resolves.toMatchObject({ kind: "res", ok: true, meta: { traceId: "renderer-trace-1" } });
+    await vi.waitFor(() => {
+      expect(fs.existsSync(path.join(mainHome, "logs", "renderer.log"))).toBe(true);
+    });
+    const rendererLog = fs.readFileSync(path.join(mainHome, "logs", "renderer.log"), "utf8");
+    expect(rendererLog).toContain('"traceId":"renderer-trace-1"');
+    expect(rendererLog).toContain('"taskId":"renderer-task-1"');
+    expect(rendererLog).toContain('"channel":"app.getState"');
+
+    await vi.waitFor(() => {
+      expect(fs.existsSync(path.join(mainHome, "logs", "main.log"))).toBe(true);
+      expect(fs.existsSync(path.join(mainHome, "logs", "spans.log"))).toBe(true);
+    });
+    const mainLog = fs.readFileSync(path.join(mainHome, "logs", "main.log"), "utf8");
+    const spansLog = fs.readFileSync(path.join(mainHome, "logs", "spans.log"), "utf8");
+    expect(mainLog).toContain('"remoteCrashUpload":false');
+    expect(mainLog).toMatch(/"traceId":"app-start-/);
+    expect(spansLog).toContain('"name":"app.bootstrap"');
     void ipcMain;
     if (origHome === undefined) delete process.env.MX_AGENT_HOME;
     else process.env.MX_AGENT_HOME = origHome;
@@ -242,7 +303,10 @@ describe("preload.ts 桥（S21）", () => {
         kind: "req",
         channel: "app.getState",
         payload: {},
-        meta: expect.any(Object),
+        meta: expect.objectContaining({
+          traceId: expect.stringMatching(/^ipc-/),
+          correlationId: expect.any(String),
+        }),
       }),
     );
     const offs = Array.from({ length: 32 }, () =>

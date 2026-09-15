@@ -1,8 +1,11 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "node:os";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { Db } from "@jira/core-storage";
+import { ConfigStore, type AppConfig } from "@jira/core-config";
+import { readAppConfig, updateAppConfig } from "./app-config-store";
 import { TypedError } from "@jira/shared-ipc";
 
 const FORMAT = "mx-jira-agent-backup";
@@ -22,6 +25,7 @@ const TABLES = [
   "approval",
   "pull_state",
   "filter_preset",
+  "case_summary",
 ] as const;
 const SECRET_KEY = /(?:token|secret|password|api[-_]?key|authorization|credential|auth)$/i;
 
@@ -149,7 +153,9 @@ function copyDirectory(sourceRoot: string, backupRoot: string, relativeRoot: str
 
 function sanitizeJsonFile(source: string, backupRoot: string, relativePath: string): void {
   try {
-    const raw = JSON.parse(fs.readFileSync(source, "utf8")) as unknown;
+    const raw = relativePath === "config.json"
+      ? readAppConfig(source)
+      : JSON.parse(fs.readFileSync(source, "utf8")) as unknown;
     const target = destination(backupRoot, relativePath);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, JSON.stringify(sanitizeForBackup(raw), null, 2) + "\n");
@@ -289,9 +295,33 @@ function mergeDatabase(db: Db, backupFile: string): void {
   }
 }
 
+
+function readImportedAppConfig(source: string): AppConfig {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mx-imported-config-"));
+  const temporaryFile = path.join(temporaryRoot, "config.json");
+  try {
+    fs.copyFileSync(source, temporaryFile);
+    const loaded = new ConfigStore({ userFile: temporaryFile, defaults: { version: 1 } }).load();
+    if (loaded.source === "fallback" || loaded.warnings.length > 0) {
+      throw new TypedError(
+        "E_VALIDATION",
+        "备份 config.json 无效: " + loaded.warnings.map((issue) => issue.message).join("; "),
+      );
+    }
+    return loaded.config;
+  } finally {
+    fs.rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
 function mergeJsonFile(sourceRoot: string, workspaceRoot: string, relativePath: string): void {
   const source = destination(sourceRoot, relativePath);
   const target = destination(workspaceRoot, relativePath);
+  if (relativePath === "config.json") {
+    const imported = readImportedAppConfig(source);
+    updateAppConfig(target, (current) => mergeJson(current, imported) as AppConfig);
+    return;
+  }
   let imported: unknown;
   try {
     imported = JSON.parse(fs.readFileSync(source, "utf8")) as unknown;

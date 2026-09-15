@@ -39,11 +39,14 @@ const registry = new TaskRegistry({
   upsertTicket: () => {},
   repairWorkspace: {
     async diff({ workspace }) {
-      fs.writeFileSync(process.env.MARKER_FILE, JSON.stringify({
+      const marker = JSON.stringify({
         pid: process.pid,
         taskId: process.env.CRASH_TASK,
         branch: workspace.branch,
-      }));
+      });
+      const markerTmp = process.env.MARKER_FILE + ".tmp-" + process.pid;
+      fs.writeFileSync(markerTmp, marker);
+      fs.renameSync(markerTmp, process.env.MARKER_FILE);
       await new Promise(() => {});
     },
   },

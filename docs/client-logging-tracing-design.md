@@ -4,7 +4,7 @@
 >
 > 版本：v1.0（设计基线）　状态：部分实现
 >
-> 实现校准：`@jira/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供基础 `jira-agent logs tail [--lines N] [-f]`。主进程代码中存在生成诊断目录/`diag.json` 的 `createDiagHandlers` helper，但尚未注册到 IPC handler、UI 或 CLI；`diag.export` 目前仅有 channel 常量，不能视为可调用能力。日志高级过滤、日志查看器、`jira-agent diag export`、watchdog、Electron crashReporter、zip/密码诊断包、OTLP 与完整跨进程 trace 贯通仍为 planned。
+> 实现校准（2026-09-15）：`@jira/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供 `jira-agent logs tail [--lines N] [-f]`。主进程已接入本地 FileSink、Electron crashReporter（永久禁用上传）和 watchdog。Electron preload 为请求生成 trace/correlation 元数据，安全 IPC 将 trace/task 传播到主进程并记录 Renderer IPC 边界；Renderer 结构化日志只能经受限 `logs.ingestRenderer` 写入 `renderer.log`。`logs.query`、实时 stream、左侧“日志查看”页面、过滤、span 树、属性展开和任务审计跳转均已接入。`diag.export` 已注册到 Electron IPC、设置页 UI 和 CLI，生成包含脱敏配置、数据库计数、日志尾部、环境、崩溃清单、manifest 与缺项列表的本地 ZIP。可选密码、OTLP、MCP 子进程完整 trace 注入和 CLI 高级过滤仍为 planned。
 
 ---
 
@@ -215,7 +215,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | 路径 | ~/.mx-jira-agent/logs/ 下按模块分文件：main.log、agents.log、mcp.log、llm.log、renderer.log、ext/<serverId>.log |
 | 轮转 | 按日轮转 + 单文件 20MB 上限；保留 7 天；总目录上限 500MB（超限删最旧）                                          |
 | 格式 | 每行一条 JSON（含 spans 行：type=span 记录）                                                                    |
-| 查询 | 当前基础 CLI tail 读取文件尾部；查看器、多维过滤与 trace JSON 树导出 planned                                    |
+| 查询 | `logs.query` 在固定文件数/字节/结果上限内读取 JSONL 并再次脱敏；UI 支持多维过滤和 span 树；trace JSON 导出仍 planned |
 | 清理 | 设置页可手动清理；诊断包导出前自动轮转                                                                          |
 
 ---
@@ -228,7 +228,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | 彩色控制台            | pnpm dev 时 pino-pretty：按级别着色、单行摘要、错误自动展开堆栈                                                               |
 | CLI（基础版已实现）   | 当前：`jira-agent logs tail [--lines N] [-f]`，读取日志目录内全部 `.log`；planned：`--module/--level/--task/--since` 高级过滤 |
-| 日志查看器（planned） | 目标：设置 → 开发者工具 → 日志，支持实时流、过滤、span 树与审计跳转；当前未实现                                               |
+| 日志查看器（已实现） | 左侧“日志查看”入口支持历史查询、实时流、级别/logger/trace/task/文本/类型过滤、span 树、属性展开与任务审计跳转 |
 | 环境变量              | MX_AGENT_LOG_LEVEL=debug 一键全模块降级                                                                                       |
 
 ### 8.2 span 树视图
@@ -259,7 +259,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | 慢调用 watchdog                        | Agent/LLM/MCP 调用超时（如 3×预算）→ 打点当前异步堆栈（dumpAsyncStack）→ error 日志，便于定位死锁/挂起 |
 | 启动失败                               | 启动期日志独立文件 bootstrap.log，首屏引导页可直接导出                                                 |
 
-### 9.2 诊断包（helper 阶段；完整 support bundle planned）
+### 9.2 诊断包（本地脱敏 ZIP 已实现）
 
 | 内容     | 说明                                                                                                                                                                    |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -268,7 +268,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | 配置     | helper 当前读取 `config.json` 并脱敏；合并 mcp-servers 的完整视图 planned                                                                                               |
 | 版本     | helper 当前记录客户端固定版本及 Node/系统信息；MCP Server/Electron 版本 planned                                                                                         |
 | 审计摘录 | helper 当前仅记录 DB 表计数；关联任务审计事件导出 planned                                                                                                               |
-| 生成方式 | 当前仅有未注册的 `createDiagHandlers` helper，可生成目录及 `diag.json`；尚无 IPC/UI/CLI 调用入口。planned：注册 handler、设置页导出 zip 与 CLI `jira-agent diag export` |
+| 生成方式 | `createDiagHandlers` 由 Electron `diag.export`、设置页“高级”入口与 CLI `jira-agent diag export` 共用；使用内置 ZIP32 store writer 输出 0600 本地 ZIP，包含 `manifest.json` 与机器可读缺项列表，不执行 shell、不远程上传 |
 
 ### 9.3 远程上报（opt-in，planned）
 
@@ -393,7 +393,7 @@ cli/
 | 输出 | 终端日志流                                                                                  |
 | 异常 | 当前无日志文件时提示目录；按模块提示可用列表随高级过滤一并 planned                          |
 
-### N9 崩溃捕获与 watchdog（planned）
+### N9 崩溃捕获与 watchdog（本地实现）
 
 | 项   | 内容                                                                      |
 | ---- | ------------------------------------------------------------------------- |
@@ -402,14 +402,14 @@ cli/
 | 输出 | 崩溃日志 + minidump（opt-in）                                             |
 | 异常 | 崩溃写日志本身失败 → 尽力写 bootstrap.log                                 |
 
-### N10 诊断包导出（helper 已实现，对外接入/zip/CLI planned）
+### N10 诊断包导出（IPC/UI/CLI 本地 ZIP 已实现）
 
 | 项   | 内容                                                                                                                                     |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| 输入 | 当前仅可由代码直接调用 helper；IPC/UI/CLI 入口尚未注册                                                                                   |
-| 处理 | 当前收集配置（脱敏）/ DB 表计数 / 每文件最多 200 行日志尾部 / 版本 → `diag.json`；目标再加入 24h 日志、spans、审计摘录与 zip（可选密码） |
-| 输出 | helper 可生成诊断目录，但当前不是用户可调用能力；目标为可从 IPC/UI/CLI 导出的诊断包文件                                                  |
-| 异常 | 当前 helper 对配置/DB/日志缺失做局部容错；分项重试与缺项清单 planned                                                                     |
+| 输入 | Electron `diag.export`、设置页“导出诊断包”或 CLI `jira-agent diag export`                                                                  |
+| 处理 | 收集脱敏配置、DB 表计数、每文件最多 200 行日志尾部、环境与崩溃清单，生成 manifest/缺项列表和 ZIP；24h 全量日志、spans、审计摘录及可选密码 planned |
+| 输出 | 权限 0600 的本地 `.zip`，返回 path/format/manifestEntry/missing；远程上传永久关闭                                                           |
+| 异常 | 配置/DB/日志/崩溃目录缺失时继续导出，并在 manifest 和返回值记录机器可读缺项；归档超限、符号链接或路径越界时 fail closed                     |
 
 ---
 
@@ -420,7 +420,7 @@ cli/
 | M1                | pino 接入 + 模块命名 + 文件/控制台出口 + 轮转                                               | 开发期彩色日志可用，级别可配      |
 | M2                | TraceContext/withSpan + LLM/MCP 专项 span + 渲染日志转发                                    | 一次任务可还原 span 树            |
 | M3（部分实现）    | 已有基础 CLI tail；高级过滤、日志查看器（流+过滤+span 树）与跳转审计 planned                | 定位一个真实 bug 全程靠查看器完成 |
-| M4（helper 阶段） | 已有诊断目录生成 helper，但尚未对外注册；崩溃捕获 + watchdog + zip 诊断包 + OTLP 仍 planned | 用户侧问题一键回传可复现          |
+| M4（部分实现）    | crashReporter/watchdog 与本地 ZIP 诊断包 IPC/UI/CLI 已完成；可选密码、OTLP 和更完整 support bundle 仍 planned | 用户可一键导出本地脱敏证据        |
 
 ---
 

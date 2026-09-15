@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IpcBridge } from "../src/bridge";
 import { DuplicatePanel } from "../src/components/DuplicatePanel";
@@ -62,9 +62,13 @@ function makeBridge(): {
 }
 
 async function loadAndConfirm(): Promise<void> {
-  fireEvent.click(screen.getByText("开始查找"));
+  await act(async () => {
+    fireEvent.click(screen.getByText("开始查找"));
+  });
   await screen.findByText(/重复组 #/);
-  fireEvent.click(screen.getByText("确认重复（写 duplicate 链接）"));
+  await act(async () => {
+    fireEvent.click(screen.getByText("确认重复（写 duplicate 链接）"));
+  });
   await vi.waitFor(() => {
     expect(screen.queryByText(/temporary failure/)).toBeTruthy();
   });
@@ -94,9 +98,13 @@ describe("DuplicatePanel stable mutation key", () => {
 
     first.unmount();
     render(<DuplicatePanel bridge={bridge} mode="byKey" baseKey="MX-1" onClose={vi.fn()} />);
-    fireEvent.click(screen.getByText("开始查找"));
+    await act(async () => {
+      fireEvent.click(screen.getByText("开始查找"));
+    });
     await screen.findByText(/重复组 #/);
-    fireEvent.click(screen.getByText("确认重复（写 duplicate 链接）"));
+    await act(async () => {
+      fireEvent.click(screen.getByText("确认重复（写 duplicate 链接）"));
+    });
 
     await vi.waitFor(() => expect(confirmPayloads).toHaveLength(2));
     expect(confirmPayloads[1].idempotencyKey).toBe(confirmPayloads[0].idempotencyKey);
@@ -116,9 +124,13 @@ describe("DuplicatePanel stable mutation key", () => {
     });
     render(<DuplicatePanel bridge={bridge} mode="byKey" baseKey="MX-1" onClose={vi.fn()} />);
 
-    fireEvent.click(screen.getByText("开始查找"));
+    await act(async () => {
+      fireEvent.click(screen.getByText("开始查找"));
+    });
     await screen.findByText(/重复组 #/);
-    fireEvent.click(screen.getByText("确认重复（写 duplicate 链接）"));
+    await act(async () => {
+      fireEvent.click(screen.getByText("确认重复（写 duplicate 链接）"));
+    });
 
     expect(await screen.findByText(/storage unavailable/)).toBeTruthy();
     expect(confirmPayloads).toHaveLength(0);

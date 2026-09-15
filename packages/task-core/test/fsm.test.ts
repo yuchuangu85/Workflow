@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createTask, TaskFSM, canTransition } from "../src/fsm";
+import type { TaskPhase } from "../src/fsm";
 import { TypedError } from "@jira/shared-ipc";
 
 describe("TaskFSM（S12）", () => {
@@ -36,11 +37,24 @@ describe("TaskFSM（S12）", () => {
     expect(canTransition("PUSHED", "FIXED")).toBe(false);
   });
 
+  it("未知相位不会被误判为可迁移", () => {
+    const unknownPhase = "UNKNOWN" as TaskPhase;
+
+    expect(canTransition(unknownPhase, "QUERYING")).toBe(false);
+  });
+
   it("回退路径：REVIEWING 驳回回 ROUTING；预检失败回 ANALYZING", () => {
     expect(canTransition("REVIEWING", "ROUTING")).toBe(true);
     expect(canTransition("FIXING", "ANALYZING")).toBe(true);
     expect(canTransition("VERIFYING", "ANALYZING")).toBe(true);
     expect(canTransition("TRANSITIONING", "VERIFIED")).toBe(true);
+  });
+
+  it("运行态不能直接恢复", () => {
+    const fsm = new TaskFSM(createTask("MX-RUNNING"));
+
+    expect(() => fsm.resume()).toThrowError("仅暂停态可恢复");
+    expect(fsm.state.status).toBe("RUNNING");
   });
 
   it("暂停/恢复/中止 + 序列化断点续跑", () => {
