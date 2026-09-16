@@ -1267,10 +1267,37 @@ export function publishTaskTimeline(
   });
 }
 
+const REDACTED_TASK_PATH = "[REDACTED_PATH]";
+
+/** Renderer/report task errors may contain host-only paths from trusted main-process operations. */
+function publicTaskError(error: string | undefined): string | undefined {
+  if (error === undefined) return undefined;
+  return redactText(error)
+    .replace(/(?:\\\\\?\\)?[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\)*[^\\/:*?"<>|\s]*/g, REDACTED_TASK_PATH)
+    .replace(/\\\\[^\\/:*?"<>|\s]+\\[^\\/:*?"<>|\s]+(?:\\[^\\/:*?"<>|\s]+)*/g, REDACTED_TASK_PATH)
+    .replace(/(^|[\s:(])\/(?:[^\s/]+\/)*[^\s,;，；。:：）)\]}>'"]+/g, `$1${REDACTED_TASK_PATH}`);
+}
+
 function publicTaskOutput(output: Record<string, unknown>): Record<string, unknown> {
   const publicOutput = { ...output };
   delete publicOutput._agentToolLoopRecovery;
+  delete publicOutput._logArtifactDirectory;
+  delete publicOutput._logArtifact;
+  // Checkpoints from older versions may still contain absolute log paths. The renderer only needs
+  // stable artifact names, never host filesystem layout.
+  if (Array.isArray(publicOutput.logFiles)) {
+    publicOutput.logFiles = publicOutput.logFiles.flatMap((value) =>
+      typeof value === "string" && value.length > 0 ? [path.basename(value)] : [],
+    );
+  }
   return publicOutput;
+}
+
+function publicPendingPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  const safe = { ...(payload as Record<string, unknown>) };
+  delete safe.downloadDir;
+  return safe;
 }
 
 function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
@@ -1283,10 +1310,14 @@ function toView(r: TaskRunner, tickets?: TicketDao): TaskView {
     queueState: r.queueState,
     nodeIndex: r.state.nodeIndex,
     updatedAt: r.state.updatedAt,
-    lastError: r.state.lastError,
+    lastError: publicTaskError(r.state.lastError),
     output: publicTaskOutput(r.output),
     pending: r.pending
-      ? { approvalId: r.pending.approvalId, gate: r.pending.gate, payload: r.pending.payload }
+      ? {
+          approvalId: r.pending.approvalId,
+          gate: r.pending.gate,
+          payload: publicPendingPayload(r.pending.payload),
+        }
       : null,
     group: taskGroupOf(r.state.phase, r.state.status, r.pending !== null),
     live: true,
@@ -1348,7 +1379,7 @@ function rowToView(row: TaskSessionRow, tickets?: TicketDao): TaskView {
         ? row.node_index
         : phaseIndexOf(row.phase),
     updatedAt: row.updated_at,
-    lastError: row.last_error ?? undefined,
+    lastError: publicTaskError(row.last_error ?? undefined),
     output: publicTaskOutput(decodeCheckpointObject(row.output_json)),
     pending,
     group: taskGroupOf(row.phase, status, pending !== null),
@@ -2005,7 +2036,7 @@ export function buildReportData(runner: TaskRunner, audit: AuditWriter): ReportD
       phase: runner.state.phase,
       status: runner.state.status,
       updatedAt: runner.state.updatedAt,
-      lastError: runner.state.lastError,
+      lastError: publicTaskError(runner.state.lastError),
     },
     ticket: o.ticket as Record<string, unknown> | undefined,
     evidence: o.evidence as Record<string, unknown> | undefined,
@@ -2289,7 +2320,9 @@ export function createDiagHandlers(deps: DiagHandlersDeps) {
             );
             exportedLogs.push(path.posix.join("logs", outputName));
           }
-          included.push(...exportedLogs.map((logPath) => ({ component: "logTail", path: logPath })));
+          included.push(
+            ...exportedLogs.map((logPath) => ({ component: "logTail", path: logPath })),
+          );
         }
       } catch {
         missing.push({ component: "logs", reason: "log_export_failed" });
@@ -2304,7 +2337,11 @@ export function createDiagHandlers(deps: DiagHandlersDeps) {
             .filter((entry) => entry.isFile())
             .map((entry) => {
               const stat = fs.statSync(path.join(deps.crashDir!, entry.name));
-              return { name: redactText(entry.name), size: stat.size, modifiedAt: stat.mtime.toISOString() };
+              return {
+                name: redactText(entry.name),
+                size: stat.size,
+                modifiedAt: stat.mtime.toISOString(),
+              };
             })
             .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
             .slice(0, 20);
@@ -3777,7 +3814,12 @@ export function registerIpcHandlers(
       downloadRootResolver,
       attachmentDownloadBytesPerSecond: () =>
         dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
-      attachmentDownloadBudget: (key, observedBytes) => dataLifecycle.evaluateBudget(key, observedBytes),
+      attachmentDownloadBudget: (key, observedBytes) =>
+        dataLifecycle.evaluateBudget(key, observedBytes),
+      logAnalysisBudgetLimits: () => ({
+        logBytes: dataLifecycle.budgetLimits("logBytes"),
+        logLines: dataLifecycle.budgetLimits("logLines"),
+      }),
       sourceRepositories: () => readConfiguredSourceRepositories(configFile),
       agentExecution: options.agentExecution ?? agents,
       repairWorkspace,
@@ -4001,18 +4043,36 @@ export function registerIpcHandlers(
   ipcMain.handle("dataLifecycle.manualCleanup.confirm", (_e, payload: unknown) =>
     dataLifecycle.confirmManualCleanup(validateManualCleanupConfirmPayload(payload)),
   );
-  ipcMain.handle("dataLifecycle.workspaceCleanup.pending", () => dataLifecycle.pendingWorkspaceCleanup());
+  ipcMain.handle("dataLifecycle.workspaceCleanup.pending", () =>
+    dataLifecycle.pendingWorkspaceCleanup(),
+  );
   ipcMain.handle("dataLifecycle.workspaceCleanup.confirm", (_e, payload: unknown) => {
     const value = payload as { planId?: unknown; itemIds?: unknown; confirmed?: unknown };
-    if (typeof value?.planId !== "string" || !Array.isArray(value.itemIds) || !value.itemIds.every((id) => typeof id === "string") || value.confirmed !== true)
+    if (
+      typeof value?.planId !== "string" ||
+      !Array.isArray(value.itemIds) ||
+      !value.itemIds.every((id) => typeof id === "string") ||
+      value.confirmed !== true
+    )
       throw new TypedError("E_VALIDATION", "工作区清理确认载荷无效");
-    return dataLifecycle.confirmPendingWorkspaceCleanup({ planId: value.planId, itemIds: value.itemIds, confirmed: true });
+    return dataLifecycle.confirmPendingWorkspaceCleanup({
+      planId: value.planId,
+      itemIds: value.itemIds,
+      confirmed: true,
+    });
   });
   ipcMain.handle("dataLifecycle.workspaceCleanup.cancel", (_e, payload: unknown) => {
     const value = payload as { planId?: unknown; itemIds?: unknown };
-    if (typeof value?.planId !== "string" || !Array.isArray(value.itemIds) || !value.itemIds.every((id) => typeof id === "string"))
+    if (
+      typeof value?.planId !== "string" ||
+      !Array.isArray(value.itemIds) ||
+      !value.itemIds.every((id) => typeof id === "string")
+    )
       throw new TypedError("E_VALIDATION", "工作区清理取消载荷无效");
-    return dataLifecycle.cancelPendingWorkspaceCleanup({ planId: value.planId, itemIds: value.itemIds });
+    return dataLifecycle.cancelPendingWorkspaceCleanup({
+      planId: value.planId,
+      itemIds: value.itemIds,
+    });
   });
   ipcMain.handle("skill.list", () => skill.list());
   ipcMain.handle("skill.save", (_e, payload: unknown) => skill.save(payload));

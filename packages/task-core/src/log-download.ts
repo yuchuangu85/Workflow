@@ -1,5 +1,6 @@
 // 附件日志下载（主设计 §8 N4 + P1-9 预算）：REST 兜底、重试、大小校验、按单号目录落盘。
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { TypedError } from "@jira/shared-ipc";
 import { createLogger } from "@jira/shared-telemetry";
@@ -12,9 +13,12 @@ export interface LogDownloadOptions {
   jira: JiraRestClient & {
     downloadAttachmentStream?: (id: string) => Promise<Response>;
   };
+  /** Retained for call-site compatibility; automatic raw artifacts remain in private staging. */
   destRoot: string;
   maxBytes?: number;
   retries?: number;
+  /** Canonical Jira attachment filenames keyed by attachment id; only direct log extensions are accepted. */
+  attachmentFileNames?: Readonly<Record<string, string>>;
   /** Optional per-download-run throughput ceiling. Omit to preserve the existing unrestricted stream. */
   maxBytesPerSecond?: number;
   /** Test seam for deterministic transfer pacing. */
@@ -31,7 +35,9 @@ function transferThrottle(
     throw new TypedError("E_VALIDATION", "附件下载速率上限必须是正数");
   }
   const now = options.now ?? Date.now;
-  const sleep = options.sleep ?? ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  const sleep =
+    options.sleep ??
+    ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
   const startedAt = now();
   let transferred = 0;
   return async (bytes: number): Promise<void> => {
@@ -70,12 +76,15 @@ async function streamToFile(
       }
     }
     await new Promise<void>((resolve, reject) => {
-      writer.once("error", reject);
-      writer.end(resolve);
+      const onError = (error: Error) => reject(error);
+      writer.once("error", onError);
+      writer.once("close", resolve);
+      writer.end();
     });
     return size;
   } catch (error) {
     writer.destroy();
+    if (!writer.closed) await new Promise<void>((resolve) => writer.once("close", resolve));
     throw error;
   } finally {
     reader.releaseLock();
@@ -92,6 +101,52 @@ function isGzipFile(file: string): boolean {
   }
 }
 
+function hasControlCharacters(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
+function targetFilename(id: string, names: LogDownloadOptions["attachmentFileNames"]): string {
+  const filename = names?.[id];
+  if (filename === undefined) return `${id}.bin`;
+  if (
+    typeof filename !== "string" ||
+    filename.length === 0 ||
+    filename.length > 240 ||
+    path.basename(filename) !== filename ||
+    /[\\/]/.test(filename) ||
+    hasControlCharacters(filename)
+  ) {
+    throw new TypedError("E_VALIDATION", "日志附件文件名无效");
+  }
+  const lower = filename.toLowerCase();
+  const extension = path.extname(lower);
+  if (/\.(?:tar\.gz|tgz)$/.test(lower) || !/^\.(?:log|txt|gz)$/.test(extension)) {
+    throw new TypedError("E_VALIDATION", "日志附件必须是 .log、.txt 或 .gz 文件");
+  }
+  // Persist only the stable attachment id plus its validated extension. Jira filenames are display
+  // metadata, never a filesystem path, and duplicate display names cannot overwrite one another.
+  return `${id}${extension}`;
+}
+
+/**
+ * Downloads land in a 0700 private artifact directory, never in the task's manually writable
+ * ticket directory. The caller consumes the returned paths before its own lifecycle cleanup.
+ * This deliberately avoids a path-based final rename whose parent could be swapped while a
+ * provider request is in flight.
+ */
+function createPrivateStagingDirectory(): string {
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "jira-log-download-"));
+  fs.chmodSync(staging, 0o700);
+  const stat = fs.lstatSync(staging);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new TypedError("E_VALIDATION", "日志下载 staging 目录无效");
+  }
+  return staging;
+}
+
 export async function downloadLogs(
   ticketKey: string,
   attachmentIds: string[],
@@ -102,77 +157,92 @@ export async function downloadLogs(
   }
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024 * 1024;
   const throttle = transferThrottle(opts);
-  const root = path.resolve(opts.destRoot);
-  fs.mkdirSync(root, { recursive: true });
-  const realRoot = fs.realpathSync(root);
-  const dest = path.join(realRoot, ticketKey);
-  fs.mkdirSync(dest, { recursive: true });
-  if (fs.realpathSync(dest) !== dest || path.relative(realRoot, dest).split(path.sep).includes("..")) {
-    throw new TypedError("E_VALIDATION", "日志下载目录越界");
-  }
+  const staging = createPrivateStagingDirectory();
   const out: string[] = [];
-  for (const id of attachmentIds) {
-    if (!/^[A-Za-z0-9._-]+$/.test(id)) {
-      throw new TypedError("E_VALIDATION", "附件标识无效");
-    }
-    let lastErr: Error | null = null;
-    let temporary: string | null = null;
-    let file: string | null = null;
-    let downloaded = false;
-    for (let attempt = 0; attempt <= (opts.retries ?? 2); attempt += 1) {
-      temporary = path.join(dest, `.${id}.download-${process.pid}-${Date.now()}-${attempt}`);
-      file = path.join(dest, id + ".bin");
-      try {
-        const streamDownload = opts.jira.downloadAttachmentStream;
-        if (streamDownload) {
-          const response = await streamDownload.call(opts.jira, id);
-          const declared = Number(response.headers.get("content-length") ?? "") || 0;
-          if (declared > maxBytes) {
-            await response.body?.cancel();
-            throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
+  const seenIds = new Set<string>();
+  let completed = false;
+  try {
+    for (const id of attachmentIds) {
+      if (!/^[A-Za-z0-9._-]+$/.test(id) || seenIds.has(id)) {
+        throw new TypedError("E_VALIDATION", "附件标识无效或重复");
+      }
+      seenIds.add(id);
+      const filename = targetFilename(id, opts.attachmentFileNames);
+      let lastErr: Error | null = null;
+      let stagedDownload: string | null = null;
+      for (let attempt = 0; attempt <= (opts.retries ?? 2); attempt += 1) {
+        const temporary = path.join(staging, `.${id}.download-${attempt}`);
+        try {
+          const streamDownload = opts.jira.downloadAttachmentStream;
+          if (streamDownload) {
+            const response = await streamDownload.call(opts.jira, id);
+            const declared = Number(response.headers.get("content-length") ?? "") || 0;
+            if (declared > maxBytes) {
+              await response.body?.cancel();
+              throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
+            }
+            await streamToFile(response, temporary, maxBytes, throttle);
+          } else {
+            const data = await opts.jira.downloadAttachment(id);
+            if (data.length > maxBytes) {
+              throw new TypedError(
+                "E_PAYLOAD_TOO_LARGE",
+                `附件超过大小上限（${data.length} > ${maxBytes}）`,
+              );
+            }
+            const fd = fs.openSync(
+              temporary,
+              fs.constants.O_WRONLY |
+                fs.constants.O_CREAT |
+                fs.constants.O_EXCL |
+                (fs.constants.O_NOFOLLOW ?? 0),
+              0o600,
+            );
+            try {
+              fs.writeFileSync(fd, data);
+              fs.fsyncSync(fd);
+            } finally {
+              fs.closeSync(fd);
+            }
           }
-          await streamToFile(response, temporary, maxBytes, throttle);
-        } else {
-          const data = await opts.jira.downloadAttachment(id);
-          if (data.length > maxBytes) {
-            throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${data.length} > ${maxBytes}）`);
-          }
-          const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-          try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+          stagedDownload = temporary;
+          break;
+        } catch (error) {
+          lastErr = error instanceof Error ? error : new Error(String(error));
+          fs.rmSync(temporary, { force: true });
+          if (lastErr instanceof TypedError && lastErr.code === "E_PAYLOAD_TOO_LARGE") break;
+          log.warn({ id, attempt, err: error }, "附件下载重试");
         }
-        fs.renameSync(temporary, file);
-        downloaded = true;
-        temporary = null;
-        break;
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        if (temporary) fs.rmSync(temporary, { force: true });
-        temporary = null;
-        if (lastErr instanceof TypedError && lastErr.code === "E_PAYLOAD_TOO_LARGE") break;
-        log.warn({ id, attempt, err }, "附件下载重试");
       }
-    }
-    const downloadedFile = file;
-    if (!downloaded || !downloadedFile || !fs.existsSync(downloadedFile)) {
-      const payloadTooLarge = lastErr instanceof TypedError && lastErr.code === "E_PAYLOAD_TOO_LARGE";
-      if (payloadTooLarge) throw lastErr;
-      throw new TypedError("E_SERVER", "附件下载失败: " + id, lastErr?.message);
-    }
-    // 若为 gzip 则流式解压为 .log（便于分析），同时限制解压后大小。
-    if (isGzipFile(downloadedFile)) {
-      const outFile = downloadedFile.replace(/\.bin$/, ".log");
-      try {
-        await gunzipFile(downloadedFile, outFile, maxBytes);
-        fs.unlinkSync(downloadedFile);
-        out.push(outFile);
-      } catch (error) {
-        fs.rmSync(downloadedFile, { force: true });
-        fs.rmSync(outFile, { force: true });
-        throw error;
+      if (!stagedDownload) {
+        if (lastErr instanceof TypedError && lastErr.code === "E_PAYLOAD_TOO_LARGE") throw lastErr;
+        throw new TypedError("E_SERVER", "附件下载失败: " + id, lastErr?.message);
       }
-    } else {
-      out.push(downloadedFile);
+
+      let stagedOutput = stagedDownload;
+      let outputFilename = filename;
+      if (isGzipFile(stagedDownload)) {
+        outputFilename = filename.replace(/\.(?:bin|gz)$/i, ".log");
+        const decompressed = path.join(staging, outputFilename);
+        await gunzipFile(stagedDownload, decompressed, maxBytes);
+        fs.rmSync(stagedDownload, { force: true });
+        stagedOutput = decompressed;
+      } else {
+        const output = path.join(staging, outputFilename);
+        fs.renameSync(stagedDownload, output);
+        stagedOutput = output;
+      }
+      const outputStat = fs.lstatSync(stagedOutput);
+      if (outputStat.isSymbolicLink() || !outputStat.isFile()) {
+        throw new TypedError("E_VALIDATION", "私有日志 artifact 在下载期间发生变化");
+      }
+      out.push(stagedOutput);
     }
+    completed = true;
+    return out;
+  } finally {
+    // On success the caller owns the private artifact directory until it has persisted its bounded
+    // representation. Failed downloads never leave a partial artifact for later manual discovery.
+    if (!completed) fs.rmSync(staging, { recursive: true, force: true });
   }
-  return out;
 }

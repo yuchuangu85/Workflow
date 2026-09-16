@@ -39,10 +39,45 @@ const db = openDatabase(path.join(dir, "t.db"));
 const tickets = new TicketDao(db);
 const taskDao = new TaskDao(db);
 const taskCenterAgentExecution: AgentExecutionService = {
-  async route() { return { primary: ["task-center-agent"], confidence: 1, reason: "test", source: "l1", evidenceRefs: ["summary"] }; },
+  async route() {
+    return {
+      primary: ["task-center-agent"],
+      confidence: 1,
+      reason: "test",
+      source: "l1",
+      evidenceRefs: ["summary"],
+    };
+  },
   async analyze(input) {
     const repoId = input.sourceRepository?.id ?? "source-main";
-    return [{ agentId: "task-center-agent", hypotheses: [{ id: "H1", statement: "任务中心测试根因", confidence: 1, evidenceRefs: ["summary"], excluded: false }], suspects: [{ repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 1, evidence: "Main" }], planDraft: { strategy: "test", summary: "任务中心测试方案", rootCause: "任务中心测试根因", files: ["Main.kt"], risk: "low", testPlan: "test", patch: "test patch" }, confidence: 1, evidenceRefs: ["summary"] }];
+    return [
+      {
+        agentId: "task-center-agent",
+        hypotheses: [
+          {
+            id: "H1",
+            statement: "任务中心测试根因",
+            confidence: 1,
+            evidenceRefs: ["summary"],
+            excluded: false,
+          },
+        ],
+        suspects: [
+          { repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 1, evidence: "Main" },
+        ],
+        planDraft: {
+          strategy: "test",
+          summary: "任务中心测试方案",
+          rootCause: "任务中心测试根因",
+          files: ["Main.kt"],
+          risk: "low",
+          testPlan: "test",
+          patch: "test patch",
+        },
+        confidence: 1,
+        evidenceRefs: ["summary"],
+      },
+    ];
   },
 };
 
@@ -61,36 +96,36 @@ function isolatedTaskStore(taskId: string): TaskDao {
   });
 }
 
-function makeHarness(
-  options: { maxConcurrentTasks?: number } = {},
-  taskStore: TaskDao = taskDao,
-) {
+function makeHarness(options: { maxConcurrentTasks?: number } = {}, taskStore: TaskDao = taskDao) {
   const events: Array<{ topic: string; payload: unknown }> = [];
   const audit = new AuditWriter(db);
-  const registry = new TaskRegistry({
-    tickets,
-    tasks: taskStore,
-    audit,
-    gate: new GateManager(),
-    jira: undefined,
-    ticketSource: { getIssue: vi.fn(async (key: string) => fakeTicket(key)) },
-    workflow: undefined,
-    downloadRoot: path.join(dir, "downloads"),
-    sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
-    agentExecution: taskCenterAgentExecution,
-    onEvent: (topic, payload) => events.push({ topic, payload }),
-    upsertTicket: (t) =>
-      tickets.upsert({
-        ...t,
-        components: JSON.stringify(t.components),
-        labels: JSON.stringify(t.labels),
-        fix_versions: JSON.stringify(t.fixVersions),
-        affects_versions: JSON.stringify(t.affectsVersions),
-        description_md: t.descriptionMd,
-        created_at: t.createdAt,
-        updated_at: t.updatedAt,
-      }),
-  }, options);
+  const registry = new TaskRegistry(
+    {
+      tickets,
+      tasks: taskStore,
+      audit,
+      gate: new GateManager(),
+      jira: undefined,
+      ticketSource: { getIssue: vi.fn(async (key: string) => fakeTicket(key)) },
+      workflow: undefined,
+      downloadRoot: path.join(dir, "downloads"),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      agentExecution: taskCenterAgentExecution,
+      onEvent: (topic, payload) => events.push({ topic, payload }),
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    },
+    options,
+  );
   const handlers = createTaskHandlers({
     registry,
     tasks: taskStore,
@@ -145,18 +180,24 @@ describe("task.list 任务中心列表", () => {
   it("task.records 从审计表返回可恢复的记录流", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-103");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     const records = handlers.records({ taskId: runner.state.id });
     expect(records.length).toBeGreaterThan(0);
     expect(records.some((record) => record.text.includes("N1 拉取工单"))).toBe(true);
-    expect(records.every((record) => record.id > 0 && record.ts && record.actor && record.text)).toBe(true);
+    expect(
+      records.every((record) => record.id > 0 && record.ts && record.actor && record.text),
+    ).toBe(true);
   });
 
   it("task.timeline 用持久化 audit id 回放，并只广播成功写入后的同一记录", async () => {
     const { registry, handlers, audit } = makeHarness();
     const runner = await registry.create("MX-TIMELINE");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
     const initial = handlers.timeline({ taskId: runner.state.id });
     const events: Array<{ topic: string; payload: unknown }> = [];
     const stop = publishTaskTimeline(audit, (topic, payload) => events.push({ topic, payload }));
@@ -193,7 +234,9 @@ describe("task.list 任务中心列表", () => {
   it("用户中止后可重试，记录流保留各轮记录并写入新一轮分界", async () => {
     const { registry, handlers, audit } = makeHarness();
     const runner = await registry.create("MX-RETRY-ABORT");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
     audit.append({
       actor: "system",
       action: "previous.run.record",
@@ -204,20 +247,28 @@ describe("task.list 任务中心列表", () => {
     runner.abort("用户中止");
     expect(runner.state.status).toBe("ABORTED");
     handlers.retry({ taskId: runner.state.id });
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     expect(runner.state.status).toBe("RUNNING");
     expect(handlers.records({ taskId: runner.state.id }).map((record) => record.text)).toEqual(
       expect.arrayContaining(["重新开始分析（保留此前记录）", "上一轮专属记录"]),
     );
     // 用户可见记录流与审计都保持只增可追溯。
-    expect(audit.query({ taskId: runner.state.id, limit: 500 }).some((row) => row.action === "previous.run.record")).toBe(true);
+    expect(
+      audit
+        .query({ taskId: runner.state.id, limit: 500 })
+        .some((row) => row.action === "previous.run.record"),
+    ).toBe(true);
   });
 
   it("按 filter.group 过滤，并支持按工单号取该单的任务", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-102");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     const human = handlers.list({ filter: { group: "human" } });
     expect(human.some((v) => v.taskId === runner.state.id)).toBe(true);
@@ -290,7 +341,9 @@ describe("task.list 任务中心列表", () => {
   it("同一任务同时在内存和归档里时只出现一次，且用 runner 的实时数据", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-103");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     const rows = handlers.list().filter((v) => v.taskId === runner.state.id);
     expect(rows).toHaveLength(1);
@@ -344,10 +397,107 @@ describe("task.get 任务详情", () => {
     expect(view.pending).toBeNull();
   });
 
+  it("归档任务视图将历史绝对日志路径降为文件名", () => {
+    tickets.upsert({
+      key: "MX-902",
+      title: "日志路径脱敏",
+      type: "Bug",
+      status: "Open",
+      priority: "P2",
+      assignee: null,
+      reporter: null,
+      project: "MX",
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "",
+      environment: null,
+      url: "",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    taskDao.upsert({
+      id: "task_MX-902_1",
+      ticket_key: "MX-902",
+      phase: "DONE",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      output_json: JSON.stringify({
+        logFiles: ["/private/var/folders/secret/device.log"],
+        _logArtifactDirectory: "/private/var/folders/secret/private-artifacts",
+        _logArtifact: { directory: "/private/var/folders/secret/private-artifacts" },
+      }),
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+
+    const { handlers } = makeHarness();
+    const output = handlers.get({ taskId: "task_MX-902_1" }).output;
+    expect(output).toMatchObject({ logFiles: ["device.log"] });
+    expect(output).not.toHaveProperty("_logArtifactDirectory");
+    expect(output).not.toHaveProperty("_logArtifact");
+  });
+
+  it("任务视图会脱敏 live 和归档 lastError 中的主机路径", async () => {
+    tickets.upsert({
+      key: "MX-903",
+      title: "错误路径脱敏",
+      type: "Bug",
+      status: "Open",
+      priority: "P2",
+      assignee: null,
+      reporter: null,
+      project: "MX",
+      components: "[]",
+      labels: "[]",
+      fix_versions: "[]",
+      affects_versions: "[]",
+      description_md: "",
+      environment: null,
+      url: "",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    taskDao.upsert({
+      id: "task_MX-903_1",
+      ticket_key: "MX-903",
+      phase: "FAILED",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      output_json: "{}",
+      pending_json: null,
+      last_error:
+        "日志目录不存在: /private/var/folders/secret/jira-log-download-123; Windows: C:\\Users\\secret\\artifact.log; UNC: \\\\server\\share\\artifact.log",
+      created_at: "2026-08-01T00:00:00.000Z",
+      updated_at: "2026-08-01T00:00:00.000Z",
+    });
+    const { handlers } = makeHarness();
+    const archived = handlers.get({ taskId: "task_MX-903_1" });
+    expect(archived.lastError).toContain("[REDACTED_PATH]");
+    expect(archived.lastError).not.toContain("/private/var/folders/secret");
+    expect(archived.lastError).not.toContain("C:\\Users\\secret");
+    expect(archived.lastError).not.toContain("\\server\\share");
+
+    const { registry, handlers: liveHandlers } = makeHarness();
+    const liveRunner = await registry.create("MX-104");
+    await until(() => liveRunner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    liveRunner.state.lastError = "private: /private/var/folders/secret/jira-log-download-live";
+    const live = liveHandlers.get({ taskId: liveRunner.state.id });
+    expect(live.lastError).toContain("[REDACTED_PATH]");
+    expect(live.lastError).not.toContain("/private/var/folders/secret");
+  });
+
   it("内存里有 runner 时优先返回实时视图", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-104");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     const view = handlers.get({ taskId: runner.state.id });
     expect(view.live).toBe(true);
@@ -357,7 +507,9 @@ describe("task.get 任务详情", () => {
   it("主进程重启后恢复 LOG_DOWNLOAD_DECISION，并可继续处理", async () => {
     const first = makeHarness();
     const runner = await first.registry.create("MX-105");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
     expect(runner.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
 
     // 新 registry + 新 GateManager 模拟主进程重启；恢复不应自动执行，仍等待人工选择。
@@ -560,11 +712,15 @@ describe("并发槽与 FIFO 队列", () => {
   it("等待人工的任务释放执行槽位，后续任务无需中止前序任务即可补位", async () => {
     const { registry, handlers } = makeHarness({ maxConcurrentTasks: 1 });
     const first = await registry.create("MX-QUEUE-1");
-    await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
+    await until(
+      () => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED",
+    );
     expect(first.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
 
     const second = await registry.create("MX-QUEUE-2");
-    await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
+    await until(
+      () => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED",
+    );
     expect(second.queueState).toBe("RUNNING");
     expect(handlers.queueCounts()).toMatchObject({ queued: 0, waitingHuman: 2, running: 0 });
   });
@@ -572,16 +728,22 @@ describe("并发槽与 FIFO 队列", () => {
   it("任务终态结束不阻塞其他等待人工的任务", async () => {
     const { registry, handlers } = makeHarness({ maxConcurrentTasks: 1 });
     const first = await registry.create("MX-QUEUE-3");
-    await until(() => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED");
+    await until(
+      () => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED",
+    );
     await first.decide(first.pending!.approvalId, "approve", { mode: "skip" });
-    await until(() => first.pending?.gate === "SOURCE_LOCATE_CONFIRM" || first.state.phase === "FAILED");
+    await until(
+      () => first.pending?.gate === "SOURCE_LOCATE_CONFIRM" || first.state.phase === "FAILED",
+    );
     expect(first.pending?.gate).toBe("SOURCE_LOCATE_CONFIRM");
     await first.decide(first.pending!.approvalId, "approve");
     await until(() => first.pending?.gate === "G1" || first.state.phase === "FAILED");
     expect(first.pending?.gate).toBe("G1");
 
     const second = await registry.create("MX-QUEUE-4");
-    await until(() => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED");
+    await until(
+      () => second.pending?.gate === "LOG_DOWNLOAD_DECISION" || second.state.phase === "FAILED",
+    );
     expect(second.queueState).toBe("RUNNING");
 
     await first.decide(first.pending!.approvalId, "reject", undefined, "测试终止");
@@ -595,7 +757,9 @@ describe("queue.changed 与队列计数", () => {
   it("等待人工的任务计入 waitingHuman，暂停的计入 paused", async () => {
     const { registry, handlers } = makeHarness();
     const runner = await registry.create("MX-201");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     expect(handlers.queueCounts().waitingHuman).toBe(1);
 
@@ -610,7 +774,9 @@ describe("queue.changed 与队列计数", () => {
   it("状态变化后补发 queue.changed，顶栏角标不用轮询", async () => {
     const { registry, events } = makeHarness();
     const runner = await registry.create("MX-202");
-    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await until(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     const queueEvents = events.filter((e) => e.topic === "queue.changed");
     expect(queueEvents.length).toBeGreaterThan(0);
@@ -618,7 +784,6 @@ describe("queue.changed 与队列计数", () => {
     expect(last.waitingHuman).toBe(1);
   });
 });
-
 
 describe("P1-06 queue IPC handlers", () => {
   it("批量入队按输入顺序保留重复项并返回逐项失败", async () => {
@@ -657,7 +822,9 @@ describe("P1-06 queue IPC handlers", () => {
     await expect(handlers.queue({ keys: ["  "] })).rejects.toMatchObject({
       code: "E_VALIDATION",
     });
-    await expect(handlers.queue({ keys: Array.from({ length: 101 }, (_, i) => `MX-${i}`) })).rejects.toMatchObject({
+    await expect(
+      handlers.queue({ keys: Array.from({ length: 101 }, (_, i) => `MX-${i}`) }),
+    ).rejects.toMatchObject({
       code: "E_VALIDATION",
     });
     expect(create).not.toHaveBeenCalled();

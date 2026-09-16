@@ -75,12 +75,7 @@ function patch(file: string, marker: string): string {
 }
 
 function highConfidenceResult(revised: boolean): AgentResult {
-  const files = [
-    "src/HighConfidence.kt",
-    "src/ScopeA.kt",
-    "src/ScopeB.kt",
-    "src/ScopeC.kt",
-  ];
+  const files = ["src/HighConfidence.kt", "src/ScopeA.kt", "src/ScopeB.kt", "src/ScopeC.kt"];
   return {
     agentId: HIGH_CONFIDENCE_AGENT,
     hypotheses: [
@@ -173,7 +168,7 @@ function richEvidenceResult(revised: boolean, mode: RevisionMode): AgentResult {
       patch: patch(file, revised ? "RichRevised" : "RichInitial"),
     },
     confidence: 0.62,
-    evidenceRefs: ["summary", "log:device.log", "exceptionType:NullPointerException"],
+    evidenceRefs: ["summary", "log:device-log.log", "exceptionType:NullPointerException"],
   };
   if (!revised || mode === "valid") return base;
   if (mode === "invalid-repository") {
@@ -261,14 +256,10 @@ async function setup(mode: RevisionMode = "valid"): Promise<Fixture> {
       reason: "Both declarative match candidates require analysis",
     }),
   }));
-  const agents = new AgentService(
-    path.join(root, "agents"),
-    path.join(root, "agents-state.json"),
-    {
-      llm: { chat: routeChat } as unknown as LlmClient,
-      analyzer: analyzer(mode, analyzerCalls),
-    },
-  );
+  const agents = new AgentService(path.join(root, "agents"), path.join(root, "agents-state.json"), {
+    llm: { chat: routeChat } as unknown as LlmClient,
+    analyzer: analyzer(mode, analyzerCalls),
+  });
   agents.save(manifest(HIGH_CONFIDENCE_AGENT, { accepts: [], emits: [] }));
   agents.save(manifest(HANDOFF_AGENT, { accepts: [], emits: [RICH_EVIDENCE_AGENT] }));
   agents.save(
@@ -406,34 +397,37 @@ describe("TaskRunner + AgentService P1 integration", () => {
   it.each([
     ["foreign repository/path", "invalid-repository" as const, /suspect|仓库|路径/],
     ["malformed plan", "malformed-plan" as const, /patch/],
-  ])("rejects a %s revision without replacing the accepted G1 plan", async (_label, mode, error) => {
-    const fixture = await setup(mode);
-    try {
-      const acceptedPlan = structuredClone(fixture.runner.output.plan);
-      const acceptedResult = structuredClone(fixture.runner.output.agentResult);
-      const acceptedArbitration = structuredClone(fixture.runner.output.arbitration);
-      const approvalId = fixture.runner.pending!.approvalId;
+  ])(
+    "rejects a %s revision without replacing the accepted G1 plan",
+    async (_label, mode, error) => {
+      const fixture = await setup(mode);
+      try {
+        const acceptedPlan = structuredClone(fixture.runner.output.plan);
+        const acceptedResult = structuredClone(fixture.runner.output.agentResult);
+        const acceptedArbitration = structuredClone(fixture.runner.output.arbitration);
+        const approvalId = fixture.runner.pending!.approvalId;
 
-      await expect(
-        fixture.runner.decide(approvalId, "approve", {
-          action: "revise",
-          feedback: "Keep the repair narrow and re-check the concrete evidence.",
-        }),
-      ).rejects.toThrow(error);
+        await expect(
+          fixture.runner.decide(approvalId, "approve", {
+            action: "revise",
+            feedback: "Keep the repair narrow and re-check the concrete evidence.",
+          }),
+        ).rejects.toThrow(error);
 
-      expect(fixture.runner.pending).toMatchObject({ gate: "G1", approvalId });
-      expect(fixture.runner.output.plan).toEqual(acceptedPlan);
-      expect(fixture.runner.output.agentResult).toEqual(acceptedResult);
-      expect(fixture.runner.output.arbitration).toEqual(acceptedArbitration);
-      expect(persistedOutput(fixture)).toMatchObject({
-        plan: acceptedPlan,
-        agentResult: acceptedResult,
-        arbitration: acceptedArbitration,
-      });
-    } finally {
-      fixture.close();
-    }
-  });
+        expect(fixture.runner.pending).toMatchObject({ gate: "G1", approvalId });
+        expect(fixture.runner.output.plan).toEqual(acceptedPlan);
+        expect(fixture.runner.output.agentResult).toEqual(acceptedResult);
+        expect(fixture.runner.output.arbitration).toEqual(acceptedArbitration);
+        expect(persistedOutput(fixture)).toMatchObject({
+          plan: acceptedPlan,
+          agentResult: acceptedResult,
+          arbitration: acceptedArbitration,
+        });
+      } finally {
+        fixture.close();
+      }
+    },
+  );
 
   it("uses the same strict arbitration for a valid G1 revision instead of max confidence", async () => {
     const fixture = await setup("valid");
@@ -457,19 +451,13 @@ describe("TaskRunner + AgentService P1 integration", () => {
         revision: 2,
       });
       expect(fixture.runner.output.arbitration).toMatchObject({
-        scores: [
-          { agentId: RICH_EVIDENCE_AGENT },
-          { agentId: HIGH_CONFIDENCE_AGENT },
-        ],
+        scores: [{ agentId: RICH_EVIDENCE_AGENT }, { agentId: HIGH_CONFIDENCE_AGENT }],
       });
       expect(persistedOutput(fixture)).toMatchObject({
         agentResult: { agentId: RICH_EVIDENCE_AGENT, confidence: 0.62 },
         plan: { agentId: RICH_EVIDENCE_AGENT, revision: 2 },
         arbitration: {
-          scores: [
-            { agentId: RICH_EVIDENCE_AGENT },
-            { agentId: HIGH_CONFIDENCE_AGENT },
-          ],
+          scores: [{ agentId: RICH_EVIDENCE_AGENT }, { agentId: HIGH_CONFIDENCE_AGENT }],
         },
       });
     } finally {

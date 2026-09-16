@@ -3,7 +3,14 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { AuditWriter, CaseDao, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import {
+  AuditWriter,
+  CaseDao,
+  openDatabase,
+  TaskDao,
+  TaskLogDao,
+  TicketDao,
+} from "@jira/core-storage";
 import type { JiraRestClient } from "@jira/jira-client";
 import { GateManager } from "@jira/task-core";
 import type { JiraWorkflowService } from "@jira/task-core";
@@ -389,6 +396,128 @@ function createAttachmentAdmissionRegistry(
   return { registry: admissionRegistry, downloadAttachment };
 }
 
+function createLogBudgetRegistry(
+  ticketKey: string,
+  mode: "automatic" | "manual",
+  options: {
+    downloadedContent?: Buffer;
+    logBytes?: { softLimit?: number; hardLimit?: number };
+    logLines?: { softLimit?: number; hardLimit?: number };
+    prepareManualDirectory?: (directory: string, content: Buffer) => void;
+  } = {},
+) {
+  const taskLogs = new TaskLogDao(db);
+  const downloadRoot = path.join(dir, `downloads-log-budget-${mode}-${ticketKey}`);
+  const downloadedContent =
+    options.downloadedContent ??
+    Buffer.from(
+      `HEAD-${mode}\n${`${"x".repeat(1023)}\n`.repeat(1_500)}FATAL EXCEPTION NullPointerException TAIL-${mode}\n`,
+    );
+  if (mode === "manual") {
+    const manualDir = path.join(downloadRoot, ticketKey);
+    fs.mkdirSync(manualDir, { recursive: true });
+    if (options.prepareManualDirectory) {
+      options.prepareManualDirectory(manualDir, downloadedContent);
+    } else {
+      fs.writeFileSync(path.join(manualDir, "device.log"), downloadedContent);
+    }
+  }
+  const taskRegistry = new TaskRegistry(
+    {
+      tickets,
+      tasks,
+      taskLogs,
+      cases,
+      audit,
+      gate: new GateManager(),
+      ...(mode === "automatic"
+        ? {
+            jira: {
+              getIssue: async () => fakeTicket(ticketKey),
+              listAttachments: async () => [
+                {
+                  id: "budget-log",
+                  filename: "device.log",
+                  size: downloadedContent.length,
+                  mimeType: "text/plain",
+                  created: "2026-09-16T00:00:00.000Z",
+                },
+              ],
+              downloadAttachment: async () => downloadedContent,
+              getTransitions: async () => [{ id: "21", name: "Resolve" }],
+            } as unknown as JiraRestClient,
+          }
+        : { ticketSource: { getIssue: async () => fakeTicket(ticketKey) } }),
+      workflow,
+      downloadRoot,
+      logAnalysisBudgetLimits: () => ({
+        logBytes: options.logBytes ?? { softLimit: 1_024 },
+        logLines: options.logLines ?? { softLimit: 100 },
+      }),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      agentExecution: testAgentExecution,
+      repairWorkspace: testRepairWorkspace,
+      validationCommands: () => [{ command: "test" }],
+      validationRunner: testValidationRunner,
+      onEvent: () => undefined,
+      upsertTicket: (value) =>
+        tickets.upsert({
+          ...value,
+          components: JSON.stringify(value.components),
+          labels: JSON.stringify(value.labels),
+          fix_versions: JSON.stringify(value.fixVersions),
+          affects_versions: JSON.stringify(value.affectsVersions),
+          description_md: value.descriptionMd,
+          created_at: value.createdAt,
+          updated_at: value.updatedAt,
+        }),
+    },
+    { maxConcurrentTasks: 1 },
+  );
+  return { registry: taskRegistry, taskLogs };
+}
+
+async function analyzeBudgetedLogs(mode: "automatic" | "manual") {
+  const ticketKey = mode === "automatic" ? "MX-911" : "MX-912";
+  const { registry: taskRegistry, taskLogs } = createLogBudgetRegistry(ticketKey, mode);
+  const runner = await taskRegistry.create(ticketKey);
+  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+  if (mode === "manual") {
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" });
+  }
+  await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+  await waitFor(() => taskLogs.listTaskFiles(runner.state.id).length === 1);
+  const [file] = taskLogs.listTaskFiles(runner.state.id);
+  const first = taskLogs.rawLines(runner.state.id, file!.sourceFile, { limit: 10 })!;
+  const last = taskLogs.rawLines(runner.state.id, file!.sourceFile, {
+    offset: Math.max(0, file!.lineCount - 10),
+    limit: 10,
+  })!;
+  return { runner, file: file!, first, last, evidence: taskLogs.queryEvidence(runner.state.id) };
+}
+
+async function reachAutomaticLogAnalysis(taskRegistry: TaskRegistry, ticketKey: string) {
+  const runner = await taskRegistry.create(ticketKey);
+  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+  await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
+  expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+  return runner;
+}
+
+async function reachManualLogAnalysis(taskRegistry: TaskRegistry, ticketKey: string) {
+  const runner = await taskRegistry.create(ticketKey);
+  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" });
+  await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
+  return runner;
+}
+
 async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = true): Promise<void> {
   await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
@@ -672,6 +801,292 @@ describe("日志下载来源扫描", () => {
 });
 
 describe("TaskRunner（S17 全流程）", () => {
+  it.each([
+    {
+      label: "byte hard limit",
+      ticketKey: "MX-913",
+      content: Buffer.from("x".repeat(64)),
+      logBytes: { hardLimit: 32 },
+      logLines: {},
+    },
+    {
+      label: "line hard limit",
+      ticketKey: "MX-914",
+      content: Buffer.from("one\ntwo\nthree\n"),
+      logBytes: {},
+      logLines: { hardLimit: 2 },
+    },
+  ])("N3 手动日志 $label 保留 E_PAYLOAD_TOO_LARGE，且 N2 不预分析", async (fixture) => {
+    const { registry: taskRegistry } = createLogBudgetRegistry(fixture.ticketKey, "manual", {
+      downloadedContent: fixture.content,
+      logBytes: fixture.logBytes,
+      logLines: fixture.logLines,
+    });
+    const runner = await reachManualLogAnalysis(taskRegistry, fixture.ticketKey);
+
+    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    expect(runner.state.nodeIndex).toBe(2);
+    expect(runner.output.logFiles).toEqual(["device.log"]);
+
+    taskRegistry.pauseQueue();
+    try {
+      await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+      runner.queueState = "RUNNING";
+      await expect(runner.start()).resolves.toMatchObject({
+        phase: "FAILED",
+        nodeIndex: 2,
+        lastError: expect.stringMatching(/日志累计超过硬上限/),
+      });
+    } finally {
+      taskRegistry.resumeQueue();
+      if (
+        runner.state.status === "RUNNING" &&
+        runner.state.phase !== "FAILED" &&
+        runner.state.phase !== "DONE"
+      ) {
+        runner.abort("test cleanup");
+      }
+    }
+  });
+
+  it("N3 选择 skip 时不读取手动日志", async () => {
+    const ticketKey = "MX-915";
+    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual", {
+      downloadedContent: Buffer.from("x".repeat(64)),
+      logBytes: { hardLimit: 1 },
+      logLines: {},
+    });
+    const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
+
+    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
+
+    expect(runner.state.phase).not.toBe("FAILED");
+    expect(runner.pending?.gate).toBe("SOURCE_LOCATE_CONFIRM");
+    expect(runner.output.logAnalysisMode).toBe("skip");
+  });
+
+  it("N3 automatic artifact directory replacement fails closed before analysis", async () => {
+    const ticketKey = "MX-921";
+    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "automatic", {
+      logBytes: {},
+      logLines: {},
+    });
+    const runner = await reachAutomaticLogAnalysis(taskRegistry, ticketKey);
+    const artifact = runner.output._logArtifact as { directory: string };
+    expect(artifact?.directory).toBeTruthy();
+    const original = `${artifact.directory}-original`;
+    fs.renameSync(artifact.directory, original);
+    fs.mkdirSync(artifact.directory, { mode: 0o700 });
+    fs.writeFileSync(path.join(artifact.directory, "budget-log.log"), "FATAL injected");
+
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" }),
+    ).rejects.toMatchObject({ code: "E_VALIDATION" });
+    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    fs.rmSync(original, { recursive: true, force: true });
+    fs.rmSync(artifact.directory, { recursive: true, force: true });
+  });
+
+  it("N3 skip and inactive abort clean exact automatic private artifacts", async () => {
+    const skipKey = "MX-922";
+    const { registry: skipRegistry } = createLogBudgetRegistry(skipKey, "automatic", {
+      logBytes: {},
+      logLines: {},
+    });
+    const skipRunner = await reachAutomaticLogAnalysis(skipRegistry, skipKey);
+    const skippedArtifact = skipRunner.output._logArtifact as { directory: string };
+    await skipRunner.decide(skipRunner.pending!.approvalId, "approve", { mode: "skip" });
+    expect(fs.existsSync(skippedArtifact.directory)).toBe(false);
+    expect(skipRunner.output._logArtifact).toBeUndefined();
+
+    const abortKey = "MX-923";
+    const { registry: abortRegistry } = createLogBudgetRegistry(abortKey, "automatic", {
+      logBytes: {},
+      logLines: {},
+    });
+    const abortRunner = await reachAutomaticLogAnalysis(abortRegistry, abortKey);
+    const abortedArtifact = abortRunner.output._logArtifact as { directory: string };
+    abortRunner.abort("test abort");
+    expect(fs.existsSync(abortedArtifact.directory)).toBe(false);
+    expect(abortRunner.output._logArtifact).toBeUndefined();
+  });
+
+  it("recovery blocks an automatic LOG_ANALYSIS checkpoint whose private artifact is replaced", async () => {
+    const ticketKey = "MX-924";
+    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "automatic", {
+      logBytes: {},
+      logLines: {},
+    });
+    const runner = await reachAutomaticLogAnalysis(taskRegistry, ticketKey);
+    const artifact = runner.output._logArtifact as { directory: string };
+    const original = `${artifact.directory}-recovery-original`;
+    fs.renameSync(artifact.directory, original);
+    fs.mkdirSync(artifact.directory, { mode: 0o700 });
+    fs.writeFileSync(path.join(artifact.directory, "budget-log.log"), "FATAL replacement");
+
+    const { registry: restarted } = createLogBudgetRegistry(ticketKey, "automatic", {
+      logBytes: {},
+      logLines: {},
+    });
+    restarted.restorePersisted();
+    const restored = restarted.byTicket(ticketKey)!;
+    expect(restored.state.phase).toBe("FAILED");
+    expect(restored.output.recovery).toMatchObject({ state: "manual_required" });
+    expect(restored.output._logArtifact).toBeUndefined();
+    // A mismatched replacement is intentionally left untouched rather than recursively deleted.
+    expect(fs.existsSync(artifact.directory)).toBe(true);
+    fs.rmSync(original, { recursive: true, force: true });
+    fs.rmSync(artifact.directory, { recursive: true, force: true });
+  });
+
+  it("N2 手动日志存在性校验拒绝没有合格文件的目录", async () => {
+    const ticketKey = "MX-916";
+    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual", {
+      prepareManualDirectory: (manualDir) => {
+        fs.mkdirSync(path.join(manualDir, "nested", "archive.log"), { recursive: true });
+        fs.writeFileSync(path.join(manualDir, "nested", "README.md"), "not a log");
+      },
+    });
+    const runner = await taskRegistry.create(ticketKey);
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" }),
+    ).rejects.toMatchObject({ code: "E_VALIDATION" });
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD");
+    expect(runner.output.logFiles).toBeUndefined();
+  });
+
+  it("N2 手动日志目录消失时保留 E_NOT_FOUND，而不是改写为 E_VALIDATION", async () => {
+    const ticketKey = "MX-917";
+    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual");
+    const runner = await taskRegistry.create(ticketKey);
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+
+    fs.rmSync(path.join(dir, `downloads-log-budget-manual-${ticketKey}`, ticketKey), {
+      recursive: true,
+      force: true,
+    });
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" }),
+    ).rejects.toMatchObject({ code: "E_NOT_FOUND" });
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD");
+    expect(runner.output.logFiles).toBeUndefined();
+  });
+
+  it("N2 手动日志拒绝指向任务目录外部的任务根符号链接", async () => {
+    const ticketKey = "MX-918";
+    const external = path.join(dir, `external-logs-${ticketKey}`);
+    fs.mkdirSync(external, { recursive: true });
+    fs.writeFileSync(path.join(external, "external.log"), "FATAL external content");
+    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual", {
+      prepareManualDirectory: (manualDir) => {
+        fs.rmSync(manualDir, { recursive: true, force: true });
+        fs.symlinkSync(external, manualDir, "dir");
+      },
+    });
+    const runner = await taskRegistry.create(ticketKey);
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+
+    await expect(
+      runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" }),
+    ).rejects.toMatchObject({ code: "E_VALIDATION" });
+    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD");
+    expect(runner.output.logFiles).toBeUndefined();
+  });
+
+  it("N5 多文件证据仅引用实际包含信号的保留行", async () => {
+    const ticketKey = "MX-919";
+    const { registry: taskRegistry, taskLogs } = createLogBudgetRegistry(ticketKey, "manual", {
+      logBytes: {},
+      logLines: {},
+      prepareManualDirectory: (manualDir) => {
+        fs.writeFileSync(path.join(manualDir, "a.log"), "first file has no analyzer signal\n");
+        fs.writeFileSync(
+          path.join(manualDir, "b.log"),
+          [
+            "second file preface",
+            "still no signal",
+            "FATAL NullPointerException HTTP 503 at src/Main.java:42",
+          ].join("\n"),
+        );
+      },
+    });
+    const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
+
+    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+    await waitFor(() => taskLogs.queryEvidence(runner.state.id).total === 4);
+
+    const rows = taskLogs.queryEvidence(runner.state.id).rows;
+    expect(rows).toHaveLength(4);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "exception", exceptionType: "NullPointerException" }),
+        expect.objectContaining({ type: "error", errorCode: "HTTP 503" }),
+        expect.objectContaining({ type: "keyword", excerpt: expect.stringContaining("FATAL") }),
+        expect.objectContaining({
+          type: "stack",
+          excerpt: expect.stringContaining("src/Main.java:42"),
+        }),
+      ]),
+    );
+    expect(rows.every((row) => row.sourceFile === "b.log" && row.line === 3)).toBe(true);
+    expect(rows).not.toContainEqual(expect.objectContaining({ sourceFile: "a.log", line: 1 }));
+  });
+
+  it("N5 持久化使用分析器提供的精确来源，不以子串猜测文件或行号", async () => {
+    const ticketKey = "MX-920";
+    const { registry: taskRegistry, taskLogs } = createLogBudgetRegistry(ticketKey, "manual", {
+      logBytes: {},
+      logLines: {},
+      prepareManualDirectory: (manualDir) => {
+        fs.writeFileSync(path.join(manualDir, "a.log"), "prefixMain.kt:42suffix\n");
+        fs.writeFileSync(path.join(manualDir, "b.log"), "at Main.kt:42\n");
+      },
+    });
+    const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
+
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+    await waitFor(() => taskLogs.queryEvidence(runner.state.id).total === 2);
+
+    const mainFrame = taskLogs
+      .queryEvidence(runner.state.id)
+      .rows.find((row) => row.type === "stack" && row.excerpt === "Main.kt:42");
+    expect(mainFrame).toMatchObject({ sourceFile: "b.log", line: 1 });
+  });
+
+  it("N5 自动与手动日志路径共用 aggregate 预算，并仅持久化有界片段", async () => {
+    const automatic = await analyzeBudgetedLogs("automatic");
+    const manual = await analyzeBudgetedLogs("manual");
+
+    for (const result of [automatic, manual]) {
+      expect(result.file).toMatchObject({ lineCount: expect.any(Number) });
+      expect(result.file.sourceFile).toMatch(/\.log$/);
+      expect(result.file.lineCount).toBeLessThanOrEqual(20_000);
+      expect(result.first.lines.map((line) => line.text).join("\n")).toContain("HEAD-");
+      expect(result.last.lines.map((line) => line.text).join("\n")).toContain("TAIL-");
+      expect(result.evidence.rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "exception", exceptionType: "NullPointerException" }),
+        ]),
+      );
+      expect(result.runner.output.evidence).toMatchObject({
+        summary: expect.stringContaining("软限"),
+      });
+    }
+    expect(automatic.file.lineCount).toBe(manual.file.lineCount);
+  }, 30_000);
   it("开始→自动节点→G1 等待方案审批", async () => {
     const searchRanked = vi.spyOn(cases, "searchRanked");
     const runner = await registry.create("MX-1");

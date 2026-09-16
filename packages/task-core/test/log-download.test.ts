@@ -49,7 +49,9 @@ describe("LogDownloader（S13）", () => {
     expect(files.length).toBe(1);
     expect(files[0].endsWith(".log")).toBe(true);
     expect(fs.readFileSync(files[0], "utf8")).toContain("FATAL test");
-    expect(files[0].includes(path.join("MX-1"))).toBe(true);
+    expect(path.basename(files[0]!)).toBe("1.log");
+    expect(fs.existsSync(path.join(dest, "MX-1"))).toBe(false);
+    fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
   });
 
   it("大小超限拒绝（E_PAYLOAD_TOO_LARGE）", async () => {
@@ -61,12 +63,13 @@ describe("LogDownloader（S13）", () => {
   });
 });
 
-
 it("gzip 解压后超过上限时拒绝并清理临时文件", async () => {
   const jira = new JiraRestClient({ baseUrl: base, tokenProvider: async () => "t" });
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl3-"));
-  await expect(downloadLogs("MX-3", ["3"], { jira, destRoot: dest, maxBytes: 1024 })).rejects.toThrow(/解压后/);
-  expect(fs.readdirSync(path.join(dest, "MX-3"))).toEqual([]);
+  await expect(
+    downloadLogs("MX-3", ["3"], { jira, destRoot: dest, maxBytes: 1024 }),
+  ).rejects.toThrow(/解压后/);
+  expect(fs.existsSync(path.join(dest, "MX-3"))).toBe(false);
 });
 
 it("按配置的每秒字节上限对流式附件下载节流", async () => {
@@ -100,6 +103,7 @@ it("按配置的每秒字节上限对流式附件下载节流", async () => {
   expect(files).toHaveLength(1);
   expect(fs.readFileSync(files[0])).toEqual(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
   expect(delays.reduce((total, milliseconds) => total + milliseconds, 0)).toBe(2_000);
+  fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
 });
 
 it("拒绝无效的附件下载速率上限", async () => {
@@ -107,5 +111,122 @@ it("拒绝无效的附件下载速率上限", async () => {
   const jira = {} as JiraRestClient & { downloadAttachmentStream(id: string): Promise<Response> };
   await expect(
     downloadLogs("MX-5", ["paced"], { jira, destRoot: dest, maxBytesPerSecond: 0 }),
+  ).rejects.toMatchObject({ code: "E_VALIDATION" });
+});
+
+it("仅从 canonical 附件文件名保留直接日志扩展，供 N3 自动发现", async () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-name-"));
+  const jira = {
+    async downloadAttachment(): Promise<Buffer> {
+      return Buffer.from("FATAL EXCEPTION named attachment\n");
+    },
+  } as unknown as JiraRestClient;
+
+  const files = await downloadLogs("MX-6", ["attachment-6"], {
+    jira,
+    destRoot: dest,
+    attachmentFileNames: { "attachment-6": "device.log" },
+  });
+
+  expect(files).toHaveLength(1);
+  expect(path.basename(files[0]!)).toBe("attachment-6.log");
+  expect(fs.readFileSync(files[0]!, "utf8")).toContain("FATAL EXCEPTION");
+  fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
+});
+
+it.each(["log", "txt"] as const)(
+  "canonical .%s 文件包含 gzip 数据时保留稳定文件名并返回可读结果",
+  async (extension) => {
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), `mx-dl-gzip-${extension}-`));
+    const attachmentId = `attachment-gzip-${extension}`;
+    const jira = {
+      async downloadAttachment(): Promise<Buffer> {
+        return zlib.gzipSync(`FATAL EXCEPTION compressed ${extension} attachment\n`);
+      },
+    } as unknown as JiraRestClient;
+
+    const files = await downloadLogs("MX-7", [attachmentId], {
+      jira,
+      destRoot: dest,
+      attachmentFileNames: { [attachmentId]: `device.${extension}` },
+    });
+
+    expect(files).toHaveLength(1);
+    expect(path.basename(files[0]!)).toBe(`${attachmentId}.${extension}`);
+    expect(fs.existsSync(files[0]!)).toBe(true);
+    expect(() => fs.accessSync(files[0]!, fs.constants.R_OK)).not.toThrow();
+    expect(fs.readFileSync(files[0]!, "utf8")).toBe(
+      `FATAL EXCEPTION compressed ${extension} attachment\n`,
+    );
+    expect(fs.readdirSync(path.dirname(files[0]!))).toEqual([path.basename(files[0]!)]);
+    expect(fs.existsSync(path.join(dest, "MX-7"))).toBe(false);
+    fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
+  },
+);
+
+it("keeps successful raw artifacts private instead of creating a task-directory commit target", async () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-private-"));
+  const attachmentId = "attachment-private";
+  const jira = {
+    async downloadAttachment(): Promise<Buffer> {
+      return zlib.gzipSync("FATAL EXCEPTION staged conversion\n");
+    },
+  } as unknown as JiraRestClient;
+
+  const files = await downloadLogs("MX-8", [attachmentId], {
+    jira,
+    destRoot: dest,
+    attachmentFileNames: { [attachmentId]: "device.log" },
+  });
+
+  expect(files).toHaveLength(1);
+  expect(fs.readFileSync(files[0]!, "utf8")).toContain("staged conversion");
+  expect(fs.existsSync(path.join(dest, "MX-8"))).toBe(false);
+  fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
+});
+
+it("does not write outside when a ticket directory is swapped during provider await", async () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-swap-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-outside-"));
+  const ticketDir = path.join(fs.realpathSync(dest), "MX-9");
+  const jira = {
+    async downloadAttachment(): Promise<Buffer> {
+      fs.rmSync(ticketDir, { recursive: true, force: true });
+      fs.symlinkSync(outside, ticketDir, "dir");
+      return Buffer.from("FATAL must remain in private staging\n");
+    },
+  } as unknown as JiraRestClient;
+
+  const files = await downloadLogs("MX-9", ["attachment-swap"], {
+    jira,
+    destRoot: dest,
+    attachmentFileNames: { "attachment-swap": "device.log" },
+  });
+  expect(fs.readdirSync(outside)).toEqual([]);
+  expect(fs.readFileSync(files[0]!, "utf8")).toContain("private staging");
+  fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
+});
+
+it("拒绝用附件显示名注入路径或非日志扩展", async () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-name-invalid-"));
+  const jira = {
+    async downloadAttachment(): Promise<Buffer> {
+      return Buffer.from("safe");
+    },
+  } as unknown as JiraRestClient;
+
+  await expect(
+    downloadLogs("MX-7", ["attachment-7"], {
+      jira,
+      destRoot: dest,
+      attachmentFileNames: { "attachment-7": "../escape.log" },
+    }),
+  ).rejects.toMatchObject({ code: "E_VALIDATION" });
+  await expect(
+    downloadLogs("MX-7", ["attachment-7"], {
+      jira,
+      destRoot: dest,
+      attachmentFileNames: { "attachment-7": "archive.tar.gz" },
+    }),
   ).rejects.toMatchObject({ code: "E_VALIDATION" });
 });

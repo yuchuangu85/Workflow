@@ -37,10 +37,45 @@ fs.writeFileSync(path.join(dir, "Main.kt"), "fun main() {}\n");
 const db = openDatabase(path.join(dir, "t.db"));
 const tickets = new TicketDao(db);
 const mcpAgentExecution: AgentExecutionService = {
-  async route() { return { primary: ["mcp-test-agent"], confidence: 1, reason: "test", source: "l1", evidenceRefs: ["summary"] }; },
+  async route() {
+    return {
+      primary: ["mcp-test-agent"],
+      confidence: 1,
+      reason: "test",
+      source: "l1",
+      evidenceRefs: ["summary"],
+    };
+  },
   async analyze(input) {
     const repoId = input.sourceRepository?.id ?? "source-main";
-    return [{ agentId: "mcp-test-agent", hypotheses: [{ id: "H1", statement: "MCP 测试根因", confidence: 1, evidenceRefs: ["summary"], excluded: false }], suspects: [{ repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 1, evidence: "Main" }], planDraft: { strategy: "test", summary: "MCP 测试方案", rootCause: "MCP 测试根因", files: ["Main.kt"], risk: "low", testPlan: "test", patch: "test patch" }, confidence: 1, evidenceRefs: ["summary"] }];
+    return [
+      {
+        agentId: "mcp-test-agent",
+        hypotheses: [
+          {
+            id: "H1",
+            statement: "MCP 测试根因",
+            confidence: 1,
+            evidenceRefs: ["summary"],
+            excluded: false,
+          },
+        ],
+        suspects: [
+          { repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 1, evidence: "Main" },
+        ],
+        planDraft: {
+          strategy: "test",
+          summary: "MCP 测试方案",
+          rootCause: "MCP 测试根因",
+          files: ["Main.kt"],
+          risk: "low",
+          testPlan: "test",
+          patch: "test patch",
+        },
+        confidence: 1,
+        evidenceRefs: ["summary"],
+      },
+    ];
   },
 };
 
@@ -103,7 +138,9 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     const { registry } = makeRegistry({ withSource: true });
 
     const runner = await registry.create("LAUNCHER-30002");
-    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
+    );
 
     expect(runner.state.phase).toBe("FETCHED");
     expect(runner.state.nodeIndex).toBe(1);
@@ -114,7 +151,9 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     expect(runner.output.evidence).toBeUndefined();
 
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
@@ -124,7 +163,9 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     expect(runner.output.logFiles).toEqual([]);
     expect(runner.output.logDownloadMode).toBe("skip");
     expect(String(runner.output.logSkipReason)).toContain("人工确认不需要日志");
-    expect(String((runner.output.evidence as { summary?: string }).summary)).toContain("测试步骤/描述");
+    expect(String((runner.output.evidence as { summary?: string }).summary)).toContain(
+      "测试步骤/描述",
+    );
   });
 
   it("已手动下载必须检测到日志才允许从 N2 继续", async () => {
@@ -149,14 +190,16 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
     expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
-    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
     expect(runner.state.phase).not.toBe("FAILED");
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
 
     expect(runner.state.phase).not.toBe("FAILED");
     expect(runner.output.logDownloadMode).toBe("manual");
-    expect(runner.output.logFiles).toContain(path.join(logDir, "manual.log"));
+    expect(runner.output.logFiles).toContain("manual.log");
     expect((runner.output.evidence as { summary: string }).summary).toContain("FATAL");
     expect(taskLogs.rawLines(runner.state.id, "manual.log", { limit: 1 })).toMatchObject({
       lines: [{ line: 1, text: "FATAL EXCEPTION: test" }],

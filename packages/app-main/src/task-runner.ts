@@ -4,8 +4,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import * as zlib from "node:zlib";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { RepositoryWriteLocks } from "./repository-write-lock";
 import { TOPICS, TypedError } from "@jira/shared-ipc";
 import type { ProviderProfileSnapshot, ProviderProfileSnapshotService } from "@jira/core-config";
@@ -27,7 +26,9 @@ import {
   analyzeLogs,
   approvalPayloadHash,
   createTask,
+  describeLogArtifacts,
   downloadLogs,
+  verifyLogArtifacts,
   Pipeline,
   TaskFSM,
 } from "@jira/task-core";
@@ -35,6 +36,8 @@ import type {
   GateKind,
   GateManager,
   JiraWorkflowService,
+  LogAnalysisOptions,
+  LogArtifactDescriptor,
   PipelineNode,
   TaskPhase,
   TaskState,
@@ -193,18 +196,36 @@ function sanitizeRecalledCase(value: unknown): {
   const solution = sanitizePersistedCaseText(item.solution, 4_000);
   const outcome = sanitizePersistedCaseText(item.outcome, 1_000);
   if (!rootCause.text || !solution.text || !outcome.text) return null;
-  const category = typeof item.category === "string" && CASE_SAFE_AGENT_ID.test(item.category)
-    ? item.category
-    : "general";
-  const primary = item.routeDecision && typeof item.routeDecision === "object" && !Array.isArray(item.routeDecision)
-    ? (item.routeDecision as Record<string, unknown>).primary
-    : undefined;
+  const category =
+    typeof item.category === "string" && CASE_SAFE_AGENT_ID.test(item.category)
+      ? item.category
+      : "general";
+  const primary =
+    item.routeDecision &&
+    typeof item.routeDecision === "object" &&
+    !Array.isArray(item.routeDecision)
+      ? (item.routeDecision as Record<string, unknown>).primary
+      : undefined;
   const routeDecision = {
     primary: Array.isArray(primary)
-      ? [...new Set(primary.filter((agent): agent is string => typeof agent === "string" && CASE_SAFE_AGENT_ID.test(agent)))].slice(0, 20)
+      ? [
+          ...new Set(
+            primary.filter(
+              (agent): agent is string =>
+                typeof agent === "string" && CASE_SAFE_AGENT_ID.test(agent),
+            ),
+          ),
+        ].slice(0, 20)
       : [],
   };
-  return { id: item.id, category, rootCause: rootCause.text, solution: solution.text, outcome: outcome.text, routeDecision };
+  return {
+    id: item.id,
+    category,
+    rootCause: rootCause.text,
+    solution: solution.text,
+    outcome: outcome.text,
+    routeDecision,
+  };
 }
 
 function caseInfluenceForAgent(
@@ -271,7 +292,77 @@ const ARCHIVE_FILE_PATTERN = /\.(?:zip|rar|7z|tar|tgz|tar\.gz)(?:[?#].*)?$/i;
 const LOG_ATTACHMENT_FILE_PATTERN = /\.(?:log|txt|gz)$/i;
 const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 
+function logDiscoveryFilesystemError(error: unknown, directory: string): TypedError {
+  if (error instanceof TypedError) return error;
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+  if (code === "ENOENT") {
+    return new TypedError("E_NOT_FOUND", `未检测到可分析日志；日志目录不存在: ${directory}`);
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return new TypedError("E_PERMISSION", `无权读取日志目录: ${directory}`);
+  }
+  return new TypedError(
+    "E_INTERNAL",
+    `读取日志目录失败: ${directory}`,
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return (
+    relative === "" ||
+    (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))
+  );
+}
+
+/** Mirrors LogAnalyzer discovery without opening file contents or following symbolic links. */
+function discoverManualLogFiles(directory: string): string[] {
+  let root: string;
+  try {
+    const rootStat = fs.lstatSync(directory);
+    if (rootStat.isSymbolicLink()) {
+      throw new TypedError("E_VALIDATION", "任务日志目录不能是符号链接");
+    }
+    if (!rootStat.isDirectory()) throw new TypedError("E_VALIDATION", "任务日志路径不是目录");
+    root = fs.realpathSync(directory);
+  } catch (error) {
+    throw logDiscoveryFilesystemError(error, directory);
+  }
+
+  const files: string[] = [];
+  const walk = (current: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      const currentStat = fs.lstatSync(current);
+      const realCurrent = fs.realpathSync(current);
+      if (currentStat.isSymbolicLink() || !isPathInside(root, realCurrent)) {
+        throw new TypedError("E_VALIDATION", "日志目录通过符号链接越过任务下载目录");
+      }
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch (error) {
+      throw logDiscoveryFilesystemError(error, current);
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && LOG_ATTACHMENT_FILE_PATTERN.test(entry.name)) files.push(full);
+    }
+  };
+  walk(directory);
+  return files.sort((left, right) => left.localeCompare(right));
+}
+
 type AttachmentBudgetKey = "attachmentBytes" | "attachmentConfirmationBytes";
+type LogAnalysisBudgetLimits = Readonly<{ softLimit?: number; hardLimit?: number }>;
+type LogAnalysisBudgetSnapshot = Readonly<{
+  logBytes: LogAnalysisBudgetLimits;
+  logLines: LogAnalysisBudgetLimits;
+}>;
 type AttachmentBudgetEvaluation = Readonly<{
   level: "ok" | "soft" | "hard";
   action?: string;
@@ -445,6 +536,8 @@ export interface TaskRuntimeDeps {
     key: AttachmentBudgetKey,
     observedBytes: number,
   ) => AttachmentBudgetEvaluation;
+  /** Resolves host-owned N5 aggregate byte/line limits at the instant analysis begins. */
+  logAnalysisBudgetLimits?: () => LogAnalysisBudgetSnapshot;
   /** 返回当前已配置、可供 N5 选择的本地源码目录。 */
   sourceRepositories?: () => SourceRepository[];
   onEvent: TaskEventSink;
@@ -645,6 +738,34 @@ function queueStateFromRow(value: string): QueueState | null {
   return null;
 }
 
+const PRIVATE_LOG_STAGING_PREFIX = "jira-log-download-";
+
+function privateLogArtifactFrom(value: unknown): LogArtifactDescriptor | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const artifact = value as Partial<LogArtifactDescriptor>;
+  if (
+    typeof artifact.directory !== "string" ||
+    !Number.isSafeInteger(artifact.dev) ||
+    !Number.isSafeInteger(artifact.ino) ||
+    !Array.isArray(artifact.files)
+  ) {
+    return null;
+  }
+  return artifact as LogArtifactDescriptor;
+}
+
+function isPrivateLogArtifactDirectory(directory: string): boolean {
+  try {
+    const temporaryRoot = fs.realpathSync(os.tmpdir());
+    return (
+      path.dirname(directory) === temporaryRoot &&
+      path.basename(directory).startsWith(PRIVATE_LOG_STAGING_PREFIX)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function taskStateFromRow(row: TaskSessionRow, restoredQueueState?: QueueState): TaskState | null {
   if (row.phase !== "FAILED" && !LINEAR_PHASES.includes(row.phase as TaskPhase)) return null;
   const queueState = restoredQueueState ?? queueStateFromRow(row.queue_state);
@@ -697,6 +818,18 @@ export class TaskRunner {
     );
   }
 
+  private logAnalysisOptions(): LogAnalysisOptions {
+    const configured = this.deps.logAnalysisBudgetLimits?.();
+    const bytes = configured?.logBytes ?? DEFAULT_BUDGET_RULES.logBytes;
+    const lines = configured?.logLines ?? DEFAULT_BUDGET_RULES.logLines;
+    return {
+      softMaxBytes: bytes.softLimit,
+      hardMaxBytes: bytes.hardLimit,
+      softMaxLines: lines.softLimit,
+      hardMaxLines: lines.hardLimit,
+    };
+  }
+
   private createLogDownloadAdmission(attachments: JiraAttachment[]): LogDownloadAdmission {
     const seenIds = new Set<string>();
     const inventory = attachments
@@ -746,20 +879,159 @@ export class TaskRunner {
     return { inventory, totalBytes, warningCount, requiresSecondConfirmation };
   }
 
+  private publicLogFiles(files: readonly string[], downloadDir: string): string[] {
+    const root = fs.realpathSync(downloadDir);
+    return files
+      .map((file) => {
+        const relative = path.relative(root, fs.realpathSync(file)).split(path.sep).join("/");
+        if (
+          !relative ||
+          relative === ".." ||
+          relative.startsWith("../") ||
+          path.isAbsolute(relative)
+        ) {
+          throw new TypedError("E_VALIDATION", "日志文件不在任务下载目录内");
+        }
+        return relative;
+      })
+      .sort((left, right) => left.localeCompare(right));
+  }
+
+  private privateLogArtifactOrThrow(): LogArtifactDescriptor {
+    const artifact = privateLogArtifactFrom(this.output._logArtifact);
+    if (!artifact || !isPrivateLogArtifactDirectory(artifact.directory)) {
+      throw new TypedError("E_VALIDATION", "自动下载日志 artifact 快照无效或已失效");
+    }
+    verifyLogArtifacts(artifact);
+    return artifact;
+  }
+
+  /**
+   * Removes only the exact private staging directory captured after N2. The rename-to-tombstone
+   * step prevents an identity swap between validation and recursive deletion from deleting a new
+   * path occupant. On any mismatch, retain the unknown directory and clear only hidden state.
+   */
+  private cleanupPrivateLogArtifacts(reason: string): void {
+    const artifact = privateLogArtifactFrom(this.output._logArtifact);
+    delete this.output._logArtifact;
+    // Legacy checkpoints have a path but no immutable identity. Never recursively remove them.
+    delete this.output._logArtifactDirectory;
+    if (!artifact) return;
+
+    let outcome: "removed" | "missing" | "identity_mismatch" | "error" = "missing";
+    try {
+      if (!isPrivateLogArtifactDirectory(artifact.directory)) {
+        outcome = "identity_mismatch";
+      } else {
+        const entry = fs.lstatSync(artifact.directory);
+        const realPath = fs.realpathSync(artifact.directory);
+        const target = fs.statSync(realPath);
+        if (
+          entry.isSymbolicLink() ||
+          !entry.isDirectory() ||
+          !target.isDirectory() ||
+          realPath !== artifact.directory ||
+          entry.dev !== artifact.dev ||
+          entry.ino !== artifact.ino ||
+          target.dev !== artifact.dev ||
+          target.ino !== artifact.ino
+        ) {
+          outcome = "identity_mismatch";
+        } else {
+          const tombstone = path.join(
+            path.dirname(artifact.directory),
+            `.${PRIVATE_LOG_STAGING_PREFIX}cleanup-${process.pid}-${randomUUID()}`,
+          );
+          fs.renameSync(artifact.directory, tombstone);
+          const moved = fs.lstatSync(tombstone);
+          const movedRealPath = fs.realpathSync(tombstone);
+          const movedTarget = fs.statSync(movedRealPath);
+          if (
+            moved.isSymbolicLink() ||
+            !moved.isDirectory() ||
+            !movedTarget.isDirectory() ||
+            movedRealPath !== tombstone ||
+            moved.dev !== artifact.dev ||
+            moved.ino !== artifact.ino ||
+            movedTarget.dev !== artifact.dev ||
+            movedTarget.ino !== artifact.ino
+          ) {
+            outcome = "identity_mismatch";
+          } else {
+            fs.rmSync(tombstone, { recursive: true, force: true });
+            outcome = "removed";
+          }
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") outcome = "missing";
+      else {
+        outcome = "error";
+        log.warn({ taskId: this.state.id, error }, "清理私有日志 artifact 失败");
+      }
+    }
+    this.deps.audit.append({
+      actor: "system",
+      action:
+        outcome === "removed" || outcome === "missing"
+          ? "log.artifact.cleaned"
+          : "log.artifact.cleanup_skipped",
+      taskId: this.state.id,
+      payload: { reason, outcome },
+    });
+  }
+
+  private validatePendingPrivateLogArtifact(): void {
+    if (
+      this.pending?.gate === "LOG_ANALYSIS" &&
+      this.output.logDownloadMode === "automatic" &&
+      ((this.output.logFiles as string[] | undefined)?.length ?? 0) > 0
+    ) {
+      this.privateLogArtifactOrThrow();
+    }
+  }
+
+  private markRecoveryBlocked(error: unknown): void {
+    const reason = error instanceof Error ? error.message : String(error);
+    this.cleanupPrivateLogArtifacts("recovery_blocked");
+    this.fsm.fail(`恢复需要人工处理：${reason}`);
+    this.recoveryQueueState = null;
+    this.queueState = "PAUSED_BY_USER";
+    this.output.recovery = {
+      state: "manual_required",
+      checkedAt: new Date().toISOString(),
+      reason,
+    };
+    this.persist();
+    this.deps.audit.append({
+      actor: "system",
+      action: "recovery.blocked",
+      taskId: this.state.id,
+      payload: { reason, checkpoint: this.recoveryCheckpoint() },
+    });
+  }
+
+  /** Validates automatic N2 artifacts before a restored LOG_ANALYSIS gate is exposed to the user. */
+  validateRestoredPendingPrivateLogArtifact(): void {
+    try {
+      this.validatePendingPrivateLogArtifact();
+    } catch (error) {
+      this.markRecoveryBlocked(error);
+    }
+  }
+
   private logDownloadDecisionPayload(input: {
-    downloadDir: string;
     sources: LogDownloadSource[];
     attachmentScanWarning?: string;
     attachmentAdmission?: LogDownloadAdmission;
     reason?: string;
   }): Record<string, unknown> {
-    const { downloadDir, sources, attachmentScanWarning, attachmentAdmission, reason } = input;
+    const { sources, attachmentScanWarning, attachmentAdmission, reason } = input;
     return {
       title: "是否下载日志",
       reason:
         reason ??
         "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
-      downloadDir,
       downloadSources: sources,
       ...(attachmentScanWarning === undefined ? {} : { attachmentScanWarning }),
       ...(attachmentAdmission === undefined ? {} : { attachmentAdmission }),
@@ -792,7 +1064,10 @@ export class TaskRunner {
   }
 
   /** Writes bounded, path-free log evidence after LogAnalyzer has accepted the task artifacts. */
-  private persistLogAnalysis(result: Awaited<ReturnType<typeof analyzeLogs>>, downloadDir: string): void {
+  private persistLogAnalysis(
+    result: Awaited<ReturnType<typeof analyzeLogs>>,
+    downloadDir: string,
+  ): void {
     const taskLogs = this.deps.taskLogs;
     if (!taskLogs) return;
     const relativeFile = (file: string): string => {
@@ -807,43 +1082,38 @@ export class TaskRunner {
       return relative;
     };
     const updatedAt = new Date().toISOString();
-    const files: TaskLogFileInput[] = result.files.map((file) => {
-      const compressed = /\.gz$/i.test(file);
-      const bytes = fs.readFileSync(file);
-      const content = compressed
-        ? zlib.gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 }).toString("utf8")
-        : bytes.toString("utf8");
-      return { sourceFile: relativeFile(file), content, updatedAt };
-    });
+    // LogAnalyzer owns the bounded representations. Never reread raw or gzip paths here: that would
+    // bypass aggregate logBytes/logLines sampling and can re-materialize unbounded content.
+    const files: TaskLogFileInput[] = result.retained.map((file) => ({
+      sourceFile: relativeFile(file.file),
+      content: file.content,
+      updatedAt,
+    }));
     taskLogs.replaceTaskFiles(this.state.id, files);
-    const sourceFile = files[0]?.sourceFile ?? "analysis/summary.log";
     const ts = updatedAt;
-    const evidence: TaskLogEvidenceInput[] = [];
-    const add = (
-      type: string,
-      ref: string,
-      excerpt: string,
-      extra: Partial<TaskLogEvidenceInput> = {},
-    ) => {
-      evidence.push({
-        type,
-        ref,
-        line: 1,
+    // Locations are emitted by LogAnalyzer while rescanning the bounded retained text with the same
+    // signal patterns. Do not guess provenance via substring search: a value can be contained in an
+    // earlier unrelated line or filename-like token.
+    const evidence: TaskLogEvidenceInput[] = result.evidenceLocations.map((location) => {
+      const sourceFile = relativeFile(location.file);
+      if (!Number.isSafeInteger(location.line) || location.line < 1) {
+        throw new TypedError("E_VALIDATION", "日志证据行号无效");
+      }
+      const refHash = createHash("sha256")
+        .update(`${location.type}\0${location.value}\0${sourceFile}\0${location.line}`)
+        .digest("hex")
+        .slice(0, 24);
+      return {
+        type: location.type,
+        ref: `log:${location.type}:${refHash}`,
+        line: location.line,
         sourceFile,
         ts,
-        excerpt: excerpt.slice(0, 2_000),
-        ...extra,
-      });
-    };
-    for (const [index, value] of (result.evidence.exceptionType ?? []).entries())
-      add("exception", `exception:${value}:${index}`, value, { exceptionType: value });
-    for (const [index, value] of (result.evidence.errorCodes ?? []).entries())
-      add("error", `error:${value}:${index}`, value, { errorCode: value });
-    for (const [index, value] of (result.evidence.keywords ?? []).entries())
-      add("keyword", `keyword:${value}:${index}`, value);
-    for (const [index, value] of (result.evidence.stackFrames ?? []).entries())
-      add("stack", `frame:${index}`, value);
-    if (result.evidence.summary) add("summary", "summary", result.evidence.summary);
+        excerpt: location.value,
+        ...(location.type === "exception" ? { exceptionType: location.value } : {}),
+        ...(location.type === "error" ? { errorCode: location.value } : {}),
+      };
+    });
     taskLogs.replaceTaskEvidence(this.state.id, evidence);
   }
 
@@ -858,9 +1128,15 @@ export class TaskRunner {
   }> {
     const cached = this.output.caseMemory;
     if (Array.isArray(cached)) {
-      const safe = cached.map(sanitizeRecalledCase).filter((item): item is NonNullable<typeof item> => item !== null);
+      const safe = cached
+        .map(sanitizeRecalledCase)
+        .filter((item): item is NonNullable<typeof item> => item !== null);
       if (safe.length !== cached.length) {
-        this.deps.audit.append({ actor: "system", action: "case.recall_excluded", payload: { reason: "unsafe_cached_case" } });
+        this.deps.audit.append({
+          actor: "system",
+          action: "case.recall_excluded",
+          payload: { reason: "unsafe_cached_case" },
+        });
         this.output.caseMemory = safe;
       }
       return safe;
@@ -880,13 +1156,25 @@ export class TaskRunner {
       .join(" ")
       .slice(0, 200);
     const recalled: Array<{
-      id: string; category: string; rootCause: string; solution: string; outcome: string; routeDecision: Record<string, unknown>;
+      id: string;
+      category: string;
+      rootCause: string;
+      solution: string;
+      outcome: string;
+      routeDecision: Record<string, unknown>;
     }> = [];
-    for (const item of this.deps.cases.searchRanked(query, { topK: CASE_RECALL_TOP_K, threshold: CASE_RECALL_THRESHOLD })) {
+    for (const item of this.deps.cases.searchRanked(query, {
+      topK: CASE_RECALL_TOP_K,
+      threshold: CASE_RECALL_THRESHOLD,
+    })) {
       const safe = sanitizeRecalledCase(item);
       if (!safe) {
         this.deps.cases.markPolluted(item.id);
-        this.deps.audit.append({ actor: "system", action: "case.recall_excluded", payload: { caseId: item.id, reason: "unsafe_persisted_case" } });
+        this.deps.audit.append({
+          actor: "system",
+          action: "case.recall_excluded",
+          payload: { caseId: item.id, reason: "unsafe_persisted_case" },
+        });
         continue;
       }
       recalled.push(safe);
@@ -1586,7 +1874,6 @@ export class TaskRunner {
       {
         name: "N2 下载日志",
         run: async () => {
-          const downloadDir = path.join(this.downloadRoot(), key);
           const downloadDecision = this.output.logDownloadDecision as string | undefined;
           if (downloadDecision === "skip") return { nextPhase: "LOGS_DOWNLOADED" };
           if (downloadDecision !== "download") {
@@ -1597,7 +1884,6 @@ export class TaskRunner {
             this.gateRequest(
               "LOG_DOWNLOAD_DECISION",
               this.logDownloadDecisionPayload({
-                downloadDir,
                 sources,
                 attachmentScanWarning,
                 attachmentAdmission,
@@ -1614,7 +1900,7 @@ export class TaskRunner {
             this.gateRequest("LOG_DOWNLOAD", {
               title: "日志下载处理",
               reason: "未配置 Jira 实例，未能自动下载日志附件。",
-              downloadDir,
+              logLocation: `任务日志目录：${key}`,
               downloadSources: this.output.logDownloadSources ?? [],
             });
             return { waitingHuman: true };
@@ -1634,7 +1920,7 @@ export class TaskRunner {
               reason: hasArchives
                 ? "未发现可自动分析的 .log、.txt 或 .gz 附件；检测到压缩包，请下载并解压后再继续。"
                 : "工单中未发现 .log、.txt 或 .gz 日志附件。",
-              downloadDir,
+              logLocation: `任务日志目录：${key}`,
               downloadSources: sources,
             });
             return { waitingHuman: true };
@@ -1647,7 +1933,6 @@ export class TaskRunner {
             this.gateRequest(
               "LOG_DOWNLOAD_DECISION",
               this.logDownloadDecisionPayload({
-                downloadDir,
                 sources,
                 attachmentAdmission,
                 reason:
@@ -1672,7 +1957,7 @@ export class TaskRunner {
                 title: "大附件下载二次确认",
                 reason:
                   "至少一个日志附件超过二次确认阈值。请核对精确附件清单和大小后确认自动下载。",
-                downloadDir,
+                logLocation: `任务日志目录：${key}`,
                 attachmentAdmission,
               },
               { ticketKey: key, attachmentAdmission },
@@ -1683,9 +1968,30 @@ export class TaskRunner {
           const files = await downloadLogs(key, logIds, {
             jira: jira(),
             destRoot: this.downloadRoot(),
+            // N2 inventory is host-revalidated immediately before download. Preserve only its direct
+            // log extension so N3 can discover the file without trusting a renderer-provided path.
+            attachmentFileNames: Object.fromEntries(
+              attachmentAdmission.inventory.map((attachment) => [
+                attachment.attachmentId,
+                attachment.filename,
+              ]),
+            ),
             ...(maxBytesPerSecond === undefined ? {} : { maxBytesPerSecond }),
           });
-          this.output.logFiles = files;
+          const artifactDirectory = files.length > 0 ? path.dirname(files[0]!) : undefined;
+          if (
+            !artifactDirectory ||
+            files.some((file) => path.dirname(file) !== artifactDirectory)
+          ) {
+            throw new TypedError("E_INTERNAL", "自动下载日志缺少一致的私有 artifact 目录");
+          }
+          const artifact = describeLogArtifacts(artifactDirectory);
+          if (artifact.files.length !== files.length) {
+            throw new TypedError("E_VALIDATION", "自动下载日志 artifact 清单不完整");
+          }
+          this.output._logArtifact = artifact;
+          delete this.output._logArtifactDirectory;
+          this.output.logFiles = this.publicLogFiles(files, artifactDirectory);
           this.output.logDownloadMode = "automatic";
           return { nextPhase: "LOGS_DOWNLOADED" };
         },
@@ -1701,16 +2007,25 @@ export class TaskRunner {
               title: "是否分析日志",
               reason:
                 "日志已准备完成。请确认是否使用日志分析；如测试步骤已足以推测原因，可跳过日志分析并直接进行源码定位。",
-              downloadDir: path.join(this.downloadRoot(), key),
+              logLocation: `任务日志目录：${key}`,
               fileCount: files.length,
             });
             return { waitingHuman: true };
           }
           if (files.length > 0 && analysisMode === "analyze") {
-            const downloadDir = path.join(this.downloadRoot(), key);
-            const analysis = await analyzeLogs(downloadDir);
-            this.persistLogAnalysis(analysis, downloadDir);
-            this.output.evidence = analysis.evidence;
+            const automatic = this.output.logDownloadMode === "automatic";
+            const artifact = automatic ? this.privateLogArtifactOrThrow() : undefined;
+            const downloadDir = artifact?.directory ?? path.join(this.downloadRoot(), key);
+            try {
+              const analysis = await analyzeLogs(downloadDir, {
+                ...this.logAnalysisOptions(),
+                ...(artifact === undefined ? {} : { _expectedArtifact: artifact }),
+              });
+              this.persistLogAnalysis(analysis, downloadDir);
+              this.output.evidence = analysis.evidence;
+            } finally {
+              if (artifact !== undefined) this.cleanupPrivateLogArtifacts("analysis_finished");
+            }
           } else {
             const ticket = this.output.ticket as JiraTicket | undefined;
             const testSteps = ticket?.descriptionMd?.trim();
@@ -2284,6 +2599,7 @@ export class TaskRunner {
           if (this.state.status !== "RUNNING") this.queueState = "PAUSED_BY_USER";
           this.controlRequest = null;
           delete this.output.controlRequest;
+          if (this.isTerminal) this.cleanupPrivateLogArtifacts("terminal_state");
           this.persist();
         }
       })
@@ -2388,22 +2704,7 @@ export class TaskRunner {
       this.isTerminal
     )
       return;
-    const reason = error instanceof Error ? error.message : String(error);
-    this.fsm.fail(`恢复需要人工处理：${reason}`);
-    this.recoveryQueueState = null;
-    this.queueState = "PAUSED_BY_USER";
-    this.output.recovery = {
-      state: "manual_required",
-      checkedAt: new Date().toISOString(),
-      reason,
-    };
-    this.persist();
-    this.deps.audit.append({
-      actor: "system",
-      action: "recovery.blocked",
-      taskId: this.state.id,
-      payload: { reason, checkpoint: this.recoveryCheckpoint() },
-    });
+    this.markRecoveryBlocked(error);
   }
 
   pause(): void {
@@ -2459,6 +2760,7 @@ export class TaskRunner {
       this.activeRunAbortController?.abort(reason);
       return;
     }
+    this.cleanupPrivateLogArtifacts("abort");
     this.fsm.abort(reason);
     this.queueState = "PAUSED_BY_USER";
     this.persist();
@@ -2581,6 +2883,7 @@ export class TaskRunner {
         else delete this.output.logDownloadAdmission;
         delete this.output.logDownloadConfirmation;
       } else {
+        this.cleanupPrivateLogArtifacts("download_skipped");
         this.output.logFiles = [];
         this.output.logDownloadMode = "skip";
         this.output.logAnalysisMode = "skip";
@@ -2619,6 +2922,7 @@ export class TaskRunner {
         this.output.logDownloadConfirmation = admission;
       } else {
         this.output.logDownloadDecision = "skip";
+        this.cleanupPrivateLogArtifacts("download_confirmation_skipped");
         this.output.logFiles = [];
         this.output.logDownloadMode = "skip";
         this.output.logAnalysisMode = "skip";
@@ -2649,9 +2953,13 @@ export class TaskRunner {
       if (mode !== "analyze" && mode !== "skip") {
         throw new TypedError("E_VALIDATION", "请选择“分析日志”或“不分析日志，直接源码定位”");
       }
+      if (mode === "analyze") this.validatePendingPrivateLogArtifact();
+      else this.cleanupPrivateLogArtifacts("analysis_skipped");
       this.output.logAnalysisMode = mode;
       if (mode === "skip") {
         this.output.logSkipReason = "人工确认不分析日志；根据测试步骤/描述直接进入源码定位";
+      } else {
+        delete this.output.logSkipReason;
       }
       this.deps.gate.approve(approvalId, note);
       this.deps.audit.append({
@@ -2677,23 +2985,16 @@ export class TaskRunner {
       }
       if (mode === "manual") {
         const downloadDir = path.join(this.downloadRoot(), this.state.ticketKey);
-        let result: Awaited<ReturnType<typeof analyzeLogs>>;
-        try {
-          result = await analyzeLogs(downloadDir);
-        } catch (err) {
-          throw new TypedError(
-            "E_VALIDATION",
-            "未检测到可分析日志，请先下载 .log、.txt 或 .gz 文件后再继续",
-            err instanceof Error ? err.message : String(err),
-          );
-        }
-        if (result.files.length === 0) {
+        const files = discoverManualLogFiles(downloadDir);
+        if (files.length === 0) {
           throw new TypedError("E_VALIDATION", "未检测到可分析日志，请先下载日志后再继续");
         }
-        this.output.logFiles = result.files;
+        this.output.logFiles = this.publicLogFiles(files, downloadDir);
+        this.cleanupPrivateLogArtifacts("manual_log_selected");
         this.output.logDownloadMode = "manual";
         delete this.output.logSkipReason;
       } else {
+        this.cleanupPrivateLogArtifacts("manual_download_skipped");
         this.output.logFiles = [];
         this.output.logDownloadDecision = "skip";
         this.output.logDownloadMode = "skip";
@@ -2925,6 +3226,7 @@ export class TaskRunner {
         await this.continuePipeline();
         return;
       }
+      this.cleanupPrivateLogArtifacts("gate_rejected");
       this.fsm.fail("审批驳回（" + pending.gate + "）");
       this.persist();
       // 终态驳回释放并发槽，继续调度排队任务。
@@ -2945,6 +3247,7 @@ export class TaskRunner {
     if (this.activeFlight) throw new TypedError("E_TASK_STATE", "节点仍在执行，不能重试");
     const retryable = this.state.phase === "FAILED" || this.state.status === "ABORTED";
     if (!retryable) throw new TypedError("E_TASK_STATE", "仅失败或已中止任务可重试");
+    this.cleanupPrivateLogArtifacts("retry");
 
     const previous = {
       phase: this.state.phase,
@@ -3475,6 +3778,7 @@ export class TaskRegistry {
       });
       this.runners.set(state.id, runner);
       runner.persist();
+      runner.validateRestoredPendingPrivateLogArtifact();
       const requiresPreflight =
         Boolean(this.runnerDeps.recoveryValidator) &&
         output.effectProtocolVersion === 1 &&

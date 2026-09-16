@@ -3,7 +3,7 @@
 > 量化目标资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级。
 >
 > 文档类型：目标设计与实现边界并列说明。
-> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。N2 自动 Jira 附件下载已在流式传输时遵从 `attachmentBytesPerSecond`，并使用主进程生成的 canonical attachment inventory：单附件超过 100 MiB 显示警告，超过 500 MiB 需要对同一清单二次确认；确认前会重新读取 Jira 元数据，任意已选附件的 identity、filename、size、mimeType 或 created 发生变化都会重新请求首次确认。N5 日志分析已采用有界流式读取与分块证据归并，普通与 gzip 输入不会整文件载入；完整磁盘/内存/网络执行策略仍未完成。
+> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。N2 自动 Jira 附件下载已在流式传输时遵从 `attachmentBytesPerSecond`，并使用主进程生成的 canonical attachment inventory：单附件超过 100 MiB 显示警告，超过 500 MiB 需要对同一清单二次确认；确认前会重新读取 Jira 元数据，任意已选附件的 identity、filename、size、mimeType 或 created 发生变化都会重新请求首次确认。下载的网络与解压都先落到私有 staging；自动路径只将有界分析结果持久化，原始 artifact 不会再提交到可手动替换的 ticket 目录。每个成功 N2 artifact 会立即记录 canonical directory 与每个文件的 `dev`/`ino`/size/SHA-256 快照；N3 和恢复在同一可信读取边界重新核验目录、完整清单、文件 identity 与内容 hash。skip、abort、retry、终态失败和恢复阻断都会按该精确 identity 清理私有 staging；identity 漂移时不递归删除替换后的目录。N5 自动和手动路径都会解析运行时 `logBytes` / `logLines`：普通与 gzip 输入逐块扫描，soft limit 转为分段/首尾采样，配置的硬限拒绝；**Agent-visible** evidence 与可持久化 evidence 都只从默认总上限 256 KiB / 20,000 行（分段/采样标记计入上限）的 host-owned 保留表示重建，绝不重新读取原始日志。完整磁盘/内存/网络执行策略仍未完成。
 > 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与 `packages/llm-client/src/context-budget.ts`。
 > 关联：主设计 N3/N4/N5、toolbox 契约 §1 截断、Agent 分册 §7.1、P1-6 §5、日志分册 §7
 
@@ -20,20 +20,24 @@
 
 ## 2. 日志与附件
 
-| 项           | 阈值                | 级  | 行为                                                                                                                 |
-| ------------ | ------------------- | --- | -------------------------------------------------------------------------------------------------------------------- |
-| 附件大小提示 | >100MB              | 软  | 下载前提示（主设计 N3）                                                                                              |
-| 附件二次确认 | >500MB              | 软  | 弹确认框                                                                                                             |
-| 附件上限     | >2GB                | 硬  | 拒绝下载，建议离线获取                                                                                               |
-| 解压展开     | >2GB 或 >10000 文件 | 硬  | staging 流程中按累计字节/文件数拒绝并清理（zip-slip 之外的炸弹防护，主设计 N4）                                      |
-| 单日志解析   | >200MB              | 软  | N5 已以流式分块提取与证据归并处理普通/gzip 输入，不整文件载入；`logBytes` admission、5M 行采样与生产峰值证明仍待接入 |
-| 日志行数     | >500 万行           | 软  | 采样 + 时间窗裁剪                                                                                                    |
+| 项           | 阈值                | 级  | 行为                                                                                                           |
+| ------------ | ------------------- | --- | -------------------------------------------------------------------------------------------------------------- |
+| 附件大小提示 | >100MB              | 软  | 下载前提示（主设计 N3）                                                                                        |
+| 附件二次确认 | >500MB              | 软  | 弹确认框                                                                                                       |
+| 附件上限     | >2GB                | 硬  | 拒绝下载，建议离线获取                                                                                         |
+| 解压展开     | >2GB 或 >10000 文件 | 硬  | staging 流程中按累计字节/文件数拒绝并清理（zip-slip 之外的炸弹防护，主设计 N4）                                |
+| 累计日志解析 | >200MB              | 软  | N5 从 host runtime 读取 `logBytes`；逐块扫描，Agent-visible evidence 与持久化均来自总计 256 KiB 的首尾分段表示 |
+| 日志行数     | >500 万行           | 软  | N5 从 host runtime 读取 `logLines`；仍流式提取 evidence，持久化采样为总计 20,000 行的首尾窗口                  |
 
 ### N5 流式日志解析（2026-09-16）
 
-`@jira/task-core` 的 `analyzeLogs()` 现在以 `createReadStream()` 管道逐块分析普通 `.log` / `.txt` 和 `.gz` 输入；UTF-8 解码只保留 4 KiB 边界窗口，gzip 解压字节仍受调用方上限限制。每个文件先累积独立 evidence，只有流成功结束才合并，避免被拒的 gzip 部分内容污染最终结果。
+`@jira/task-core` 的 `analyzeLogs()` 以 `createReadStream()` 管道逐块扫描普通 `.log` / `.txt` 和 `.gz` 输入；UTF-8 解码只保留 4 KiB 跨块边界窗口。每个文件只有成功读完才进入保留集合，避免被拒的 gzip 部分内容污染结果。扫描覆盖全部输入以执行大小/行数预算，但不能在有界表示中定位的中段信号不会进入 Agent-visible evidence 或 durable evidence；这避免 Agent 引用无法再次读取或持久化的内容。
 
-回归覆盖 200 MiB 普通日志、跨读取块的超长单行、gzip 正常流、gzip 解压越限和既有大小跳过语义。该证据说明 N5 不再整文件载入；它不替代 `logBytes` / `logLines` 的统一 admission、5M 行采样、主/渲染 RSS watchdog 或真实生产峰值验收。
+结构化调用会执行 aggregate `logBytes` / `logLines`：soft breach 不会跳过大文件或 gzip，而是继续扫描并将总保留表示收紧到 soft limit 与默认 cap 中更小者，生成首尾分段/采样。默认总上限为 256 KiB / 20,000 行，且分段/采样 marker 计入最终字节和行数；一旦读取阶段的预分配已丢弃字节，即使最终加权配额更大也必须保留 segmentation marker。UTF-8 在 code-point 边界截断，CR、LF 与跨块 CRLF 采用同一逻辑行计数。配置 `logBytes.hardLimit` / `logLines.hardLimit` 时会以 `E_PAYLOAD_TOO_LARGE` 拒绝 aggregate 输入；未配置 `logBytes.hardLimit` 时，2 GiB 安全拒绝仅适用于单个 gzip 的解压输出，不对普通日志引入未声明的默认硬限。
+
+`TaskRunner` 的自动与手动路径使用同一个 host-owned resolver；N2 手动路径仅检查非符号链接的支持文件存在，N3 在用户明确选择分析后才调用一次 `analyzeLogs()`。分析器在列举和每次打开文件前都重验 task-root/文件的 canonical containment，拒绝符号链接根、符号链接文件和分析期间根目录替换。`persistLogAnalysis()` 只写 `AnalyzeResult.retained`，不再 `readFileSync` 或 `gunzipSync` 原始路径；分析器对 retained 文本使用与 extraction 相同的规则生成真实文件/逻辑行的 evidence locations，TaskRunner 不会用子串搜索猜测来源。
+
+N2 以重新验证的 canonical Jira 附件 filename 只保留 `.log`、`.txt` 或非归档 `.gz` 扩展名（落盘名称仍以 attachment ID 为主），因此自动下载结果可由 N3 发现而不允许显示名影响目录或覆盖。网络流和解压输出均先写入权限为 0600/0700 的私有 staging；自动 N3 只从该目录读取一次、持久化有界表示后立即清理，不对可手动替换的 ticket 目录执行最终 path-based rename。Renderer/output/gate 只接收 attachment-ID 相对名称，不接收原始 artifact 或主机绝对路径；live、归档和报告中的 task error 会将 POSIX、Windows drive 和 UNC 主机路径替换为 `[REDACTED_PATH]`。若 canonical `.log` / `.txt` 的内容实际为 gzip，staging 解压成功后才作为私有 artifact 交给 N3，避免替换失败清理唯一压缩源。回归覆盖 aggregate bytes、多文件、普通/gzip 分段、预分配截断 marker、独立 soft byte/line 降级、UTF-8 final-cap、CR/LF/CRLF hard-line、task-directory async symlink swap 无越界写入、marker-inclusive final cap、损坏 gzip fail-closed、精确 evidence provenance、自动/手动 N3 parity、私有 artifact 目录替换/清单注入/同 inode 内容篡改 fail-closed、skip/abort/recovery cleanup 与 200 MiB 常规流式读取。它不替代主/渲染 RSS watchdog、统一网络执行策略或真实生产峰值验收。
 
 ### N2 自动附件流限速（2026-09-16）
 
@@ -41,7 +45,7 @@
 
 自动准入只处理直接日志附件 `.log`、`.txt` 和非归档 `.gz`；`.tar.gz`、`.tgz` 和其他归档保持人工下载/解压路径。主进程拒绝空/重复/非法 attachment ID，以及缺失、负数、非整数或不安全的 Jira size；它按单附件执行 `attachmentBytes` 软/硬限，软限会显示精确 inventory 和总量，`attachmentConfirmationBytes` 的软限会创建 `LOG_DOWNLOAD_CONFIRMATION`，hard limit 则直接拒绝。Renderer 只能选择下载或跳过，不能提交或修改 inventory；二次确认前会重新拉取并比较 canonical inventory，任何漂移都会回到首次确认而不下载。
 
-该实现只证明 N2 的直接日志附件流式传输受到限速和大小准入保护。旧的 `downloadAttachment()` 整体缓冲回退以及独立的 `JiraLogDownloader` 尚未接入同一策略；压缩包仍要求人工下载/解压；`logBytes` / `logLines` admission、RSS watchdog 和端到端网络预算验收仍待完成。
+该实现只证明 N2 的直接日志附件流式传输受到限速和大小准入保护。N5 的 `logBytes` / `logLines` 已在**分析时**执行 soft/hard 限制；尚未实现的是独立的下载前 UI admission，而不是已接入的流式分析限制。旧的 `downloadAttachment()` 整体缓冲回退以及独立的 `JiraLogDownloader` 尚未接入同一策略；压缩包仍要求人工下载/解压；RSS watchdog 和端到端网络预算验收仍待完成。
 
 ---
 
