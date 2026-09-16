@@ -615,7 +615,7 @@ export class TaskRunner {
   }
 
   /** Writes bounded, path-free log evidence after LogAnalyzer has accepted the task artifacts. */
-  private persistLogAnalysis(result: ReturnType<typeof analyzeLogs>, downloadDir: string): void {
+  private persistLogAnalysis(result: Awaited<ReturnType<typeof analyzeLogs>>, downloadDir: string): void {
     const taskLogs = this.deps.taskLogs;
     if (!taskLogs) return;
     const relativeFile = (file: string): string => {
@@ -1483,7 +1483,7 @@ export class TaskRunner {
           }
           if (files.length > 0 && analysisMode === "analyze") {
             const downloadDir = path.join(this.downloadRoot(), key);
-            const analysis = analyzeLogs(downloadDir);
+            const analysis = await analyzeLogs(downloadDir);
             this.persistLogAnalysis(analysis, downloadDir);
             this.output.evidence = analysis.evidence;
           } else {
@@ -2401,9 +2401,9 @@ export class TaskRunner {
       }
       if (mode === "manual") {
         const downloadDir = path.join(this.downloadRoot(), this.state.ticketKey);
-        let result: ReturnType<typeof analyzeLogs>;
+        let result: Awaited<ReturnType<typeof analyzeLogs>>;
         try {
-          result = analyzeLogs(downloadDir);
+          result = await analyzeLogs(downloadDir);
         } catch (err) {
           throw new TypedError(
             "E_VALIDATION",
