@@ -194,7 +194,7 @@ export class LlmClient implements LlmToolTurnClient {
     const requestId = opts.requestId ?? randomUUID();
     const response = await this.callWithFallback(
       { ...opts, requestId },
-      (provider) => this.prepareContext("chat", messages, undefined, provider, requestId),
+      (provider) => this.prepareContext("chat", messages, undefined, provider, requestId, opts.maxTokens ?? provider.maxTokens ?? (provider.protocol === "anthropic" ? 4096 : 0)),
       async (provider, runtime, prepared) => {
         const start = Date.now();
         let out: { content: string; model: string | null; usage: ChatUsage };
@@ -248,7 +248,7 @@ export class LlmClient implements LlmToolTurnClient {
     const requestId = opts.requestId ?? `${opts.runId}:turn:${opts.turn}`;
     const response = await this.callWithFallback(
       { ...opts, requestId },
-      (provider) => this.prepareContext("tool", messages, tools, provider, requestId),
+      (provider) => this.prepareContext("tool", messages, tools, provider, requestId, opts.maxTokens ?? provider.maxTokens ?? (provider.protocol === "anthropic" ? 4096 : 0)),
       async (provider, runtime, prepared) => {
         const start = Date.now();
         let out: Omit<LlmToolTurnResult, "providerId" | "latencyMs" | "fallbackUsed">;
@@ -340,6 +340,7 @@ export class LlmClient implements LlmToolTurnClient {
     tools: readonly LlmToolDefinition[] | undefined,
     provider: LlmProvider,
     requestId: string,
+    reservedOutputTokens: number,
   ): { messages: ChatMessage[] | ToolChatMessage[]; evidence: LlmContextBudgetEvidence } {
     try {
       const prepared =
@@ -349,11 +350,12 @@ export class LlmClient implements LlmToolTurnClient {
               tools ?? [],
               this.options.contextBudget,
               { providerId: provider.id, model: provider.model ?? null },
+              reservedOutputTokens,
             )
           : prepareChatContext(messages as readonly ChatMessage[], this.options.contextBudget, {
               providerId: provider.id,
               model: provider.model ?? null,
-            });
+            }, reservedOutputTokens);
       if (prepared.evidence.trimmedMessageCount > 0) {
         this.emit({
           type: "llm.context.trimmed",

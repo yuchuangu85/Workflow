@@ -11,6 +11,7 @@ NPM_CACHE="$TEMP_ROOT/npm-cache"
 GLOBAL_PREFIX="$TEMP_ROOT/global"
 NPX_DIR="$TEMP_ROOT/npx-workdir"
 CLI_HOME="$TEMP_ROOT/home"
+NPM_USERCONFIG="$TEMP_ROOT/npmrc"
 cleanup() {
   local status=$?
   rm -rf "$TEMP_ROOT"
@@ -106,9 +107,10 @@ APP_TARBALL="$OUT/jira-app-main-$CLI_VERSION.tgz"
 
 printf '[3/5] 准备隔离的 npm 缓存并从本地 tarball 执行临时全局安装\n'
 mkdir -p "$NPM_CACHE" "$GLOBAL_PREFIX" "$NPX_DIR" "$CLI_HOME"
+: >"$NPM_USERCONFIG"
 cp -R "$ROOT/.npm-cache/_cacache" "$NPM_CACHE/_cacache"
-npm install --global --prefix "$GLOBAL_PREFIX" --cache "$NPM_CACHE" --prefer-offline --no-audit --no-fund "$APP_TARBALL" >/dev/null
-GLOBAL_ROOT=$(npm root --global --prefix "$GLOBAL_PREFIX")
+HOME="$CLI_HOME" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" npm install --global --prefix "$GLOBAL_PREFIX" --cache "$NPM_CACHE" --prefer-offline --no-audit --no-fund "$APP_TARBALL" >/dev/null
+GLOBAL_ROOT=$(HOME="$CLI_HOME" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" npm root --global --prefix "$GLOBAL_PREFIX")
 GLOBAL_PACKAGE_JSON="$GLOBAL_ROOT/@jira/app-main/package.json"
 GLOBAL_CLI="$GLOBAL_PREFIX/bin/jira-agent"
 [[ -x "$GLOBAL_CLI" ]] || { echo "临时全局 CLI bin 未安装：$GLOBAL_CLI" >&2; exit 1; }
@@ -120,7 +122,7 @@ run_global_smoke() {
   shift
   local output="$TEMP_ROOT/global-$label.log"
   echo "-- global $label --"
-  HOME="$CLI_HOME" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
+  HOME="$CLI_HOME" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
     "$GLOBAL_CLI" "$@" >"$output" 2>&1
   sed -n '1,6p' "$output"
 }
@@ -135,7 +137,7 @@ printf '[5/5] 离线使用 npx 执行本地 tarball\n'
 NPX_OUTPUT="$TEMP_ROOT/npx-banner.log"
 (
   cd "$NPX_DIR"
-  HOME="$CLI_HOME" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
+  HOME="$CLI_HOME" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
     npx --yes --offline --cache "$NPM_CACHE" --package "$APP_TARBALL" -- jira-agent >"$NPX_OUTPUT" 2>&1
 )
 sed -n '1,6p' "$NPX_OUTPUT"

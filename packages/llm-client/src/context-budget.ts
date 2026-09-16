@@ -30,6 +30,7 @@ export interface LlmContextBudgetEvidence {
   modelWindowSource: "default" | "configured-default" | "provider" | "model";
   maxInputRatio: number;
   hardLimitTokens: number;
+  reservedOutputTokens: number;
   measuredInputTokens: number;
   finalInputTokens: number;
   trimmedInputTokens: number;
@@ -47,12 +48,13 @@ type Prepared<T extends BudgetMessage> = {
 type Removal = { indexes: number[]; priority: number; oldestIndex: number };
 type Limits = Pick<
   LlmContextBudgetEvidence,
-  "modelWindowTokens" | "modelWindowSource" | "maxInputRatio" | "hardLimitTokens"
+  "modelWindowTokens" | "modelWindowSource" | "maxInputRatio" | "hardLimitTokens" | "reservedOutputTokens"
 >;
 
 const REQUEST_ENVELOPE_TOKENS = 64;
 const MESSAGE_FRAMING_TOKENS = 16;
 const TOOL_FRAMING_TOKENS = 32;
+export const DEFAULT_OUTPUT_RESERVATION_TOKENS = 4_096;
 
 /**
  * A conservative upper bound, not a tokenizer approximation:
@@ -141,16 +143,22 @@ function resolveWindow(
 function hardLimit(
   options: LlmContextBudgetOptions | undefined,
   target?: LlmContextBudgetTarget,
+  reservedOutputTokens = 0,
 ): Limits {
   const { modelWindowTokens, modelWindowSource } = resolveWindow(options, target);
   const maxInputRatio = options?.maxInputRatio ?? DEFAULT_MAX_INPUT_RATIO;
   if (!Number.isFinite(maxInputRatio) || maxInputRatio <= 0 || maxInputRatio > 1)
     throw new LlmTransportError("E_VALIDATION", "LLM max input ratio must be in (0, 1]");
+  if (!Number.isSafeInteger(reservedOutputTokens) || reservedOutputTokens < 0)
+    throw new LlmTransportError("E_VALIDATION", "LLM output token reservation must be a nonnegative integer");
+  const inputShareLimit = Math.floor(modelWindowTokens * maxInputRatio);
+  const outputSafeLimit = modelWindowTokens - reservedOutputTokens;
   return {
     modelWindowTokens,
     modelWindowSource,
     maxInputRatio,
-    hardLimitTokens: Math.max(1, Math.floor(modelWindowTokens * maxInputRatio)),
+    reservedOutputTokens,
+    hardLimitTokens: Math.max(0, Math.min(inputShareLimit, outputSafeLimit)),
   };
 }
 
@@ -259,8 +267,9 @@ function prepare<T extends BudgetMessage>(
   tools: readonly LlmToolDefinition[] | undefined,
   options: LlmContextBudgetOptions | undefined,
   target: LlmContextBudgetTarget | undefined,
+  reservedOutputTokens: number | undefined,
 ): Prepared<T> {
-  const limits = hardLimit(options, target);
+  const limits = hardLimit(options, target, reservedOutputTokens);
   const measure = (value: readonly T[]) =>
     conservativeInputTokenUpperBound(
       inputKind === "tool" ? { messages: value, tools: tools ?? [] } : { messages: value },
@@ -310,8 +319,9 @@ export function prepareChatContext(
   messages: readonly ChatMessage[],
   options?: LlmContextBudgetOptions,
   target?: LlmContextBudgetTarget,
+  reservedOutputTokens?: number,
 ): Prepared<ChatMessage> {
-  return prepare("chat", messages, undefined, options, target);
+  return prepare("chat", messages, undefined, options, target, reservedOutputTokens);
 }
 
 export function prepareToolContext(
@@ -319,6 +329,7 @@ export function prepareToolContext(
   tools: readonly LlmToolDefinition[],
   options?: LlmContextBudgetOptions,
   target?: LlmContextBudgetTarget,
+  reservedOutputTokens?: number,
 ): Prepared<ToolChatMessage> {
-  return prepare("tool", messages, tools, options, target);
+  return prepare("tool", messages, tools, options, target, reservedOutputTokens);
 }
