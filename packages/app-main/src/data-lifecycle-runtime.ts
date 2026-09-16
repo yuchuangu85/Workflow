@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import type { BudgetKey, BudgetsConfig, DataLifecycleConfig } from "@jira/core-config";
+import type { BudgetKey, BudgetsConfig, DataLifecycleConfig, LoggingConfig } from "@jira/core-config";
 import { readAppConfig } from "./app-config-store";
 
 export type LifecycleKind =
@@ -201,11 +201,13 @@ function loadCore(): LifecycleCore {
 function readSections(configFile: string): {
   dataLifecycle?: DataLifecycleConfig;
   budgets?: BudgetsConfig;
+  logging?: LoggingConfig;
 } {
   const config = readAppConfig(configFile);
   return {
     dataLifecycle: config.dataLifecycle,
     budgets: config.budgets,
+    logging: config.logging,
   };
 }
 
@@ -231,10 +233,24 @@ export function resolveLifecycleConfiguration(
     throw new Error("dataLifecycle.eraseAllConfirmationPhrase must not be empty");
   }
   const ticketRetentionDays = configured.ticketRetentionDays ?? 0;
+  const logRetentionDays = sections.logging?.retentionDays ?? 7;
+  const logMaxDirMb = sections.logging?.maxDirMb ?? 500;
+  const logMaxBytes = logMaxDirMb * 1024 * 1024;
+  if (!Number.isInteger(logRetentionDays) || logRetentionDays < 1) {
+    throw new Error("logging.retentionDays must be a positive integer");
+  }
+  if (!Number.isInteger(logMaxDirMb) || logMaxDirMb < 1 || !Number.isSafeInteger(logMaxBytes)) {
+    throw new Error("logging.maxDirMb must produce a positive safe byte limit");
+  }
   const policy = core.createDataLifecyclePolicy({
     autoCleanup: configured.autoCleanup ?? false,
     eraseAllConfirmationPhrase: configured.eraseAllConfirmationPhrase ?? "ERASE ALL DATA",
     rules: {
+      logs: {
+        mode: "automatic",
+        retentionDays: logRetentionDays,
+        maxBytes: logMaxBytes,
+      },
       workspaces: { retentionDays: configured.workspaceRetentionDays ?? 30 },
       backups: { keepLatest: configured.backupsKeep ?? 3 },
       tickets:
@@ -713,7 +729,12 @@ export function createFileLifecycleHost(options: FileLifecycleHostOptions): Life
           const children = fs.readdirSync(root, { withFileTypes: true });
           let versionRank = 0;
           const ordered = children
-            .filter((entry) => !entry.isSymbolicLink() && !(kind === "backups" && entry.name === "lifecycle-erasure"))
+            .filter(
+              (entry) =>
+                !entry.isSymbolicLink() &&
+                !(kind === "backups" && entry.name === "lifecycle-erasure") &&
+                (kind !== "logs" || (entry.isFile() && entry.name.endsWith(".log"))),
+            )
             .map((entry) => ({ entry, stat: fs.statSync(path.join(root, entry.name)) }))
             .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
           for (const { entry, stat } of ordered) {

@@ -1,4 +1,5 @@
 // 业务表 DAO（主设计 §5）。JSON 列以字符串存储；node:sqlite 位置参数绑定。
+import { createHash } from "node:crypto";
 import type { SQLInputValue, StatementSync } from "node:sqlite";
 import { encodeJson } from "./entities";
 import type {
@@ -811,6 +812,129 @@ export interface CaseGovernanceResult {
   contradictions: string[];
 }
 
+export interface CaseCleanupInventoryItem {
+  id: string;
+  source: "auto" | "manual";
+  status: "excluded" | "needs_review";
+  updatedAt: string;
+}
+
+export interface CaseCleanupPreview {
+  staleDays: number;
+  cutoffAt: string;
+  inventory: CaseCleanupInventoryItem[];
+  inventoryDigest: string;
+  eligibleCount: number;
+}
+
+export interface CaseCleanupPlan extends CaseCleanupPreview {
+  id: string;
+  status: "pending" | "cancelled" | "completed";
+  createdAt: string;
+  cancelledAt: string | null;
+  confirmedAt: string | null;
+  deletedIds: string[];
+  deletedCount: number;
+  lastCheckedAt: string | null;
+  lastObservedDigest: string | null;
+}
+
+export type CaseCleanupCancellationResult =
+  | { planId: string; status: "cancelled"; cancelledAt: string }
+  | { planId: string; status: "already_cancelled"; cancelledAt: string }
+  | { planId: string; status: "already_completed"; confirmedAt: string; deletedIds: string[] };
+
+export type CaseCleanupConfirmationResult =
+  | {
+      planId: string;
+      status: "completed" | "already_completed";
+      confirmedAt: string;
+      deletedIds: string[];
+      deletedCount: number;
+      inventoryDigest: string;
+    }
+  | { planId: string; status: "cancelled"; cancelledAt: string }
+  | {
+      planId: string;
+      status: "inventory_changed";
+      expectedDigest: string;
+      currentDigest: string;
+      currentInventory: CaseCleanupInventoryItem[];
+      checkedAt: string;
+    };
+
+interface CaseCleanupPlanDbRow {
+  id: string;
+  status: "pending" | "cancelled" | "completed";
+  stale_days: number;
+  cutoff_at: string;
+  inventory_json: string;
+  inventory_digest: string;
+  created_at: string;
+  cancelled_at: string | null;
+  confirmed_at: string | null;
+  deleted_ids_json: string;
+  deleted_count: number;
+  last_checked_at: string | null;
+  last_observed_digest: string | null;
+}
+
+function caseCleanupDigest(inventory: readonly CaseCleanupInventoryItem[]): string {
+  return createHash("sha256").update(JSON.stringify(inventory)).digest("hex");
+}
+
+function parseCaseCleanupInventory(serialized: string): CaseCleanupInventoryItem[] {
+  const parsed: unknown = JSON.parse(serialized);
+  if (!Array.isArray(parsed)) throw new TypeError("stored case cleanup inventory is invalid");
+  return parsed.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item))
+      throw new TypeError("stored case cleanup inventory is invalid");
+    const value = item as Record<string, unknown>;
+    if (
+      typeof value.id !== "string" ||
+      (value.source !== "auto" && value.source !== "manual") ||
+      (value.status !== "excluded" && value.status !== "needs_review") ||
+      typeof value.updatedAt !== "string"
+    ) {
+      throw new TypeError("stored case cleanup inventory is invalid");
+    }
+    return {
+      id: value.id,
+      source: value.source,
+      status: value.status,
+      updatedAt: value.updatedAt,
+    };
+  });
+}
+
+function parseCaseCleanupDeletedIds(serialized: string): string[] {
+  const parsed: unknown = JSON.parse(serialized);
+  if (!Array.isArray(parsed) || !parsed.every((id) => typeof id === "string"))
+    throw new TypeError("stored case cleanup result is invalid");
+  return parsed;
+}
+
+function toCaseCleanupPlan(row: CaseCleanupPlanDbRow): CaseCleanupPlan {
+  const inventory = parseCaseCleanupInventory(row.inventory_json);
+  const deletedIds = parseCaseCleanupDeletedIds(row.deleted_ids_json);
+  return {
+    id: row.id,
+    status: row.status,
+    staleDays: row.stale_days,
+    cutoffAt: row.cutoff_at,
+    inventory,
+    inventoryDigest: row.inventory_digest,
+    eligibleCount: inventory.length,
+    createdAt: row.created_at,
+    cancelledAt: row.cancelled_at,
+    confirmedAt: row.confirmed_at,
+    deletedIds,
+    deletedCount: row.deleted_count,
+    lastCheckedAt: row.last_checked_at,
+    lastObservedDigest: row.last_observed_digest,
+  };
+}
+
 export class CaseDao {
   constructor(private readonly db: Db) {}
 
@@ -1101,6 +1225,192 @@ export class CaseDao {
       }
     }
     return result;
+  }
+
+  previewCleanup(now = new Date().toISOString(), staleDays = 180): CaseCleanupPreview {
+    const checkedNow = requireTimestamp(now, "now");
+    requireInteger(staleDays, "staleDays", 1, 3650);
+    const cutoffAt = new Date(
+      Date.parse(checkedNow) - staleDays * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    return this.cleanupPreviewAtCutoff(cutoffAt, staleDays);
+  }
+
+  createCleanupPlan(input: { id: string; now?: string; staleDays?: number }): CaseCleanupPlan {
+    const id = requireString(input.id, "id", 200);
+    const createdAt = requireTimestamp(input.now ?? new Date().toISOString(), "now");
+    const preview = this.previewCleanup(createdAt, input.staleDays ?? 180);
+    this.db
+      .prepare(
+        `INSERT INTO case_cleanup_plan
+         (id, stale_days, cutoff_at, inventory_json, inventory_digest, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        preview.staleDays,
+        preview.cutoffAt,
+        JSON.stringify(preview.inventory),
+        preview.inventoryDigest,
+        createdAt,
+      );
+    return this.getCleanupPlan(id)!;
+  }
+
+  getCleanupPlan(id: string): CaseCleanupPlan | undefined {
+    const planId = requireString(id, "id", 200);
+    const row = this.db.prepare("SELECT * FROM case_cleanup_plan WHERE id = ?").get(planId) as
+      CaseCleanupPlanDbRow | undefined;
+    return row ? toCaseCleanupPlan(row) : undefined;
+  }
+
+  getPendingCleanupPlan(): CaseCleanupPlan | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM case_cleanup_plan WHERE status = 'pending' ORDER BY created_at DESC, id DESC LIMIT 1",
+      )
+      .get() as CaseCleanupPlanDbRow | undefined;
+    return row ? toCaseCleanupPlan(row) : undefined;
+  }
+
+  cancelCleanupPlan(id: string, now = new Date().toISOString()): CaseCleanupCancellationResult {
+    const planId = requireString(id, "id", 200);
+    const cancelledAt = requireTimestamp(now, "now");
+    const plan = this.requireCleanupPlan(planId);
+    if (plan.status === "completed") {
+      return {
+        planId,
+        status: "already_completed",
+        confirmedAt: plan.confirmedAt!,
+        deletedIds: plan.deletedIds,
+      };
+    }
+    if (plan.status === "cancelled") {
+      return { planId, status: "already_cancelled", cancelledAt: plan.cancelledAt! };
+    }
+    this.db
+      .prepare(
+        "UPDATE case_cleanup_plan SET status = 'cancelled', cancelled_at = ? WHERE id = ? AND status = 'pending'",
+      )
+      .run(cancelledAt, planId);
+    return { planId, status: "cancelled", cancelledAt };
+  }
+
+  confirmCleanupPlan(id: string, now = new Date().toISOString()): CaseCleanupConfirmationResult {
+    const planId = requireString(id, "id", 200);
+    const checkedAt = requireTimestamp(now, "now");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const plan = this.requireCleanupPlan(planId);
+      if (plan.status === "completed") {
+        this.db.exec("COMMIT");
+        return {
+          planId,
+          status: "already_completed",
+          confirmedAt: plan.confirmedAt!,
+          deletedIds: plan.deletedIds,
+          deletedCount: plan.deletedCount,
+          inventoryDigest: plan.inventoryDigest,
+        };
+      }
+      if (plan.status === "cancelled") {
+        this.db.exec("COMMIT");
+        return { planId, status: "cancelled", cancelledAt: plan.cancelledAt! };
+      }
+
+      const current = this.cleanupPreviewAtCutoff(plan.cutoffAt, plan.staleDays);
+      this.db
+        .prepare(
+          "UPDATE case_cleanup_plan SET last_checked_at = ?, last_observed_digest = ? WHERE id = ?",
+        )
+        .run(checkedAt, current.inventoryDigest, planId);
+      if (current.inventoryDigest !== plan.inventoryDigest) {
+        this.db.exec("COMMIT");
+        return {
+          planId,
+          status: "inventory_changed",
+          expectedDigest: plan.inventoryDigest,
+          currentDigest: current.inventoryDigest,
+          currentInventory: current.inventory,
+          checkedAt,
+        };
+      }
+
+      const deleteCase = this.db.prepare(
+        "DELETE FROM case_summary WHERE id = ? AND source != 'builtin' AND status IN ('needs_review', 'excluded') AND updated_at < ?",
+      );
+      const deletedIds: string[] = [];
+      for (const item of plan.inventory) {
+        const result = deleteCase.run(item.id, plan.cutoffAt);
+        if (Number(result.changes) !== 1)
+          throw new Error(`case cleanup inventory changed: ${item.id}`);
+        deletedIds.push(item.id);
+      }
+      this.db
+        .prepare(
+          `UPDATE case_cleanup_plan
+           SET status = 'completed', confirmed_at = ?, deleted_ids_json = ?, deleted_count = ?,
+               last_checked_at = ?, last_observed_digest = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(
+          checkedAt,
+          JSON.stringify(deletedIds),
+          deletedIds.length,
+          checkedAt,
+          current.inventoryDigest,
+          planId,
+        );
+      this.db.exec("COMMIT");
+      return {
+        planId,
+        status: "completed",
+        confirmedAt: checkedAt,
+        deletedIds,
+        deletedCount: deletedIds.length,
+        inventoryDigest: plan.inventoryDigest,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private cleanupPreviewAtCutoff(cutoffAt: string, staleDays: number): CaseCleanupPreview {
+    const inventory = this.db
+      .prepare(
+        `SELECT id, source, status, updated_at
+         FROM case_summary
+         WHERE source != 'builtin'
+           AND status IN ('needs_review', 'excluded')
+           AND updated_at < ?
+         ORDER BY id ASC`,
+      )
+      .all(cutoffAt) as Array<{
+      id: string;
+      source: "auto" | "manual";
+      status: "excluded" | "needs_review";
+      updated_at: string;
+    }>;
+    const exactInventory = inventory.map((row) => ({
+      id: row.id,
+      source: row.source,
+      status: row.status,
+      updatedAt: row.updated_at,
+    }));
+    return {
+      staleDays,
+      cutoffAt,
+      inventory: exactInventory,
+      inventoryDigest: caseCleanupDigest(exactInventory),
+      eligibleCount: exactInventory.length,
+    };
+  }
+
+  private requireCleanupPlan(id: string): CaseCleanupPlan {
+    const plan = this.getCleanupPlan(id);
+    if (!plan) throw new Error(`case cleanup plan not found: ${id}`);
+    return plan;
   }
 
   exportJson(): string {

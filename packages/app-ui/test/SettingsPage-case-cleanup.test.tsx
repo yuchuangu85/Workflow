@@ -1,0 +1,196 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type {
+  CaseCleanupPlanView,
+  CaseCleanupPreviewResponse,
+} from "@jira/shared-ipc";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { IpcBridge } from "../src/bridge";
+import { SettingsPage } from "../src/pages/SettingsPage";
+
+const digest = "a".repeat(64);
+const preview: CaseCleanupPreviewResponse = {
+  staleDays: 180,
+  cutoffAt: "2026-03-20T00:00:00.000Z",
+  inventory: [
+    { id: "case-auto", source: "auto", status: "excluded", updatedAt: "2025-01-01T00:00:00.000Z" },
+    { id: "case-review", source: "manual", status: "needs_review", updatedAt: "2025-02-01T00:00:00.000Z" },
+  ],
+  inventoryDigest: digest,
+  eligibleCount: 2,
+};
+const pendingPlan: CaseCleanupPlanView = {
+  ...preview,
+  id: "cleanup-plan-1",
+  status: "pending",
+  createdAt: "2026-09-16T00:00:00.000Z",
+  cancelledAt: null,
+  confirmedAt: null,
+  deletedIds: [],
+  deletedCount: 0,
+  lastCheckedAt: null,
+  lastObservedDigest: null,
+};
+
+function renderCleanup(
+  invoke: IpcBridge["invoke"],
+): void {
+  render(<SettingsPage bridge={{ invoke, on: () => () => undefined }} initialModule="data" />);
+}
+
+function baseInvoke(options: { pending?: CaseCleanupPlanView | null; preview?: CaseCleanupPreviewResponse } = {}) {
+  return vi.fn(async (channel: string) => {
+    if (channel === "case.cleanup.pending") return { ok: true, data: options.pending ?? null };
+    if (channel === "case.cleanup.preview") return { ok: true, data: options.preview ?? preview };
+    if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+    return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("设置 > 数据与隐私 > 案例清理", () => {
+  it("展示空安全预览并禁用计划创建", async () => {
+    const emptyPreview = { ...preview, inventory: [], eligibleCount: 0 };
+    renderCleanup(baseInvoke({ preview: emptyPreview }));
+
+    expect(await screen.findByText("安全预览：0 个候选案例。")).toBeTruthy();
+    expect(screen.getByText("当前没有符合清理条件的案例。")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "备份并创建清理计划" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("只展示安全预览的候选 ID 与状态，不展示案例文本", async () => {
+    renderCleanup(baseInvoke());
+
+    const list = await screen.findByRole("list", { name: "案例清理安全预览候选项" });
+    expect(within(list).getByText("case-auto — excluded")).toBeTruthy();
+    expect(within(list).getByText("case-review — needs_review")).toBeTruthy();
+    expect(screen.queryByText(/secret case text/i)).toBeNull();
+  });
+
+  it("加载待确认计划并展示候选 ID 与状态", async () => {
+    renderCleanup(baseInvoke({ pending: pendingPlan }));
+
+    expect(await screen.findByText("待确认计划：2 个候选案例；状态：pending。")).toBeTruthy();
+    const list = screen.getByRole("list", { name: "待确认案例清理候选项" });
+    expect(within(list).getByText("case-auto — excluded")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "备份并创建清理计划" })).toBeNull();
+  });
+
+  it("先备份再创建计划并切换到待确认状态", async () => {
+    let pending: CaseCleanupPlanView | null = null;
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "case.cleanup.pending") return { ok: true, data: pending };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "case.cleanup.create") {
+        expect(payload).toEqual({ staleDays: 180 });
+        pending = pendingPlan;
+        return { ok: true, data: { status: "created", plan: pendingPlan } };
+      }
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    fireEvent.click(await screen.findByRole("button", { name: "备份并创建清理计划" }));
+    expect(await screen.findByText(/完整数据备份已完成，案例清理计划已创建/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "确认清理精确清单" })).toBeTruthy();
+  });
+
+  it("使用 planId、inventoryDigest 与 confirmed 精确确认", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let pending: CaseCleanupPlanView | null = pendingPlan;
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "case.cleanup.pending") return { ok: true, data: pending };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "case.cleanup.confirm") {
+        expect(payload).toEqual({ planId: pendingPlan.id, inventoryDigest: digest, confirmed: true });
+        pending = null;
+        return {
+          ok: true,
+          data: {
+            planId: pendingPlan.id,
+            status: "completed",
+            confirmedAt: "2026-09-16T01:00:00.000Z",
+            deletedIds: ["case-auto", "case-review"],
+            deletedCount: 2,
+            inventoryDigest: digest,
+          },
+        };
+      }
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    fireEvent.click(await screen.findByRole("button", { name: "确认清理精确清单" }));
+    expect(await screen.findByText("案例清理已完成，共删除 2 个案例。")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("case.cleanup.confirm", {
+      planId: pendingPlan.id,
+      inventoryDigest: digest,
+      confirmed: true,
+    });
+  });
+
+  it("取消待确认计划并重新加载", async () => {
+    let pending: CaseCleanupPlanView | null = pendingPlan;
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "case.cleanup.pending") return { ok: true, data: pending };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "case.cleanup.cancel") {
+        expect(payload).toEqual({ planId: pendingPlan.id });
+        pending = null;
+        return { ok: true, data: { planId: pendingPlan.id, status: "cancelled", cancelledAt: "2026-09-16T01:00:00.000Z" } };
+      }
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    fireEvent.click(await screen.findByRole("button", { name: "取消案例清理计划" }));
+    expect(await screen.findByText("案例清理计划已取消，未删除案例。")).toBeTruthy();
+    await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === "case.cleanup.pending")).toHaveLength(2));
+  });
+
+  it("展示非冲突 typed error 且保留当前安全预览", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "case.cleanup.pending") return { ok: true, data: null };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "case.cleanup.create") {
+        return { ok: false, error: { code: "E_BACKUP_FAILED", message: "完整数据备份失败" } };
+      }
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    fireEvent.click(await screen.findByRole("button", { name: "备份并创建清理计划" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("[E_BACKUP_FAILED] 完整数据备份失败");
+    expect(screen.getByText("安全预览：2 个候选案例。")).toBeTruthy();
+  });
+
+  it("展示 typed conflict 并重新加载最新计划与安全预览", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const latestPlan = { ...pendingPlan, inventory: [pendingPlan.inventory[1]!], eligibleCount: 1, inventoryDigest: "b".repeat(64) };
+    let loadCount = 0;
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "case.cleanup.pending") {
+        loadCount += 1;
+        return { ok: true, data: loadCount === 1 ? pendingPlan : latestPlan };
+      }
+      if (channel === "case.cleanup.preview") return { ok: true, data: loadCount <= 1 ? preview : latestPlan };
+      if (channel === "case.cleanup.confirm") {
+        return { ok: false, error: { code: "E_CONFLICT", message: "案例清理确认与待处理计划不匹配" } };
+      }
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    fireEvent.click(await screen.findByRole("button", { name: "确认清理精确清单" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("[E_CONFLICT] 案例清理确认与待处理计划不匹配");
+    await waitFor(() => expect(screen.getByText("待确认计划：1 个候选案例；状态：pending。")).toBeTruthy());
+    expect(invoke.mock.calls.filter(([channel]) => channel === "case.cleanup.preview")).toHaveLength(2);
+  });
+});

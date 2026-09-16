@@ -32,10 +32,39 @@ interface WorkspaceEntry {
   digest?: string;
 }
 
-const cleanup: Array<() => void | Promise<void>> = [];
+type Cleanup = () => void | Promise<void>;
 
-afterEach(async () => {
-  for (const dispose of cleanup.splice(0).reverse()) await dispose();
+const cleanup: Cleanup[] = [];
+
+async function settleCleanup(disposers: Cleanup[]): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  for (const dispose of disposers.splice(0).reverse()) {
+    try {
+      await dispose();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  return errors;
+}
+
+function surfaceCleanupErrors(
+  errors: unknown[],
+  testFailed: boolean,
+  report: (error: AggregateError) => void = (error) => console.error(error),
+): void {
+  if (errors.length === 0) return;
+  const aggregate = new AggregateError(errors, "Claude provider E2E cleanup failed");
+  if (testFailed) {
+    report(aggregate);
+    return;
+  }
+  throw aggregate;
+}
+
+afterEach(async ({ task }) => {
+  const errors = await settleCleanup(cleanup);
+  surfaceCleanupErrors(errors, task.result?.state === "fail");
 });
 
 function required(name: string): string {
@@ -46,6 +75,10 @@ function required(name: string): string {
 
 function makeReadOnlyWorkspace(): { root: string; snapshot: () => WorkspaceEntry[] } {
   const root = mkdtempSync(join(tmpdir(), "workflow-claude-provider-e2e-"));
+  cleanup.push(() => {
+    chmodSync(root, 0o755);
+    rmSync(root, { recursive: true, force: true });
+  });
   writeFileSync(join(root, "contract.txt"), `${marker}\n`, { mode: 0o444 });
 
   const snapshot = (): WorkspaceEntry[] => {
@@ -73,10 +106,6 @@ function makeReadOnlyWorkspace(): { root: string; snapshot: () => WorkspaceEntry
   };
 
   chmodSync(root, 0o555);
-  cleanup.push(() => {
-    chmodSync(root, 0o755);
-    rmSync(root, { recursive: true, force: true });
-  });
   return { root, snapshot };
 }
 
@@ -91,6 +120,31 @@ function auth(): ClaudeAgentSdkAuth {
   const baseUrl = process.env.WORKFLOW_E2E_CLAUDE_BASE_URL?.trim();
   return baseUrl ? { kind: "local-proxy", baseUrl, apiKey } : { kind: "api-key", apiKey };
 }
+
+describe("Claude provider E2E cleanup", () => {
+  it("settles every cleanup attempt without replacing an existing test failure", async () => {
+    const calls: string[] = [];
+    const disposers: Cleanup[] = [
+      () => calls.push("first"),
+      () => {
+        calls.push("failing");
+        throw new Error("injected cleanup failure");
+      },
+      async () => {
+        calls.push("last");
+      },
+    ];
+
+    const errors = await settleCleanup(disposers);
+
+    expect(calls).toEqual(["last", "failing", "first"]);
+    expect(errors).toEqual([expect.objectContaining({ message: "injected cleanup failure" })]);
+    const reported: AggregateError[] = [];
+    expect(() => surfaceCleanupErrors(errors, true, (error) => reported.push(error))).not.toThrow();
+    expect(reported).toHaveLength(1);
+    expect(() => surfaceCleanupErrors(errors, false)).toThrow("Claude provider E2E cleanup failed");
+  });
+});
 
 describe.skipIf(!enabled)("ClaudeAgentSdkRuntime real-provider MCP acceptance", () => {
   it(
@@ -131,6 +185,7 @@ describe.skipIf(!enabled)("ClaudeAgentSdkRuntime real-provider MCP acceptance", 
         allowedTools: ["source.read"],
         timeoutMs: 10_000,
       });
+      cleanup.push(() => server.stop());
       const gateway = await server.start();
       const runtime = new ClaudeAgentSdkRuntime({
         auth: providerAuth,
@@ -140,10 +195,7 @@ describe.skipIf(!enabled)("ClaudeAgentSdkRuntime real-provider MCP acceptance", 
           : {}),
         defaultTimeoutMs: testTimeoutMs,
       });
-      cleanup.push(async () => {
-        await runtime.cancel(runId);
-        await server.stop();
-      });
+      cleanup.push(() => runtime.cancel(runId));
 
       const result = await runtime.execute({
         taskId: "claude-e2e-task",

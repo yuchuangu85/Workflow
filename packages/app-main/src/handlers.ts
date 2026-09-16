@@ -7,7 +7,7 @@ import {
 } from "./mcp-runtime";
 // IPC handlers（S15/S14）：ticket.searchLocal / ticket.searchJira / app.getState + ticket 业务闭环。
 // electron 注册为薄封装；纯函数 create*Handlers 供单测。
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import type { IpcMainHandlePort } from "./ipc-security";
 import type { LocalAgentSourcePreflight } from "./task-runner";
 import * as fs from "fs";
@@ -43,7 +43,16 @@ import {
   TicketDao,
   TicketSearch,
 } from "@jira/core-storage";
-import type { AuditRow, FilterPresetRow, TaskSessionRow, TicketRow } from "@jira/core-storage";
+import type {
+  AuditRow,
+  CaseCleanupCancellationResult,
+  CaseCleanupConfirmationResult,
+  CaseCleanupPlan,
+  CaseCleanupPreview,
+  FilterPresetRow,
+  TaskSessionRow,
+  TicketRow,
+} from "@jira/core-storage";
 import { JiraRestClient } from "@jira/jira-client";
 import { compileJql } from "@jira/jira-client";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@jira/jira-client";
@@ -86,6 +95,7 @@ import { phaseIndexOf, TaskRegistry } from "./task-runner";
 import { RuntimeTaskRecoveryValidator } from "./task-recovery";
 import { createLogDownloadHandlers, readConfiguredDownloadRoot } from "./log-download-handlers";
 import { createDataBackupHandlers } from "./data-backup-handlers";
+import type { BackupExportResult } from "./data-backup-handlers";
 import { bootstrapBuiltinCaseLibrary } from "./case-library";
 import {
   createSourceIndexHandlers,
@@ -158,6 +168,196 @@ import { ensureBuiltinApplicationSkills } from "./builtin-application-skills";
 import { ExecValidationRunner, GitRepairWorkspace } from "./repair-runtime";
 import type { AgentExecutionService } from "./agent-service";
 import type { RepairWorkspace, ValidationCommand, ValidationRunner } from "./repair-runtime";
+
+export interface CaseCleanupHandlersDeps {
+  cases: CaseDao;
+  audit: Pick<AuditWriter, "append">;
+  dataBackup: { export(): Promise<BackupExportResult> };
+  createPlanId?: () => string;
+  now?: () => string;
+}
+
+export type CaseCleanupCreateResult =
+  { status: "created"; plan: CaseCleanupPlan } | { status: "backup_cancelled" };
+
+function cleanupPayload(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new TypedError("E_VALIDATION", "案例清理载荷必须是对象");
+  }
+  return payload as Record<string, unknown>;
+}
+
+function cleanupStaleDays(payload: unknown): number {
+  const value = cleanupPayload(payload).staleDays;
+  if (value === undefined) return 180;
+  if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 3650) {
+    throw new TypedError("E_VALIDATION", "案例清理 staleDays 必须是 1 到 3650 的整数");
+  }
+  return value as number;
+}
+
+function cleanupPlanId(payload: unknown): string {
+  const value = cleanupPayload(payload).planId;
+  if (typeof value !== "string" || !value.trim() || value.length > 200) {
+    throw new TypedError("E_VALIDATION", "案例清理 planId 无效");
+  }
+  return value;
+}
+
+function cleanupError(error: unknown): { code: string; message: string } {
+  const ipcError = toIpcError(error);
+  return { code: ipcError.code, message: ipcError.message };
+}
+
+export function createCaseCleanupHandlers(deps: CaseCleanupHandlersDeps) {
+  const now = deps.now ?? (() => new Date().toISOString());
+  const createPlanId = deps.createPlanId ?? (() => `case-cleanup-${randomUUID()}`);
+  const requirePlan = (planId: string): CaseCleanupPlan => {
+    const plan = deps.cases.getCleanupPlan(planId);
+    if (!plan) throw new TypedError("E_NOT_FOUND", "案例清理计划不存在: " + planId);
+    return plan;
+  };
+
+  return {
+    preview(payload: unknown): CaseCleanupPreview {
+      try {
+        const staleDays = cleanupStaleDays(payload);
+        const preview = deps.cases.previewCleanup(now(), staleDays);
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.preview",
+          payload: { staleDays },
+          result: {
+            status: "previewed",
+            eligibleCount: preview.eligibleCount,
+            inventoryDigest: preview.inventoryDigest,
+          },
+        });
+        return preview;
+      } catch (error) {
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.preview",
+          result: { status: "failed", error: cleanupError(error) },
+        });
+        throw error;
+      }
+    },
+
+    pending(): CaseCleanupPlan | null {
+      return deps.cases.getPendingCleanupPlan() ?? null;
+    },
+
+    async create(payload: unknown): Promise<CaseCleanupCreateResult> {
+      let staleDays: number | undefined;
+      let backupPath: string | undefined;
+      try {
+        staleDays = cleanupStaleDays(payload);
+        const backup = await deps.dataBackup.export();
+        if (backup.canceled) {
+          deps.audit.append({
+            actor: "ui",
+            action: "case.cleanup.create",
+            payload: { staleDays },
+            result: { status: "backup_cancelled" },
+          });
+          return { status: "backup_cancelled" };
+        }
+        if (typeof backup.path !== "string" || !backup.path.trim()) {
+          throw new TypedError("E_INTERNAL", "完整数据备份未返回有效路径");
+        }
+        backupPath = backup.path;
+        const plan = deps.cases.createCleanupPlan({ id: createPlanId(), now: now(), staleDays });
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.create",
+          payload: { staleDays },
+          result: {
+            status: "created",
+            planId: plan.id,
+            eligibleCount: plan.eligibleCount,
+            inventoryDigest: plan.inventoryDigest,
+            backup: { location: backupPath },
+          },
+        });
+        return { status: "created", plan };
+      } catch (error) {
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.create",
+          payload: { ...(staleDays === undefined ? {} : { staleDays }) },
+          result: {
+            status: "failed",
+            error: cleanupError(error),
+            ...(backupPath === undefined ? {} : { backup: { location: backupPath } }),
+          },
+        });
+        throw error;
+      }
+    },
+
+    confirm(payload: unknown): CaseCleanupConfirmationResult {
+      let planId: string | undefined;
+      try {
+        const value = cleanupPayload(payload);
+        planId = cleanupPlanId(value);
+        if (value.confirmed !== true) {
+          throw new TypedError("E_VALIDATION", "案例清理必须显式确认");
+        }
+        if (
+          typeof value.inventoryDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(value.inventoryDigest)
+        ) {
+          throw new TypedError("E_VALIDATION", "案例清理 inventoryDigest 无效");
+        }
+        const plan = requirePlan(planId);
+        if (value.inventoryDigest !== plan.inventoryDigest) {
+          throw new TypedError("E_CONFLICT", "案例清理确认与待处理计划不匹配");
+        }
+        const result = deps.cases.confirmCleanupPlan(planId, now());
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.confirm",
+          payload: { planId, inventoryDigest: value.inventoryDigest },
+          result,
+        });
+        return result;
+      } catch (error) {
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.confirm",
+          payload: { ...(planId === undefined ? {} : { planId }) },
+          result: { status: "failed", error: cleanupError(error) },
+        });
+        throw error;
+      }
+    },
+
+    cancel(payload: unknown): CaseCleanupCancellationResult {
+      let planId: string | undefined;
+      try {
+        planId = cleanupPlanId(payload);
+        requirePlan(planId);
+        const result = deps.cases.cancelCleanupPlan(planId, now());
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.cancel",
+          payload: { planId },
+          result,
+        });
+        return result;
+      } catch (error) {
+        deps.audit.append({
+          actor: "ui",
+          action: "case.cleanup.cancel",
+          payload: { ...(planId === undefined ? {} : { planId }) },
+          result: { status: "failed", error: cleanupError(error) },
+        });
+        throw error;
+      }
+    },
+  };
+}
 
 export interface SearchResult {
   key: string;
@@ -3690,6 +3890,7 @@ export function registerIpcHandlers(
     selectImportDirectory: options.selectDataBackupImportDirectory,
     onImported: syncMcp,
   });
+  const caseCleanup = createCaseCleanupHandlers({ cases, audit, dataBackup });
 
   ipcMain.handle("ticket.searchLocal", (_e, payload: unknown) => handlers.searchLocal(payload));
   ipcMain.handle("ticket.searchJira", (_e, payload: unknown) => handlers.searchJira(payload));
@@ -3763,6 +3964,11 @@ export function registerIpcHandlers(
   ipcMain.handle("logDownload.delete", (_e, payload: unknown) => logDownload.delete(payload));
   ipcMain.handle("dataBackup.export", () => dataBackup.export());
   ipcMain.handle("dataBackup.import", () => dataBackup.import());
+  ipcMain.handle("case.cleanup.preview", (_e, payload: unknown) => caseCleanup.preview(payload));
+  ipcMain.handle("case.cleanup.pending", () => caseCleanup.pending());
+  ipcMain.handle("case.cleanup.create", (_e, payload: unknown) => caseCleanup.create(payload));
+  ipcMain.handle("case.cleanup.confirm", (_e, payload: unknown) => caseCleanup.confirm(payload));
+  ipcMain.handle("case.cleanup.cancel", (_e, payload: unknown) => caseCleanup.cancel(payload));
   ipcMain.handle("dataLifecycle.workspaceCleanup.pending", () => dataLifecycle.pendingWorkspaceCleanup());
   ipcMain.handle("dataLifecycle.workspaceCleanup.confirm", (_e, payload: unknown) => {
     const value = payload as { planId?: unknown; itemIds?: unknown; confirmed?: unknown };

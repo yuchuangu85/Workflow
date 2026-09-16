@@ -54,13 +54,13 @@
 
 ## 3. 测量与门禁
 
-| 项 | 当前状态 |
-| --- | --- |
-| Node core 基准 | 已实现 5,000 tickets × 100 条件筛选、5 MiB 日志分析、400 TS files / 16,400 symbols 索引；2 warmups + 7 samples，使用 median、baseline 与 absolute budget fail closed。 |
-| 证据 | 输出 JSON 包含 Git revision、Node/V8、OS、CPU、raw samples 与比较结果；`.github/workflows/performance.yml` 已配置为在 Ubuntu/Node 22 构建、执行并上传 artifact；尚无 hosted run 证据。 |
-| 埋点 | 交互链路计时入开发日志（traceId 贯通），P95 由日志分册指标面板汇总；未以当前 core gate 替代 UI 性能证据。 |
-| 兼容性测试 | CI 已有 Linux production-renderer smoke；三平台 E2E 与发版前完整矩阵仍未接入。 |
-| 降级声明 | 超预算项必须降级并明示（如超大仓仅符号索引），不得静默变慢。 |
+| 项             | 当前状态                                                                                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node core 基准 | 已实现 5,000 tickets × 100 条件筛选、5 MiB 日志分析、400 TS files / 16,400 symbols 索引；2 warmups + 7 samples，使用 median、baseline 与 absolute budget fail closed。                                                |
+| 证据           | 输出 JSON 包含 Git revision、Node/V8、OS、CPU、raw samples、baseline provenance 与比较结果；`.github/workflows/performance.yml` 固定 Ubuntu 24.04 / Node 22.23.2，成功或失败都会上传 artifact；尚无 hosted run 证据。 |
+| 埋点           | 交互链路计时入开发日志（traceId 贯通），P95 由日志分册指标面板汇总；未以当前 core gate 替代 UI 性能证据。                                                                                                             |
+| 兼容性测试     | CI 已有 Linux production-renderer smoke；三平台 E2E 与发版前完整矩阵仍未接入。                                                                                                                                        |
+| 降级声明       | 超预算项必须降级并明示（如超大仓仅符号索引），不得静默变慢。                                                                                                                                                          |
 
 ---
 

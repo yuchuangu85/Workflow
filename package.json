@@ -11,6 +11,7 @@
     "dev:cli": "pnpm --filter @jira/app-main dev:cli",
     "dev:electron": "pnpm --filter @jira/app-main dev:electron",
     "test": "pnpm -r test",
+    "performance": "node --test benchmarks/performance/compare.test.mjs && node scripts/performance-gate.mjs",
     "lint": "pnpm -r lint && eslint scripts/validate-docs.mjs",
     "typecheck": "pnpm -r typecheck",
     "docs:check": "node scripts/validate-docs.mjs",

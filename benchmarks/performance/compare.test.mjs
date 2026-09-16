@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import test from "node:test";
+import { runPerformanceGate } from "../../scripts/performance-gate.mjs";
 import { compareMeasurements } from "./compare.mjs";
 
 const baseline = {
@@ -62,3 +66,194 @@ test("rejects malformed committed budgets", () => {
     /Invalid performance budget/,
   );
 });
+
+const provenance = {
+  sourceCommit: "36fd04af940e08f55ba48b798a35d8f981f9d774",
+  operatingSystem: "unrecorded",
+  nodeVersion: "unrecorded",
+  cpuModel: "unrecorded",
+  evidence: "not-retained",
+};
+
+function gateBaseline(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    recordedOn: "2026-09-16",
+    scope: "Node core workload regression fixture",
+    provenance,
+    benchmarks: {
+      core: { baselineMs: 100, absoluteBudgetMs: 250, maxRegressionRatio: 2 },
+    },
+    ...overrides,
+  };
+}
+
+function withTemporaryDirectory(run) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-performance-test-"));
+  try {
+    return run(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function readArtifact(file) {
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+test("accepts the pnpm argument separator", () =>
+  withTemporaryDirectory((root) => {
+    const baselineFile = path.join(root, "baseline.json");
+    const output = path.join(root, "separator.json");
+    fs.writeFileSync(baselineFile, JSON.stringify(gateBaseline()));
+
+    const result = runPerformanceGate(["--", "--baseline", baselineFile, "--output", output], {
+      spawnWorkload: () => ({
+        status: 0,
+        signal: null,
+        stdout: JSON.stringify({
+          schemaVersion: 1,
+          measurements: [{ id: "core", medianMs: 125 }],
+        }),
+        stderr: "",
+      }),
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(readArtifact(output).comparison.passed, true);
+  }));
+
+test("writes a JSON artifact when argument parsing fails", () =>
+  withTemporaryDirectory((root) => {
+    const output = path.join(root, "argument-failure.json");
+    const result = runPerformanceGate(["--output", output, "--unknown"]);
+
+    assert.equal(result.exitCode, 1);
+    assert.equal(readArtifact(output).failure.phase, "arguments");
+  }));
+
+test("writes JSON artifacts for baseline read and parse failures", () =>
+  withTemporaryDirectory((root) => {
+    const missingOutput = path.join(root, "missing.json");
+    runPerformanceGate([
+      "--baseline",
+      path.join(root, "does-not-exist.json"),
+      "--output",
+      missingOutput,
+    ]);
+    assert.equal(readArtifact(missingOutput).failure.phase, "baseline-read");
+
+    const malformedBaseline = path.join(root, "malformed-baseline.json");
+    const malformedOutput = path.join(root, "malformed.json");
+    fs.writeFileSync(malformedBaseline, "{not json}\n");
+    runPerformanceGate(["--baseline", malformedBaseline, "--output", malformedOutput]);
+    assert.equal(readArtifact(malformedOutput).failure.phase, "baseline-parse");
+  }));
+
+test("rejects unsafe provenance without echoing unvalidated metadata", () =>
+  withTemporaryDirectory((root) => {
+    const baselineFile = path.join(root, "baseline.json");
+    const output = path.join(root, "invalid-provenance.json");
+    fs.writeFileSync(
+      baselineFile,
+      JSON.stringify(
+        gateBaseline({ provenance: { ...provenance, evidence: "line one\nline two" } }),
+      ),
+    );
+
+    runPerformanceGate(["--baseline", baselineFile, "--output", output]);
+    const artifact = readArtifact(output);
+    assert.equal(artifact.failure.phase, "baseline-validation");
+    assert.equal(artifact.baseline.provenance, null);
+  }));
+
+test("writes a failure artifact and carries validated provenance when the runner throws", () =>
+  withTemporaryDirectory((root) => {
+    const baselineFile = path.join(root, "baseline.json");
+    const output = path.join(root, "runner-exception.json");
+    fs.writeFileSync(baselineFile, JSON.stringify(gateBaseline()));
+
+    const result = runPerformanceGate(["--baseline", baselineFile, "--output", output], {
+      spawnWorkload() {
+        throw new Error("synthetic runner exception");
+      },
+    });
+    const artifact = readArtifact(output);
+    assert.equal(result.exitCode, 1);
+    assert.equal(artifact.failure.phase, "runner");
+    assert.equal(artifact.failure.message, "synthetic runner exception");
+    assert.deepEqual(artifact.baseline.provenance, provenance);
+  }));
+
+test("writes a failure artifact when runner JSON cannot be parsed", () =>
+  withTemporaryDirectory((root) => {
+    const baselineFile = path.join(root, "baseline.json");
+    const output = path.join(root, "runner-parse.json");
+    fs.writeFileSync(baselineFile, JSON.stringify(gateBaseline()));
+
+    runPerformanceGate(["--baseline", baselineFile, "--output", output], {
+      spawnWorkload: () => ({
+        status: 0,
+        signal: null,
+        stdout: "not json",
+        stderr: "synthetic parser context",
+      }),
+    });
+    const artifact = readArtifact(output);
+    assert.equal(artifact.failure.phase, "runner-output-parse");
+    assert.equal(artifact.runnerEvidence.stdout, "not json");
+    assert.equal(artifact.runnerEvidence.stderr, "synthetic parser context");
+  }));
+
+test("successful gate evidence includes validated baseline provenance", () =>
+  withTemporaryDirectory((root) => {
+    const baselineFile = path.join(root, "baseline.json");
+    const output = path.join(root, "success.json");
+    fs.writeFileSync(baselineFile, JSON.stringify(gateBaseline()));
+
+    const result = runPerformanceGate(["--baseline", baselineFile, "--output", output], {
+      spawnWorkload: () => ({
+        status: 0,
+        signal: null,
+        stdout: JSON.stringify({
+          schemaVersion: 1,
+          measurements: [{ id: "core", medianMs: 125 }],
+        }),
+        stderr: "",
+      }),
+    });
+    const artifact = readArtifact(output);
+    assert.equal(result.exitCode, 0);
+    assert.equal(artifact.comparison.passed, true);
+    assert.deepEqual(artifact.baseline.provenance, provenance);
+  }));
+
+test("retains parsed measurements when comparison throws", () =>
+  withTemporaryDirectory((root) => {
+    const baselineFile = path.join(root, "baseline.json");
+    const output = path.join(root, "comparison-failure.json");
+    fs.writeFileSync(
+      baselineFile,
+      JSON.stringify(
+        gateBaseline({
+          benchmarks: {
+            core: { baselineMs: 0, absoluteBudgetMs: 250, maxRegressionRatio: 2 },
+          },
+        }),
+      ),
+    );
+
+    runPerformanceGate(["--baseline", baselineFile, "--output", output], {
+      spawnWorkload: () => ({
+        status: 0,
+        signal: null,
+        stdout: JSON.stringify({
+          schemaVersion: 1,
+          measurements: [{ id: "core", medianMs: 125 }],
+        }),
+        stderr: "",
+      }),
+    });
+    const artifact = readArtifact(output);
+    assert.equal(artifact.failure.phase, "comparison");
+    assert.deepEqual(artifact.measurements, [{ id: "core", medianMs: 125 }]);
+  }));

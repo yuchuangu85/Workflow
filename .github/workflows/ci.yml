@@ -37,14 +37,16 @@ jobs:
         run: ./node_modules/.bin/pnpm docs:check
       - name: Lint
         run: ./node_modules/.bin/pnpm lint
-      - name: Typecheck
+      - name: Build workspace in dependency order
+        run: |
+          rm -rf packages/*/dist
+          ./node_modules/.bin/pnpm -r --sort --if-present build
+      - name: Typecheck against fresh workspace outputs
         run: ./node_modules/.bin/pnpm typecheck
       - name: Test
         run: ./node_modules/.bin/pnpm test
       - name: Test with coverage
         run: ./node_modules/.bin/pnpm -r --if-present test:coverage
-      - name: Build
-        run: ./node_modules/.bin/pnpm -r --if-present build
       - name: Electron production renderer smoke (Linux)
         run: xvfb-run -a ./node_modules/.bin/pnpm --filter @jira/app-main test:electron-smoke
       - name: Evaluation checks and fixture gates

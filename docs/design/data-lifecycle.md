@@ -11,18 +11,18 @@
 
 ## 1. 数据对象 × 生命周期总表
 
-| 数据对象                       | 保留期（默认）       | 清理机制                             | 删除方式                                          |
-| ------------------------------ | -------------------- | ------------------------------------ | ------------------------------------------------- |
-| 开发日志                       | 7 天 / 500MB         | 自动（logs.rotation 定时）           | 手动可提前                                        |
-| 业务审计（SQLite）             | 永久                 | 手动                                 | 按任务归档导出后清理（90 天未活跃提示，不自动删） |
-| 工单数据（TICKET 库）          | 永久                 | 手动                                 | 按筛选范围删除 + 确认                             |
-| 任务工作区（workspaces/<key>） | 任务终态后 **30 天** | 自动（workspace.cleanup 每日）+ 手动 | 到期提示后清理；可设为立即                        |
-| 仓库 clone 副本                | 随仓库配置           | 手动                                 | 删除配置时提示（本地目录不受影响）                |
-| 报告（reports/）               | 永久                 | 手动                                 | 用户产出，永不自动删                              |
-| 案例库                         | 永久（降权不删除）   | 手动                                 | 导出备份后批量清理（180 天未命中 + 人工确认）     |
-| 升级备份（backups/）           | 最近 3 版            | 自动（超出版本数删最旧）             | 手动                                              |
-| 诊断包                         | 手动                 | 手动                                 | 导出时提示含敏感信息                              |
-| 筛选器/偏好                    | 永久                 | 手动                                 | 删除确认（Skill 有回收站；筛选器直接删除）        |
+| 数据对象                       | 保留期（默认）                                  | 清理机制                             | 删除方式                                                                                     |
+| ------------------------------ | ----------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------- |
+| 开发日志                       | 7 天 / 500MB                                    | 自动（logs.rotation 定时）           | 手动可提前                                                                                   |
+| 业务审计（SQLite）             | 永久                                            | 手动                                 | 按任务归档导出后清理（90 天未活跃提示，不自动删）                                            |
+| 工单数据（TICKET 库）          | 永久                                            | 手动                                 | 按筛选范围删除 + 确认                                                                        |
+| 任务工作区（workspaces/<key>） | 任务终态后 **30 天**                            | 自动（workspace.cleanup 每日）+ 手动 | 到期提示后清理；可设为立即                                                                   |
+| 仓库 clone 副本                | 随仓库配置                                      | 手动                                 | 删除配置时提示（本地目录不受影响）                                                           |
+| 报告（reports/）               | 永久                                            | 手动                                 | 用户产出，永不自动删                                                                         |
+| 案例库                         | 仅 stale `needs_review` / `excluded` 可手动清理 | 手动                                 | 完整数据备份后创建 exact inventory plan；确认 digest 后删除，`builtin` / active 永不进入候选 |
+| 升级备份（backups/）           | 最近 3 版                                       | 自动（超出版本数删最旧）             | 手动                                                                                         |
+| 诊断包                         | 手动                                            | 手动                                 | 导出时提示含敏感信息                                                                         |
+| 筛选器/偏好                    | 永久                                            | 手动                                 | 删除确认（Skill 有回收站；筛选器直接删除）                                                   |
 
 ---
 
@@ -30,17 +30,18 @@
 
 ### 2.1 自动清理（定时任务）
 
-| job | 周期 | 当前动作 |
-| --- | --- | --- |
-| logs.rotation | 每日 + 20MB 触发 | 轮转 + 7 天/500MB 清理（已有）。 |
-| workspace.cleanup | 每日 | 对超保留期的终态工作区创建 durable、幂等的 pending-cleanup plan/inventory；不会直接删除。 |
+| job               | 周期             | 当前动作                                                                                                                              |
+| ----------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| logs.rotation     | 每日 + 20MB 触发 | 日志生命周期读取 `logging.retentionDays` / `logging.maxDirMb`；仅托管 `.log` 普通文件进入自动清理，目录、符号链接和非日志文件受保护。 |
+| workspace.cleanup | 每日             | 对超保留期的终态工作区创建 durable、幂等的 pending-cleanup plan/inventory；不会直接删除。                                             |
 
 每个 pending plan 记录 exact ID、路径、fingerprint、计划时间、取消/失败/supersession、确认尝试和 journal identity。确认 API 会重新校验当前 exact plan、完整待清理集合、任务不在运行态、托管归属和路径边界；失败会基于同一 journal 恢复，而不会重复成功步骤。
 
 ### 2.2 手动清理
 
-- 设置页「存储管理」：各对象体积占比视图 + 清理按钮（逐类确认、显示将释放空间）。
-- 审计归档：导出该任务审计 JSON → 标记已归档 → 删除原行（归档文件保留）。
+- 已实现：workspace 的 pending-cleanup plan，以及案例的“完整数据备份 → exact inventory plan → 显式确认/取消”流程。
+- planned：设置页「存储管理」的各对象体积占比视图、逐类清理按钮与可释放空间预览。
+- planned：审计归档（导出该任务审计 JSON → 标记已归档 → 删除原行，归档文件保留）。
 
 ### 2.3 彻底清除（合规）
 
@@ -62,16 +63,18 @@
 
 ## 4. 配置归属
 
-- 根级 config Schema 已提供 `dataLifecycle`：`autoCleanup`、`workspaceRetentionDays`、`backupsKeep` 与 `eraseConfirmationPhrase`；类型、默认值和危险形状校验已接入。
-- 运行时会解析这些值、调度非 workspace 的 retention，并为 workspace 生成待确认计划。`autoCleanup` 不是绕过确认的删除开关。
-- 仍缺日志、附件、索引、报告、案例、审计和工单等全部数据类型的生产 lifecycle adapter；也缺存储管理页、容量视图与逐类清理入口。
+- 根级 config Schema 已提供 `dataLifecycle`：`autoCleanup`、`workspaceRetentionDays`、`backupsKeep` 与 `eraseConfirmationPhrase`；类型、默认值和危险形状校验已接入。日志由同一运行时读取 `logging.retentionDays` / `logging.maxDirMb`。
+- 运行时会为 logs、workspace、backups 和 tickets 构造当前 policy；`autoCleanup` 不是绕过 workspace/case 显式确认的删除开关。
+- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；仍缺 attachments、indexes、reports、audit、repository clones、diagnostics、preferences 等的统一 production lifecycle adapter，也缺存储管理页、容量视图与逐类清理入口。
 
 ---
 
 ## 5. 验收状态
 
 - [ ] 总表 10 类对象保留期全部配置化并生效。
+- [x] logs lifecycle 以 `logging.retentionDays` / `logging.maxDirMb` 清理托管 `.log` 普通文件；目录、符号链接和非日志文件不会自动删除。
 - [x] `workspace.cleanup` 创建 durable 待清理计划；设置页展示 exact inventory，并经显式确认才删除。
+- [x] 案例清理先完成完整数据备份，再创建 exact inventory plan；确认时重验 digest，`builtin` / active 案例受保护。
 - [x] 运行中任务工作区受保护，路径/托管归属也会在确认时重验。
 - [x] 「抹除所有数据」已有预览、主进程确认短语、审计、持久化 journal 和失败恢复；未把本地测试当作生产恢复演练。
 - [ ] 存储管理页体积视图与逐类清理可用。

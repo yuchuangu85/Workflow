@@ -4,18 +4,18 @@
 >
 > 状态：测试设计清单（部分已实现）　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
 >
-> 实现校准（2026-09-16）：仓库以 Vitest 为主，已有本地 MCP stdio、Jira WireMock-equivalent 与 Git fixture，并新增 Playwright Electron production-renderer smoke。该 smoke 只覆盖从构建目录启动、preload bridge 和导航到设置页；它不等价于主流程 E2E、安装包升级、三平台验收或真实远端协议认证。真实 Codex/Claude provider E2E 只会在专用 opt-in 开关与专用凭据同时提供时运行，默认跳过。
+> 实现校准（2026-09-16）：仓库以 Vitest 为主，已有本地 MCP stdio、Jira WireMock-equivalent 与 Git fixture，并新增 Playwright `_electron` production-renderer smoke。该 smoke 从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航和设置页；它不等价于主流程 E2E、安装包升级、三平台验收或真实远端协议认证。案例清理另有 storage / main-process / Settings 三层定向回归：备份取消或失败不创建 plan、digest 漂移拒绝删除、`builtin` / active 受保护、renderer 仅显示候选 ID 与状态。真实 Codex/Claude provider E2E 只会在专用 opt-in 开关与专用凭据同时提供时运行，默认跳过。
 
 ---
 
 ## 1. 测试分层与运行位置
 
-| 层 | 框架 | 运行 | 前置 mock / 当前边界 |
-| --- | --- | --- | --- |
-| 单元 | vitest | 每次提交 CI | 无（纯函数）。 |
-| 集成 | vitest + 本地 fixture | 当前按 package 测试执行 | MCP stdio fixture 覆盖协商、分段/畸形响应、429、crash/restart；Jira fixture 覆盖顺序响应、429、畸形 JSON、断流和 same-port restart；Git fixture 覆盖 clone、commit、hook/push rejection。 |
-| E2E | Playwright `_electron` | CI Linux/Xvfb；本地可运行 | 仅构建目录的 `file://` renderer smoke：首窗口、`mxBridge`、主导航和设置页。完整场景仍 planned。 |
-| AI 评测 | eval CLI + fixture | 当前 CI 的 evaluation gate | 确定性 builtin fixture；不代表真实 provider 评测。 |
+| 层      | 框架                   | 运行                       | 前置 mock / 当前边界                                                                                                                                                                      |
+| ------- | ---------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 单元    | vitest                 | 每次提交 CI                | 无（纯函数）。                                                                                                                                                                            |
+| 集成    | vitest + 本地 fixture  | 当前按 package 测试执行    | MCP stdio fixture 覆盖协商、分段/畸形响应、429、crash/restart；Jira fixture 覆盖顺序响应、429、畸形 JSON、断流和 same-port restart；Git fixture 覆盖 clone、commit、hook/push rejection。 |
+| E2E     | Playwright `_electron` | CI Linux/Xvfb；本地可运行  | 仅构建目录的 `file://` renderer smoke：首窗口、`mxBridge`、主导航和设置页。完整场景仍 planned。                                                                                           |
+| AI 评测 | eval CLI + fixture     | 当前 CI 的 evaluation gate | 确定性 builtin fixture；不代表真实 provider 评测。                                                                                                                                        |
 
 ---
 
@@ -98,19 +98,21 @@
 | E2E-07 | Skill 管理            | 创建→测试渲染→删除内置→恢复                                   | 全操作生效              |
 | E2E-08 | 断点续跑              | 流程中途杀客户端重启                                          | 节点状态与记录流恢复    |
 
-当前新增的 `packages/app-main/e2e/electron-smoke.ts` 是独立的 build-tree smoke，不是上表的任一完整业务场景：它不设 `MX_WEB_URL`，经 Playwright `_electron` 启动 `packages/app-main/dist/main.js`，在临时 `HOME` / `MX_AGENT_HOME` 中验证 production `file://` renderer、`window.mxBridge`、主导航和“设置”导航，最后关闭应用并删除测试拥有的临时目录。CI 使用 Linux 的 `xvfb-run` 运行该脚本。
+当前新增的 `packages/app-main/e2e/electron-smoke.ts` 是独立的 build-tree smoke，不是上表的任一完整业务场景：它不设 `MX_WEB_URL`，经 Playwright `_electron` 启动 `packages/app-main/dist/main.js`，在临时 `HOME` / `MX_AGENT_HOME` 中验证 production `file://` renderer、`window.mxBridge` 的 `protocol.version` roundtrip、主导航和“设置”导航，最后关闭应用并删除测试拥有的临时目录。CI 使用 Linux 的 `xvfb-run` 运行该脚本。
+
+案例清理的定向回归位于 `packages/core-storage/test/case-lifecycle.test.ts`、`packages/app-main/test/case-cleanup-handlers.test.ts` 和 `packages/app-ui/test/SettingsPage-case-cleanup.test.tsx`：覆盖 durable plan、backup gate、exact inventory digest、取消/重复确认、`builtin` / active 保护和 renderer 隐私边界。
 
 ---
 
 ## 5. 测试数据与 fixtures
 
-| 项 | 内容 |
-| --- | --- |
-| 合成日志集 | 7 域各 5 份特征日志（与 P2-11 L1 评测集共用）。 |
-| 小源码仓 fixture | `test-fixtures/git` 可创建临时 repo、bare remote、clone、commit 与 hook/push rejection。 |
-| Jira fixture | `test-fixtures/jira` 是无额外依赖的 WireMock-equivalent：路由、顺序响应、429、畸形 JSON、chunk、断流与同端口重启。 |
-| MCP fixture | `test-fixtures/mcp` 提供 stdio stub：协议版本、tool catalog、partial 输出、畸形 JSON、429、crash/restart 与持久 state。 |
-| LLM mock | 确定性回复 + 延迟/失败注入；真实 Codex/Claude E2E 必须显式 opt-in 并提供独立凭据。 |
+| 项               | 内容                                                                                                                    |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| 合成日志集       | 7 域各 5 份特征日志（与 P2-11 L1 评测集共用）。                                                                         |
+| 小源码仓 fixture | `test-fixtures/git` 可创建临时 repo、bare remote、clone、commit 与 hook/push rejection。                                |
+| Jira fixture     | `test-fixtures/jira` 是无额外依赖的 WireMock-equivalent：路由、顺序响应、429、畸形 JSON、chunk、断流与同端口重启。      |
+| MCP fixture      | `test-fixtures/mcp` 提供 stdio stub：协议版本、tool catalog、partial 输出、畸形 JSON、429、crash/restart 与持久 state。 |
+| LLM mock         | 确定性回复 + 延迟/失败注入；真实 Codex/Claude E2E 必须显式 opt-in 并提供独立凭据。                                      |
 
 ---
 

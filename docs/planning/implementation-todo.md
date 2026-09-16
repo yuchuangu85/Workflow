@@ -349,8 +349,11 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 ### TODO-P2-02 实现案例库和长期记忆治理
 
 - [x] 建立种子案例、任务完成蒸馏、质量评分和向量检索。验证（2026-09-16）：21 个内置脱敏种子案例在启动时幂等写入；TaskRunner 仅持久化经 fail-closed 脱敏的验证完成摘要；召回固定 Top-K 3 / 相似度阈值 0.6；质量、仲裁影响、拒绝归因与向量检索回归均覆盖于 `task-runner.test.ts`、`case-library.test.ts` 与 `toolbox-storage.test.ts`。
-- [ ] 实现过期、污染、降权、清理、备份和恢复任务。
+- [x] 实现过期命中、污染/矛盾、降权和待复核治理；完整数据备份已包含 `case_summary`。案例清理先创建持久化 exact inventory 计划，完成备份后才允许显式确认或取消；确认时复算 digest，`builtin` 和 active 案例不会删除。
+- [ ] 完成通用 `cases` lifecycle adapter、案例库运营指标/管理视图，以及真实生产备份恢复演练。
 - [x] 案例召回进入 Router/Arbitrator，并记录命中和影响证据。
+
+**本地验证（2026-09-16）：** `pnpm --filter @jira/core-storage test`（7 files / 34 tests）、`pnpm --filter @jira/app-main exec vitest run test/case-cleanup-handlers.test.ts test/data-lifecycle-runtime.test.ts`（19 tests）和 `pnpm --filter @jira/app-ui test -- SettingsPage-case-cleanup.test.tsx`（30 files / 185 tests）通过。以上为本地实现证据，不替代生产恢复演练。
 
 **关联：** `case-library-governance.md`
 
@@ -382,11 +385,16 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 ### TODO-P2-05 完成数据生命周期和资源预算
 
 - [x] 将 `dataLifecycle` 和 `budgets` 加入 Schema、类型、迁移和运行时逻辑。
-- [ ] 实现日志、附件、索引、报告、案例和审计数据的保留与删除任务。
+- [x] 将 `logging.retentionDays` / `logging.maxDirMb` 接入 logs lifecycle policy；只清理日志目录直属的托管 `.log` 普通文件，拒绝目录、符号链接和非日志文件。
+- [x] 实现 workspace 的 durable pending-cleanup plan，以及备份前置、exact-inventory 的案例手动清理。
+- [ ] 实现 attachments、indexes、reports、audit、tickets、repository clones、diagnostics、preferences 等其余对象的统一保留/删除 adapter 与存储容量视图。
+- [x] 对低磁盘水位、源码索引 RSS 和 LLM context 建立已接入的预算行为。
+- [ ] 对主/渲染进程内存 watchdog、网络速率、附件/日志 admission、200MB 流式日志解析及所有对象的软限/硬限行为完成统一执行和端到端验证。
 - [x] 实现“抹除全部数据”、预览、审计和失败恢复。
-- [ ] 对磁盘、内存、网络、LLM 上下文落实软限/硬限行为。
 
-**验证证据（2026-09-15）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。`@jira/data-lifecycle` 18 项测试和 app-main 集成测试通过。所有数据类型的生产删除端口，以及内存、网络、LLM 上下文预算仍未完成。
+**验证边界（2026-09-16）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。logs、workspace 和 cases 的当前实现有定向自动化覆盖；其余对象 lifecycle adapter、内存/网络统一预算和生产环境恢复仍未完成。
+
+**本地验证（2026-09-16）：** `pnpm --filter @jira/data-lifecycle test`（18 tests）、`pnpm --filter @jira/core-storage test`（34 tests）和 app-main lifecycle/case-cleanup 定向测试（19 tests）通过；data-lifecycle 与 core-storage 的 lint/typecheck 也通过。真实磁盘、内存、网络和恢复环境仍需独立验收。
 
 **关联：** `data-lifecycle.md`、`resource-budgets.md`
 
@@ -421,13 +429,13 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 将核心包 coverage threshold 从 0 改为文档要求，并补足分支覆盖。
 - [x] 修复 UI 测试中的 React `act(...)` 警告，增加首次加载调用次数断言。
 - [ ] 增加安全、并发、重启、路径、网络失败和真实协议契约测试。
-- [ ] 完整 Playwright Electron E2E 业务场景仍未完成。已于 2026-09-16 新增 Playwright production-renderer smoke：从构建目录启动 `file://` Electron，验证 preload bridge、主导航与设置页；MCP stub、Jira WireMock-equivalent 与本地 Git fixture 也已覆盖协议协商、畸形/分段响应、429、重启与 Git hook。该 smoke 不替代审批/任务主路径、安装包或三平台验收。
+- [ ] 完整 Playwright Electron E2E 业务场景仍未完成。已于 2026-09-16 新增 Playwright `_electron` production-renderer smoke：从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航和设置页；MCP stub、Jira WireMock-equivalent 与本地 Git fixture 也已覆盖协议协商、畸形/分段响应、429、重启与 Git hook。该 smoke 不替代审批/任务主路径、安装包或三平台验收。
 - [x] CI workflow 已在无 `dist` 的干净 checkout 中装配 docs、lint、typecheck、test、coverage、build 与 Linux/Xvfb Electron smoke；尚无 GitHub hosted run 证据，不能标记为 hosted CI 通过。
 - [x] 禁止脚本通过 `|| true` 吞掉编译、打包或 smoke test 失败。
 
-**验证证据（2026-09-15）：** 核心包 coverage threshold 已从 0 提升为非零基线；`task-core/src/fsm.ts`、`shared-telemetry/src/redact.ts`、`agent-runtime/src/match.ts`、`agent-runtime/src/router.ts`、`skill-engine/src/render.ts` 均达到四项 100%。新增 FileSink 实时监听、logger 双写/trace 注入、span 文件映射和 crash-test 原子 marker 回归后，`pnpm -r --if-present test:coverage` 全量通过；当前 app-main 为 statements 85.74%、branches 73.68%、functions 90.11%、lines 85.74%，shared-telemetry 为 statements/lines 95.21%、branches 87.40%、functions 100%。
+**验证证据（2026-09-16）：** 核心包 coverage threshold 已从 0 提升为非零基线；`task-core/src/fsm.ts`、`shared-telemetry/src/redact.ts`、`agent-runtime/src/match.ts`、`agent-runtime/src/router.ts`、`skill-engine/src/render.ts` 均达到四项 100%。`pnpm -r --if-present test:coverage` 当前工作树全量通过；app-main 为 statements/lines 86.19%、branches 73.84%、functions 90.86%，shared-telemetry 为 statements/lines 95.21%、branches 87.40%、functions 100%。
 
-app-ui 29 个文件 177 项全量测试通过，完整输出中的 React `act(...)` warning 已从 35 次降为 0；AgentPage 首次 `agent.list`/`applicationSkill.list`、SkillPage 首次 `skill.list`/`skillRoot.list`/`applicationSkill.list`、FlowPage 首次 task/timeline 读取均有精确调用次数断言，操作后刷新也禁止重复调用。
+`pnpm test` 当前工作树全量通过；app-main 为 75 个测试文件、456 通过、1 个设计性 skip，app-ui 为 30 个文件、185 项通过。完整输出中的 React `act(...)` warning 已从 35 次降为 0；AgentPage 首次 `agent.list`/`applicationSkill.list`、SkillPage 首次 `skill.list`/`skillRoot.list`/`applicationSkill.list`、FlowPage 首次 task/timeline 读取均有精确调用次数断言，操作后刷新也禁止重复调用。
 
 **关联：** `test-case-catalog.md`、`coding-conventions.md`
 
@@ -436,9 +444,9 @@ app-ui 29 个文件 177 项全量测试通过，完整输出中的 React `act(..
 - [x] 修复 workspace `dist` 入口的干净构建顺序，禁止测试旧产物。
 - [x] 补齐 electron-builder 依赖、app-ui 产物和安装包资源。
 - [x] 提供可移植的开发启动脚本，移除固定 `/tmp` Electron 包路径和无条件不安全参数。
-- [ ] Electron 安装包升级仍需在目标安装环境完成验证。npm/npx CLI 的本地分发验证已于 2026-09-16 通过：`scripts/pack-cli.sh` 构建 18 个 tarball，在隔离临时 prefix 完成全局式安装，并从同一 artifact 离线执行 `npx`。
+- [ ] Electron 安装包升级仍需在目标安装环境完成验证。npm/npx CLI 的本地分发验证已于 2026-09-16 通过：`scripts/pack-cli.sh` 将交付 tarball 移至无关临时目录，并在不可达 registry、独立空 cache、`--offline` 条件下完成全局安装和 `npx` smoke；它不替代 Electron installer 验收。
 - [ ] 完成 macOS、Windows、Linux，以及目标 Git/Jira/MCP/LLM 版本矩阵。
-- [ ] 完整发版性能门禁仍未完成。已于 2026-09-16 建立 Ubuntu Node core 性能 gate（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引）并上传 JSON evidence；未覆盖 Electron UI、安装包或三平台发布路径。
+- [ ] 完整发版性能门禁仍未完成。已配置 Ubuntu 24.04 / Node 22.23.2 的 Node core 性能 gate（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引），无论成功或失败都写 JSON evidence；尚无 hosted run，且未覆盖 Electron UI、安装包或三平台发布路径。
 
 **关联：** `performance-compatibility.md`、`development-plan.md`
 

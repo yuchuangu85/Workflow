@@ -225,4 +225,23 @@ export const MIGRATIONS: string[] = [
     "CREATE INDEX idx_case_summary_signature ON case_summary(evidence_signature);",
     "CREATE INDEX idx_case_summary_governance ON case_summary(status, weight, last_hit_at);",
   ].join("\n"),
+  // v10（P2-02）：案例清理必须先持久化 exact inventory，再显式确认或取消。
+  [
+    "CREATE TABLE case_cleanup_plan (",
+    "  id TEXT PRIMARY KEY,",
+    "  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'cancelled', 'completed')),",
+    "  stale_days INTEGER NOT NULL CHECK(stale_days >= 1),",
+    "  cutoff_at TEXT NOT NULL,",
+    "  inventory_json TEXT NOT NULL,",
+    "  inventory_digest TEXT NOT NULL,",
+    "  created_at TEXT NOT NULL,",
+    "  cancelled_at TEXT,",
+    "  confirmed_at TEXT,",
+    "  deleted_ids_json TEXT NOT NULL DEFAULT '[]',",
+    "  deleted_count INTEGER NOT NULL DEFAULT 0 CHECK(deleted_count >= 0),",
+    "  last_checked_at TEXT,",
+    "  last_observed_digest TEXT",
+    ");",
+    "CREATE INDEX idx_case_cleanup_plan_status_created ON case_cleanup_plan(status, created_at DESC);",
+  ].join("\n"),
 ];

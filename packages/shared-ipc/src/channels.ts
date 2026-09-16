@@ -186,6 +186,13 @@ export const CHANNELS = {
     export: "dataBackup.export",
     import: "dataBackup.import",
   },
+  caseCleanup: {
+    preview: "case.cleanup.preview",
+    pending: "case.cleanup.pending",
+    create: "case.cleanup.create",
+    confirm: "case.cleanup.confirm",
+    cancel: "case.cleanup.cancel",
+  },
   dataLifecycle: {
     pendingWorkspaceCleanup: "dataLifecycle.workspaceCleanup.pending",
     confirmWorkspaceCleanup: "dataLifecycle.workspaceCleanup.confirm",
@@ -199,6 +206,73 @@ export const CHANNELS = {
   },
   diag: { export: "diag.export" },
 } as const;
+
+export interface CaseCleanupInventoryItemView {
+  id: string;
+  source: "auto" | "manual";
+  status: "excluded" | "needs_review";
+  updatedAt: string;
+}
+
+export interface CaseCleanupPreviewRequest {
+  staleDays?: number;
+}
+
+export interface CaseCleanupPreviewResponse {
+  staleDays: number;
+  cutoffAt: string;
+  inventory: CaseCleanupInventoryItemView[];
+  inventoryDigest: string;
+  eligibleCount: number;
+}
+
+export interface CaseCleanupPlanView extends CaseCleanupPreviewResponse {
+  id: string;
+  status: "pending" | "cancelled" | "completed";
+  createdAt: string;
+  cancelledAt: string | null;
+  confirmedAt: string | null;
+  deletedIds: string[];
+  deletedCount: number;
+  lastCheckedAt: string | null;
+  lastObservedDigest: string | null;
+}
+
+export type CaseCleanupCreateResponse =
+  { status: "created"; plan: CaseCleanupPlanView } | { status: "backup_cancelled" };
+
+export interface CaseCleanupConfirmRequest {
+  planId: string;
+  inventoryDigest: string;
+  confirmed: true;
+}
+
+export interface CaseCleanupCancelRequest {
+  planId: string;
+}
+
+export type CaseCleanupConfirmationResponse =
+  | {
+      planId: string;
+      status: "completed" | "already_completed";
+      confirmedAt: string;
+      deletedIds: string[];
+      deletedCount: number;
+      inventoryDigest: string;
+    }
+  | { planId: string; status: "cancelled"; cancelledAt: string }
+  | {
+      planId: string;
+      status: "inventory_changed";
+      expectedDigest: string;
+      currentDigest: string;
+      currentInventory: CaseCleanupInventoryItemView[];
+      checkedAt: string;
+    };
+
+export type CaseCleanupCancellationResponse =
+  | { planId: string; status: "cancelled" | "already_cancelled"; cancelledAt: string }
+  | { planId: string; status: "already_completed"; confirmedAt: string; deletedIds: string[] };
 
 export type LogEntryKind = "log" | "span";
 

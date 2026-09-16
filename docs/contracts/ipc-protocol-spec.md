@@ -209,13 +209,28 @@ interface IpcError {
 
 ### 5.8 日志与诊断
 
-| channel                 | 请求                                                                                          | 响应                                                                      | 说明                         |
-| ----------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ---------------------------- |
-| logs.stream.subscribe   | `{ filters? }`                                                                                | `{ streamId }`                                                            | 订阅实时日志流               |
-| logs.stream.unsubscribe | `{ streamId }`                                                                                | `{ ok }`                                                                  | 取消订阅                     |
-| logs.query              | `{ filters?: { levels?, logger?, traceId?, taskId?, text?, kinds? }, range?, limit? }`          | `{ entries, truncated, scannedFiles, scannedBytes, invalidLines }`         | 有界、再次脱敏的历史日志查询 |
-| logs.ingestRenderer     | `{ module, level, message, meta?, traceId?, spanId?, parentSpanId?, taskId? }`                  | `{ ok, entry }`                                                           | 受限 Renderer 结构化日志写入 |
-| diag.export             | `{}`                                                                                          | `{ path, format, manifestEntry, missing }`                                 | 本地脱敏 ZIP 诊断包           |
+| channel                 | 请求                                                                                   | 响应                                                               | 说明                         |
+| ----------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------- |
+| logs.stream.subscribe   | `{ filters? }`                                                                         | `{ streamId }`                                                     | 订阅实时日志流               |
+| logs.stream.unsubscribe | `{ streamId }`                                                                         | `{ ok }`                                                           | 取消订阅                     |
+| logs.query              | `{ filters?: { levels?, logger?, traceId?, taskId?, text?, kinds? }, range?, limit? }` | `{ entries, truncated, scannedFiles, scannedBytes, invalidLines }` | 有界、再次脱敏的历史日志查询 |
+| logs.ingestRenderer     | `{ module, level, message, meta?, traceId?, spanId?, parentSpanId?, taskId? }`         | `{ ok, entry }`                                                    | 受限 Renderer 结构化日志写入 |
+| diag.export             | `{}`                                                                                   | `{ path, format, manifestEntry, missing }`                         | 本地脱敏 ZIP 诊断包          |
+
+### 5.9 数据备份与生命周期清理
+
+| channel                                | 请求                                           | 响应                                                                 | 说明                                                                          |
+| -------------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| dataBackup.export                      | `{}`                                           | `{ canceled, path, fileCount, excluded }`                            | 由主进程选择位置并导出完整数据备份；案例清理本身不把备份位置暴露给 renderer。 |
+| dataBackup.import                      | `{}`                                           | `{ canceled, importedFiles, mode: "merge", restartRequired }`        | 选择并校验备份后合并导入；保留本机额外数据。                                  |
+| case.cleanup.preview                   | `{ staleDays? }`                               | `{ staleDays, cutoffAt, inventory, inventoryDigest, eligibleCount }` | 仅返回候选 ID、source、status、更新时间；不返回案例正文。                     |
+| case.cleanup.pending                   | `{}`                                           | `CaseCleanupPlanView \| null`                                        | 读取重启后仍可恢复的 pending / terminal plan。                                |
+| case.cleanup.create                    | `{ staleDays? }`                               | `{ status: "created", plan } \| { status: "backup_cancelled" }`      | 先执行完整数据备份；取消或失败时不得创建 plan。                               |
+| case.cleanup.confirm                   | `{ planId, inventoryDigest, confirmed: true }` | `{ status: "completed" \| "cancelled" \| "inventory_changed", ... }` | confirmation 重算 exact inventory；digest 漂移返回冲突，禁止部分删除。        |
+| case.cleanup.cancel                    | `{ planId }`                                   | `CaseCleanupPlanView`                                                | 取消 pending plan；取消与重复请求幂等。                                       |
+| dataLifecycle.workspaceCleanup.pending | `{}`                                           | `PendingWorkspaceCleanup \| null`                                    | 读取 workspace pending-cleanup plan。                                         |
+| dataLifecycle.workspaceCleanup.confirm | `{ planId, itemIds, confirmed: true }`         | cleanup result                                                       | 重验任务状态、托管归属、路径边界和 inventory。                                |
+| dataLifecycle.workspaceCleanup.cancel  | `{ planId }`                                   | cleanup result                                                       | 取消 workspace pending-cleanup plan。                                         |
 
 ---
 
@@ -232,7 +247,7 @@ interface IpcError {
 | queue.changed                  | { queued, running }                                                                               | 队列角标                            |
 | ticket.pulled                  | { cursor, count }                                                                                 | 列表底部进度                        |
 | mcp.status_changed             | { serverId, state }                                                                               | MCP 状态灯/管理页                   |
-| logs.entry                     | `{ streamIds, entry }`                                                                              | 按订阅 ID 隔离的日志查看器实时流    |
+| logs.entry                     | `{ streamIds, entry }`                                                                            | 按订阅 ID 隔离的日志查看器实时流    |
 | filter.applied                 | { conditions }                                                                                    | 列表刷新                            |
 | task.agent_skill_activation    | { taskId, activation: { skillId?, activationId?, status, sha256?, errorCode? } }                  | 流程页 / Skill 运行摘要             |
 | task.agent_skill_tool_call     | { taskId, toolCall: { runId, callId, phase, status, skillId?, toolName?, backend?, errorCode? } } | 流程页 / Skill 运行摘要             |
@@ -360,7 +375,7 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 等待人工的任务继续占槽，暂停/中止/完成/失败会释放槽位并自动补位；配置可在 `taskQueue.maxConcurrentTasks`
 中设为 1~5。手动置顶/移除、仓库锁和 provider 信号量仍属于 `task-queue-concurrency.md` 的后续范围。
 
-历史扩展通道（`dataBackup.*`、`logDownload.*`、`repo.selectDirectory`、
+历史扩展通道（`dataBackup.*`、`case.cleanup.*`、`dataLifecycle.workspaceCleanup.*`、`logDownload.*`、`repo.selectDirectory`、
 `ticket.duplicateConfirm`、`agent.setSkillBinding`）已纳入 `CHANNELS`；`mcp.callTool`、
 `mcp.messages` 和 `skillRoot.catalog` 也已补齐注册。规划中的 config/vault/index/logs/diag
 能力仍保留在契约表中，但不会因 preload 白名单而自动获得实现权限。

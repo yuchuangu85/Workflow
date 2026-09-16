@@ -26,6 +26,11 @@ function resource(
 describe("data lifecycle policy", () => {
   it("covers all ten lifecycle classes with conservative defaults", () => {
     expect(Object.keys(DEFAULT_DATA_LIFECYCLE_POLICY.rules)).toHaveLength(10);
+    expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.logs).toMatchObject({
+      mode: "automatic",
+      retentionDays: 7,
+      maxBytes: 500 * 1024 * 1024,
+    });
     expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.reports.mode).toBe("permanent");
     expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.audit.mode).toBe("manual");
     expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.workspaces).toMatchObject({
@@ -43,7 +48,11 @@ describe("data lifecycle policy", () => {
     });
     expect(policy.autoCleanup).toBe(false);
     expect(policy.rules.workspaces.retentionDays).toBe(14);
+    expect(policy.rules.logs.mode).toBe("automatic");
     expect(policy.rules.reports.mode).toBe("permanent");
+    expect(policy.rules.cases.mode).toBe("manual");
+    expect(policy.rules.audit.mode).toBe("manual");
+    expect(policy.rules.tickets.mode).toBe("permanent");
   });
 
   it("rejects executable automatic policies without a threshold", () => {

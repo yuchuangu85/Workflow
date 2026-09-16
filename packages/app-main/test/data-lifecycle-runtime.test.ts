@@ -97,15 +97,59 @@ afterEach(() => {
 describe("data lifecycle runtime configuration", () => {
   it("uses deletion-safe defaults and package budget defaults", () => {
     const resolved = resolveLifecycleConfiguration(config(), lifecycleCore as never) as {
-      policy: { autoCleanup: boolean; rules: { workspaces: { retentionDays: number } } };
+      policy: {
+        autoCleanup: boolean;
+        rules: {
+          logs: { mode: string; retentionDays: number; maxBytes: number };
+          workspaces: { retentionDays: number };
+        };
+      };
       budgets: { freeDiskBytes: { softLimit?: number; hardLimit?: number } };
     };
     expect(resolved.policy.autoCleanup).toBe(false);
+    expect(resolved.policy.rules.logs).toMatchObject({
+      mode: "automatic",
+      retentionDays: 7,
+      maxBytes: 500 * 1024 * 1024,
+    });
     expect(resolved.policy.rules.workspaces.retentionDays).toBe(30);
     expect(resolved.budgets.freeDiskBytes).toMatchObject({
       softLimit: 2 * 1024 ** 3,
       hardLimit: 1024 ** 3,
     });
+  });
+
+  it("maps the logging retention settings into the explicit automatic log policy", () => {
+    const resolved = resolveLifecycleConfiguration(
+      config({
+        version: 1,
+        logging: { retentionDays: 14, maxDirMb: 250 },
+        dataLifecycle: { autoCleanup: true },
+      }),
+      lifecycleCore as never,
+    ) as {
+      policy: {
+        autoCleanup: boolean;
+        rules: {
+          logs: { mode: string; retentionDays: number; maxBytes: number };
+          reports: { mode: string };
+          cases: { mode: string };
+          audit: { mode: string };
+          tickets: { mode: string };
+        };
+      };
+    };
+
+    expect(resolved.policy.autoCleanup).toBe(true);
+    expect(resolved.policy.rules.logs).toEqual({
+      mode: "automatic",
+      retentionDays: 14,
+      maxBytes: 250 * 1024 * 1024,
+    });
+    expect(resolved.policy.rules.reports.mode).toBe("permanent");
+    expect(resolved.policy.rules.cases.mode).toBe("manual");
+    expect(resolved.policy.rules.audit.mode).toBe("manual");
+    expect(resolved.policy.rules.tickets.mode).toBe("permanent");
   });
 
   it("rejects semantically inverted budget thresholds", () => {
@@ -464,6 +508,104 @@ describe("data lifecycle runtime safety and recovery", () => {
     await expect(runtime.executeErasure(request)).resolves.toMatchObject({ status: "completed" });
     expect(ports.erased).toEqual(["a", "b"]);
     expect(ports.audits.filter((event) => event === "resource-erased")).toHaveLength(2);
+  });
+
+  it("deletes only expired managed log files while protecting active workspaces, unmanaged paths, and retained kinds", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-log-retention-"));
+    roots.push(root);
+    const logs = path.join(root, "logs");
+    const workspaces = path.join(root, "workspaces");
+    const reports = path.join(root, "reports");
+    const cases = path.join(root, "cases");
+    const auditRoot = path.join(root, "audit");
+    const tickets = path.join(root, "tickets");
+    const backups = path.join(root, "backups");
+    const activeWorkspace = path.join(workspaces, "MX-ACTIVE");
+    const expiredLog = path.join(logs, "main.2026-08-01.log");
+    const currentLog = path.join(logs, "main.log");
+    const unmanagedLog = path.join(root, "external.log");
+    const nonLogFile = path.join(logs, "notes.txt");
+
+    for (const directory of [logs, activeWorkspace, reports, cases, auditRoot, tickets, backups]) {
+      fs.mkdirSync(directory, { recursive: true });
+    }
+    fs.writeFileSync(expiredLog, "expired");
+    fs.writeFileSync(currentLog, "current");
+    fs.writeFileSync(unmanagedLog, "outside");
+    fs.writeFileSync(nonLogFile, "not a managed log resource");
+    fs.writeFileSync(path.join(activeWorkspace, "result.txt"), "active");
+    fs.writeFileSync(path.join(reports, "report.md"), "report");
+    fs.writeFileSync(path.join(cases, "case.json"), "case");
+    fs.writeFileSync(path.join(auditRoot, "audit.jsonl"), "audit");
+    fs.writeFileSync(path.join(tickets, "tickets.db"), "tickets");
+    const expiredAt = new Date("2026-08-01T00:00:00.000Z");
+    fs.utimesSync(expiredLog, expiredAt, expiredAt);
+
+    const host = createFileLifecycleHost({
+      root,
+      roots: {
+        logs,
+        workspaces,
+        reports,
+        cases,
+        audit: auditRoot,
+        tickets,
+        backups,
+      },
+      tasks: {
+        list: () => [
+          {
+            id: "active-task",
+            phase: "ANALYZING",
+            queue_state: "RUNNING",
+            workspace: activeWorkspace,
+            created_at: "2026-07-01T00:00:00.000Z",
+            updated_at: "2026-09-14T00:00:00.000Z",
+          },
+        ],
+      },
+      audit: { append: vi.fn() },
+      clock: { now: () => NOW },
+    });
+    const listManagedResources = host.inventory.listResources;
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...host,
+      inventory: {
+        listResources: async () => [
+          ...(await listManagedResources()),
+          resource("unmanaged-log", "logs", {
+            lastAccessedAt: expiredAt.toISOString(),
+            managed: false,
+            metadata: { path: unmanagedLog },
+          }),
+        ],
+      },
+      core: lifecycleCore as never,
+    });
+
+    const scheduled = await runtime.runScheduledRetention(NOW);
+    const decisions = Object.fromEntries(
+      scheduled.preview.items.map((item) => [item.resource.id, [item.decision, item.reason]]),
+    );
+
+    expect(fs.existsSync(expiredLog)).toBe(false);
+    expect(fs.existsSync(currentLog)).toBe(true);
+    expect(fs.existsSync(unmanagedLog)).toBe(true);
+    expect(fs.existsSync(nonLogFile)).toBe(true);
+    expect(fs.existsSync(activeWorkspace)).toBe(true);
+    expect(fs.existsSync(path.join(reports, "report.md"))).toBe(true);
+    expect(fs.existsSync(path.join(cases, "case.json"))).toBe(true);
+    expect(fs.existsSync(path.join(auditRoot, "audit.jsonl"))).toBe(true);
+    expect(fs.existsSync(path.join(tickets, "tickets.db"))).toBe(true);
+    expect(decisions["logs:main.2026-08-01.log"]).toEqual(["delete", "retention-expired"]);
+    expect(decisions["unmanaged-log"]).toEqual(["protected", "unmanaged"]);
+    expect(decisions["workspaces:MX-ACTIVE"]).toEqual(["protected", "unmanaged"]);
+    expect(decisions["reports:report.md"]).toEqual(["retain", "permanent"]);
+    expect(decisions["cases:case.json"]).toEqual(["retain", "manual-only"]);
+    expect(decisions["audit:audit.jsonl"]).toEqual(["retain", "manual-only"]);
+    expect(decisions["tickets:tickets.db"]).toEqual(["retain", "permanent"]);
+    expect(scheduled.pendingWorkspaceCleanup).toBeUndefined();
   });
 
   it("persists a file-backed pending plan across restart before moving the confirmed workspace to trash", async () => {

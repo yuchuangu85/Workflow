@@ -1,4 +1,10 @@
 import { useEffect, useState } from "react";
+import type {
+  CaseCleanupConfirmationResponse,
+  CaseCleanupCreateResponse,
+  CaseCleanupPlanView,
+  CaseCleanupPreviewResponse,
+} from "@jira/shared-ipc";
 import { useTranslation } from "react-i18next";
 import { readThemePreference, saveThemePreference, type ThemePreference } from "../theme";
 import type { IpcBridge, SchedulerJobStatus } from "../bridge";
@@ -151,6 +157,12 @@ export function SettingsPage({
   } | null>(null);
   const [workspaceCleanupBusy, setWorkspaceCleanupBusy] = useState(false);
   const [workspaceCleanupMessage, setWorkspaceCleanupMessage] = useState("");
+  const [caseCleanupPreview, setCaseCleanupPreview] = useState<CaseCleanupPreviewResponse | null>(null);
+  const [caseCleanupPlan, setCaseCleanupPlan] = useState<CaseCleanupPlanView | null>(null);
+  const [caseCleanupLoaded, setCaseCleanupLoaded] = useState(false);
+  const [caseCleanupBusy, setCaseCleanupBusy] = useState(false);
+  const [caseCleanupMessage, setCaseCleanupMessage] = useState("");
+  const [caseCleanupError, setCaseCleanupError] = useState("");
   const [schedulerJobs, setSchedulerJobs] = useState<SchedulerJobStatus[]>([]);
   const [schedulerMessage, setSchedulerMessage] = useState("");
   const [schedulerBusyJobId, setSchedulerBusyJobId] = useState<string | null>(null);
@@ -461,9 +473,102 @@ export function SettingsPage({
     setWorkspaceCleanupBusy(false);
   };
 
+  const formatCaseCleanupError = (
+    error: { code: string; message: string } | undefined,
+    fallback: string,
+  ): string => error ? `[${error.code}] ${error.message}` : fallback;
+
+  const refreshCaseCleanup = async (): Promise<void> => {
+    if (!bridge) return;
+    const [pendingResult, previewResult] = await Promise.all([
+      bridge.invoke("case.cleanup.pending", {}),
+      bridge.invoke("case.cleanup.preview", {}),
+    ]);
+    const errors: string[] = [];
+    if (pendingResult.ok) setCaseCleanupPlan((pendingResult.data as CaseCleanupPlanView | null) ?? null);
+    else errors.push(formatCaseCleanupError(pendingResult.error, "读取待确认案例清理计划失败"));
+    if (previewResult.ok) setCaseCleanupPreview(previewResult.data as CaseCleanupPreviewResponse);
+    else errors.push(formatCaseCleanupError(previewResult.error, "读取案例清理安全预览失败"));
+    if (errors.length > 0) setCaseCleanupError(errors.join("；"));
+    setCaseCleanupLoaded(true);
+  };
+
+  const createCaseCleanupPlan = async (): Promise<void> => {
+    if (!bridge || caseCleanupPlan) return;
+    setCaseCleanupBusy(true);
+    setCaseCleanupMessage("");
+    setCaseCleanupError("");
+    const result = await bridge.invoke("case.cleanup.create", {
+      staleDays: caseCleanupPreview?.staleDays ?? 180,
+    });
+    if (result.ok) {
+      const response = result.data as CaseCleanupCreateResponse;
+      if (response.status === "backup_cancelled") {
+        setCaseCleanupMessage("已取消完整数据备份，未创建案例清理计划。");
+      } else {
+        setCaseCleanupPlan(response.plan);
+        setCaseCleanupMessage("完整数据备份已完成，案例清理计划已创建。请核对候选项后再确认。");
+      }
+    } else {
+      setCaseCleanupError(formatCaseCleanupError(result.error, "创建案例清理计划失败"));
+      if (result.error?.code === "E_CONFLICT") await refreshCaseCleanup();
+    }
+    setCaseCleanupBusy(false);
+  };
+
+  const confirmCaseCleanupPlan = async (): Promise<void> => {
+    if (!bridge || !caseCleanupPlan || caseCleanupPlan.status !== "pending") return;
+    if (!window.confirm(`确认清理 ${caseCleanupPlan.inventory.length} 个候选案例？此操作只处理当前清单中的案例。`)) return;
+    setCaseCleanupBusy(true);
+    setCaseCleanupMessage("");
+    setCaseCleanupError("");
+    const result = await bridge.invoke("case.cleanup.confirm", {
+      planId: caseCleanupPlan.id,
+      inventoryDigest: caseCleanupPlan.inventoryDigest,
+      confirmed: true,
+    });
+    if (result.ok) {
+      const response = result.data as CaseCleanupConfirmationResponse;
+      if (response.status === "inventory_changed") {
+        setCaseCleanupError("[E_CONFLICT] 案例清理候选清单已变化，已重新加载最新计划与安全预览。");
+        await refreshCaseCleanup();
+      } else if (response.status === "cancelled") {
+        setCaseCleanupMessage("案例清理计划已取消，未删除案例。");
+        await refreshCaseCleanup();
+      } else {
+        setCaseCleanupPlan(null);
+        setCaseCleanupMessage(`案例清理已完成，共删除 ${response.deletedCount} 个案例。`);
+        await refreshCaseCleanup();
+      }
+    } else {
+      setCaseCleanupError(formatCaseCleanupError(result.error, "确认案例清理失败"));
+      if (result.error?.code === "E_CONFLICT") await refreshCaseCleanup();
+    }
+    setCaseCleanupBusy(false);
+  };
+
+  const cancelCaseCleanupPlan = async (): Promise<void> => {
+    if (!bridge || !caseCleanupPlan || caseCleanupPlan.status !== "pending") return;
+    setCaseCleanupBusy(true);
+    setCaseCleanupMessage("");
+    setCaseCleanupError("");
+    const result = await bridge.invoke("case.cleanup.cancel", { planId: caseCleanupPlan.id });
+    if (result.ok) {
+      setCaseCleanupPlan(null);
+      setCaseCleanupMessage("案例清理计划已取消，未删除案例。");
+      await refreshCaseCleanup();
+    } else {
+      setCaseCleanupError(formatCaseCleanupError(result.error, "取消案例清理计划失败"));
+      if (result.error?.code === "E_CONFLICT") await refreshCaseCleanup();
+    }
+    setCaseCleanupBusy(false);
+  };
+
   useEffect(() => {
     if (activeModule !== "data") return;
-    void refreshWorkspaceCleanup();
+    setCaseCleanupLoaded(false);
+    setCaseCleanupError("");
+    void Promise.all([refreshWorkspaceCleanup(), refreshCaseCleanup()]);
   }, [activeModule, bridge]);
 
   const importDataBackup = async (): Promise<void> => {
@@ -892,6 +997,53 @@ export function SettingsPage({
             </div>
           ) : <p className="muted">当前没有待确认的工作区清理计划。</p>}
           {workspaceCleanupMessage && <p className="settings-feedback" role="status">{workspaceCleanupMessage}</p>}
+
+          <div className="settings-view-heading">
+            <h4>案例清理</h4>
+            <p>安全预览只展示候选案例 ID 与状态。创建计划前会先导出完整数据备份，确认时会校验精确清单。</p>
+          </div>
+          <div className="settings-card-footer">
+            {!caseCleanupLoaded ? (
+              <p className="muted">正在读取案例清理安全预览…</p>
+            ) : (
+              <>
+                {caseCleanupPreview ? (
+                  <>
+                    <p className="settings-feedback" role="status">安全预览：{caseCleanupPreview.eligibleCount} 个候选案例。</p>
+                    {caseCleanupPreview.inventory.length > 0 ? (
+                      <ul aria-label="案例清理安全预览候选项">
+                        {caseCleanupPreview.inventory.map((item) => <li key={item.id}>{item.id} — {item.status}</li>)}
+                      </ul>
+                    ) : <p className="muted">当前没有符合清理条件的案例。</p>}
+                  </>
+                ) : <p className="muted">案例清理安全预览不可用。</p>}
+                {caseCleanupPlan ? (
+                  <>
+                    <p className="settings-feedback" role="status">待确认计划：{caseCleanupPlan.inventory.length} 个候选案例；状态：{caseCleanupPlan.status}。</p>
+                    <ul aria-label="待确认案例清理候选项">
+                      {caseCleanupPlan.inventory.map((item) => <li key={item.id}>{item.id} — {item.status}</li>)}
+                    </ul>
+                    <div className="settings-actions">
+                      <button type="button" className="primary" disabled={caseCleanupBusy || caseCleanupPlan.status !== "pending"} onClick={() => void confirmCaseCleanupPlan()}>
+                        {caseCleanupBusy ? "处理中…" : "确认清理精确清单"}
+                      </button>
+                      <button type="button" disabled={caseCleanupBusy || caseCleanupPlan.status !== "pending"} onClick={() => void cancelCaseCleanupPlan()}>
+                        取消案例清理计划
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="settings-actions">
+                    <button type="button" className="primary" disabled={caseCleanupBusy || !caseCleanupPreview || caseCleanupPreview.eligibleCount === 0} onClick={() => void createCaseCleanupPlan()}>
+                      {caseCleanupBusy ? "处理中…" : "备份并创建清理计划"}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+            {caseCleanupMessage && <p className="settings-feedback" role="status">{caseCleanupMessage}</p>}
+            {caseCleanupError && <p className="error-message" role="alert">{caseCleanupError}</p>}
+          </div>
 
           <div className="settings-view-heading">
             <h4>完整数据备份</h4>

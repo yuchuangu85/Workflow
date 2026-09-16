@@ -18,5 +18,12 @@
       "absoluteBudgetMs": 1500,
       "maxRegressionRatio": 4
     }
+  },
+  "provenance": {
+    "sourceCommit": "36fd04af940e08f55ba48b798a35d8f981f9d774",
+    "operatingSystem": "unrecorded",
+    "nodeVersion": "unrecorded",
+    "cpuModel": "unrecorded",
+    "evidence": "not-retained"
   }
 }
