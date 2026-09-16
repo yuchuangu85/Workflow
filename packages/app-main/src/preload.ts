@@ -128,6 +128,7 @@ const CHANNELS = new Set([
   "repo.selectDirectory",
   "repo.sync",
   "index.build",
+  "index.clear",
   "index.status",
   "scheduler.status",
   "scheduler.setEnabled",

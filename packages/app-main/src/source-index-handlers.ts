@@ -79,6 +79,13 @@ export interface SourceIndexServicePort {
     repoId: string,
     options?: { allowLargeVectors?: boolean },
   ): Promise<{ symbols: number; vectors: number }>;
+  clear(repoId: string): Promise<{
+    repoId: string;
+    cleared: boolean;
+    symbols: number;
+    vectors: number;
+    files: number;
+  }>;
   status(repoId: string): SourceIndexStatus | null;
 }
 
@@ -95,6 +102,13 @@ export interface SourceIndexHandlers {
     symbols: number;
     vectors: number;
     status: SourceIndexStatus | null;
+  }>;
+  clear(payload: unknown): Promise<{
+    repoId: string;
+    cleared: boolean;
+    symbols: number;
+    vectors: number;
+    files: number;
   }>;
   /** Scheduler-only entrypoint; never routes back through IPC. */
   scheduledSync(): Promise<ScheduledSourceIndexResult>;
@@ -189,6 +203,14 @@ function repositoryId(payload: unknown, field: "id" | "repoId"): string {
   return value;
 }
 
+function clearRepositoryId(payload: unknown): string {
+  const repoId = repositoryId(payload, "repoId");
+  if (Object.keys(payload as Record<string, unknown>).length !== 1) {
+    throw new TypedError("E_VALIDATION", "清理索引只接受 repoId");
+  }
+  return repoId;
+}
+
 export function createSourceIndexHandlers(deps: {
   configFile: string;
   reposRoot: string;
@@ -249,6 +271,19 @@ export function createSourceIndexHandlers(deps: {
       return { repoId, ...result, status: service.status(repoId) };
     },
 
+    async clear(payload: unknown) {
+      const repoId = clearRepositoryId(payload);
+      allow(repoId);
+      const result = await service.clear(repoId);
+      return {
+        repoId: result.repoId,
+        cleared: result.cleared,
+        symbols: result.symbols,
+        vectors: result.vectors,
+        files: result.files,
+      };
+    },
+
     async scheduledSync(): Promise<ScheduledSourceIndexResult> {
       const repositories = refresh().filter((repository) => repository.sync === "schedule" && repository.kind === "remote");
       for (const repository of repositories) await manager.syncOne(repository.id);
@@ -283,5 +318,6 @@ export function registerSourceIndexIpcHandlers(
 ): void {
   ipcMain.handle("repo.sync", (_event, payload: unknown) => handlers.sync(payload));
   ipcMain.handle("index.build", (_event, payload: unknown) => handlers.build(payload));
+  ipcMain.handle("index.clear", (_event, payload: unknown) => handlers.clear(payload));
   ipcMain.handle("index.status", (_event, payload: unknown) => handlers.status(payload));
 }

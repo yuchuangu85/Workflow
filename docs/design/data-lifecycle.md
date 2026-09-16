@@ -42,7 +42,8 @@
 - 已实现：workspace 的 pending-cleanup plan，以及案例的“完整数据备份 → exact inventory plan → 显式确认/取消”流程。
 - 已实现：设置页「本地存储用量」按类别显示项目数、总量、保留/保护与自动可回收字节；IPC 只返回聚合数据，不含资源 ID、文件名或路径。
 - 已实现：应用托管的 diagnostics 与 repository-clones 可通过 opaque handle、绑定 generation fingerprint / root identity 的 exact-inventory digest、显式确认和备份进行选择性清理；inventory 会排除符号链接根/树，确认时重新验证根目录、路径边界与 generation。不会列出或删除 `AppConfig.repositories[].path`、外部 reports root 或非托管对象。
-- planned：attachments、indexes、reports、audit、tickets、preferences 等其余对象的逐类清理按钮与可释放空间 exact-inventory 预览。
+- 已实现：配置且启用的 source-index 仓库可经 `index.clear { repoId }` 原子移出共享 `index.json`；只移除该仓库的 symbols / vectors / fingerprint 记录，不会删除源码目录、仓库配置或 clone 缓存。清理与构建共享发布队列，未知仓库或需要安全重建的快照 fail closed。这是可重建缓存的逐仓 reset，不替代全对象 lifecycle adapter 的 exact-inventory/备份流程。
+- planned：attachments、reports、audit、tickets、preferences 等其余对象的逐类清理按钮与可释放空间 exact-inventory 预览；source-index 的通用 retention/adapter 也仍未落入统一 lifecycle host。
 - planned：审计归档（导出该任务审计 JSON → 标记已归档 → 删除原行，归档文件保留）。
 
 ### 2.3 彻底清除（合规）
@@ -81,7 +82,7 @@
 - [x] 「抹除所有数据」已有预览、主进程确认短语、审计、持久化 journal 和失败恢复；未把本地测试当作生产恢复演练。
 - [x] 存储管理页提供不泄露资源身份或路径的聚合体积视图。
 - [x] 应用托管 diagnostics / repository-clones 提供 opaque-handle 的选择性清理；确认前备份，确认时重验绑定 generation fingerprint / root identity 的 inventory、路径边界、符号链接根/树和 canonical target。
-- [ ] attachments、indexes、reports、audit、tickets、preferences 等对象逐类清理可用，并在删除前提供 exact-inventory 预览与确认。
+- [ ] attachments、reports、audit、tickets、preferences 等对象逐类清理可用，并在删除前提供 exact-inventory 预览与确认；source-index 已有逐仓可重建缓存 reset，但尚未形成统一 lifecycle host 的 generic adapter。
 
 ---
 

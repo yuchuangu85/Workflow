@@ -203,7 +203,7 @@ interface IpcError {
 | report.export                                                               | { taskId, format: "md" \| "html", fileName?, dir? }     | { path, jobId? }                                                     | 报告导出                                                                           |
 | repo.list / add / remove                                                    | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                                       |
 | repo.sync                                                                   | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                                           |
-| index.build / index.status                                                  | { repoId? }                                             | { jobId } / { repoId: {...} }                                        | 索引构建                                                                           |
+| index.build / index.clear / index.status                                    | { repoId, allowLargeVectors? } / { repoId } / { repoId? } | build totals / aggregate clear totals / { repoId: {...} }                         | 构建、按已启用仓库清理其可重建索引、读取索引状态；清理不接收路径或文件列表         |
 | scheduler.status                                                            | `{}`                                                    | `SchedulerJobStatus[]`                                               | 当前会话的统一 Scheduler 任务状态（含 lastRunAt/duration/failures/skip/nextRunAt） |
 | scheduler.setEnabled                                                        | `{ jobId, enabled }`                                    | `SchedulerJobStatus`                                                 | 临时启用/停用单个 job；只影响当前进程会话，不写入 config                           |
 
@@ -362,7 +362,7 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, config.get, config.set, config.test, index.build, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save, vault.delete, vault.list, vault.set
+- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, config.get, config.set, config.test, index.build, index.clear, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save, vault.delete, vault.list, vault.set
 - 已注册但未进入 CHANNELS：无
 - TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, task.done
 - 已有生产发送点但未进入 TOPICS：无

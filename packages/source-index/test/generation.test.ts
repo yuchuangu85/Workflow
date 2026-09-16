@@ -277,6 +277,107 @@ it("large-vector authorization applies only to its requested repository during m
   expect(migrated.status("b")).toMatchObject({ vectors: 0, symbolOnly: true });
 });
 
+it("clears only the requested repository durably and permits an explicit rebuild", async () => {
+  const f = fixture();
+  const second = path.join(f.root, "second"); fs.mkdirSync(second);
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class OnlyA {}\n");
+  fs.writeFileSync(path.join(second, "b.ts"), "export class OnlyB {}\n");
+  f.manager.sync([
+    { id: "a", kind: "local", path: f.repo },
+    { id: "b", kind: "local", path: second },
+  ]);
+  await f.service.build("a"); await f.service.build("b");
+
+  const result = await f.service.clear("a");
+  expect(result).toMatchObject({ repoId: "a", cleared: true, symbols: 1, files: 1 });
+  expect(await locate(f.service, "OnlyA")).toEqual([]);
+  expect(await locate(f.service, "OnlyB")).toMatchObject([{ repoId: "b", file: "b.ts" }]);
+  expect(fs.existsSync(path.join(f.repo, "a.ts"))).toBe(true);
+  const snapshot = JSON.parse(fs.readFileSync(path.join(f.options.indexRoot, "index.json"), "utf8"));
+  expect(snapshot.repos.map((repo: { repoId: string }) => repo.repoId)).toEqual(["b"]);
+  expect(snapshot.symbols.every((entry: { repoId: string }) => entry.repoId === "b")).toBe(true);
+  expect(snapshot.vectors.docs.every((doc: { repoId: string }) => doc.repoId === "b")).toBe(true);
+
+  const restarted = new SourceIndexService(f.options);
+  expect(await locate(restarted, "OnlyA")).toEqual([]);
+  expect(await locate(restarted, "OnlyB")).toMatchObject([{ repoId: "b" }]);
+  await restarted.build("a");
+  expect(await locate(restarted, "OnlyA")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("rejects an unknown repository clear without changing the durable snapshot", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
+  await f.service.build("a");
+  const store = path.join(f.options.indexRoot, "index.json"); const before = fs.readFileSync(store, "utf8");
+  await expect(f.service.clear("missing")).rejects.toMatchObject({ code: "E_NOT_FOUND" });
+  expect(fs.readFileSync(store, "utf8")).toBe(before);
+  expect(await locate(f.service, "A")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("fails closed rather than clearing an incompatible snapshot before safe rebuild", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
+  await f.service.build("a");
+  const store = path.join(f.options.indexRoot, "index.json"); const before = fs.readFileSync(store, "utf8");
+  const hash = new HashEmbeddingProvider();
+  const incompatible = new SourceIndexService({
+    ...f.options,
+    embedding: { model: "v2", version: "2", dimensions: hash.dimensions, embed: (texts) => hash.embed(texts) },
+  });
+  await expect(incompatible.clear("a")).rejects.toMatchObject({ code: "E_TASK_STATE" });
+  expect(fs.readFileSync(store, "utf8")).toBe(before);
+});
+
+it("serializes an in-flight build, clear, and subsequent rebuild in that order", async () => {
+  const embedding = new RecordingEmbedding(); const f = fixture(embedding);
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class Initial {}\n");
+  await f.service.build("a");
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class Before {}\n");
+  let release!: () => void; embedding.gate = new Promise<void>((resolve) => { release = resolve; });
+  const order: string[] = [];
+  const inFlight = f.service.build("a").then((result) => { order.push("build-before"); return result; });
+  while (embedding.calls.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+  const clear = f.service.clear("a").then((result) => {
+    order.push("clear");
+    fs.writeFileSync(path.join(f.repo, "a.ts"), "export class After {}\n");
+    return result;
+  });
+  const rebuild = f.service.build("a").then((result) => { order.push("build-after"); return result; });
+  release();
+  await Promise.all([inFlight, clear, rebuild]);
+  expect(order).toEqual(["build-before", "clear", "build-after"]);
+  expect(embedding.calls).toHaveLength(3);
+  expect(await locate(f.service, "Initial")).toEqual([]);
+  expect(await locate(f.service, "Before")).toEqual([]);
+  expect(await locate(f.service, "After")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("runs a build queued after a failed clear once persistence is restored", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
+  await f.service.build("a");
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class B {}\n");
+  const store = path.join(f.options.indexRoot, "index.json"); const backup = store + ".backup";
+  fs.renameSync(store, backup); fs.mkdirSync(store);
+  const clear = f.service.clear("a");
+  const restored = clear.catch(() => {
+    fs.rmdirSync(store); fs.renameSync(backup, store);
+  });
+  const build = f.service.build("a");
+  await expect(clear).rejects.toThrow();
+  await restored;
+  await expect(build).resolves.toMatchObject({ repoId: "a" });
+  expect(await locate(f.service, "B")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("rejects a same-id repository rebinding without changing its old snapshot", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
+  await f.service.build("a");
+  const store = path.join(f.options.indexRoot, "index.json"); const before = fs.readFileSync(store, "utf8");
+  const replacement = path.join(f.root, "replacement"); fs.mkdirSync(replacement);
+  f.manager.sync([{ id: "a", kind: "local", path: replacement }]);
+  await expect(f.service.clear("a")).rejects.toMatchObject({ code: "E_TASK_STATE" });
+  expect(fs.readFileSync(store, "utf8")).toBe(before);
+});
+
 it("removal invalidates incompatible durable caches before a compatible provider can resurrect them", async () => {
   const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.kt"), "class Old {}\n"); await f.service.build("a");
   const hash = new HashEmbeddingProvider();

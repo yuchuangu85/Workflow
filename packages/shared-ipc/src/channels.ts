@@ -160,6 +160,7 @@ export const CHANNELS = {
   },
   index: {
     build: "index.build",
+    clear: "index.clear",
     status: "index.status",
   },
   scheduler: {

@@ -100,6 +100,14 @@ describe("production source index IPC registration", () => {
       }),
     });
 
+    const cleared = await registered.get("index.clear")?.({}, { repoId: "local" });
+    expect(cleared).toMatchObject({ repoId: "local", cleared: true, symbols: 1, files: 1 });
+    expect(fs.existsSync(path.join(source, "Main.ts"))).toBe(true);
+    expect(await registered.get("index.status")?.({}, { repoId: "local" })).toEqual({ local: null });
+    const afterClear = JSON.parse(fs.readFileSync(path.join(home, "index", "index.json"), "utf8"));
+    expect(afterClear.repos).toEqual([]);
+    expect(afterClear.symbols).toEqual([]);
+
     // Removal must persist the pruning before returning, without a follow-up list/status call.
     expect(await registered.get("repo.remove")?.({}, { id: "local" })).toEqual({ ok: true });
     const snapshot = JSON.parse(fs.readFileSync(path.join(home, "index", "index.json"), "utf8"));

@@ -352,23 +352,28 @@ export function SettingsPage({
 
   const runSourceAction = async (
     repository: SourceRepository,
-    action: "sync" | "build",
+    action: "sync" | "build" | "clear",
     allowLargeVectors = false,
   ): Promise<void> => {
     if (!bridge) return;
     const actionKey = `${action}:${repository.id}`;
-    const actionLabel = action === "sync" ? "同步" : "构建索引";
+    const actionLabel = action === "sync" ? "同步" : action === "build" ? "构建索引" : "清理索引";
     setSourceAction(actionKey);
     setSourceMessage("");
     const result = await bridge.invoke(
-      action === "sync" ? "repo.sync" : "index.build",
+      action === "sync" ? "repo.sync" : action === "build" ? "index.build" : "index.clear",
       action === "sync"
         ? { id: repository.id }
-        : { repoId: repository.id, ...(allowLargeVectors ? { allowLargeVectors: true } : {}) },
+        : action === "build"
+          ? { repoId: repository.id, ...(allowLargeVectors ? { allowLargeVectors: true } : {}) }
+          : { repoId: repository.id },
     );
     if (result.ok) {
       const syncStatus = result.data as { stale?: boolean; staleReason?: string | null } | undefined;
-      if (action === "sync" && syncStatus?.stale) {
+      const clearResult = result.data as { cleared?: boolean } | undefined;
+      if (action === "clear" && clearResult?.cleared === false) {
+        setSourceMessage(`${repository.name ?? repository.id} 索引已不存在，未执行清理`);
+      } else if (action === "sync" && syncStatus?.stale) {
         setSourceMessage(
           `${repository.name ?? repository.id} 同步未完成：${syncStatus.staleReason ?? "已降级到旧快照"}`,
         );
@@ -793,6 +798,7 @@ export function SettingsPage({
                 const indexStatus = repository.index;
                 const syncing = sourceAction === `sync:${repository.id}`;
                 const building = sourceAction === `build:${repository.id}`;
+                const clearing = sourceAction === `clear:${repository.id}`;
                 return (
                   <div className="settings-row" key={repository.id}>
                     <div>
@@ -835,6 +841,23 @@ export function SettingsPage({
                       >
                         {building ? "构建中…" : "构建索引"}
                       </button>
+                      {indexStatus && (
+                        <button
+                          type="button"
+                          disabled={sourceBusy || sourceAction !== null}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                "只删除该仓库的本地源码索引，不会删除源码仓库、仓库配置或克隆缓存。确认继续？",
+                              )
+                            ) {
+                              void runSourceAction(repository, "clear");
+                            }
+                          }}
+                        >
+                          {clearing ? "清理中…" : "清理索引"}
+                        </button>
+                      )}
                       {indexStatus?.symbolOnly && (
                         <button
                           type="button"

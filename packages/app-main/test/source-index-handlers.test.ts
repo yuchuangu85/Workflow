@@ -55,6 +55,7 @@ function fixture() {
   const service: SourceIndexServicePort = {
     reconcile: vi.fn(),
     build: vi.fn(async () => ({ symbols: 12, vectors: 8 })),
+    clear: vi.fn(async (repoId: string) => ({ repoId, cleared: true, symbols: 12, vectors: 8, files: 3 })),
     status: vi.fn((id: string) =>
       id === "local"
         ? {
@@ -210,6 +211,13 @@ describe("source index production IPC", () => {
     await expect(f.handlers.build({ repoId: "missing" })).rejects.toThrow(
       "仓库未启用或未配置",
     );
+    await expect(f.handlers.clear({ repoId: "disabled" })).rejects.toThrow(
+      "仓库未启用或未配置",
+    );
+    await expect(f.handlers.clear({ repoId: "../local" })).rejects.toThrow("repoId 不合法");
+    await expect(f.handlers.clear({ repoId: "local", indexRoot: "/tmp/other" })).rejects.toThrow(
+      "清理索引只接受 repoId",
+    );
     await expect(
       f.handlers.build({ repoId: "local", allowLargeVectors: "yes" }),
     ).rejects.toThrow("allowLargeVectors 必须是布尔值");
@@ -233,7 +241,7 @@ describe("source index production IPC", () => {
       { handle: (channel, listener) => registered.set(channel, listener) },
       f.handlers,
     );
-    expect([...registered.keys()]).toEqual(["repo.sync", "index.build", "index.status"]);
+    expect([...registered.keys()]).toEqual(["repo.sync", "index.build", "index.clear", "index.status"]);
 
     await registered.get("repo.sync")?.({}, { id: "remote" });
     expect(f.manager.syncOne).toHaveBeenCalledWith("remote");
@@ -246,6 +254,10 @@ describe("source index production IPC", () => {
       status: { symbols: 12 },
     });
     expect(f.service.build).toHaveBeenCalledWith("local", { allowLargeVectors: true });
+    await expect(registered.get("index.clear")?.({}, { repoId: "local" })).resolves.toEqual({
+      repoId: "local", cleared: true, symbols: 12, vectors: 8, files: 3,
+    });
+    expect(f.service.clear).toHaveBeenCalledWith("local");
     expect(registered.get("index.status")?.({}, {})).toEqual({
       local: expect.objectContaining({ symbols: 12 }),
       remote: null,

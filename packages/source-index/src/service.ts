@@ -52,6 +52,10 @@ export interface IndexStatus {
   symbols: number; vectors: number; files: number; sourceBytes: number;
   changedFiles: number; removedFiles: number; symbolOnly: boolean; warnings: string[];
 }
+/** Aggregate-only result for clearing one repository's rebuildable index data. */
+export interface IndexClearResult {
+  repoId: string; cleared: boolean; symbols: number; vectors: number; files: number; sourceBytes: number;
+}
 interface RepoGeneration extends IndexStatus { fingerprints: Array<{ file: string; hash: string }> }
 interface Generation { symbols: SymbolIndex; vectors: VectorIndex; repos: Map<string, RepoGeneration> }
 export interface SourceIndexServiceOptions {
@@ -69,6 +73,7 @@ export class SourceIndexService {
   private needsRebuild = false;
   private durableSources = new Map<string, string>();
   private readonly pending = new Map<string, Promise<IndexStatus>>();
+  private readonly pendingClears = new Map<string, Promise<IndexClearResult>>();
 
   constructor(private readonly options: SourceIndexServiceOptions) {
     this.budgets = { ...DEFAULT_INDEX_BUDGETS, ...options.budgets };
@@ -83,6 +88,15 @@ export class SourceIndexService {
 
   /** Serialize publications across repos; coalesce duplicate builds for one repo. */
   build(repoId: string, options: BuildOptions = {}): Promise<IndexStatus> {
+    const clearing = this.pendingClears.get(repoId);
+    if (clearing) {
+      // A requested build is recovery work as well as publication work. Do not lose it merely
+      // because an earlier clear failed its fail-closed or persistence checks.
+      return clearing.then(
+        () => this.build(repoId, options),
+        () => this.build(repoId, options),
+      );
+    }
     const existing = this.pending.get(repoId);
     if (existing) return existing;
     const work = this.tail.then(async () => {
@@ -107,6 +121,61 @@ export class SourceIndexService {
     const { fingerprints, ...status } = entry;
     void fingerprints; // Internal content hashes are not part of the public status DTO.
     return { ...status, warnings: [...status.warnings] };
+  }
+
+  /**
+   * Remove only one configured repository from the shared durable snapshot.
+   * This never touches repository configuration, local source files, or clone storage.
+   */
+  clear(repoId: string): Promise<IndexClearResult> {
+    const existing = this.pendingClears.get(repoId);
+    if (existing) return existing;
+    const work = this.tail.then(() => {
+      if (this.needsRebuild) {
+        throw new TypedError("E_TASK_STATE", "索引快照需要安全重建后才能清理");
+      }
+      const sourceIdentity = this.options.manager.sourceIdentity(repoId);
+      const current = this.generation.repos.get(repoId);
+      if (!current) {
+        return { repoId, cleared: false, symbols: 0, vectors: 0, files: 0, sourceBytes: 0 };
+      }
+      if (current.sourceIdentity !== sourceIdentity) {
+        throw new TypedError("E_TASK_STATE", "仓库配置已变化，请刷新后重试清理");
+      }
+      const result: IndexClearResult = {
+        repoId,
+        cleared: true,
+        symbols: current.symbols,
+        vectors: current.vectors,
+        files: current.files,
+        sourceBytes: current.sourceBytes,
+      };
+      const vectors = this.generation.vectors.fork();
+      const snapshot = vectors.exportSnapshot();
+      snapshot.docs = snapshot.docs.filter((doc) => doc.repoId !== repoId);
+      if (!vectors.loadSnapshot(snapshot)) throw new TypedError("E_VALIDATION", "无法清理仓库索引快照");
+      const repos = new Map(this.generation.repos);
+      repos.delete(repoId);
+      const next: Generation = {
+        symbols: new SymbolIndex(this.generation.symbols.entries().filter((entry) => entry.repoId !== repoId)),
+        vectors,
+        repos,
+      };
+      this.persist(
+        next,
+        () => this.checkHardBudget(),
+        () => undefined,
+        [...next.repos.values()].reduce((sum, repo) => sum + repo.sourceBytes, 0),
+      );
+      this.generation = next;
+      return result;
+    });
+    this.pendingClears.set(repoId, work);
+    this.tail = work.catch(() => undefined);
+    void work.finally(() => {
+      if (this.pendingClears.get(repoId) === work) this.pendingClears.delete(repoId);
+    }).catch(() => undefined);
+    return work;
   }
 
   /** Reconcile config removals durably, not merely filter their search results. */
