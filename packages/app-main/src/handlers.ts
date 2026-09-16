@@ -3740,6 +3740,23 @@ export function registerIpcHandlers(
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
+  const dataLifecycleHost = createFileLifecycleHost({
+    root: paths.root,
+    roots: {
+      logs: paths.logs,
+      workspaces: paths.workspaces,
+      "repository-clones": paths.repos,
+      reports: paths.reports,
+      backups: paths.backups,
+      diagnostics: path.join(paths.root, "diagnostics"),
+    },
+    tasks: taskDao,
+    audit,
+  });
+  const dataLifecycle = createDataLifecycleRuntime({
+    configFile,
+    ...dataLifecycleHost,
+  });
   const repairWorkspace =
     options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
   const registry = new TaskRegistry(
@@ -3758,6 +3775,8 @@ export function registerIpcHandlers(
       workflow,
       downloadRoot: defaultDownloadRoot,
       downloadRootResolver,
+      attachmentDownloadBytesPerSecond: () =>
+        dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
       sourceRepositories: () => readConfiguredSourceRepositories(configFile),
       agentExecution: options.agentExecution ?? agents,
       repairWorkspace,
@@ -3812,24 +3831,6 @@ export function registerIpcHandlers(
         group: view.group,
       };
     },
-  });
-
-  const dataLifecycleHost = createFileLifecycleHost({
-    root: paths.root,
-    roots: {
-      logs: paths.logs,
-      workspaces: paths.workspaces,
-      "repository-clones": paths.repos,
-      reports: paths.reports,
-      backups: paths.backups,
-      diagnostics: path.join(paths.root, "diagnostics"),
-    },
-    tasks: taskDao,
-    audit,
-  });
-  const dataLifecycle = createDataLifecycleRuntime({
-    configFile,
-    ...dataLifecycleHost,
   });
 
   // P1-08: one main-process periodic scheduler; individual services keep their own state ownership.

@@ -170,6 +170,28 @@ describe("data lifecycle runtime configuration", () => {
       ),
     ).toThrow("out of order");
   });
+
+  it("exposes the configured attachment throughput limit to host downloaders", () => {
+    const runtime = createDataLifecycleRuntime({
+      configFile: config({
+        version: 1,
+        budgets: {
+          attachmentBytesPerSecond: { softLimit: 2_048, softAction: "throttle" },
+        },
+      }),
+      ...memoryPorts([]),
+      core: lifecycleCore as never,
+    });
+
+    expect(runtime.budgetLimits("attachmentBytesPerSecond")).toEqual({
+      softLimit: 2_048,
+      hardLimit: undefined,
+    });
+    expect(runtime.budgetLimits("attachmentBytes")).toMatchObject({
+      softLimit: 100 * 1024 ** 2,
+      hardLimit: 2 * 1024 ** 3,
+    });
+  });
 });
 
 describe("data lifecycle storage summary", () => {

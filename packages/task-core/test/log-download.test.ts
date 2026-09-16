@@ -68,3 +68,44 @@ it("gzip 解压后超过上限时拒绝并清理临时文件", async () => {
   await expect(downloadLogs("MX-3", ["3"], { jira, destRoot: dest, maxBytes: 1024 })).rejects.toThrow(/解压后/);
   expect(fs.readdirSync(path.join(dest, "MX-3"))).toEqual([]);
 });
+
+it("按配置的每秒字节上限对流式附件下载节流", async () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-rate-"));
+  let now = 0;
+  const delays: number[] = [];
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(Uint8Array.from([1, 2, 3, 4]));
+      controller.enqueue(Uint8Array.from([5, 6, 7, 8]));
+      controller.close();
+    },
+  });
+  const jira = {
+    async downloadAttachmentStream(): Promise<Response> {
+      return new Response(body, { headers: { "content-length": "8" } });
+    },
+  } as unknown as JiraRestClient & { downloadAttachmentStream(id: string): Promise<Response> };
+
+  const files = await downloadLogs("MX-4", ["paced"], {
+    jira,
+    destRoot: dest,
+    maxBytesPerSecond: 4,
+    now: () => now,
+    sleep: async (milliseconds) => {
+      delays.push(milliseconds);
+      now += milliseconds;
+    },
+  });
+
+  expect(files).toHaveLength(1);
+  expect(fs.readFileSync(files[0])).toEqual(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
+  expect(delays.reduce((total, milliseconds) => total + milliseconds, 0)).toBe(2_000);
+});
+
+it("拒绝无效的附件下载速率上限", async () => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-rate-invalid-"));
+  const jira = {} as JiraRestClient & { downloadAttachmentStream(id: string): Promise<Response> };
+  await expect(
+    downloadLogs("MX-5", ["paced"], { jira, destRoot: dest, maxBytesPerSecond: 0 }),
+  ).rejects.toMatchObject({ code: "E_VALIDATION" });
+});

@@ -352,6 +352,8 @@ export interface TaskRuntimeDeps {
   downloadRoot: string;
   /** 可选的下载目录动态解析器；设置保存后无需重启即可应用于后续节点。 */
   downloadRootResolver?: () => string;
+  /** Returns the active automatic attachment throughput ceiling, if configured. */
+  attachmentDownloadBytesPerSecond?: () => number | undefined;
   /** 返回当前已配置、可供 N5 选择的本地源码目录。 */
   sourceRepositories?: () => SourceRepository[];
   onEvent: TaskEventSink;
@@ -1456,9 +1458,11 @@ export class TaskRunner {
             });
             return { waitingHuman: true };
           }
+          const maxBytesPerSecond = this.deps.attachmentDownloadBytesPerSecond?.();
           const files = await downloadLogs(key, logIds, {
             jira: jira(),
             destRoot: this.downloadRoot(),
+            ...(maxBytesPerSecond === undefined ? {} : { maxBytesPerSecond }),
           });
           this.output.logFiles = files;
           this.output.logDownloadMode = "automatic";

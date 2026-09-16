@@ -15,9 +15,39 @@ export interface LogDownloadOptions {
   destRoot: string;
   maxBytes?: number;
   retries?: number;
+  /** Optional per-download-run throughput ceiling. Omit to preserve the existing unrestricted stream. */
+  maxBytesPerSecond?: number;
+  /** Test seam for deterministic transfer pacing. */
+  now?: () => number;
+  sleep?: (milliseconds: number) => Promise<void>;
 }
 
-async function streamToFile(response: Response, temporary: string, maxBytes: number): Promise<number> {
+function transferThrottle(
+  options: Pick<LogDownloadOptions, "maxBytesPerSecond" | "now" | "sleep">,
+): (bytes: number) => Promise<void> {
+  const limit = options.maxBytesPerSecond;
+  if (limit === undefined) return async () => undefined;
+  if (!Number.isFinite(limit) || limit <= 0) {
+    throw new TypedError("E_VALIDATION", "附件下载速率上限必须是正数");
+  }
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  const startedAt = now();
+  let transferred = 0;
+  return async (bytes: number): Promise<void> => {
+    transferred += bytes;
+    const targetElapsedMs = (transferred / limit) * 1_000;
+    const remainingMs = Math.ceil(targetElapsedMs - (now() - startedAt));
+    if (remainingMs > 0) await sleep(remainingMs);
+  };
+}
+
+async function streamToFile(
+  response: Response,
+  temporary: string,
+  maxBytes: number,
+  throttle: (bytes: number) => Promise<void>,
+): Promise<number> {
   if (!response.body) throw new TypedError("E_SERVER", "附件响应没有可读内容");
   const writer = fs.createWriteStream(temporary, { flags: "wx", mode: 0o600 });
   const reader = response.body.getReader();
@@ -31,6 +61,7 @@ async function streamToFile(response: Response, temporary: string, maxBytes: num
         await reader.cancel();
         throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
       }
+      await throttle(chunk.value.byteLength);
       if (!writer.write(Buffer.from(chunk.value))) {
         await new Promise<void>((resolve, reject) => {
           writer.once("drain", resolve);
@@ -70,6 +101,7 @@ export async function downloadLogs(
     throw new TypedError("E_VALIDATION", "工单号格式无效");
   }
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024 * 1024;
+  const throttle = transferThrottle(opts);
   const root = path.resolve(opts.destRoot);
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
@@ -99,7 +131,7 @@ export async function downloadLogs(
             await response.body?.cancel();
             throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
           }
-          await streamToFile(response, temporary, maxBytes);
+          await streamToFile(response, temporary, maxBytes, throttle);
         } else {
           const data = await opts.jira.downloadAttachment(id);
           if (data.length > maxBytes) {

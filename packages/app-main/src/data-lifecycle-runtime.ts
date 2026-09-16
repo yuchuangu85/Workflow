@@ -844,6 +844,11 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       );
       return core.executeErasurePlan(plan, options);
     },
+    budgetLimits(key: BudgetKey): Readonly<{ softLimit?: number; hardLimit?: number }> {
+      const configuration = safeConfiguration();
+      const rule = configuration.budgets[key];
+      return { softLimit: rule.softLimit, hardLimit: rule.hardLimit };
+    },
     evaluateBudget(key: BudgetKey, observed: number, prior = 0): BudgetResult {
       const core = lifecycleCore();
       const configuration = safeConfiguration();
