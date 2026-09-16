@@ -19,6 +19,7 @@ pnpm --filter @jira/app-main test
 pnpm --filter @jira/app-main typecheck
 pnpm --filter @jira/app-main dev:cli
 pnpm --filter @jira/app-main dev:electron
+pnpm --filter @jira/app-main test:electron-smoke
 ```
 
-Electron 二进制在依赖安装受限时可能未下载；完整安装依赖后，`dev:electron` 会先构建 TypeScript，再启动 Electron。安装包使用 `dist:mac`、`dist:win` 或 `dist:linux`，输出到 `packages/app-main/release/`。
+`pnpm-workspace.yaml` 显式允许受锁文件和校验和约束的 `electron` 安装脚本下载对应平台二进制；因此 clean checkout 的 Electron 冒烟可实际启动主进程。`test:electron-smoke` 使用 Playwright 启动构建目录的 production `file://` renderer，并在临时应用目录中检查 preload bridge 和设置页导航；它不替代安装包、升级、签名或三平台验收。`dev:electron` 会先构建 TypeScript，再启动 Electron。安装包使用 `dist:mac`、`dist:win` 或 `dist:linux`，输出到 `packages/app-main/release/`。

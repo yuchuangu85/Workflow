@@ -78,8 +78,46 @@ interface ErasurePlan {
 
 interface ErasureJournal {
   planId: string;
-  status: "pending" | "running" | "failed" | "completed";
+  status: "pending" | "running" | "failed" | "completed" | "cancelled";
   [key: string]: unknown;
+}
+
+export type WorkspaceCleanupStatus =
+  | "pending"
+  | "confirming"
+  | "failed"
+  | "completed"
+  | "cancelled";
+
+export interface PendingWorkspaceCleanup {
+  planId: string;
+  kind: "workspace-cleanup";
+  schemaVersion: 1;
+  status: WorkspaceCleanupStatus;
+  createdAt: string;
+  updatedAt: string;
+  lastObservedAt: string;
+  source: "scheduled-retention";
+  targets: ErasurePreview["targets"];
+  totalBytes: number;
+  fingerprint: string;
+  confirmationAttempts: number;
+  confirmedAt?: string;
+  cancelledAt?: string;
+  cancellationReason?: "user-cancelled" | "no-longer-eligible";
+  executionRequestedAt?: string;
+  erasurePlanId?: string;
+  executionResources?: HostLifecycleResource[];
+  lastError?: string;
+  supersedesPlanId?: string;
+  [key: string]: unknown;
+}
+
+export interface PendingWorkspaceCleanupRequest {
+  planId: string;
+  itemIds: readonly string[];
+  confirmed: boolean;
+  requestedAt?: string;
 }
 
 interface RetentionPreview {
@@ -147,8 +185,11 @@ export interface DataLifecycleRuntimeOptions extends LifecycleExecutionPorts {
 export interface ScheduledRetentionResult {
   preview: RetentionPreview;
   journal?: ErasureJournal;
+  pendingWorkspaceCleanup?: PendingWorkspaceCleanup;
   configError?: string;
 }
+
+const WORKSPACE_CLEANUP_POINTER_ID = "workspace-cleanup-current-v1";
 
 const requireFromHere = createRequire(__filename);
 
@@ -212,6 +253,40 @@ export function resolveLifecycleConfiguration(
   return { policy, budgets };
 }
 
+function timestamp(options: LifecycleExecutionPorts, value?: Date | string): string {
+  if (typeof value === "string") return new Date(value).toISOString();
+  return (value ?? options.clock?.now() ?? new Date()).toISOString();
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function sameIds(actual: readonly string[], expected: readonly string[]): boolean {
+  const left = [...actual].sort();
+  const right = [...expected].sort();
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function workspaceCleanupFingerprint(targets: ErasurePreview["targets"]): string {
+  return hash(
+    JSON.stringify(
+      targets
+        .map((target) => ({
+          id: target.id,
+          path: target.metadata?.path ?? "",
+          createdAt: target.metadata?.lifecycleCreatedAt ?? "",
+          terminalAt: target.metadata?.lifecycleTerminalAt ?? "",
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    ),
+  );
+}
+
+function isPendingWorkspaceCleanup(value: ErasureJournal | undefined): value is ErasureJournal & PendingWorkspaceCleanup {
+  return value?.kind === "workspace-cleanup" && value.schemaVersion === 1;
+}
+
 export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions) {
   let loadedCore = options.core;
   const lifecycleCore = (): LifecycleCore => {
@@ -231,7 +306,7 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       return {
         policy: fallback,
         budgets: core.DEFAULT_BUDGET_RULES,
-        configError: error instanceof Error ? error.message : String(error),
+        configError: errorMessage(error),
       };
     }
   };
@@ -242,6 +317,110 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
         ? { ...resource, managed: false }
         : resource,
     );
+  const loadWorkspaceCleanup = async (): Promise<PendingWorkspaceCleanup | undefined> => {
+    const pointer = await options.journal.load(WORKSPACE_CLEANUP_POINTER_ID);
+    const planId = typeof pointer?.workspaceCleanupPlanId === "string" ? pointer.workspaceCleanupPlanId : undefined;
+    if (!planId) return undefined;
+    const plan = await options.journal.load(planId);
+    return isPendingWorkspaceCleanup(plan) ? plan : undefined;
+  };
+  const saveWorkspaceCleanup = async (plan: PendingWorkspaceCleanup): Promise<void> => {
+    await options.journal.save(plan as ErasureJournal);
+    await options.journal.save({
+      planId: WORKSPACE_CLEANUP_POINTER_ID,
+      status:
+        plan.status === "confirming"
+          ? "running"
+          : plan.status === "cancelled"
+            ? "cancelled"
+            : plan.status,
+      workspaceCleanupPlanId: plan.planId,
+      updatedAt: plan.updatedAt,
+    });
+  };
+  const pendingFromPreview = async (
+    preview: RetentionPreview,
+    observedAt: string,
+  ): Promise<PendingWorkspaceCleanup | undefined> => {
+    const targets = preview.items
+      .filter(
+        (item) =>
+          item.resource.kind === "workspaces" &&
+          item.decision === "delete" &&
+          item.automatic,
+      )
+      .map((item) => ({
+        id: item.resource.id,
+        kind: item.resource.kind,
+        bytes: item.resource.bytes,
+        metadata: {
+          ...(item.resource.metadata ?? {}),
+          lifecycleCreatedAt: item.resource.createdAt,
+          lifecycleTerminalAt: item.resource.terminalAt ?? "",
+        },
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const existing = await loadWorkspaceCleanup();
+    if (targets.length === 0) {
+      if (!existing || existing.status === "completed" || existing.status === "cancelled") return existing;
+      if (existing.status === "confirming" || existing.status === "failed") return existing;
+      const cancelled: PendingWorkspaceCleanup = {
+        ...existing,
+        status: "cancelled",
+        updatedAt: observedAt,
+        lastObservedAt: observedAt,
+        cancelledAt: observedAt,
+        cancellationReason: "no-longer-eligible",
+      };
+      await saveWorkspaceCleanup(cancelled);
+      return cancelled;
+    }
+    const fingerprint = workspaceCleanupFingerprint(targets);
+    if (existing?.fingerprint === fingerprint) {
+      // A user cancellation or completed generation is terminal. Only a changed resource
+      // generation (and therefore a changed fingerprint) can create a successor plan.
+      if (existing.status === "cancelled" || existing.status === "completed") return existing;
+      const refreshed: PendingWorkspaceCleanup = {
+        ...existing,
+        targets,
+        totalBytes: targets.reduce((total, target) => total + target.bytes, 0),
+        updatedAt: observedAt,
+        lastObservedAt: observedAt,
+      };
+      await saveWorkspaceCleanup(refreshed);
+      return refreshed;
+    }
+    if (existing?.status === "confirming" || existing?.status === "failed") return existing;
+    const plan: PendingWorkspaceCleanup = {
+      planId: `workspace-cleanup-${fingerprint}`,
+      kind: "workspace-cleanup",
+      schemaVersion: 1,
+      status: "pending",
+      createdAt: observedAt,
+      updatedAt: observedAt,
+      lastObservedAt: observedAt,
+      source: "scheduled-retention",
+      targets,
+      totalBytes: targets.reduce((total, target) => total + target.bytes, 0),
+      fingerprint,
+      confirmationAttempts: 0,
+      ...(existing === undefined ? {} : { supersedesPlanId: existing.planId }),
+    };
+    await saveWorkspaceCleanup(plan);
+    return plan;
+  };
+  const requireExactPendingPlan = async (
+    request: Pick<PendingWorkspaceCleanupRequest, "planId" | "itemIds">,
+  ): Promise<PendingWorkspaceCleanup> => {
+    const pending = await loadWorkspaceCleanup();
+    if (!pending || pending.planId !== request.planId) {
+      throw new Error("workspace cleanup plan is no longer current");
+    }
+    if (!sameIds(request.itemIds, pending.targets.map((target) => target.id))) {
+      throw new Error("workspace cleanup confirmation must match the exact pending items");
+    }
+    return pending;
+  };
 
   return {
     async inventory(): Promise<readonly HostLifecycleResource[]> {
@@ -257,22 +436,162 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       const configuration = safeConfiguration();
       const resources = await protectedInventory();
       const preview = core.createRetentionPreview(resources, configuration.policy, now);
+      const observedAt = timestamp(options, now);
+      const pendingWorkspaceCleanup = await pendingFromPreview(preview, observedAt);
       const selectedIds = preview.items
-        .filter((item) => item.decision === "delete" && item.automatic)
+        .filter(
+          (item) =>
+            item.resource.kind !== "workspaces" &&
+            item.decision === "delete" &&
+            item.automatic,
+        )
         .map((item) => item.resource.id);
-      if (selectedIds.length === 0) return { preview, configError: configuration.configError };
+      if (selectedIds.length === 0) {
+        return {
+          preview,
+          ...(pendingWorkspaceCleanup === undefined ? {} : { pendingWorkspaceCleanup }),
+          configError: configuration.configError,
+        };
+      }
       const plan = core.createErasurePlan(
         {
           mode: "selected",
           resources,
           selectedIds,
           confirmed: true,
-          requestedAt: (now ?? options.clock?.now() ?? new Date()).toISOString(),
+          requestedAt: observedAt,
         },
         configuration.policy,
       );
       const journal = await core.executeErasurePlan(plan, options);
-      return { preview, journal, configError: configuration.configError };
+      return {
+        preview,
+        journal,
+        ...(pendingWorkspaceCleanup === undefined ? {} : { pendingWorkspaceCleanup }),
+        configError: configuration.configError,
+      };
+    },
+    async pendingWorkspaceCleanup(): Promise<PendingWorkspaceCleanup | undefined> {
+      return loadWorkspaceCleanup();
+    },
+    async cancelPendingWorkspaceCleanup(request: {
+      planId: string;
+      itemIds: readonly string[];
+      requestedAt?: string;
+    }): Promise<PendingWorkspaceCleanup> {
+      const pending = await requireExactPendingPlan(request);
+      if (pending.status === "completed") throw new Error("workspace cleanup is already completed");
+      if (pending.status === "confirming" || pending.status === "failed") {
+        throw new Error("workspace cleanup execution cannot be cancelled after confirmation");
+      }
+      if (pending.status === "cancelled") return pending;
+      const cancelledAt = timestamp(options, request.requestedAt);
+      const cancelled: PendingWorkspaceCleanup = {
+        ...pending,
+        status: "cancelled",
+        updatedAt: cancelledAt,
+        cancelledAt,
+        cancellationReason: "user-cancelled",
+      };
+      await saveWorkspaceCleanup(cancelled);
+      return cancelled;
+    },
+    async confirmPendingWorkspaceCleanup(
+      request: PendingWorkspaceCleanupRequest,
+    ): Promise<ErasureJournal> {
+      if (!request.confirmed) throw new Error("workspace cleanup requires explicit confirmation");
+      let pending = await requireExactPendingPlan(request);
+      if (pending.status === "cancelled")
+        throw new Error("workspace cleanup was cancelled and requires a new eligible generation");
+      if (pending.status === "completed") {
+        if (!pending.erasurePlanId) throw new Error("completed workspace cleanup has no erasure plan");
+        const completed = await options.journal.load(pending.erasurePlanId);
+        if (!completed) throw new Error("completed workspace cleanup journal is missing");
+        return completed;
+      }
+      const core = lifecycleCore();
+      const configuration = safeConfiguration();
+      if (configuration.configError) throw new Error(configuration.configError);
+      const resources = await protectedInventory();
+      const currentById = new Map(resources.map((resource) => [resource.id, resource]));
+      const executionResources = pending.executionResources ?? pending.targets.map((target) => {
+        const current = currentById.get(target.id);
+        if (!current) throw new Error(`pending workspace ${target.id} is no longer available`);
+        return current;
+      });
+      const executionRequestedAt = pending.executionRequestedAt ?? timestamp(options, request.requestedAt);
+      const currentPreview = core.createRetentionPreview(resources, configuration.policy, new Date(executionRequestedAt));
+      const eligible = new Set(
+        currentPreview.items
+          .filter(
+            (item) =>
+              item.resource.kind === "workspaces" &&
+              item.decision === "delete" &&
+              item.automatic,
+          )
+          .map((item) => item.resource.id),
+      );
+      for (const target of pending.targets) {
+        const current = currentById.get(target.id);
+        if (!current) {
+          if (pending.status !== "failed") throw new Error(`pending workspace ${target.id} is no longer available`);
+          continue;
+        }
+        if (!eligible.has(target.id)) throw new Error(`pending workspace ${target.id} is no longer eligible`);
+        if (current.metadata?.path !== target.metadata?.path) {
+          throw new Error(`pending workspace ${target.id} changed path`);
+        }
+        if (
+          current.createdAt !== target.metadata?.lifecycleCreatedAt ||
+          (current.terminalAt ?? "") !== target.metadata?.lifecycleTerminalAt
+        ) {
+          throw new Error(`pending workspace ${target.id} changed generation`);
+        }
+      }
+      const erasurePlan = core.createErasurePlan(
+        {
+          mode: "selected",
+          resources: executionResources,
+          selectedIds: pending.targets.map((target) => target.id),
+          confirmed: true,
+          requestedAt: executionRequestedAt,
+        },
+        configuration.policy,
+      );
+      const confirmingAt = timestamp(options);
+      pending = {
+        ...pending,
+        status: "confirming",
+        updatedAt: confirmingAt,
+        confirmedAt: pending.confirmedAt ?? confirmingAt,
+        cancelledAt: undefined,
+        cancellationReason: undefined,
+        executionRequestedAt,
+        erasurePlanId: erasurePlan.id,
+        executionResources,
+        confirmationAttempts: pending.confirmationAttempts + 1,
+        lastError: undefined,
+      };
+      await saveWorkspaceCleanup(pending);
+      try {
+        const journal = await core.executeErasurePlan(erasurePlan, options);
+        const completedAt = timestamp(options);
+        await saveWorkspaceCleanup({
+          ...pending,
+          status: "completed",
+          updatedAt: completedAt,
+        });
+        return journal;
+      } catch (error) {
+        const failedAt = timestamp(options);
+        await saveWorkspaceCleanup({
+          ...pending,
+          status: "failed",
+          updatedAt: failedAt,
+          lastError: errorMessage(error),
+        });
+        throw error;
+      }
     },
     async previewErasure(
       mode: "selected" | "all",
@@ -299,7 +618,7 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
         {
           ...request,
           resources: await protectedInventory(),
-          requestedAt: request.requestedAt ?? (options.clock?.now() ?? new Date()).toISOString(),
+          requestedAt: request.requestedAt ?? timestamp(options),
         },
         configuration.policy,
       );

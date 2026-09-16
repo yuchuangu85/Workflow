@@ -45,6 +45,8 @@ jobs:
         run: ./node_modules/.bin/pnpm -r --if-present test:coverage
       - name: Build
         run: ./node_modules/.bin/pnpm -r --if-present build
+      - name: Electron production renderer smoke (Linux)
+        run: xvfb-run -a ./node_modules/.bin/pnpm --filter @jira/app-main test:electron-smoke
       - name: Evaluation checks and fixture gates
         run: |
           node packages/evaluation/fixtures/generate.mjs --check

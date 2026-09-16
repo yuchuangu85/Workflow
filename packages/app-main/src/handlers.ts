@@ -3763,6 +3763,19 @@ export function registerIpcHandlers(
   ipcMain.handle("logDownload.delete", (_e, payload: unknown) => logDownload.delete(payload));
   ipcMain.handle("dataBackup.export", () => dataBackup.export());
   ipcMain.handle("dataBackup.import", () => dataBackup.import());
+  ipcMain.handle("dataLifecycle.workspaceCleanup.pending", () => dataLifecycle.pendingWorkspaceCleanup());
+  ipcMain.handle("dataLifecycle.workspaceCleanup.confirm", (_e, payload: unknown) => {
+    const value = payload as { planId?: unknown; itemIds?: unknown; confirmed?: unknown };
+    if (typeof value?.planId !== "string" || !Array.isArray(value.itemIds) || !value.itemIds.every((id) => typeof id === "string") || value.confirmed !== true)
+      throw new TypedError("E_VALIDATION", "工作区清理确认载荷无效");
+    return dataLifecycle.confirmPendingWorkspaceCleanup({ planId: value.planId, itemIds: value.itemIds, confirmed: true });
+  });
+  ipcMain.handle("dataLifecycle.workspaceCleanup.cancel", (_e, payload: unknown) => {
+    const value = payload as { planId?: unknown; itemIds?: unknown };
+    if (typeof value?.planId !== "string" || !Array.isArray(value.itemIds) || !value.itemIds.every((id) => typeof id === "string"))
+      throw new TypedError("E_VALIDATION", "工作区清理取消载荷无效");
+    return dataLifecycle.cancelPendingWorkspaceCleanup({ planId: value.planId, itemIds: value.itemIds });
+  });
   ipcMain.handle("skill.list", () => skill.list());
   ipcMain.handle("skill.save", (_e, payload: unknown) => skill.save(payload));
   ipcMain.handle("skill.rebind", (_e, payload: unknown) => skill.rebind(payload));

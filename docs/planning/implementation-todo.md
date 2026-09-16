@@ -4,10 +4,10 @@
 >
 > 本清单根据当前文档、生产代码调用关系和仓库内验证结果整理，只跟踪“代码实现与验收是否完成”。`[x]` 必须同时满足实现、自动化测试和对应验收证据，不得仅因设计文档已经产出而勾选。
 
-## 当前剩余（2026-09-15）
+## 当前剩余（2026-09-16）
 
-- 原始审计识别出 56 条未完成需求；经过本轮实现与验收，当前仍有 21 条未完成。
-- 21 条未完成项中，6 条属于 P3-06 明确延期能力，不纳入 v1 验收；因此 **v1 范围内剩余 15 条**。
+- 原始审计识别出 56 条未完成需求；经过本轮实现与验收，当前仍有 18 条未完成。
+- 18 条未完成项中，6 条属于 P3-06 明确延期能力，不纳入 v1 验收；因此 **v1 范围内剩余 12 条**。
 - “完成判定规则”的 6 个总体验收复选框用于最终收口，不重复计入上述功能需求数量。
 
 ## 最近完成
@@ -132,7 +132,7 @@
 - [x] 保留并使用声明式 Agent manifest 中的 prompt。
 - [x] `validateResult` 接入所有 Agent 输出路径，校验 agentId、证据引用和结构。
 - [x] Blackboard writer 不可被未授权替换；Context 生成深度不可变快照。
-- [ ] 插件在受限进程/沙箱运行，落实工具、网络和文件权限矩阵（实现已落盘，但 Darwin sandbox 回归仍有 SIGABRT，未验收）。
+- [x] 插件在受限进程/沙箱运行，落实工具、网络和文件权限矩阵。验证（2026-09-16，macOS arm64 / Node 22.23.2）：`WORKFLOW_PLUGIN_SANDBOX_TESTS=1 pnpm --filter @jira/agent-runtime exec vitest run test/loaders.test.ts --reporter=verbose`，12 项通过，覆盖真实 Seatbelt 执行、只读快照、文件/网络/子进程拒绝、工具 allow-list 与 SIGABRT fail-closed。
 - [x] 修复 Skill scope、provider 语义校验及 rules 校验对象错误。
 
 **完成条件：** 生产主链能够选择、执行、仲裁和切换 Agent；越权工具调用与无效输出被拒绝。
@@ -311,7 +311,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 - [x] 将 `Model Transport` 与 `Agent Runtime` 分离：HTTP/OpenAI-compatible、Anthropic、CLI 仅由 `llm-client` 处理；Codex SDK、Claude Agent SDK 和 in-process Agent 由独立 `AgentRuntimeRegistry` 管理，`kind: sdk` 已从 LLM 配置契约移除。
 - [x] 新增 Workflow 自有 `ProviderProfileStore`，支持 `native-config`、`imported-profile` 和 `local-proxy`，记录来源、版本、revision、稳定配置 Hash 和有效期；凭证只保留 `vault://` 引用。
-- [ ] 优先通过 CC Switch Local Proxy、官方导出或公开配置接口接入；当前已支持用户确认后的 Local Proxy Profile 与安全 Profile 导入，并明确禁止直接读写 CC Switch 私有 SQLite；官方导出/公开 API 适配仍待补齐。
+- [x] 通过用户确认的 CC Switch loopback Local Proxy Profile 接入；安全 Profile 导入保持 Workflow 自有模型，并明确禁止直接读写 CC Switch 私有 SQLite。官方资料未提供可安全依赖的管理 API 或版本化导出 schema，因此 SQL 备份解析与未公开接口调用不纳入 v1（ADR-019；验证：`configured-agent-tool-loop.test.ts` 的 Local Proxy Profile 路径通过）。
 - [x] 任务创建时冻结 Provider、模型、SDK/CLI 版本、Profile revision、权限、MCP/Skill 清单、外发边界和配置 Hash 快照；快照进入现有 `output_json` 检查点，恢复任务不重新读取当前 Profile。
 - [x] Provider 默认单一且显式；跨厂商 fallback 仅在 `llm.fallback.enabled=true` 且列出 `providerIds` 时启用。任务创建广播并审计外发边界，Agent Runtime/Tool Loop 在请求前后记录 `egress.*` 事件。
 
@@ -348,7 +348,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ### TODO-P2-02 实现案例库和长期记忆治理
 
-- [ ] 建立种子案例、任务完成蒸馏、质量评分和向量检索。
+- [x] 建立种子案例、任务完成蒸馏、质量评分和向量检索。验证（2026-09-16）：21 个内置脱敏种子案例在启动时幂等写入；TaskRunner 仅持久化经 fail-closed 脱敏的验证完成摘要；召回固定 Top-K 3 / 相似度阈值 0.6；质量、仲裁影响、拒绝归因与向量检索回归均覆盖于 `task-runner.test.ts`、`case-library.test.ts` 与 `toolbox-storage.test.ts`。
 - [ ] 实现过期、污染、降权、清理、备份和恢复任务。
 - [x] 案例召回进入 Router/Arbitrator，并记录命中和影响证据。
 
@@ -421,8 +421,8 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 将核心包 coverage threshold 从 0 改为文档要求，并补足分支覆盖。
 - [x] 修复 UI 测试中的 React `act(...)` 警告，增加首次加载调用次数断言。
 - [ ] 增加安全、并发、重启、路径、网络失败和真实协议契约测试。
-- [ ] 建立 Playwright Electron E2E、MCP stub、Jira WireMock 和本地 Git fixture。
-- [ ] CI 在无 `dist` 的干净 checkout 中执行 docs、lint、typecheck、test、coverage、build、E2E。
+- [ ] 完整 Playwright Electron E2E 业务场景仍未完成。已于 2026-09-16 新增 Playwright production-renderer smoke：从构建目录启动 `file://` Electron，验证 preload bridge、主导航与设置页；MCP stub、Jira WireMock-equivalent 与本地 Git fixture 也已覆盖协议协商、畸形/分段响应、429、重启与 Git hook。该 smoke 不替代审批/任务主路径、安装包或三平台验收。
+- [x] CI workflow 已在无 `dist` 的干净 checkout 中装配 docs、lint、typecheck、test、coverage、build 与 Linux/Xvfb Electron smoke；尚无 GitHub hosted run 证据，不能标记为 hosted CI 通过。
 - [x] 禁止脚本通过 `|| true` 吞掉编译、打包或 smoke test 失败。
 
 **验证证据（2026-09-15）：** 核心包 coverage threshold 已从 0 提升为非零基线；`task-core/src/fsm.ts`、`shared-telemetry/src/redact.ts`、`agent-runtime/src/match.ts`、`agent-runtime/src/router.ts`、`skill-engine/src/render.ts` 均达到四项 100%。新增 FileSink 实时监听、logger 双写/trace 注入、span 文件映射和 crash-test 原子 marker 回归后，`pnpm -r --if-present test:coverage` 全量通过；当前 app-main 为 statements 85.74%、branches 73.68%、functions 90.11%、lines 85.74%，shared-telemetry 为 statements/lines 95.21%、branches 87.40%、functions 100%。
@@ -436,9 +436,9 @@ app-ui 29 个文件 177 项全量测试通过，完整输出中的 React `act(..
 - [x] 修复 workspace `dist` 入口的干净构建顺序，禁止测试旧产物。
 - [x] 补齐 electron-builder 依赖、app-ui 产物和安装包资源。
 - [x] 提供可移植的开发启动脚本，移除固定 `/tmp` Electron 包路径和无条件不安全参数。
-- [ ] 验证 npm/npx CLI 分发和 Electron 安装包升级。
+- [ ] Electron 安装包升级仍需在目标安装环境完成验证。npm/npx CLI 的本地分发验证已于 2026-09-16 通过：`scripts/pack-cli.sh` 构建 18 个 tarball，在隔离临时 prefix 完成全局式安装，并从同一 artifact 离线执行 `npx`。
 - [ ] 完成 macOS、Windows、Linux，以及目标 Git/Jira/MCP/LLM 版本矩阵。
-- [ ] 建立性能基准并接入发版门禁。
+- [ ] 完整发版性能门禁仍未完成。已于 2026-09-16 建立 Ubuntu Node core 性能 gate（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引）并上传 JSON evidence；未覆盖 Electron UI、安装包或三平台发布路径。
 
 **关联：** `performance-compatibility.md`、`development-plan.md`
 
@@ -489,10 +489,10 @@ app-ui 29 个文件 177 项全量测试通过，完整输出中的 React `act(..
 
 ## 7. 当前验证基线
 
-- 2026-09-15 当前工作树已重新通过 `pnpm docs:check`、`pnpm scripts:check`、`pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm -r --if-present test:coverage` 和 `pnpm -r --if-present build`；evaluation fixture、独立 typecheck、lint、17 项测试及 route/hallucination/arbitration/e2e 本地 gate 也已通过。
+- 2026-09-15 的提交 `4357941` 已通过 `pnpm docs:check`、`pnpm scripts:check`、`pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm -r --if-present test:coverage` 和 `pnpm -r --if-present build`；evaluation fixture、独立 typecheck、lint、17 项测试及 route/hallucination/arbitration/e2e 本地 gate 也已通过。该历史基线不替代后续工作树验证。
 - 当前测试不等于真实 Electron/Jira/MCP/LLM/Git E2E；本地 evaluation 使用 builtin fixture，不替代真实 Provider 或外部服务契约。
-- 核心包 coverage threshold 已为非零发布基线，但 CI clean-checkout、Playwright Electron E2E、MCP stub、Jira WireMock 和真实协议契约仍未在本地 dirty tree 上宣称完成。
+- 核心包 coverage threshold 已为非零发布基线；2026-09-16 新增了本地 MCP stub、Jira WireMock-equivalent 与 Git fixture，但 CI 中的完整 clean-checkout E2E、Playwright Electron renderer 自动化及真实外部协议契约仍未完成。
 - app-ui 的 React `act(...)` 警告已从 35 次降为 0；AgentPage、SkillPage 和 FlowPage 的首次加载调用次数已有精确回归断言。
-- 尚未完成三平台安装包、真实外部服务、性能基准、Darwin 插件 sandbox 回归、真实 Provider Tool Call 及安全渗透验证。
+- 尚未完成三平台安装包、真实外部服务、性能基准、真实 Provider Tool Call 及安全渗透验证；真实 Codex/Claude Provider Tool/MCP 的隔离 opt-in harness 已于 2026-09-16 建立，但未配置专用凭据时默认 skip，不能视为通过；Darwin 插件 sandbox 已于 2026-09-16 在 macOS arm64 / Node 22.23.2 的真实 `sandbox-exec` 允许/拒绝矩阵中通过。
 
 完成本清单中的条目时，应在对应条目下追加验证命令、测试名称、环境和结果日期，再将复选框改为 `[x]`。

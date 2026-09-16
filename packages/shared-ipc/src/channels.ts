@@ -186,6 +186,11 @@ export const CHANNELS = {
     export: "dataBackup.export",
     import: "dataBackup.import",
   },
+  dataLifecycle: {
+    pendingWorkspaceCleanup: "dataLifecycle.workspaceCleanup.pending",
+    confirmWorkspaceCleanup: "dataLifecycle.workspaceCleanup.confirm",
+    cancelWorkspaceCleanup: "dataLifecycle.workspaceCleanup.cancel",
+  },
   logs: {
     streamSubscribe: "logs.stream.subscribe",
     streamUnsubscribe: "logs.stream.unsubscribe",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CLI 分发验证：构建 → 在临时 staging 中改写依赖并 pack → 临时安装 → CLI 冒烟。
+# CLI 分发验证：构建 → 在临时 staging 中改写依赖并 pack → 本地 tarball 全局安装与 npx 冒烟。
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -7,7 +7,10 @@ PNPM="$ROOT/node_modules/.bin/pnpm"
 OUT="$ROOT/dist-packages"
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/jira-cli-pack.XXXXXX")"
 STAGE="$TEMP_ROOT/packages"
-CLI_DIR="$TEMP_ROOT/cli"
+NPM_CACHE="$TEMP_ROOT/npm-cache"
+GLOBAL_PREFIX="$TEMP_ROOT/global"
+NPX_DIR="$TEMP_ROOT/npx-workdir"
+CLI_HOME="$TEMP_ROOT/home"
 cleanup() {
   local status=$?
   rm -rf "$TEMP_ROOT"
@@ -16,12 +19,36 @@ cleanup() {
 trap cleanup EXIT
 
 [[ -x "$PNPM" ]] || { echo "未找到仓库内 pnpm：$PNPM" >&2; exit 1; }
-PKGS=(shared-ipc shared-telemetry core-config core-storage mcp-client jira-client source-index llm-client agent-runtime task-core skill-runtime skill-engine report-engine duplicate-detector toolbox app-main)
+[[ -d "$ROOT/.npm-cache/_cacache" ]] || { echo "未找到仓库 npm 缓存：$ROOT/.npm-cache/_cacache" >&2; exit 1; }
+PKGS=(shared-ipc shared-telemetry core-config core-storage data-lifecycle mcp-client jira-client source-index llm-client agent-runtime task-core skill-runtime skill-engine report-engine duplicate-detector toolbox upgrade-manager app-main)
 
-echo "[1/4] 构建 workspace"
+assert_package_version() {
+  local package_json=$1
+  local expected=$2
+  local label=$3
+  local actual
+  actual=$(node -e 'const p=require(process.argv[1]); process.stdout.write(p.version)' "$package_json")
+  [[ "$actual" == "$expected" ]] || {
+    echo "$label 版本错误：期望 ${expected}，实际 ${actual}" >&2
+    exit 1
+  }
+}
+
+assert_banner_version() {
+  local output=$1
+  local expected=$2
+  local label=$3
+  grep -Fqx "@jira/app-main v${expected}（Jira 故障自愈 Agent：查单/分析/修复/走单全链路）" "$output" || {
+    echo "$label 未输出预期版本横幅：$expected" >&2
+    sed -n '1,6p' "$output" >&2
+    exit 1
+  }
+}
+
+echo "[1/5] 构建 workspace"
 (cd "$ROOT" && "$PNPM" -r --if-present build)
 
-echo "[2/4] 在临时 staging 中改写 workspace 依赖并 pack"
+echo "[2/5] 在临时 staging 中改写 workspace 依赖并 pack"
 rm -rf "$OUT"
 mkdir -p "$OUT" "$STAGE"
 for package in "${PKGS[@]}"; do
@@ -71,25 +98,57 @@ for package in "${PKGS[@]}"; do
 done
 expected=${#PKGS[@]}
 actual=$(find "$OUT" -maxdepth 1 -type f -name '*.tgz' | wc -l | tr -d ' ')
-[[ "$actual" == "$expected" ]] || { echo "打包数量错误：期望 $expected，实际 $actual" >&2; exit 1; }
+[[ "$actual" == "$expected" ]] || { echo "打包数量错误：期望 ${expected}，实际 ${actual}" >&2; exit 1; }
 
-printf '[3/4] 临时目录安装\n'
-mkdir -p "$CLI_DIR"
-(cd "$CLI_DIR" && npm init -y >/dev/null && npm install --cache "$TEMP_ROOT/npm-cache" --no-audit --no-fund "$OUT"/*.tgz >/dev/null)
-CLI="$CLI_DIR/node_modules/.bin/jira-agent"
-[[ -x "$CLI" ]] || { echo "CLI bin 未安装" >&2; exit 1; }
+CLI_VERSION=$(node -e 'const p=require(process.argv[1]); process.stdout.write(p.version)' "$STAGE/app-main/package.json")
+APP_TARBALL="$OUT/jira-app-main-$CLI_VERSION.tgz"
+[[ -f "$APP_TARBALL" ]] || { echo "缺少 CLI tarball：$APP_TARBALL" >&2; exit 1; }
 
-run_smoke() {
+printf '[3/5] 准备隔离的 npm 缓存并从本地 tarball 执行临时全局安装\n'
+mkdir -p "$NPM_CACHE" "$GLOBAL_PREFIX" "$NPX_DIR" "$CLI_HOME"
+cp -R "$ROOT/.npm-cache/_cacache" "$NPM_CACHE/_cacache"
+npm install --global --prefix "$GLOBAL_PREFIX" --cache "$NPM_CACHE" --prefer-offline --no-audit --no-fund "$APP_TARBALL" >/dev/null
+GLOBAL_ROOT=$(npm root --global --prefix "$GLOBAL_PREFIX")
+GLOBAL_PACKAGE_JSON="$GLOBAL_ROOT/@jira/app-main/package.json"
+GLOBAL_CLI="$GLOBAL_PREFIX/bin/jira-agent"
+[[ -x "$GLOBAL_CLI" ]] || { echo "临时全局 CLI bin 未安装：$GLOBAL_CLI" >&2; exit 1; }
+[[ -f "$GLOBAL_PACKAGE_JSON" ]] || { echo "临时全局包未安装：$GLOBAL_PACKAGE_JSON" >&2; exit 1; }
+assert_package_version "$GLOBAL_PACKAGE_JSON" "$CLI_VERSION" "临时全局安装"
+
+run_global_smoke() {
   local label=$1
   shift
-  local output="$TEMP_ROOT/smoke-$label.log"
-  echo "-- $label --"
-  "$CLI" "$@" >"$output" 2>&1
+  local output="$TEMP_ROOT/global-$label.log"
+  echo "-- global $label --"
+  HOME="$CLI_HOME" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
+    "$GLOBAL_CLI" "$@" >"$output" 2>&1
   sed -n '1,6p' "$output"
 }
 
-echo "[4/4] CLI 冒烟"
-run_smoke banner
-run_smoke mcp-list mcp list
-run_smoke skill-list skill list
-echo "CLI 分发验证完成"
+echo "[4/5] 临时全局 CLI 冒烟"
+run_global_smoke banner
+assert_banner_version "$TEMP_ROOT/global-banner.log" "$CLI_VERSION" "临时全局 CLI"
+run_global_smoke mcp-list mcp list
+run_global_smoke skill-list skill list
+
+printf '[5/5] 离线使用 npx 执行本地 tarball\n'
+NPX_OUTPUT="$TEMP_ROOT/npx-banner.log"
+(
+  cd "$NPX_DIR"
+  HOME="$CLI_HOME" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
+    npx --yes --offline --cache "$NPM_CACHE" --package "$APP_TARBALL" -- jira-agent >"$NPX_OUTPUT" 2>&1
+)
+sed -n '1,6p' "$NPX_OUTPUT"
+assert_banner_version "$NPX_OUTPUT" "$CLI_VERSION" "npx CLI"
+
+npx_package_jsons=()
+while IFS= read -r package_json; do
+  npx_package_jsons+=("$package_json")
+done < <(find "$NPM_CACHE/_npx" -type f -path '*/node_modules/@jira/app-main/package.json' -print 2>/dev/null | sort)
+[[ ${#npx_package_jsons[@]} -eq 1 ]] || {
+  echo "npx 安装的 @jira/app-main 数量错误：期望 1，实际 ${#npx_package_jsons[@]}" >&2
+  exit 1
+}
+assert_package_version "${npx_package_jsons[0]}" "$CLI_VERSION" "npx tarball 安装"
+
+echo "CLI 分发验证完成：全局安装使用本地 tarball，npx 离线复用该 artifact，版本 $CLI_VERSION"

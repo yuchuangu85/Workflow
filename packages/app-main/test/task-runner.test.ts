@@ -44,7 +44,7 @@ const cases = new CaseDao(db);
 cases.seed([
   {
     id: "case-builtin-test",
-    summary: "工单 MX-1 启动崩溃",
+    summary: "工单MX-1 Bug 人工确认不需要日志 根据测试步骤 描述直接进入源码定位",
     rootCause: "历史初始化顺序错误",
     solution: "增加初始化状态保护",
     outcome: "verified",
@@ -112,6 +112,27 @@ const testAgentExecution: AgentExecutionService = {
     });
     const repoId = input.sourceRepository?.id ?? "source-main";
     const revised = input.history?.some((entry) => entry.note.includes("空指针防护"));
+    const sensitiveCompletion = input.ticket.key === "MX-1";
+    const unsafeOnlyCompletion = input.ticket.key === "MX-CASE-UNSAFE";
+    const planDraft = unsafeOnlyCompletion
+      ? {
+          strategy: "\\\\corp-fs\\diagnostics\\alice\\raw.log",
+          summary: "github_pat_11AABBCCDDEEFFGGHHIIJJKKLL",
+          rootCause: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlLXBhcnQ",
+        }
+      : sensitiveCompletion
+        ? {
+            strategy:
+              "采用安全轮转 \\\\corp-fs\\diagnostics\\alice\\raw.log，aws_secret_access_key=VerySecretValue1234567890",
+            summary: "初始化修复 github_pat_11AABBCCDDEEFFGGHHIIJJKKLL",
+            rootCause:
+              "accountId=alice-123 的 /home/alice/private.log 使用 AKIA1234567890ABCDEF 和 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlLXBhcnQ",
+          }
+        : {
+            strategy: "测试修复",
+            summary: revised ? "测试方案：空指针防护" : "测试方案",
+            rootCause: "测试根因",
+          };
     return [
       {
         agentId: "test-agent",
@@ -128,9 +149,7 @@ const testAgentExecution: AgentExecutionService = {
           { repoId, file: "Main.kt", line: 1, hitBy: "symbol", score: 0.9, evidence: "Main.main" },
         ],
         planDraft: {
-          strategy: "测试修复",
-          summary: revised ? "测试方案：空指针防护" : "测试方案",
-          rootCause: "测试根因",
+          ...planDraft,
           files: ["Main.kt"],
           risk: "低",
           testPlan: "测试",
@@ -317,6 +336,29 @@ async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = tru
   }
 }
 
+async function advanceToVerification(runner: TaskRunner): Promise<void> {
+  await skipLogsForSourceLocation(runner);
+  await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.state.phase === "COMMITTED" && runner.pending?.gate === "G2");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.state.phase === "RESOLVED_LOCAL" && runner.pending?.gate === "G3");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.state.phase === "VERIFIED" && runner.pending?.gate === "VERIFY");
+}
+
+async function completeVerifiedTask(runner: TaskRunner): Promise<void> {
+  await advanceToVerification(runner);
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.state.phase === "TRANSITIONING" && runner.pending?.gate === "G4");
+  await runner.decide(runner.pending!.approvalId, "approve", {
+    transitionId: "21",
+    resolution: "Fixed",
+    comment: "修复完成",
+  });
+  await waitFor(() => runner.state.phase === "DONE");
+}
+
 beforeAll(() => {});
 afterAll(() => db.close());
 
@@ -429,6 +471,7 @@ describe("日志下载来源扫描", () => {
 
 describe("TaskRunner（S17 全流程）", () => {
   it("开始→自动节点→G1 等待方案审批", async () => {
+    const searchRanked = vi.spyOn(cases, "searchRanked");
     const runner = await registry.create("MX-1");
     await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
@@ -448,6 +491,8 @@ describe("TaskRunner（S17 全流程）", () => {
       expect.objectContaining({ id: "case-builtin-test" }),
     ]);
     expect(runner.output.arbitration).toMatchObject({ caseIds: ["case-builtin-test"] });
+    expect(searchRanked).toHaveBeenCalledWith(expect.any(String), { topK: 3, threshold: 0.6 });
+    searchRanked.mockRestore();
     expect(runner.output.agentRuntime).toMatchObject({
       runId: `runtime-${runner.state.id}`,
       threadId: `thread-${runner.state.id}`,
@@ -497,15 +542,66 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(runner!.output.walkOrder).toMatchObject({ status: "Resolved" });
     // 任务入库，并蒸馏为不含原始日志/宿主路径的长期案例。
     expect(tasks.get(runner!.state.id)?.phase).toBe("DONE");
-    const distilled = cases.search("测试方案", 10).find((item) => item.source === "auto");
-    expect(distilled).toMatchObject({ outcome: "verified", quality: 3, status: "active" });
+    const distilled = cases.search("初始化修复", 10).find((item) => item.source === "auto");
+    expect(distilled).toMatchObject({
+      outcome: "verified",
+      quality: 3,
+      status: "active",
+      routeDecision: { primary: ["test-agent"] },
+    });
     expect(distilled?.evidenceSignature).toMatch(/^[0-9a-f]{64}$/);
-    expect(audit.query({ taskId: runner!.state.id }).map((row) => row.action)).toEqual(
+    expect([distilled?.summary, distilled?.rootCause, distilled?.solution].join(" ")).not.toMatch(
+      /alice|github_pat_|AKIA1234567890ABCDEF|eyJhbGci|VerySecretValue|private\.log|corp-fs|raw\.log/i,
+    );
+    expect([distilled?.summary, distilled?.rootCause, distilled?.solution].join(" ")).toContain(
+      "[REDACTED]",
+    );
+    const taskAudit = audit.query({ taskId: runner!.state.id });
+    expect(taskAudit.map((row) => row.action)).toEqual(
       expect.arrayContaining(["case.recalled", "case.saved", "agent.arbitrated"]),
+    );
+    expect(JSON.parse(taskAudit.find((row) => row.action === "case.saved")!.payload)).toMatchObject(
+      {
+        quality: 3,
+        qualityDelta: 3,
+        firstPassG1: true,
+        validationPassed: true,
+        redactions: expect.any(Number),
+      },
     );
   });
 
-  it("验证驳回回 ANALYZING 重分析", async () => {
+  it("验证驳回会惩罚已召回案例、排除负质量案例并保留审计", async () => {
+    cases.seed([
+      {
+        id: "case-verify-rejection",
+        summary: "工单MX-2 Bug 人工确认不需要日志 根据测试步骤 描述直接进入源码定位",
+        rootCause: "历史判断",
+        solution: "历史方案",
+        outcome: "verified",
+        tags: ["test-agent"],
+        evidenceSignature: "verify-rejection",
+        category: "test-agent",
+        routeDecision: { primary: ["test-agent"] },
+        quality: 1,
+        source: "builtin",
+        createdAt: "2026-01-02T00:00:00.000Z",
+      },
+      {
+        id: "case-verify-unattributed",
+        summary: "工单MX-2 Bug 人工确认不需要日志 根据测试步骤 描述直接进入源码定位",
+        rootCause: "另一条历史判断",
+        solution: "另一条历史方案",
+        outcome: "verified",
+        tags: ["test-agent"],
+        evidenceSignature: "verify-unattributed",
+        category: "test-agent",
+        routeDecision: { primary: ["test-agent"] },
+        quality: 3,
+        source: "builtin",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
     const runner = await registry.create("MX-2");
     await skipLogsForSourceLocation(runner);
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
@@ -516,14 +612,168 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "VERIFIED" && runner.pending?.gate === "VERIFY");
     // 验证不通过 → 回 ANALYZING（FSM 回退路径）
-    await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
+    await runner.decide(
+      runner.pending!.approvalId,
+      "reject",
+      {
+        recallAttribution: {
+          caseId: "case-verify-rejection",
+          failure: "misleading_solution",
+        },
+      },
+      "案例建议导致验证失败",
+    );
     await waitFor(
       () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
     );
     expect(runner.state.phase).not.toBe("FAILED");
+    expect(cases.get("case-verify-rejection")).toMatchObject({ quality: -1, status: "excluded" });
+    expect(cases.get("case-verify-unattributed")).toMatchObject({
+      quality: 3,
+      status: "active",
+    });
+    const rejectionAudit = audit.query({ taskId: runner.state.id });
+    expect(rejectionAudit.map((row) => row.action)).toEqual(
+      expect.arrayContaining(["gate.rejected", "case.excluded"]),
+    );
+    expect(
+      JSON.parse(rejectionAudit.find((row) => row.action === "case.excluded")!.payload),
+    ).toMatchObject({
+      caseId: "case-verify-rejection",
+      quality: -1,
+      delta: -2,
+      attribution: {
+        caseId: "case-verify-rejection",
+        failure: "misleading_solution",
+      },
+      selectedAgentId: "test-agent",
+      influence: {
+        caseId: "case-verify-rejection",
+        match: "route_primary",
+        score: 1,
+      },
+    });
+    expect(rejectionAudit.some((row) => row.action === "case.saved")).toBe(false);
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     expect(runner.state.phase).toBe("PLAN_READY");
+    expect(runner.output.caseMemory).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "case-verify-rejection" })]),
+    );
+  });
+
+  it("未提供结构化 recall 归因时不惩罚已召回案例", async () => {
+    cases.seed([
+      {
+        id: "case-no-recall-attribution",
+        summary: "工单MX-CASE-NO-ATTR Bug 人工确认不需要日志 根据测试步骤 描述直接进入源码定位",
+        rootCause: "历史判断",
+        solution: "历史方案",
+        outcome: "verified",
+        tags: ["test-agent"],
+        evidenceSignature: "no-recall-attribution",
+        category: "test-agent",
+        routeDecision: { primary: ["test-agent"] },
+        quality: 1,
+        source: "builtin",
+        createdAt: "2026-01-03T00:00:00.000Z",
+      },
+    ]);
+    const runner = await registry.create("MX-CASE-NO-ATTR");
+    await advanceToVerification(runner);
+    await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
+
+    expect(cases.get("case-no-recall-attribution")).toMatchObject({
+      quality: 1,
+      status: "active",
+    });
+    const rejectionAudit = audit.query({ taskId: runner.state.id });
+    expect(rejectionAudit.map((row) => row.action)).toEqual(
+      expect.arrayContaining(["gate.rejected", "case.attribution.unverified"]),
+    );
+    expect(rejectionAudit.map((row) => row.action)).not.toEqual(
+      expect.arrayContaining(["case.downgraded", "case.excluded", "case.needs_review"]),
+    );
+    expect(
+      JSON.parse(
+        rejectionAudit.find((row) => row.action === "case.attribution.unverified")!.payload,
+      ),
+    ).toMatchObject({
+      reason: "no_recall_attribution",
+      selectedAgentId: "test-agent",
+    });
+  });
+
+  it("无胜出决策影响证据的归因最多将案例标记为待复核", async () => {
+    cases.seed([
+      {
+        id: "case-uncertain-attribution",
+        summary: "工单MX-CASE-UNCERTAIN Bug 人工确认不需要日志 根据测试步骤 描述直接进入源码定位",
+        rootCause: "历史判断",
+        solution: "历史方案",
+        outcome: "verified",
+        tags: ["other-agent"],
+        evidenceSignature: "uncertain-attribution",
+        category: "other-agent",
+        routeDecision: { primary: ["other-agent"] },
+        quality: 3,
+        source: "builtin",
+        createdAt: "2026-01-04T00:00:00.000Z",
+      },
+    ]);
+    const runner = await registry.create("MX-CASE-UNCERTAIN");
+    await advanceToVerification(runner);
+    await runner.decide(runner.pending!.approvalId, "reject", {
+      recallAttribution: {
+        caseId: "case-uncertain-attribution",
+        failure: "not_applicable",
+      },
+    });
+    await waitFor(
+      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+    );
+
+    expect(cases.get("case-uncertain-attribution")).toMatchObject({
+      quality: 3,
+      status: "needs_review",
+      reviewRequired: true,
+    });
+    const rejectionAudit = audit.query({ taskId: runner.state.id });
+    expect(rejectionAudit.map((row) => row.action)).toEqual(
+      expect.arrayContaining(["case.needs_review"]),
+    );
+    expect(
+      JSON.parse(rejectionAudit.find((row) => row.action === "case.needs_review")!.payload),
+    ).toMatchObject({
+      caseId: "case-uncertain-attribution",
+      quality: 3,
+      attribution: {
+        caseId: "case-uncertain-attribution",
+        failure: "not_applicable",
+      },
+      reason: "no_durable_selected_decision_influence",
+    });
+    expect(rejectionAudit.map((row) => row.action)).not.toEqual(
+      expect.arrayContaining(["case.downgraded", "case.excluded"]),
+    );
+  });
+
+  it("仅含敏感 completion 内容时拒绝蒸馏而不写入案例", async () => {
+    const runner = await registry.create("MX-CASE-UNSAFE");
+    await completeVerifiedTask(runner);
+
+    const taskAudit = audit.query({ taskId: runner.state.id });
+    expect(taskAudit.map((row) => row.action)).toEqual(expect.arrayContaining(["case.rejected"]));
+    expect(taskAudit.some((row) => row.action === "case.saved")).toBe(false);
+    expect(
+      JSON.parse(taskAudit.find((row) => row.action === "case.rejected")!.payload),
+    ).toMatchObject({
+      reason: "unsafe_or_incomplete_completion_summary",
+      source: "auto",
+    });
   });
 
   it("G1 驳回任务置失败；重试回 QUERYING", async () => {
@@ -1023,5 +1273,152 @@ describe("TaskRunner Agent 分析集成", () => {
         expect.objectContaining({ role: "human", content: "请增加重复回调和异常回滚的验证。" }),
       ]),
     );
+  });
+
+  it("召回最多三个高相似案例，并以案例相似度影响仲裁胜者", async () => {
+    const exactSummary = "工单MX-CASE-ARB Bug 人工确认不需要日志 根据测试步骤 描述直接进入源码定位";
+    cases.seed(
+      [
+        ["case-arb-memory", "memory-agent", "2026-02-05T00:00:00.000Z"],
+        ["case-arb-noise-1", "noise-agent-1", "2026-02-04T00:00:00.000Z"],
+        ["case-arb-noise-2", "noise-agent-2", "2026-02-03T00:00:00.000Z"],
+        ["case-arb-fourth", "noise-agent-3", "2026-02-02T00:00:00.000Z"],
+      ].map(([id, agentId, createdAt]) => ({
+        id,
+        summary: exactSummary,
+        rootCause: `历史根因 ${agentId}`,
+        solution: `历史方案 ${agentId}`,
+        outcome: "verified",
+        tags: [agentId],
+        evidenceSignature: id,
+        category: agentId,
+        routeDecision: { primary: [agentId] },
+        quality: 3,
+        source: "builtin",
+        createdAt,
+      })),
+    );
+    cases.seed([
+      {
+        id: "case-arb-below-threshold",
+        summary: "完全无关的案例",
+        rootCause: "无关根因",
+        solution: "无关方案",
+        outcome: "verified",
+        tags: ["memory-agent"],
+        evidenceSignature: "below-threshold",
+        category: "memory-agent",
+        routeDecision: { primary: ["memory-agent"] },
+        quality: 3,
+        source: "builtin",
+        createdAt: "2026-02-06T00:00:00.000Z",
+      },
+    ]);
+
+    const arbitrationRegistry = new TaskRegistry({
+      tickets,
+      tasks,
+      cases,
+      audit,
+      gate,
+      jira: fakeJira,
+      workflow,
+      downloadRoot: path.join(dir, "downloads-case-arbitration"),
+      sourceRepositories: () => [{ id: "source-main", name: "仲裁源码", path: dir }],
+      agentExecution: {
+        async route() {
+          return {
+            primary: ["control-agent", "memory-agent"],
+            confidence: 0.9,
+            reason: "比较同分候选",
+            source: "l1",
+            evidenceRefs: ["summary"],
+          };
+        },
+        async analyze(input) {
+          const result = (agentId: string) => ({
+            agentId,
+            hypotheses: [
+              {
+                id: `H-${agentId}`,
+                statement: "同等证据假设",
+                confidence: 0.8,
+                evidenceRefs: ["summary"],
+                excluded: false,
+              },
+            ],
+            suspects: [
+              {
+                repoId: input.sourceRepository?.id ?? "source-main",
+                file: "Main.kt",
+                line: 1,
+                hitBy: "symbol" as const,
+                score: 0.8,
+                evidence: "Main.main",
+              },
+            ],
+            planDraft: {
+              strategy: "同等方案",
+              summary: `候选方案 ${agentId}`,
+              rootCause: "同等根因",
+              files: ["Main.kt"],
+              risk: "低",
+              testPlan: "同等测试",
+              patch: "real test patch",
+            },
+            confidence: 0.8,
+            evidenceRefs: ["summary"],
+          });
+          return [result("control-agent"), result("memory-agent")];
+        },
+      },
+      onEvent: () => undefined,
+      upsertTicket: (t) =>
+        tickets.upsert({
+          ...t,
+          components: JSON.stringify(t.components),
+          labels: JSON.stringify(t.labels),
+          fix_versions: JSON.stringify(t.fixVersions),
+          affects_versions: JSON.stringify(t.affectsVersions),
+          description_md: t.descriptionMd,
+          created_at: t.createdAt,
+          updated_at: t.updatedAt,
+        }),
+    });
+
+    const runner = await arbitrationRegistry.create("MX-CASE-ARB");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
+
+    expect(runner.output.caseMemory).toEqual([
+      expect.objectContaining({ id: "case-arb-memory" }),
+      expect.objectContaining({ id: "case-arb-noise-1" }),
+      expect.objectContaining({ id: "case-arb-noise-2" }),
+    ]);
+    expect(runner.output.agentResult).toMatchObject({ agentId: "memory-agent" });
+    expect(runner.output.arbitration).toMatchObject({
+      caseIds: ["case-arb-memory", "case-arb-noise-1", "case-arb-noise-2"],
+      selectedAgentId: "memory-agent",
+      selectedCaseInfluences: [
+        {
+          caseId: "case-arb-memory",
+          match: "route_primary",
+          score: 1,
+        },
+      ],
+      scores: expect.arrayContaining([
+        expect.objectContaining({
+          agentId: "memory-agent",
+          detail: expect.objectContaining({ caseSimilarity: 1 }),
+        }),
+        expect.objectContaining({
+          agentId: "control-agent",
+          detail: expect.objectContaining({ caseSimilarity: 0 }),
+        }),
+      ]),
+    });
+    expect(runner.output.arbitration).not.toMatchObject({
+      caseIds: expect.arrayContaining(["case-arb-fourth", "case-arb-below-threshold"]),
+    });
   });
 });

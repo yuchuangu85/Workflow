@@ -59,6 +59,193 @@ import type { RecoveryCheckpoint, TaskRecoveryValidator } from "./task-recovery"
 
 const log = createLogger("app.task");
 
+const CASE_RECALL_TOP_K = 3;
+const CASE_RECALL_THRESHOLD = 0.6;
+const CASE_REDACTED = "[REDACTED]";
+const CASE_SAFE_AGENT_ID = /^[a-z][a-z0-9._-]{0,63}$/i;
+const CASE_RECALL_FAILURES = [
+  "misleading_root_cause",
+  "misleading_solution",
+  "not_applicable",
+] as const;
+
+type CaseRecallFailure = (typeof CASE_RECALL_FAILURES)[number];
+type CaseInfluenceMatch = "route_primary" | "category";
+
+interface CaseInfluence {
+  caseId: string;
+  match: CaseInfluenceMatch;
+  score: number;
+}
+
+interface RecallRejectionAttribution {
+  caseId: string;
+  failure: CaseRecallFailure;
+}
+
+interface CaseTextSanitization {
+  text: string | null;
+  redactions: number;
+}
+
+interface SanitizedCaseDistillation {
+  summary: string;
+  rootCause: string;
+  solution: string;
+  category: string;
+  tags: string[];
+  routeDecision: { primary: string[] };
+  redactions: number;
+}
+
+const CASE_REDACTION_PATTERNS: readonly RegExp[] = [
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat-[A-Za-z0-9_-]{20,255}|xox[baprs]-[A-Za-z0-9-]{20,255}|sk-[A-Za-z0-9]{20,255})\b/gi,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  /\b(?:AKIA|ASIA|A3T[A-Z0-9])[A-Z0-9]{16}\b/g,
+  /\b(?:aws(?:[_ -]?secret)?(?:[_ -]?access)?[_ -]?key|secret[_ -]?access[_ -]?key)\s*[:=]\s*(?:["'][^"']+["']|[^\s,;，；]+)/gi,
+  /\b(?:bearer|token|secret|password|passwd|api[-_ ]?key|authorization|credential)\s*[:=]?\s*(?:Bearer\s+)?[A-Za-z0-9._~+/=-]{8,}/gi,
+  /https?:\/\/[^\s,;，。；：）】>"']+/gi,
+  /\\{2}[^\\/:*?"<>|\s]+\\[^\\/:*?"<>|\s]+(?:\\[^\\/:*?"<>|\s]+)*/g,
+  /\b[A-Za-z]:\\(?:[^\\/:*?"<>|\s]+\\)*[^\\/:*?"<>|\s]*/g,
+  /\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~@%+=,-]+/g,
+  /\b(?:user(?:name|[-_ ]?id)?|account(?:[-_ ]?id)?|reporter|assignee|owner|login|uid|identity|principal|email)\s*[:=]\s*(?:["'][^"']*["']|[^\s,;，；]+)/gi,
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,
+  /(?:^|[\s(])@[A-Za-z0-9][A-Za-z0-9._-]{1,63}\b/gm,
+];
+
+const CASE_UNSAFE_REMAINDERS: readonly RegExp[] = [
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat-[A-Za-z0-9_-]{20,255}|xox[baprs]-[A-Za-z0-9-]{20,255}|sk-[A-Za-z0-9]{20,255})\b/i,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+  /\b(?:AKIA|ASIA|A3T[A-Z0-9])[A-Z0-9]{16}\b/,
+  /\b(?:aws(?:[_ -]?secret)?(?:[_ -]?access)?[_ -]?key|secret[_ -]?access[_ -]?key|bearer|token|secret|password|passwd|api[-_ ]?key|authorization|credential)\s*[:=]/i,
+  /https?:\/\//i,
+  /\\{2}[^\\/:*?"<>|\s]+\\[^\\/:*?"<>|\s]+/,
+  /\b[A-Za-z]:\\/,
+  /\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~@%+=,-]+/,
+  /\b(?:user(?:name|[-_ ]?id)?|account(?:[-_ ]?id)?|reporter|assignee|owner|login|uid|identity|principal|email)\s*[:=]/i,
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
+  /\b(?=[A-Za-z0-9_-]{32,}\b)(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]+\b/,
+];
+
+function sanitizePersistedCaseText(value: unknown, maxLength: number): CaseTextSanitization {
+  if (typeof value !== "string" || value.length === 0 || value.length > maxLength * 4)
+    return { text: null, redactions: 0 };
+  let text = [...value.normalize("NFKC")]
+    .map((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127 ? " " : character;
+    })
+    .join("");
+  let redactions = 0;
+  for (const pattern of CASE_REDACTION_PATTERNS) {
+    text = text.replace(pattern, () => {
+      redactions += 1;
+      return CASE_REDACTED;
+    });
+  }
+  text = text.replace(/\s+/g, " ").trim().slice(0, maxLength);
+  if (
+    !text ||
+    text.replaceAll(CASE_REDACTED, "").trim().length < 3 ||
+    CASE_UNSAFE_REMAINDERS.some((pattern) => pattern.test(text))
+  ) {
+    return { text: null, redactions };
+  }
+  return { text, redactions };
+}
+
+function sanitizeCaseDistillation(
+  plan: Record<string, unknown>,
+  agentIds: string[],
+): SanitizedCaseDistillation | null {
+  const summary = sanitizePersistedCaseText(plan.summary, 1_000);
+  const rootCause = sanitizePersistedCaseText(plan.rootCause, 4_000);
+  const solution = sanitizePersistedCaseText(plan.strategy, 4_000);
+  if (!summary.text || !rootCause.text || !solution.text) return null;
+  const agents = [...new Set(agentIds.filter((agentId) => CASE_SAFE_AGENT_ID.test(agentId)))].slice(
+    0,
+    20,
+  );
+  return {
+    summary: summary.text,
+    rootCause: rootCause.text,
+    solution: solution.text,
+    category: agents[0] ?? "general",
+    tags: agents,
+    routeDecision: { primary: agents },
+    redactions: summary.redactions + rootCause.redactions + solution.redactions,
+  };
+}
+
+function sanitizeRecalledCase(value: unknown): {
+  id: string;
+  category: string;
+  rootCause: string;
+  solution: string;
+  outcome: string;
+  routeDecision: Record<string, unknown>;
+} | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  if (typeof item.id !== "string" || !/^[A-Za-z0-9._:-]{1,200}$/.test(item.id)) return null;
+  const rootCause = sanitizePersistedCaseText(item.rootCause, 4_000);
+  const solution = sanitizePersistedCaseText(item.solution, 4_000);
+  const outcome = sanitizePersistedCaseText(item.outcome, 1_000);
+  if (!rootCause.text || !solution.text || !outcome.text) return null;
+  const category = typeof item.category === "string" && CASE_SAFE_AGENT_ID.test(item.category)
+    ? item.category
+    : "general";
+  const primary = item.routeDecision && typeof item.routeDecision === "object" && !Array.isArray(item.routeDecision)
+    ? (item.routeDecision as Record<string, unknown>).primary
+    : undefined;
+  const routeDecision = {
+    primary: Array.isArray(primary)
+      ? [...new Set(primary.filter((agent): agent is string => typeof agent === "string" && CASE_SAFE_AGENT_ID.test(agent)))].slice(0, 20)
+      : [],
+  };
+  return { id: item.id, category, rootCause: rootCause.text, solution: solution.text, outcome: outcome.text, routeDecision };
+}
+
+function caseInfluenceForAgent(
+  item: { id: string; category: string; routeDecision: Record<string, unknown> },
+  agentId: string,
+): CaseInfluence | null {
+  const primary = Array.isArray(item.routeDecision.primary)
+    ? item.routeDecision.primary.filter((value): value is string => typeof value === "string")
+    : [];
+  if (primary.includes(agentId)) return { caseId: item.id, match: "route_primary", score: 1 };
+  if (item.category === agentId || agentId.includes(item.category))
+    return { caseId: item.id, match: "category", score: 0.7 };
+  return null;
+}
+
+function parseRecallRejectionAttribution(payload: unknown): {
+  provided: boolean;
+  attribution: RecallRejectionAttribution | null;
+} {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload))
+    return { provided: false, attribution: null };
+  const value = (payload as { recallAttribution?: unknown }).recallAttribution;
+  if (value === undefined) return { provided: false, attribution: null };
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return { provided: true, attribution: null };
+  const caseId = (value as { caseId?: unknown }).caseId;
+  const failure = (value as { failure?: unknown }).failure;
+  if (
+    typeof caseId !== "string" ||
+    !caseId.trim() ||
+    caseId.trim().length > 200 ||
+    typeof failure !== "string" ||
+    !CASE_RECALL_FAILURES.includes(failure as CaseRecallFailure)
+  ) {
+    return { provided: true, attribution: null };
+  }
+  return {
+    provided: true,
+    attribution: { caseId: caseId.trim(), failure: failure as CaseRecallFailure },
+  };
+}
+
 export type TaskEventSink = (topic: string, payload: unknown) => void;
 
 export type QueueState = "QUEUED" | "RUNNING" | "WAITING_LOCK" | "PAUSED_BY_USER";
@@ -493,15 +680,14 @@ export class TaskRunner {
     routeDecision: Record<string, unknown>;
   }> {
     const cached = this.output.caseMemory;
-    if (Array.isArray(cached))
-      return cached as Array<{
-        id: string;
-        category: string;
-        rootCause: string;
-        solution: string;
-        outcome: string;
-        routeDecision: Record<string, unknown>;
-      }>;
+    if (Array.isArray(cached)) {
+      const safe = cached.map(sanitizeRecalledCase).filter((item): item is NonNullable<typeof item> => item !== null);
+      if (safe.length !== cached.length) {
+        this.deps.audit.append({ actor: "system", action: "case.recall_excluded", payload: { reason: "unsafe_cached_case" } });
+        this.output.caseMemory = safe;
+      }
+      return safe;
+    }
     if (!this.deps.cases) return [];
     const ticket = this.output.ticket as JiraTicket | undefined;
     const evidence = this.output.evidence as EvidenceBundle | undefined;
@@ -516,16 +702,18 @@ export class TaskRunner {
       .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
       .join(" ")
       .slice(0, 200);
-    const recalled = this.deps.cases
-      .searchRanked(query, { topK: 3, threshold: 0.1 })
-      .map((item) => ({
-        id: item.id,
-        category: item.category,
-        rootCause: item.rootCause,
-        solution: item.solution,
-        outcome: item.outcome,
-        routeDecision: item.routeDecision,
-      }));
+    const recalled: Array<{
+      id: string; category: string; rootCause: string; solution: string; outcome: string; routeDecision: Record<string, unknown>;
+    }> = [];
+    for (const item of this.deps.cases.searchRanked(query, { topK: CASE_RECALL_TOP_K, threshold: CASE_RECALL_THRESHOLD })) {
+      const safe = sanitizeRecalledCase(item);
+      if (!safe) {
+        this.deps.cases.markPolluted(item.id);
+        this.deps.audit.append({ actor: "system", action: "case.recall_excluded", payload: { caseId: item.id, reason: "unsafe_persisted_case" } });
+        continue;
+      }
+      recalled.push(safe);
+    }
     const now = new Date().toISOString();
     for (const item of recalled) this.deps.cases.recordHit(item.id, now);
     this.output.caseMemory = recalled;
@@ -547,13 +735,22 @@ export class TaskRunner {
     const plan = this.output.plan as Record<string, unknown> | undefined;
     const validation = this.output.validation as { passed?: unknown } | undefined;
     if (!plan || validation?.passed !== true) return;
-    const summary = typeof plan.summary === "string" ? plan.summary : "Verified repair";
-    const rootCause = typeof plan.rootCause === "string" ? plan.rootCause : summary;
-    const strategy = typeof plan.strategy === "string" ? plan.strategy : summary;
-    const route = this.output.route as { agents?: unknown; evidenceRefs?: unknown } | undefined;
-    const agents = Array.isArray(route?.agents)
+
+    const route = this.output.route as { agents?: unknown } | undefined;
+    const agentIds = Array.isArray(route?.agents)
       ? route.agents.filter((value): value is string => typeof value === "string")
       : [];
+    const distilled = sanitizeCaseDistillation(plan, agentIds);
+    if (!distilled) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "case.rejected",
+        taskId: this.state.id,
+        payload: { reason: "unsafe_or_incomplete_completion_summary", source: "auto" },
+      });
+      return;
+    }
+
     const evidence = this.output.evidence as EvidenceBundle | undefined;
     const signatureParts = [
       ...(evidence?.exceptionType ?? []),
@@ -562,38 +759,179 @@ export class TaskRunner {
       ...(evidence?.refs ?? []),
     ].slice(0, 20);
     const evidenceSignature = createHash("sha256")
-      .update(signatureParts.sort().join("\n") || summary)
+      .update(signatureParts.sort().join("\n") || distilled.summary)
       .digest("hex");
     const id = `case-${createHash("sha256").update(this.state.id).digest("hex").slice(0, 24)}`;
     const createdAt = new Date().toISOString();
     const caseId = this.deps.cases.distill({
       id,
       evidenceSignature,
-      category: agents[0] ?? "general",
-      summary: summary.slice(0, 1_000),
-      rootCause: rootCause.slice(0, 4_000),
-      solution: strategy.slice(0, 4_000),
+      category: distilled.category,
+      summary: distilled.summary,
+      rootCause: distilled.rootCause,
+      solution: distilled.solution,
       outcome: "verified",
-      tags: [...new Set(agents)].slice(0, 20),
-      routeDecision: {
-        primary: agents,
-        evidenceRefs: Array.isArray(route?.evidenceRefs) ? route.evidenceRefs : [],
-      },
+      tags: distilled.tags,
+      routeDecision: distilled.routeDecision,
       createdAt,
     });
-    const stored = this.deps.cases.adjustQuality(caseId, 3, createdAt);
+    const revision =
+      typeof plan.revision === "number" && Number.isSafeInteger(plan.revision) ? plan.revision : 1;
+    const qualityDelta = 2 + (revision === 1 ? 1 : 0);
+    const stored = this.deps.cases.adjustQuality(caseId, qualityDelta, createdAt);
+    if (!stored || stored.quality < 0) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "case.rejected",
+        taskId: this.state.id,
+        payload: { caseId, reason: "negative_quality", quality: stored?.quality ?? null },
+      });
+      return;
+    }
     this.deps.audit.append({
       actor: "system",
       action: "case.saved",
       taskId: this.state.id,
       payload: {
         caseId,
-        quality: stored?.quality ?? 3,
+        quality: stored.quality,
+        qualityDelta,
+        firstPassG1: revision === 1,
+        validationPassed: true,
+        redactions: distilled.redactions,
         source: "auto",
         evidenceSignature,
         distilledFromTask: this.state.id,
       },
     });
+  }
+
+  private selectedCaseInfluences(): {
+    selectedAgentId: string;
+    influences: CaseInfluence[];
+  } | null {
+    const arbitration = this.output.arbitration;
+    if (!arbitration || typeof arbitration !== "object" || Array.isArray(arbitration)) return null;
+    const selectedAgentId = (arbitration as { selectedAgentId?: unknown }).selectedAgentId;
+    const rawInfluences = (arbitration as { selectedCaseInfluences?: unknown })
+      .selectedCaseInfluences;
+    if (typeof selectedAgentId !== "string" || !Array.isArray(rawInfluences)) return null;
+    const influences = rawInfluences.flatMap((value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const caseId = (value as { caseId?: unknown }).caseId;
+      const match = (value as { match?: unknown }).match;
+      const score = (value as { score?: unknown }).score;
+      if (
+        typeof caseId !== "string" ||
+        (match !== "route_primary" && match !== "category") ||
+        typeof score !== "number" ||
+        !Number.isFinite(score) ||
+        score <= 0 ||
+        score > 1
+      ) {
+        return [];
+      }
+      const influence: CaseInfluence = { caseId, match, score };
+      return [influence];
+    });
+    return { selectedAgentId, influences };
+  }
+
+  private markCaseNeedsReview(
+    caseId: string,
+    attribution: RecallRejectionAttribution,
+    reason: string,
+    now: string,
+  ): void {
+    const existing = this.deps.cases?.get(caseId);
+    if (!existing || existing.status === "excluded" || !this.deps.cases) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "case.attribution.unverified",
+        taskId: this.state.id,
+        payload: {
+          caseId,
+          attribution,
+          reason: !existing ? "attributed_case_not_found" : "attributed_case_already_excluded",
+        },
+      });
+      return;
+    }
+    this.deps.cases.upsert({
+      ...existing,
+      status: "needs_review",
+      reviewRequired: true,
+      updatedAt: now,
+    });
+    this.deps.audit.append({
+      actor: "system",
+      action: "case.needs_review",
+      taskId: this.state.id,
+      payload: { caseId, quality: existing.quality, attribution, reason },
+    });
+  }
+
+  private handleVerificationRecallRejection(payload: unknown): void {
+    if (!this.deps.cases) return;
+    const { provided, attribution } = parseRecallRejectionAttribution(payload);
+    const selected = this.selectedCaseInfluences();
+    const now = new Date().toISOString();
+    if (!attribution) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "case.attribution.unverified",
+        taskId: this.state.id,
+        payload: {
+          reason: provided ? "invalid_structured_attribution" : "no_recall_attribution",
+          selectedAgentId: selected?.selectedAgentId ?? null,
+        },
+      });
+      delete this.output.caseMemory;
+      return;
+    }
+    const influence = selected?.influences.find((item) => item.caseId === attribution.caseId);
+    if (!influence || !selected) {
+      this.markCaseNeedsReview(
+        attribution.caseId,
+        attribution,
+        "no_durable_selected_decision_influence",
+        now,
+      );
+      delete this.output.caseMemory;
+      return;
+    }
+
+    const stored = this.deps.cases.adjustQuality(attribution.caseId, -2, now);
+    if (!stored) {
+      this.deps.audit.append({
+        actor: "system",
+        action: "case.attribution.unverified",
+        taskId: this.state.id,
+        payload: {
+          caseId: attribution.caseId,
+          attribution,
+          selectedAgentId: selected.selectedAgentId,
+          influence,
+          reason: "attributed_case_not_found",
+        },
+      });
+      delete this.output.caseMemory;
+      return;
+    }
+    this.deps.audit.append({
+      actor: "system",
+      action: stored.status === "excluded" ? "case.excluded" : "case.downgraded",
+      taskId: this.state.id,
+      payload: {
+        caseId: attribution.caseId,
+        quality: stored.quality,
+        delta: -2,
+        attribution,
+        selectedAgentId: selected.selectedAgentId,
+        influence,
+      },
+    });
+    delete this.output.caseMemory;
   }
 
   /** Every analysis path, including human feedback, uses the same repair boundary. */
@@ -622,15 +960,16 @@ export class TaskRunner {
       assertSuspectsInRepository(result.suspects, sourceRepository);
     const recalled = this.recallCases();
     const caseSimilarity = new Map<string, number>();
+    const influencesByAgent = new Map<string, CaseInfluence[]>();
     for (const result of validResults) {
-      let score = 0;
-      for (const item of recalled) {
-        const primary = Array.isArray(item.routeDecision.primary) ? item.routeDecision.primary : [];
-        if (primary.includes(result.agentId)) score = Math.max(score, 1);
-        else if (item.category === result.agentId || result.agentId.includes(item.category))
-          score = Math.max(score, 0.7);
-      }
-      caseSimilarity.set(result.agentId, score);
+      const influences = recalled.flatMap(
+        (item) => caseInfluenceForAgent(item, result.agentId) ?? [],
+      );
+      caseSimilarity.set(
+        result.agentId,
+        influences.reduce((score, influence) => Math.max(score, influence.score), 0),
+      );
+      influencesByAgent.set(result.agentId, influences);
     }
     const arbitration = arbitrate({ results: validResults, caseSimilarity });
     if (!arbitration.winner) throw new TypedError("E_VALIDATION", "Agent 仲裁没有可用结果");
@@ -639,6 +978,8 @@ export class TaskRunner {
       scores: arbitration.scores,
       reason: arbitration.reason,
       caseIds: recalled.map((item) => item.id),
+      selectedAgentId: arbitration.winner.agentId,
+      selectedCaseInfluences: influencesByAgent.get(arbitration.winner.agentId) ?? [],
     };
     this.deps.audit.append({
       actor: "system",
@@ -2299,6 +2640,7 @@ export class TaskRunner {
     if (decision === "reject") {
       // 驳回：验证不通过回 ANALYZING 重新分析（FSM 回退路径），其余门禁驳回置失败。
       if (pending.gate === "VERIFY") {
+        this.handleVerificationRecallRejection(payload);
         // An explicit verification rejection authorizes a new repair, unlike retry/resume.
         this.output.effectAttempt = this.effectAttempt + 1;
         delete this.output.nodeCheckpoint;

@@ -1,10 +1,10 @@
 # 大文件与资源预算（P1-9）
 
-> 量化目标资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级。`budgets` 配置段为后续版本设计，当前尚未纳入 config.json。
+> 量化目标资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级。
 >
-> 文档类型：目标设计（planned）
-> 实现状态：部分既有字段（如 `logging.retentionDays/maxDirMb`）已实现；统一 `budgets` 段及本文全部超限策略尚未实现。
-> 验证依据：`packages/core-config/schema/config.schema.json`（当前根级字段事实源）。
+> 文档类型：目标设计与实现边界并列说明。
+> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。日志大文件流式、完整磁盘/内存/网络执行策略仍未完成。
+> 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与 `packages/llm-client/src/context-budget.ts`。
 > 关联：主设计 N3/N4/N5、toolbox 契约 §1 截断、Agent 分册 §7.1、P1-6 §5、日志分册 §7
 
 ---
@@ -57,12 +57,16 @@
 
 | 项                | 预算                                 | 说明                                  |
 | ----------------- | ------------------------------------ | ------------------------------------- |
-| 单次 chat 输入    | ≤ 模型窗口 80%                       | LLM Client 强制，超限自动裁剪         |
+| 单次 chat 输入    | ≤ 模型窗口 80%                       | 已在每个 provider/fallback dispatch 强制预算；无法安全裁剪时拒绝 |
 | 工具结果          | ≤2000 tokens / 次（toolbox 契约 §1） | 超限 truncated + nextCursor           |
 | 任务级 token 预算 | 200k / 任务（默认，可配）            | Agent 分册 §7.1：并行均分、按阶段分配 |
 | 裁剪优先级        | 堆栈 > 错误码 > 时间线摘要 > 原始行  | ContextManager 执行，裁剪动作入审计   |
 | 案例注入          | Top-K ≤3 条                          | 防上下文膨胀                          |
 | 源码上下文        | 每文件 ≤200 行窗口                   | toolbox source.readFile 默认          |
+
+### LLM 已落实边界（2026-09-16）
+
+LLM Client 默认按 128k 模型窗口的 80% 限制输入，并可按 provider/model 覆盖窗口值。预算使用 JSON envelope 的 UTF-8 字节保守上界并计入消息、请求与 tool framing，避免 CJK、emoji 与工具 Schema 被低估。超限时优先裁剪旧 assistant/tool 历史，再裁剪旧 user 内容；system、最新 user 和完整 tool suffix 必须保留。每个 fallback provider 都会重新预算；没有可安全解析的窗口或无法安全裁剪时 fail closed，并写入脱敏的 `llm.context.trimmed` / `llm.context.rejected` 审计事件。
 
 ---
 
@@ -96,16 +100,16 @@
 - [x] gzip 解压输出受上限约束并在失败时清理临时文件；普通日志仍按单文件输入上限读取
 - [ ] 200MB 日志全量流式解析，内存峰值 ≤512MB
 - [x] 超大仓默认仅建符号索引；构建 RSS 检查超限停止发布并释放候选代（非 OS 级 provider 内存隔离）
-- [ ] LLM 输入超 80% 窗口自动裁剪，裁剪入审计
+- [x] LLM 输入超 80% 窗口自动裁剪或 fail closed，裁剪/拒绝写入脱敏审计
 - [ ] 磁盘 <1GB 停入队；日志目录 500MB 自动清理
 
 ---
 
 ## 8. 配置归属
 
-- **planned**：后续 Schema 版本可将本文阈值归入 config.json 的 `budgets` 段，并校验 `budgets.*` 的「软限 < 硬限」关系。
-- **当前事实**：v1 Schema 仅包含既有字段（如 `logging.retentionDays/maxDirMb`、`workspace.root`），没有 `budgets`。
-- 当前根对象设置 `additionalProperties: false`；写入 `budgets` 会被校验拒绝，不会被忽略或生效。必须先升级 Schema、类型、迁移与运行时读取逻辑，再开放该配置段。
+- **当前事实**：根级 config Schema 已包含 `budgets`，类型和安全默认值随配置加载；未知预算名、危险形状、缺少必要行为以及不合法阈值会被拒绝。
+- **当前运行时**：app-main 解析预算并对已接入的 lifecycle/free-disk 与 LLM context 执行相应逻辑；源码索引保留其显式 Host 注入预算。
+- **尚未统一接入**：附件/日志的全量流式 admission、进程内存 watchdog、网络速率与所有磁盘对象的软硬限仍需要具体执行端口、用户提示和端到端验证；已存在 Schema 不是这些能力已完成的证据。
 
 ---
 

@@ -1,0 +1,68 @@
+name: Core Performance Gate
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/performance.yml"
+      - "benchmarks/**"
+      - "scripts/performance-gate.mjs"
+      - "packages/core-storage/**"
+      - "packages/task-core/**"
+      - "packages/source-index/**"
+      - "packages/shared-ipc/**"
+      - "packages/agent-runtime/**"
+      - "pnpm-lock.yaml"
+      - "package.json"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/performance.yml"
+      - "benchmarks/**"
+      - "scripts/performance-gate.mjs"
+      - "packages/core-storage/**"
+      - "packages/task-core/**"
+      - "packages/source-index/**"
+      - "packages/shared-ipc/**"
+      - "packages/agent-runtime/**"
+      - "pnpm-lock.yaml"
+      - "package.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+
+jobs:
+  core-performance:
+    name: Deterministic Node core benchmarks (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Install workspace dependencies
+        run: corepack pnpm install --frozen-lockfile
+      - name: Build workspace packages
+        run: corepack pnpm -r --workspace-concurrency=1 build
+      - name: Test performance comparison logic
+        run: node --test benchmarks/performance/compare.test.mjs
+      - name: Run core performance gate
+        run: node scripts/performance-gate.mjs --output "$RUNNER_TEMP/workflow-performance.json"
+      - name: Upload performance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workflow-core-performance-${{ github.sha }}
+          path: ${{ runner.temp }}/workflow-performance.json
+          if-no-files-found: error
+          retention-days: 30

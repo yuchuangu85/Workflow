@@ -23,6 +23,19 @@ function config(value: unknown = { version: 1 }): string {
   return file;
 }
 
+
+function automaticCleanupConfig(): string {
+  return config({
+    version: 1,
+    dataLifecycle: {
+      autoCleanup: true,
+      workspaceRetentionDays: 30,
+      backupsKeep: 3,
+      ticketRetentionDays: 0,
+    },
+  });
+}
+
 function resource(
   id: string,
   kind: HostLifecycleResource["kind"],
@@ -220,6 +233,210 @@ describe("data lifecycle runtime safety and recovery", () => {
     expect(preview.excluded.map((entry) => entry.id).sort()).toEqual(["external", "running"]);
   });
 
+  it("persists an idempotent pending workspace plan without premature deletion and still auto-cleans other categories", async () => {
+    const ports = memoryPorts([
+      resource("expired-workspace", "workspaces", {
+        taskState: "TERMINAL",
+        terminalAt: "2026-07-01T00:00:00.000Z",
+        metadata: { path: "/managed/workspaces/expired-workspace" },
+      }),
+      resource("expired-log", "logs", { lastAccessedAt: "2026-07-01T00:00:00.000Z" }),
+    ]);
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+
+    const first = await runtime.runScheduledRetention(NOW);
+    const second = await runtime.runScheduledRetention(NOW);
+
+    expect(first.pendingWorkspaceCleanup).toMatchObject({
+      kind: "workspace-cleanup",
+      status: "pending",
+      source: "scheduled-retention",
+      confirmationAttempts: 0,
+      targets: [{ id: "expired-workspace", kind: "workspaces" }],
+    });
+    expect(second.pendingWorkspaceCleanup?.planId).toBe(first.pendingWorkspaceCleanup?.planId);
+    expect(await runtime.pendingWorkspaceCleanup()).toMatchObject({
+      planId: first.pendingWorkspaceCleanup?.planId,
+      status: "pending",
+      createdAt: NOW.toISOString(),
+      lastObservedAt: NOW.toISOString(),
+    });
+    expect(ports.erased).toEqual(["expired-log"]);
+  });
+
+  it("deletes only the exact pending workspace items after explicit confirmation", async () => {
+    const ports = memoryPorts([
+      resource("workspace-a", "workspaces", {
+        taskState: "TERMINAL",
+        terminalAt: "2026-07-01T00:00:00.000Z",
+        metadata: { path: "/managed/workspaces/a" },
+      }),
+      resource("workspace-b", "workspaces", {
+        taskState: "TERMINAL",
+        terminalAt: "2026-07-01T00:00:00.000Z",
+        metadata: { path: "/managed/workspaces/b" },
+      }),
+    ]);
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const scheduled = await runtime.runScheduledRetention(NOW);
+    const pending = scheduled.pendingWorkspaceCleanup!;
+
+    await expect(
+      runtime.confirmPendingWorkspaceCleanup({
+        planId: pending.planId,
+        itemIds: ["workspace-a", "workspace-b"],
+        confirmed: false,
+      }),
+    ).rejects.toThrow("explicit confirmation");
+    await expect(
+      runtime.confirmPendingWorkspaceCleanup({
+        planId: pending.planId,
+        itemIds: ["workspace-a"],
+        confirmed: true,
+      }),
+    ).rejects.toThrow("exact pending items");
+
+    await expect(
+      runtime.confirmPendingWorkspaceCleanup({
+        planId: pending.planId,
+        itemIds: ["workspace-b", "workspace-a"],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toMatchObject({ status: "completed" });
+    expect(ports.erased).toEqual(["workspace-a", "workspace-b"]);
+    expect(await runtime.pendingWorkspaceCleanup()).toMatchObject({
+      planId: pending.planId,
+      status: "completed",
+      confirmationAttempts: 1,
+    });
+  });
+
+  it("rejects confirmation of a cancelled workspace cleanup generation", async () => {
+    const ports = memoryPorts([
+      resource("workspace", "workspaces", {
+        taskState: "TERMINAL",
+        terminalAt: "2026-07-01T00:00:00.000Z",
+        metadata: { path: "/managed/workspaces/workspace" },
+      }),
+    ]);
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const pending = (await runtime.runScheduledRetention(NOW)).pendingWorkspaceCleanup!;
+
+    await expect(
+      runtime.cancelPendingWorkspaceCleanup({
+        planId: pending.planId,
+        itemIds: ["workspace"],
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toMatchObject({ status: "cancelled", cancellationReason: "user-cancelled" });
+    expect(ports.erased).toEqual([]);
+
+    await expect(
+      runtime.confirmPendingWorkspaceCleanup({
+        planId: pending.planId,
+        itemIds: ["workspace"],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).rejects.toThrow("was cancelled");
+    expect(ports.erased).toEqual([]);
+  });
+
+  it("recovers the pending inventory and a partially failed confirmed cleanup after restart", async () => {
+    const ports = memoryPorts([
+      resource("workspace-a", "workspaces", {
+        taskState: "TERMINAL",
+        terminalAt: "2026-07-01T00:00:00.000Z",
+        metadata: { path: "/managed/workspaces/a" },
+      }),
+      resource("workspace-b", "workspaces", {
+        taskState: "TERMINAL",
+        terminalAt: "2026-07-01T00:00:00.000Z",
+        metadata: { path: "/managed/workspaces/b" },
+      }),
+    ]);
+    const erase = ports.erasure.erase;
+    let failed = false;
+    ports.erasure.erase = vi.fn(async (target, key) => {
+      if (target.id === "workspace-b" && !failed) {
+        failed = true;
+        throw new Error("busy");
+      }
+      await erase(target, key);
+    });
+    const options = {
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    };
+    const firstRuntime = createDataLifecycleRuntime(options);
+    const pending = (await firstRuntime.runScheduledRetention(NOW)).pendingWorkspaceCleanup!;
+    const confirmation = {
+      planId: pending.planId,
+      itemIds: ["workspace-a", "workspace-b"],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    };
+
+    await expect(firstRuntime.confirmPendingWorkspaceCleanup(confirmation)).rejects.toThrow("erasure step");
+    expect(await firstRuntime.pendingWorkspaceCleanup()).toMatchObject({ status: "failed" });
+
+    const restartedRuntime = createDataLifecycleRuntime(options);
+    expect(await restartedRuntime.pendingWorkspaceCleanup()).toMatchObject({
+      planId: pending.planId,
+      status: "failed",
+      confirmationAttempts: 1,
+    });
+    await expect(restartedRuntime.confirmPendingWorkspaceCleanup(confirmation)).resolves.toMatchObject({
+      status: "completed",
+    });
+    expect(ports.erased).toEqual(["workspace-a", "workspace-b"]);
+    expect(await restartedRuntime.pendingWorkspaceCleanup()).toMatchObject({
+      status: "completed",
+      confirmationAttempts: 2,
+    });
+  });
+
+  it("revalidates active workspace protection before confirmed deletion", async () => {
+    const workspace = resource("workspace", "workspaces", {
+      taskState: "TERMINAL",
+      terminalAt: "2026-07-01T00:00:00.000Z",
+      metadata: { path: "/managed/workspaces/workspace" },
+    });
+    const ports = memoryPorts([workspace]);
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const pending = (await runtime.runScheduledRetention(NOW)).pendingWorkspaceCleanup!;
+    workspace.taskState = "RUNNING";
+    workspace.terminalAt = undefined;
+
+    await expect(
+      runtime.confirmPendingWorkspaceCleanup({
+        planId: pending.planId,
+        itemIds: ["workspace"],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).rejects.toThrow("no longer eligible");
+    expect(ports.erased).toEqual([]);
+  });
+
   it("resumes a failed explicit erase without replaying completed steps", async () => {
     const ports = memoryPorts([resource("a", "logs"), resource("b", "logs")]);
     let failed = false;
@@ -247,6 +464,64 @@ describe("data lifecycle runtime safety and recovery", () => {
     await expect(runtime.executeErasure(request)).resolves.toMatchObject({ status: "completed" });
     expect(ports.erased).toEqual(["a", "b"]);
     expect(ports.audits.filter((event) => event === "resource-erased")).toHaveLength(2);
+  });
+
+  it("persists a file-backed pending plan across restart before moving the confirmed workspace to trash", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-restart-"));
+    roots.push(root);
+    const workspaces = path.join(root, "workspaces");
+    const backups = path.join(root, "backups");
+    const workspace = path.join(workspaces, "MX-RESTART");
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "result.txt"), "result");
+    const hostOptions = {
+      root,
+      roots: { workspaces, backups },
+      tasks: {
+        list: () => [
+          {
+            id: "task",
+            phase: "DONE",
+            queue_state: "DONE",
+            workspace,
+            created_at: "2026-07-01T00:00:00.000Z",
+            updated_at: "2026-07-02T00:00:00.000Z",
+          },
+        ],
+      },
+      audit: { append: vi.fn() },
+      clock: { now: () => NOW },
+    };
+    const configFile = automaticCleanupConfig();
+    const firstRuntime = createDataLifecycleRuntime({
+      configFile,
+      ...createFileLifecycleHost(hostOptions),
+      core: lifecycleCore as never,
+    });
+
+    const pending = (await firstRuntime.runScheduledRetention(NOW)).pendingWorkspaceCleanup!;
+    expect(fs.existsSync(workspace)).toBe(true);
+    expect(fs.readdirSync(path.join(root, "lifecycle-journal"))).toHaveLength(2);
+
+    const restartedRuntime = createDataLifecycleRuntime({
+      configFile,
+      ...createFileLifecycleHost(hostOptions),
+      core: lifecycleCore as never,
+    });
+    expect(await restartedRuntime.pendingWorkspaceCleanup()).toMatchObject({
+      planId: pending.planId,
+      status: "pending",
+      targets: [{ id: "workspaces:MX-RESTART" }],
+    });
+    await restartedRuntime.confirmPendingWorkspaceCleanup({
+      planId: pending.planId,
+      itemIds: ["workspaces:MX-RESTART"],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    });
+
+    expect(fs.existsSync(workspace)).toBe(false);
+    expect(fs.readdirSync(path.join(root, "lifecycle-trash"))).toHaveLength(1);
   });
 
   it("soft-deletes managed workspaces and refuses an out-of-root erasure target", async () => {

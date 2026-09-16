@@ -43,6 +43,7 @@
 | [REST 端点](contracts/rest-api-endpoints.md)          | Jira REST 范围、字段与错误处理。            |
 | [Skill 变量目录](contracts/skill-variable-catalog.md) | Node Skill 模板变量、类型和作用域。         |
 | [Toolbox 工具](contracts/toolbox-tools-spec.md)       | 只读工具的输入、输出、权限和审计契约。      |
+| [Agent Provider E2E](contracts/agent-provider-e2e.md) | Codex/Claude 真实 Tool/MCP 验收的隔离与证据边界。 |
 
 ## 计划与质量
 
@@ -72,6 +73,7 @@
 | [ADR-016：Application Skill Catalog](adr/0016-native-application-skill-catalog.md) | 原生本地 Skill Catalog 的边界与选择。    |
 | [ADR-017：Python Tool Runtime](adr/0017-trust-tiered-python-tool-runtime.md)       | Trust Grant 与 Python 执行边界。         |
 | [ADR-018：代码托管集成范围](adr/0018-v1-code-hosting-integration-scope.md)         | v1 移除平台专属代码托管 API 的范围决策。 |
+| [ADR-019：CC Switch Local Proxy](adr/0019-cc-switch-local-proxy-scope.md)       | v1 的 CC Switch loopback Proxy 边界。    |
 
 ## Agent 协作约定
 

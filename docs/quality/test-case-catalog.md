@@ -1,21 +1,21 @@
 # 测试用例清单（P3-13，development-plan S21 细化）
 
-> 四层测试：单元（FSM/路由/规则引擎/脱敏/筛选编译/Skill 渲染/队列/调度器）、集成（MCP mock、Jira wiremock、git fixture、LLM mock）、E2E（主路径 + 异常）、AI 评测（P2-11，独立运行）。每类列关键用例、前置 mock、预期结果。
+> 四层测试：单元（FSM/路由/规则引擎/脱敏/筛选编译/Skill 渲染/队列/调度器）、集成（本地 MCP/Jira/Git fixture、LLM mock）、E2E（主路径 + 异常）、AI 评测（P2-11，独立运行）。每类列关键用例、前置 mock、预期结果。
 >
 > 状态：测试设计清单（部分已实现）　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
 >
-> 实现校准：仓库当前测试以 Vitest 为主；未发现 Playwright 配置/脚本、WireMock fixture 或 eval CLI。下表列出的 Playwright、WireMock、完整队列/调度与 AI 评测用例均为 planned，不应解释为现有测试覆盖。
+> 实现校准（2026-09-16）：仓库以 Vitest 为主，已有本地 MCP stdio、Jira WireMock-equivalent 与 Git fixture，并新增 Playwright Electron production-renderer smoke。该 smoke 只覆盖从构建目录启动、preload bridge 和导航到设置页；它不等价于主流程 E2E、安装包升级、三平台验收或真实远端协议认证。真实 Codex/Claude provider E2E 只会在专用 opt-in 开关与专用凭据同时提供时运行，默认跳过。
 
 ---
 
 ## 1. 测试分层与运行位置
 
-| 层      | 框架                                              | 运行                    | 前置 mock                                                                                  |
-| ------- | ------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------ |
-| 单元    | vitest                                            | 每次提交 CI             | 无（纯函数）                                                                               |
-| 集成    | vitest + mock server（部分已实现）                | 当前按 package 测试执行 | 目标含 MCP mock 进程 / Jira WireMock / git fixture 仓 / LLM 确定性 mock；WireMock 尚未落地 |
-| E2E     | Playwright（planned；当前存在 Vitest 主路径测试） | 目标：每日/发版前       | 真实 MCP stub + WireMock + 本地 git 仓，尚未落地                                           |
-| AI 评测 | eval CLI（planned，P2-11）                        | 目标：CI + 周度         | 评测 provider，尚未落地                                                                    |
+| 层 | 框架 | 运行 | 前置 mock / 当前边界 |
+| --- | --- | --- | --- |
+| 单元 | vitest | 每次提交 CI | 无（纯函数）。 |
+| 集成 | vitest + 本地 fixture | 当前按 package 测试执行 | MCP stdio fixture 覆盖协商、分段/畸形响应、429、crash/restart；Jira fixture 覆盖顺序响应、429、畸形 JSON、断流和 same-port restart；Git fixture 覆盖 clone、commit、hook/push rejection。 |
+| E2E | Playwright `_electron` | CI Linux/Xvfb；本地可运行 | 仅构建目录的 `file://` renderer smoke：首窗口、`mxBridge`、主导航和设置页。完整场景仍 planned。 |
+| AI 评测 | eval CLI + fixture | 当前 CI 的 evaluation gate | 确定性 builtin fixture；不代表真实 provider 评测。 |
 
 ---
 
@@ -98,17 +98,19 @@
 | E2E-07 | Skill 管理            | 创建→测试渲染→删除内置→恢复                                   | 全操作生效              |
 | E2E-08 | 断点续跑              | 流程中途杀客户端重启                                          | 节点状态与记录流恢复    |
 
+当前新增的 `packages/app-main/e2e/electron-smoke.ts` 是独立的 build-tree smoke，不是上表的任一完整业务场景：它不设 `MX_WEB_URL`，经 Playwright `_electron` 启动 `packages/app-main/dist/main.js`，在临时 `HOME` / `MX_AGENT_HOME` 中验证 production `file://` renderer、`window.mxBridge`、主导航和“设置”导航，最后关闭应用并删除测试拥有的临时目录。CI 使用 Linux 的 `xvfb-run` 运行该脚本。
+
 ---
 
 ## 5. 测试数据与 fixtures
 
-| 项               | 内容                                                     |
-| ---------------- | -------------------------------------------------------- |
-| 合成日志集       | 7 域各 5 份特征日志（与 P2-11 L1 评测集共用）            |
-| 小源码仓 fixture | 含可定位符号/可 blame 历史的迷你仓库（2 个，跨仓库场景） |
-| wiremock 录制    | Jira REST 端点按 P0-4 清单录制正反例                     |
-| MCP mock         | 可编程 mock server（工具集可配/故障注入）                |
-| LLM mock         | 确定性回复 + 延迟/失败注入                               |
+| 项 | 内容 |
+| --- | --- |
+| 合成日志集 | 7 域各 5 份特征日志（与 P2-11 L1 评测集共用）。 |
+| 小源码仓 fixture | `test-fixtures/git` 可创建临时 repo、bare remote、clone、commit 与 hook/push rejection。 |
+| Jira fixture | `test-fixtures/jira` 是无额外依赖的 WireMock-equivalent：路由、顺序响应、429、畸形 JSON、chunk、断流与同端口重启。 |
+| MCP fixture | `test-fixtures/mcp` 提供 stdio stub：协议版本、tool catalog、partial 输出、畸形 JSON、429、crash/restart 与持久 state。 |
+| LLM mock | 确定性回复 + 延迟/失败注入；真实 Codex/Claude E2E 必须显式 opt-in 并提供独立凭据。 |
 
 ---
 
@@ -127,8 +129,8 @@
 
 - [ ] 2.1~2.4 四组单元用例（24 条）全部落代码并绿
 - [ ] 集成用例（11 条）全部落代码并绿
-- [ ] E2E用例（8 条）落 Playwright 脚本，冒烟集接入 CI
-- [ ] fixtures 齐全（日志/小仓/wiremock/MCP mock/LLM mock）
+- [ ] E2E用例（8 条）均落 Playwright 脚本；当前只完成 production-renderer smoke 并接入 Linux CI。
+- [x] 本地 MCP/Jira/Git fixture 与 LLM mock 基础设施已覆盖；真实远端/Provider fixture 仍需独立授权。
 - [ ] 覆盖率门禁接入 CI
 
 ---

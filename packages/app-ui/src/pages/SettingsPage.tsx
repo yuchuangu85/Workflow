@@ -146,6 +146,11 @@ export function SettingsPage({
   const [reportBusy, setReportBusy] = useState(false);
   const [dataBackupMessage, setDataBackupMessage] = useState("");
   const [dataBackupBusy, setDataBackupBusy] = useState(false);
+  const [workspaceCleanup, setWorkspaceCleanup] = useState<{
+    planId: string; status: string; totalBytes: number; targets: Array<{ id: string; metadata?: { path?: string } }>; lastError?: string;
+  } | null>(null);
+  const [workspaceCleanupBusy, setWorkspaceCleanupBusy] = useState(false);
+  const [workspaceCleanupMessage, setWorkspaceCleanupMessage] = useState("");
   const [schedulerJobs, setSchedulerJobs] = useState<SchedulerJobStatus[]>([]);
   const [schedulerMessage, setSchedulerMessage] = useState("");
   const [schedulerBusyJobId, setSchedulerBusyJobId] = useState<string | null>(null);
@@ -424,6 +429,42 @@ export function SettingsPage({
     }
     setDataBackupBusy(false);
   };
+
+  const refreshWorkspaceCleanup = async (): Promise<void> => {
+    if (!bridge) return;
+    const result = await bridge.invoke("dataLifecycle.workspaceCleanup.pending", {});
+    if (result.ok) setWorkspaceCleanup((result.data as typeof workspaceCleanup) ?? null);
+    else setWorkspaceCleanupMessage(result.error?.message ?? "读取待清理工作区失败");
+  };
+
+  const resolveWorkspaceCleanup = async (action: "confirm" | "cancel"): Promise<void> => {
+    if (!bridge || !workspaceCleanup) return;
+    if (action === "confirm" && !window.confirm(`确认清理 ${workspaceCleanup.targets.length} 个工作区？此操作会删除所列工作区。`)) return;
+    setWorkspaceCleanupBusy(true);
+    setWorkspaceCleanupMessage("");
+    const channel = action === "confirm"
+      ? "dataLifecycle.workspaceCleanup.confirm"
+      : "dataLifecycle.workspaceCleanup.cancel";
+    const result = await bridge.invoke(channel, {
+      planId: workspaceCleanup.planId,
+      itemIds: workspaceCleanup.targets.map((item) => item.id),
+      ...(action === "confirm" ? { confirmed: true } : {}),
+    });
+    if (result.ok) {
+      const next = action === "confirm" ? null : (result.data as typeof workspaceCleanup);
+      setWorkspaceCleanup(next);
+      setWorkspaceCleanupMessage(action === "confirm" ? "工作区清理已完成。" : "已取消本次工作区清理计划。");
+    } else {
+      setWorkspaceCleanupMessage(result.error?.message ?? "工作区清理操作失败");
+      await refreshWorkspaceCleanup();
+    }
+    setWorkspaceCleanupBusy(false);
+  };
+
+  useEffect(() => {
+    if (activeModule !== "data") return;
+    void refreshWorkspaceCleanup();
+  }, [activeModule, bridge]);
 
   const importDataBackup = async (): Promise<void> => {
     if (!bridge) return;
@@ -832,6 +873,25 @@ export function SettingsPage({
               <span className="settings-status">{t("受保护")}</span>
             </div>
           </div>
+
+          <div className="settings-view-heading">
+            <h4>待确认工作区清理</h4>
+            <p>定时保留策略只会生成清理清单；请核对精确目标后确认。运行中的任务工作区不会进入该清单。</p>
+          </div>
+          {workspaceCleanup ? (
+            <div className="settings-card-footer">
+              <p className="settings-feedback" role="status">
+                状态：{workspaceCleanup.status}；{workspaceCleanup.targets.length} 个工作区，{formatLogSize(workspaceCleanup.totalBytes)}。
+              </p>
+              {workspaceCleanup.lastError && <p className="error-message" role="alert">{workspaceCleanup.lastError}</p>}
+              <ul>{workspaceCleanup.targets.map((item) => <li key={item.id}>{item.id}{item.metadata?.path ? ` — ${item.metadata.path}` : ""}</li>)}</ul>
+              <div className="settings-actions">
+                <button type="button" className="primary" disabled={workspaceCleanupBusy || workspaceCleanup.status !== "pending"} onClick={() => void resolveWorkspaceCleanup("confirm")}>确认清理所列工作区</button>
+                <button type="button" disabled={workspaceCleanupBusy || workspaceCleanup.status !== "pending"} onClick={() => void resolveWorkspaceCleanup("cancel")}>取消本次清理</button>
+              </div>
+            </div>
+          ) : <p className="muted">当前没有待确认的工作区清理计划。</p>}
+          {workspaceCleanupMessage && <p className="settings-feedback" role="status">{workspaceCleanupMessage}</p>}
 
           <div className="settings-view-heading">
             <h4>完整数据备份</h4>

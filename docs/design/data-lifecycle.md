@@ -2,9 +2,9 @@
 
 > 定义全部本地数据的保留期与清理机制。原则：**用户数据（报告/审计/案例）默认不自动删；技术数据（日志/临时工作区）自动清理**；删除需确认；提供一键彻底清除。
 >
-> 文档类型：目标设计（planned）
-> 实现状态：本文的统一 `dataLifecycle` 配置、清理调度与存储管理 UI 尚未完整实现；不得将目标保留期理解为当前运行时保证。
-> 验证依据：`packages/core-config/schema/config.schema.json`（当前根级字段事实源）。
+> 文档类型：目标设计与当前安全实现边界。
+> 实现状态（2026-09-16）：`dataLifecycle` 配置、调度接线和工作区待清理计划已实现；计划必须经用户对 exact inventory 确认后才删除。全对象生命周期 adapter 与存储管理 UI 尚未完成，目标表中的其余保留期不是当前运行时保证。
+> 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与其集成测试。
 > 关联：日志分册 §7、P2-12 案例治理、P3-16 升级备份、P1-8 调度器
 
 ---
@@ -30,10 +30,12 @@
 
 ### 2.1 自动清理（定时任务）
 
-| job                       | 周期             | 动作                                                                                |
-| ------------------------- | ---------------- | ----------------------------------------------------------------------------------- |
-| logs.rotation             | 每日 + 20MB 触发 | 轮转 + 7 天/500MB 清理（已有）                                                      |
-| workspace.cleanup（新增） | 每日             | 扫描终态任务工作区，超保留期 → 移入「待清理」清单并通知，用户确认后删除（不静默删） |
+| job | 周期 | 当前动作 |
+| --- | --- | --- |
+| logs.rotation | 每日 + 20MB 触发 | 轮转 + 7 天/500MB 清理（已有）。 |
+| workspace.cleanup | 每日 | 对超保留期的终态工作区创建 durable、幂等的 pending-cleanup plan/inventory；不会直接删除。 |
+
+每个 pending plan 记录 exact ID、路径、fingerprint、计划时间、取消/失败/supersession、确认尝试和 journal identity。确认 API 会重新校验当前 exact plan、完整待清理集合、任务不在运行态、托管归属和路径边界；失败会基于同一 journal 恢复，而不会重复成功步骤。
 
 ### 2.2 手动清理
 
@@ -58,20 +60,21 @@
 
 ---
 
-## 4. 配置归属（planned）
+## 4. 配置归属
 
-- 后续 Schema 版本拟增加 config.json `dataLifecycle` 段（与 `budgets` 同批）：`workspaceRetentionDays=30`、`backupsKeep=3`、`ticketRetentionDays=0`（0=永久）、`autoCleanup=true`。
-- 当前 v1 Schema 没有 `dataLifecycle`，且根对象设置 `additionalProperties: false`；现在写入该字段会校验失败。开放前需同时补齐 Schema、类型、迁移、调度与清理实现。
+- 根级 config Schema 已提供 `dataLifecycle`：`autoCleanup`、`workspaceRetentionDays`、`backupsKeep` 与 `eraseConfirmationPhrase`；类型、默认值和危险形状校验已接入。
+- 运行时会解析这些值、调度非 workspace 的 retention，并为 workspace 生成待确认计划。`autoCleanup` 不是绕过确认的删除开关。
+- 仍缺日志、附件、索引、报告、案例、审计和工单等全部数据类型的生产 lifecycle adapter；也缺存储管理页、容量视图与逐类清理入口。
 
 ---
 
-## 5. 验收标准
+## 5. 验收状态
 
-- [ ] 总表 10 类对象保留期全部配置化并生效
-- [ ] workspace.cleanup 每日执行：先入待清理清单，确认后才删
-- [ ] 运行中任务工作区不被清理
-- [ ] 「抹除所有数据」走确认短语 + 强制备份 + 审计
-- [ ] 存储管理页体积视图与逐类清理可用
+- [ ] 总表 10 类对象保留期全部配置化并生效。
+- [x] `workspace.cleanup` 创建 durable 待清理计划；设置页展示 exact inventory，并经显式确认才删除。
+- [x] 运行中任务工作区受保护，路径/托管归属也会在确认时重验。
+- [x] 「抹除所有数据」已有预览、主进程确认短语、审计、持久化 journal 和失败恢复；未把本地测试当作生产恢复演练。
+- [ ] 存储管理页体积视图与逐类清理可用。
 
 ---
 

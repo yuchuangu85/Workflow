@@ -2,9 +2,9 @@
 
 > 定义客户端支持的环境矩阵（OS/运行时/git/Jira/MCP 协议/LLM）与可量化的性能预算，含测量方法与 CI 基准门禁。
 >
-> 状态：目标矩阵 v1 / 未完成全矩阵验证　关联：development-plan S22、P1-9 资源预算、日志分册 §8.1 指标
+> 状态：目标矩阵 v1 / 未完成全矩阵验证；已新增 Node core 性能基准 gate。关联：development-plan S22、P1-9 资源预算、日志分册 §8.1 指标。
 >
-> 验证边界：以下“支持范围”不是远端认证声明。P1-05 已有本地 transport/连接/安全/配额自动化覆盖，但仓库仍没有真实远端 MCP 兼容矩阵、三平台 Playwright 冒烟、完整 Jira Server/DC 适配或五项性能基准 CI；在对应验收项通过前继续表述为 planned / 未验证。
+> 验证边界（2026-09-16）：以下“支持范围”不是远端认证声明。P1-05 已有本地 transport/连接/安全/配额自动化覆盖；`benchmarks/performance` 已在 Ubuntu CI 对 Node core workload 执行 baseline/absolute-budget gate，但它不测 Electron UI、安装包、三平台、真实远端 MCP 或真实 Jira/LLM。对应验收项继续表述为 planned / 未验证。
 
 ---
 
@@ -54,19 +54,20 @@
 
 ## 3. 测量与门禁
 
-| 项                    | 设计                                                                 |
-| --------------------- | -------------------------------------------------------------------- |
-| 基准测试              | 启动/列表/筛选/索引/解析 5 项基准脚本进 CI，波动 >±20% 告警          |
-| 埋点                  | 交互链路计时入开发日志（traceId 贯通），P95 由日志分册指标面板汇总   |
-| 兼容性测试（planned） | CI 三平台跑冒烟 E2E（P3-13 冒烟 3 条）；发版前全量矩阵；当前尚未接入 |
-| 降级声明              | 超预算项必须降级并明示（如超大仓仅符号索引），不得静默变慢           |
+| 项 | 当前状态 |
+| --- | --- |
+| Node core 基准 | 已实现 5,000 tickets × 100 条件筛选、5 MiB 日志分析、400 TS files / 16,400 symbols 索引；2 warmups + 7 samples，使用 median、baseline 与 absolute budget fail closed。 |
+| 证据 | 输出 JSON 包含 Git revision、Node/V8、OS、CPU、raw samples 与比较结果；`.github/workflows/performance.yml` 已配置为在 Ubuntu/Node 22 构建、执行并上传 artifact；尚无 hosted run 证据。 |
+| 埋点 | 交互链路计时入开发日志（traceId 贯通），P95 由日志分册指标面板汇总；未以当前 core gate 替代 UI 性能证据。 |
+| 兼容性测试 | CI 已有 Linux production-renderer smoke；三平台 E2E 与发版前完整矩阵仍未接入。 |
+| 降级声明 | 超预算项必须降级并明示（如超大仓仅符号索引），不得静默变慢。 |
 
 ---
 
 ## 4. 验收标准
 
 - [ ] 兼容性矩阵各维度在 CI 三平台验证（冒烟 E2E 全绿，含真实远端 MCP session-family 服务）
-- [ ] 5 项基准测试落 CI 且当前达标
+- [ ] 5 项基准测试落 CI 且当前达标；当前只有 3 个 Node core workload，尚不覆盖启动、渲染、安装包或全发布路径。
 - [ ] Jira Server/DC 完整适配与目标版本写入验收（已增加部署探测及 v2 只读路径，不能据此宣称完整兼容）
 - [ ] 超预算项均有降级路径与 UI 明示
 

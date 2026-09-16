@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "recordedOn": "2026-09-16",
+  "scope": "Node core workloads only; excludes Electron UI and cross-platform release performance",
+  "benchmarks": {
+    "storage-filter-5000x100": {
+      "baselineMs": 50,
+      "absoluteBudgetMs": 500,
+      "maxRegressionRatio": 4
+    },
+    "task-log-parse-5mb": {
+      "baselineMs": 80,
+      "absoluteBudgetMs": 2000,
+      "maxRegressionRatio": 4
+    },
+    "source-index-400-files": {
+      "baselineMs": 25,
+      "absoluteBudgetMs": 1500,
+      "maxRegressionRatio": 4
+    }
+  }
+}

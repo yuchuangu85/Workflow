@@ -24,6 +24,14 @@ import {
   callOpenAiCompatibleToolTurn,
 } from "./providers";
 import { callCli, callCliToolTurn } from "./cli";
+import {
+  ContextBudgetError,
+  prepareChatContext,
+  prepareToolContext,
+  validateContextBudgetOptions,
+  type LlmContextBudgetEvidence,
+  type LlmContextBudgetOptions,
+} from "./context-budget";
 
 export interface LlmFallbackPolicy {
   enabled: boolean;
@@ -36,19 +44,28 @@ export interface LlmUsageEvent {
   usage: ChatUsage;
   latencyMs: number;
   fallbackUsed: string[];
+  contextBudget?: LlmContextBudgetEvidence;
 }
 export interface LlmAuditEvent {
   type:
-    "llm.egress" | "llm.started" | "llm.completed" | "llm.failed" | "llm.retry" | "llm.fallback";
+    | "llm.context.trimmed"
+    | "llm.context.rejected"
+    | "llm.egress"
+    | "llm.started"
+    | "llm.completed"
+    | "llm.failed"
+    | "llm.retry"
+    | "llm.fallback";
   requestId: string;
   providerId: string;
   kind: "api" | "cli";
   attempt: number;
-  destination: "private" | "external" | "unknown-cli";
+  destination: "local" | "private" | "external" | "unknown-cli";
   permitted?: boolean;
   errorCode?: string;
   durationMs?: number;
   usage?: ChatUsage;
+  contextBudget?: LlmContextBudgetEvidence;
 }
 export interface LlmClientOptions {
   providers: LlmProvider[];
@@ -63,6 +80,7 @@ export interface LlmClientOptions {
   /** Metadata only; synchronous persistence errors fail before dispatch, never trigger replay. */
   onAudit?: (event: LlmAuditEvent) => void;
   pricingUsdPerMillionTokens?: Record<string, { prompt: number; completion: number }>;
+  contextBudget?: LlmContextBudgetOptions;
 }
 const PROVIDER_CONCURRENCY_LIMIT = 4;
 const providerSemaphore = new KeyedSemaphore();
@@ -170,50 +188,56 @@ export class LlmClient implements LlmToolTurnClient {
     for (const price of Object.values(this.options.pricingUsdPerMillionTokens ?? {}))
       if (![price.prompt, price.completion].every((n) => Number.isFinite(n) && n >= 0))
         throw new TypedError("E_VALIDATION", "LLM pricing must be finite nonnegative rates");
+    validateContextBudgetOptions(this.options.contextBudget);
   }
   async chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResult> {
-    const response = await this.callWithFallback(opts, async (provider, runtime) => {
-      const start = Date.now();
-      let out: { content: string; model: string | null; usage: ChatUsage };
-      if (provider.kind === "cli") {
-        if (!provider.command) throw new TypedError("E_VALIDATION", "cli provider 缺少 command");
-        out = await callCli({
-          command: provider.command,
-          model: provider.model,
-          args: provider.args,
-          env: runtime.env,
-          messages,
-          inputFormat: provider.cliInputFormat,
-          outputFormat: provider.cliOutputFormat,
-          promptArgument: provider.cliPromptArgument,
-          timeoutMs: runtime.timeoutMs,
-          signal: opts.signal,
-        });
-      } else if (provider.protocol === "anthropic") {
-        out = await callAnthropic({
-          provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-          messages,
-          temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? provider.maxTokens,
-          signal: opts.signal,
-        });
-      } else {
-        out = await callOpenAiCompatible({
-          provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-          messages,
-          temperature: opts.temperature,
-          maxTokens: opts.maxTokens ?? provider.maxTokens,
-          signal: opts.signal,
-        });
-      }
-      return { ...out, latencyMs: Date.now() - start };
-    });
+    const requestId = opts.requestId ?? randomUUID();
+    const response = await this.callWithFallback(
+      { ...opts, requestId },
+      (provider) => this.prepareContext("chat", messages, undefined, provider, requestId),
+      async (provider, runtime, prepared) => {
+        const start = Date.now();
+        let out: { content: string; model: string | null; usage: ChatUsage };
+        if (provider.kind === "cli") {
+          if (!provider.command) throw new TypedError("E_VALIDATION", "cli provider 缺少 command");
+          out = await callCli({
+            command: provider.command,
+            model: provider.model,
+            args: provider.args,
+            env: runtime.env,
+            messages: prepared.messages as ChatMessage[],
+            inputFormat: provider.cliInputFormat,
+            outputFormat: provider.cliOutputFormat,
+            promptArgument: provider.cliPromptArgument,
+            timeoutMs: runtime.timeoutMs,
+            signal: opts.signal,
+          });
+        } else if (provider.protocol === "anthropic") {
+          out = await callAnthropic({
+            provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
+            messages: prepared.messages as ChatMessage[],
+            temperature: opts.temperature,
+            maxTokens: opts.maxTokens ?? provider.maxTokens,
+            signal: opts.signal,
+          });
+        } else {
+          out = await callOpenAiCompatible({
+            provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
+            messages: prepared.messages as ChatMessage[],
+            temperature: opts.temperature,
+            maxTokens: opts.maxTokens ?? provider.maxTokens,
+            signal: opts.signal,
+          });
+        }
+        return { ...out, latencyMs: Date.now() - start };
+      },
+    );
     const result = {
       ...response.value,
       providerId: response.providerId,
       fallbackUsed: response.fallbackUsed,
     };
-    return this.recordUsage(result);
+    return this.recordUsage(result, response.contextBudget);
   }
 
   async nextToolTurn(
@@ -221,9 +245,11 @@ export class LlmClient implements LlmToolTurnClient {
     tools: readonly LlmToolDefinition[],
     opts: ToolChatOptions,
   ): Promise<LlmToolTurnResult> {
+    const requestId = opts.requestId ?? `${opts.runId}:turn:${opts.turn}`;
     const response = await this.callWithFallback(
-      { ...opts, requestId: opts.requestId ?? `${opts.runId}:turn:${opts.turn}` },
-      async (provider, runtime) => {
+      { ...opts, requestId },
+      (provider) => this.prepareContext("tool", messages, tools, provider, requestId),
+      async (provider, runtime, prepared) => {
         const start = Date.now();
         let out: Omit<LlmToolTurnResult, "providerId" | "latencyMs" | "fallbackUsed">;
         if (provider.kind === "cli") {
@@ -235,7 +261,7 @@ export class LlmClient implements LlmToolTurnClient {
             env: runtime.env,
             runId: opts.runId,
             turn: opts.turn,
-            messages,
+            messages: prepared.messages as ToolChatMessage[],
             tools,
             inputFormat: provider.cliInputFormat,
             outputFormat: provider.cliOutputFormat,
@@ -246,7 +272,7 @@ export class LlmClient implements LlmToolTurnClient {
         } else if (provider.protocol === "anthropic") {
           out = await callAnthropicToolTurn({
             provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-            messages,
+            messages: prepared.messages as ToolChatMessage[],
             tools,
             temperature: opts.temperature,
             maxTokens: opts.maxTokens ?? provider.maxTokens,
@@ -255,7 +281,7 @@ export class LlmClient implements LlmToolTurnClient {
         } else {
           out = await callOpenAiCompatibleToolTurn({
             provider: { ...provider, apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs },
-            messages,
+            messages: prepared.messages as ToolChatMessage[],
             tools,
             temperature: opts.temperature,
             maxTokens: opts.maxTokens ?? provider.maxTokens,
@@ -270,7 +296,7 @@ export class LlmClient implements LlmToolTurnClient {
       providerId: response.providerId,
       fallbackUsed: response.fallbackUsed,
     };
-    return this.recordUsage(result);
+    return this.recordUsage(result, response.contextBudget);
   }
 
   private pricedUsage(model: string | null | undefined, raw: ChatUsage): ChatUsage {
@@ -286,7 +312,10 @@ export class LlmClient implements LlmToolTurnClient {
     return usage;
   }
 
-  private recordUsage<T extends LlmUsageEvent>(result: T): T {
+  private recordUsage<T extends LlmUsageEvent>(
+    result: T,
+    contextBudget: LlmContextBudgetEvidence,
+  ): T {
     const usage = this.pricedUsage(result.model, result.usage);
     // Construct an allowlisted DTO; passing result would leak content/tool calls despite its TS type.
     this.options.onUsage?.(
@@ -297,9 +326,61 @@ export class LlmClient implements LlmToolTurnClient {
         usage: Object.freeze({ ...usage }),
         latencyMs: result.latencyMs,
         fallbackUsed: Object.freeze([...result.fallbackUsed]) as string[],
+        ...(contextBudget.trimmedMessageCount > 0
+          ? { contextBudget: Object.freeze({ ...contextBudget }) }
+          : {}),
       }),
     );
     return { ...result, usage };
+  }
+
+  private prepareContext(
+    inputKind: "chat" | "tool",
+    messages: readonly ChatMessage[] | readonly ToolChatMessage[],
+    tools: readonly LlmToolDefinition[] | undefined,
+    provider: LlmProvider,
+    requestId: string,
+  ): { messages: ChatMessage[] | ToolChatMessage[]; evidence: LlmContextBudgetEvidence } {
+    try {
+      const prepared =
+        inputKind === "tool"
+          ? prepareToolContext(
+              messages as readonly ToolChatMessage[],
+              tools ?? [],
+              this.options.contextBudget,
+              { providerId: provider.id, model: provider.model ?? null },
+            )
+          : prepareChatContext(messages as readonly ChatMessage[], this.options.contextBudget, {
+              providerId: provider.id,
+              model: provider.model ?? null,
+            });
+      if (prepared.evidence.trimmedMessageCount > 0) {
+        this.emit({
+          type: "llm.context.trimmed",
+          requestId,
+          providerId: provider.id,
+          kind: provider.kind,
+          attempt: 0,
+          destination: "local",
+          contextBudget: prepared.evidence,
+        });
+      }
+      return prepared;
+    } catch (error) {
+      if (error instanceof LlmTransportError) {
+        this.emit({
+          type: "llm.context.rejected",
+          requestId,
+          providerId: provider.id,
+          kind: provider.kind,
+          attempt: 0,
+          destination: "local",
+          errorCode: error.code,
+          ...(error instanceof ContextBudgetError ? { contextBudget: error.evidence } : {}),
+        });
+      }
+      throw error;
+    }
   }
 
   private permit(provider: LlmProvider): LlmAuditEvent["destination"] {
@@ -337,8 +418,21 @@ export class LlmClient implements LlmToolTurnClient {
 
   private async callWithFallback<T extends { usage: ChatUsage }>(
     opts: ChatOptions,
-    call: (provider: LlmProvider, runtime: ProviderRuntime) => Promise<T>,
-  ): Promise<{ value: T; providerId: string; fallbackUsed: string[] }> {
+    prepareContext: (provider: LlmProvider) => {
+      messages: ChatMessage[] | ToolChatMessage[];
+      evidence: LlmContextBudgetEvidence;
+    },
+    call: (
+      provider: LlmProvider,
+      runtime: ProviderRuntime,
+      context: { messages: ChatMessage[] | ToolChatMessage[]; evidence: LlmContextBudgetEvidence },
+    ) => Promise<T>,
+  ): Promise<{
+    value: T;
+    providerId: string;
+    fallbackUsed: string[];
+    contextBudget: LlmContextBudgetEvidence;
+  }> {
     throwIfAborted(opts.signal);
     const primaryId = opts.providerId ?? this.options.defaultProviderId ?? this.order[0];
     if (!primaryId || !this.byId.has(primaryId))
@@ -356,6 +450,7 @@ export class LlmClient implements LlmToolTurnClient {
     const requestId = opts.requestId ?? randomUUID();
     for (const id of chain) {
       const provider = this.byId.get(id)!;
+      const context = prepareContext(provider);
       const timeoutMs = opts.timeoutMs ?? provider.timeoutMs ?? 60_000;
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 3_600_000)
         throw new TypedError("E_VALIDATION", "timeoutMs invalid");
@@ -411,7 +506,7 @@ export class LlmClient implements LlmToolTurnClient {
           const started = Date.now();
           let value: T;
           try {
-            value = await call(provider, { apiKey, env, timeoutMs });
+            value = await call(provider, { apiKey, env, timeoutMs }, context);
           } catch (error) {
             const failure = opts.signal?.aborted
               ? new LlmTransportError("E_ABORTED", "LLM request cancelled")
@@ -453,7 +548,7 @@ export class LlmClient implements LlmToolTurnClient {
             usage: Object.freeze(usage),
           });
           throwIfAborted(opts.signal);
-          return { value, providerId: id, fallbackUsed };
+          return { value, providerId: id, fallbackUsed, contextBudget: context.evidence };
         }
       } finally {
         release();
