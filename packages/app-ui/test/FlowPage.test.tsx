@@ -426,6 +426,20 @@ describe("FlowPage（S17）", () => {
           title: "是否下载日志",
           reason: "请确认当前问题是否需要下载并分析日志。",
           downloadDir: "/tmp/downloads/MX-1",
+          attachmentAdmission: {
+            totalBytes: 120 * 1024 ** 2,
+            warningCount: 1,
+            requiresSecondConfirmation: false,
+            inventory: [
+              {
+                attachmentId: "log-1",
+                filename: "device.log",
+                sizeBytes: 120 * 1024 ** 2,
+                mimeType: "text/plain",
+                created: "2026-09-16T00:00:00.000Z",
+              },
+            ],
+          },
         },
       },
     };
@@ -434,6 +448,8 @@ describe("FlowPage（S17）", () => {
 
     expect(await screen.findByRole("heading", { name: "是否下载日志（LOG_DOWNLOAD_DECISION）" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "驳回" })).toBeNull();
+    expect(screen.getByText(/1 个附件超过提示阈值/)).toBeTruthy();
+    expect(screen.getByText(/device\.log/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "已处理，继续下一步" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "下载日志并分析" }));
     await vi.waitFor(() => {
@@ -460,6 +476,54 @@ describe("FlowPage（S17）", () => {
           approvalId: "ap-log-decision",
           decision: "approve",
           payload: { mode: "skip" },
+        },
+      });
+    });
+  });
+
+  it("大日志附件要求展示精确清单并二次确认", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-log-confirm",
+        gate: "LOG_DOWNLOAD_CONFIRMATION",
+        payload: {
+          title: "大附件下载二次确认",
+          reason: "至少一个日志附件超过二次确认阈值。",
+          attachmentAdmission: {
+            totalBytes: 600 * 1024 ** 2,
+            warningCount: 1,
+            requiresSecondConfirmation: true,
+            inventory: [
+              {
+                attachmentId: "log-large",
+                filename: "large.log",
+                sizeBytes: 600 * 1024 ** 2,
+                mimeType: "text/plain",
+                created: "2026-09-16T00:00:00.000Z",
+              },
+            ],
+          },
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "大附件下载二次确认（LOG_DOWNLOAD_CONFIRMATION）" })).toBeTruthy();
+    expect(screen.getByText(/large\.log/)).toBeTruthy();
+    expect(screen.getByText(/需要二次确认的大附件/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "确认下载这些附件" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-log-confirm",
+          decision: "approve",
+          payload: { mode: "download" },
         },
       });
     });

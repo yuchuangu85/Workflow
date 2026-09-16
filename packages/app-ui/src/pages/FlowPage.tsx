@@ -861,6 +861,11 @@ function progressState(event: TaskProgressEvent, current: LogDownloadState | und
   };
 }
 
+function formatByteCount(bytes: number | undefined): string {
+  if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return "大小未知";
+  return `${(bytes / 1024 ** 2).toFixed(1)} MiB（${bytes.toLocaleString()} bytes）`;
+}
+
 function FlowConfirmationCard(props: {
   bridge: IpcBridge;
   taskId: string;
@@ -882,6 +887,18 @@ function FlowConfirmationCard(props: {
     repositories?: Array<{ id: string; name?: string; path: string }>;
     downloadSources?: DownloadSourceView[];
     attachmentScanWarning?: string;
+    attachmentAdmission?: {
+      inventory?: Array<{
+        attachmentId?: string;
+        filename?: string;
+        sizeBytes?: number;
+        mimeType?: string;
+        created?: string;
+      }>;
+      totalBytes?: number;
+      warningCount?: number;
+      requiresSecondConfirmation?: boolean;
+    };
     sourceRepository?: { id?: string; name?: string; path?: string };
     suspects?: Array<{ repoId?: string; file?: string; line?: number; symbol?: string; evidence?: string }>;
     agentResult?: { hypotheses?: Array<{ statement?: string; confidence?: number }> } | null;
@@ -973,6 +990,24 @@ function FlowConfirmationCard(props: {
         ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
           <div>
             <p>{p.reason ?? "请确认当前问题是否需要下载并分析日志。"}</p>
+            {p.attachmentAdmission && (
+              <div aria-label="自动下载附件清单">
+                <p>
+                  <strong>主进程锁定的自动下载附件：</strong>
+                  {p.attachmentAdmission.warningCount && p.attachmentAdmission.warningCount > 0
+                    ? ` ${p.attachmentAdmission.warningCount} 个附件超过提示阈值。`
+                    : ""}
+                </p>
+                <p>总计：{formatByteCount(p.attachmentAdmission.totalBytes)}</p>
+                <ul>
+                  {(p.attachmentAdmission.inventory ?? []).map((attachment, index) => (
+                    <li key={attachment.attachmentId ?? index}>
+                      {attachment.filename ?? attachment.attachmentId ?? "未知附件"} · {formatByteCount(attachment.sizeBytes)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <LogDownloadSources
               bridge={props.bridge}
               sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
@@ -1091,6 +1126,33 @@ function FlowConfirmationCard(props: {
               />
             </p>
           </div>
+        ) : props.pending.gate === "LOG_DOWNLOAD_CONFIRMATION" ? (
+          <div>
+            <p>{p.reason ?? "请核对附件清单后继续。"}</p>
+            {p.attachmentAdmission ? (
+              <div aria-label="自动下载附件清单">
+                <p>
+                  <strong>主进程锁定的自动下载附件：</strong>
+                  {p.attachmentAdmission.warningCount && p.attachmentAdmission.warningCount > 0
+                    ? ` ${p.attachmentAdmission.warningCount} 个附件超过提示阈值。`
+                    : ""}
+                </p>
+                <p>总计：{formatByteCount(p.attachmentAdmission.totalBytes)}</p>
+                <ul>
+                  {(p.attachmentAdmission.inventory ?? []).map((attachment, index) => (
+                    <li key={attachment.attachmentId ?? index}>
+                      {attachment.filename ?? attachment.attachmentId ?? "未知附件"} · {formatByteCount(attachment.sizeBytes)}
+                    </li>
+                  ))}
+                </ul>
+                {p.attachmentAdmission.requiresSecondConfirmation && (
+                  <p className="error-message">其中含有需要二次确认的大附件。</p>
+                )}
+              </div>
+            ) : (
+              <p className="muted">主进程尚未取得可验证的 Jira 附件清单；确认后会重新读取并要求再次确认。</p>
+            )}
+          </div>
         ) : (
           <pre style={{ whiteSpace: "pre-wrap", fontSize: 12, maxHeight: 200, overflow: "auto" }}>
             {JSON.stringify(p, null, 2)}
@@ -1139,6 +1201,24 @@ function FlowConfirmationCard(props: {
                 onClick={() => void decide("approve", { mode: "skip" })}
               >
                 已处理，继续下一步
+              </button>
+            </>
+          ) : props.pending.gate === "LOG_DOWNLOAD_CONFIRMATION" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "download" })}
+              >
+                确认下载这些附件
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide("approve", { mode: "skip" })}
+              >
+                不需要日志，直接源码定位
               </button>
             </>
           ) : props.pending.gate === "LOG_DOWNLOAD" ? (

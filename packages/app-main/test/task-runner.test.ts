@@ -64,7 +64,15 @@ const events: Array<{ topic: string; payload: Record<string, unknown> }> = [];
 const transitionCalls: Array<Record<string, unknown>> = [];
 const fakeJira = {
   getIssue: async (key: string) => fakeTicket(key),
-  listAttachments: async () => [{ id: "log-1", filename: "device.log" }],
+  listAttachments: async () => [
+    {
+      id: "log-1",
+      filename: "device.log",
+      size: 1024,
+      mimeType: "text/plain",
+      created: "2026-09-16T00:00:00.000Z",
+    },
+  ],
   downloadAttachment: async () => Buffer.from("FATAL EXCEPTION: test"),
   getTransitions: async () => [{ id: "21", name: "Resolve" }],
 } as unknown as JiraRestClient;
@@ -327,6 +335,60 @@ function createBlockingN1Registry(ticketKey: string) {
   return { registry: blockingRegistry, calls: () => calls, resolveFirst };
 }
 
+function createAttachmentAdmissionRegistry(
+  ticketKey: string,
+  listAttachments: () => Promise<
+    Array<{ id: string; filename: string; size: number; mimeType: string; created: string }>
+  >,
+  options: {
+    attachmentDownloadBudget?: (
+      key: "attachmentBytes" | "attachmentConfirmationBytes",
+      observedBytes: number,
+    ) => { level: "ok" | "soft" | "hard"; action?: string };
+  } = {},
+) {
+  const downloadAttachment = vi.fn(async () => Buffer.from("FATAL EXCEPTION: admission"));
+  const admissionRegistry = new TaskRegistry(
+    {
+      tickets,
+      tasks,
+      cases,
+      audit,
+      gate: new GateManager(),
+      jira: {
+        getIssue: async () => fakeTicket(ticketKey),
+        listAttachments,
+        downloadAttachment,
+        getTransitions: async () => [{ id: "21", name: "Resolve" }],
+      } as unknown as JiraRestClient,
+      workflow,
+      downloadRoot: path.join(dir, `downloads-admission-${ticketKey}`),
+      ...(options.attachmentDownloadBudget
+        ? { attachmentDownloadBudget: options.attachmentDownloadBudget }
+        : {}),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
+      agentExecution: testAgentExecution,
+      repairWorkspace: testRepairWorkspace,
+      validationCommands: () => [{ command: "test" }],
+      validationRunner: testValidationRunner,
+      onEvent: () => undefined,
+      upsertTicket: (value) =>
+        tickets.upsert({
+          ...value,
+          components: JSON.stringify(value.components),
+          labels: JSON.stringify(value.labels),
+          fix_versions: JSON.stringify(value.fixVersions),
+          affects_versions: JSON.stringify(value.affectsVersions),
+          description_md: value.descriptionMd,
+          created_at: value.createdAt,
+          updated_at: value.updatedAt,
+        }),
+    },
+    { maxConcurrentTasks: 1 },
+  );
+  return { registry: admissionRegistry, downloadAttachment };
+}
+
 async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = true): Promise<void> {
   await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
@@ -465,6 +527,146 @@ describe("日志下载来源扫描", () => {
     );
     expect(JSON.parse(tasks.get(runner.state.id)?.output_json ?? "{}")).toMatchObject({
       logDownloadSources: payload.downloadSources,
+    });
+  });
+
+  it("N2 将 .tar.gz 附件保留为人工解压来源，而不自动作为 gzip 日志下载", async () => {
+    const { registry: admissionRegistry, downloadAttachment } = createAttachmentAdmissionRegistry(
+      "MX-904",
+      async () => [
+        {
+          id: "archive-tar-gz",
+          filename: "device-logs.tar.gz",
+          size: 10 * 1024 ** 2,
+          mimeType: "application/gzip",
+          created: "2026-09-16T00:00:00.000Z",
+        },
+      ],
+    );
+
+    const runner = await admissionRegistry.create("MX-904");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    expect(runner.pending?.payload).toMatchObject({
+      attachmentAdmission: { inventory: [] },
+      downloadSources: [
+        expect.objectContaining({
+          kind: "attachment-archive",
+          attachmentId: "archive-tar-gz",
+          name: "device-logs.tar.gz",
+        }),
+      ],
+    });
+
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+    expect(downloadAttachment).not.toHaveBeenCalled();
+  });
+
+  it("N2 以主进程附件清单展示大文件警告，并在下载前要求二次确认", async () => {
+    const attachment = {
+      id: "large-log",
+      filename: "device.log",
+      size: 600 * 1024 ** 2,
+      mimeType: "text/plain",
+      created: "2026-09-16T00:00:00.000Z",
+    };
+    const { registry: admissionRegistry, downloadAttachment } = createAttachmentAdmissionRegistry(
+      "MX-901",
+      async () => [attachment],
+    );
+
+    const runner = await admissionRegistry.create("MX-901");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    expect(runner.pending?.payload).toMatchObject({
+      attachmentAdmission: {
+        inventory: [
+          {
+            attachmentId: "large-log",
+            filename: "device.log",
+            sizeBytes: 600 * 1024 ** 2,
+          },
+        ],
+        totalBytes: 600 * 1024 ** 2,
+        warningCount: 1,
+        requiresSecondConfirmation: true,
+      },
+    });
+
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_CONFIRMATION");
+    expect(downloadAttachment).not.toHaveBeenCalled();
+    expect(JSON.parse(tasks.get(runner.state.id)?.pending_json ?? "{}")).toMatchObject({
+      gate: "LOG_DOWNLOAD_CONFIRMATION",
+      payload: {
+        attachmentAdmission: {
+          inventory: [{ attachmentId: "large-log", sizeBytes: 600 * 1024 ** 2 }],
+        },
+      },
+    });
+
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
+    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    expect(downloadAttachment).toHaveBeenCalledWith("large-log");
+  });
+
+  it("N2 在确认预算命中 hard limit 时拒绝自动下载", async () => {
+    const { registry: admissionRegistry, downloadAttachment } = createAttachmentAdmissionRegistry(
+      "MX-903",
+      async () => [
+        {
+          id: "oversized-confirmation-log",
+          filename: "device.log",
+          size: 600 * 1024 ** 2,
+          mimeType: "text/plain",
+          created: "2026-09-16T00:00:00.000Z",
+        },
+      ],
+      {
+        attachmentDownloadBudget: (key) =>
+          key === "attachmentConfirmationBytes"
+            ? { level: "hard", action: "reject-download" }
+            : { level: "ok" },
+      },
+    );
+
+    const runner = await admissionRegistry.create("MX-903");
+    await waitFor(() => runner.state.phase === "FAILED");
+
+    expect(runner.state.lastError).toContain("超过确认大小上限");
+    expect(downloadAttachment).not.toHaveBeenCalled();
+  });
+
+  it("N2 在二次确认后重新读取到变更的附件清单时重新发起门禁且不下载", async () => {
+    const initial = {
+      id: "changing-log",
+      filename: "device.log",
+      size: 600 * 1024 ** 2,
+      mimeType: "text/plain",
+      created: "2026-09-16T00:00:00.000Z",
+    };
+    const changed = { ...initial, size: 601 * 1024 ** 2 };
+    let calls = 0;
+    const { registry: admissionRegistry, downloadAttachment } = createAttachmentAdmissionRegistry(
+      "MX-902",
+      async () => {
+        calls += 1;
+        return [calls >= 3 ? changed : initial];
+      },
+    );
+
+    const runner = await admissionRegistry.create("MX-902");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_CONFIRMATION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+
+    expect(downloadAttachment).not.toHaveBeenCalled();
+    expect(runner.pending?.payload).toMatchObject({
+      attachmentAdmission: {
+        inventory: [{ attachmentId: "changing-log", sizeBytes: 601 * 1024 ** 2 }],
+      },
     });
   });
 });

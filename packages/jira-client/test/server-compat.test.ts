@@ -141,6 +141,27 @@ describe("Jira Server bounded read compatibility", () => {
     expect(fetch.mock.calls.every(([input]) => new URL(String(input)).pathname.startsWith("/jira/rest/api/2/"))).toBe(true);
   });
 
+  it("rejects missing or malformed attachment sizes instead of treating them as zero", async () => {
+    for (const size of [undefined, -1, 1.5, "not-a-number"] as const) {
+      const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/jira/rest/api/2/issue/SRV-1" && url.searchParams.get("fields") === "attachment") {
+          return json({
+            fields: {
+              attachment: [
+                { id: "123", filename: "broken.log", size, mimeType: "text/plain", created: "now" },
+              ],
+            },
+          });
+        }
+        return json({}, { status: 404 });
+      });
+      vi.stubGlobal("fetch", fetch);
+
+      await expect(client("server").listAttachments("SRV-1")).rejects.toMatchObject({ code: "E_SERVER" });
+    }
+  });
+
   it("vets Server attachment metadata before streaming or releasing an auth descriptor", async () => {
     const tokenProvider = vi.fn(async () => "secret");
     const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {

@@ -3777,6 +3777,7 @@ export function registerIpcHandlers(
       downloadRootResolver,
       attachmentDownloadBytesPerSecond: () =>
         dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
+      attachmentDownloadBudget: (key, observedBytes) => dataLifecycle.evaluateBudget(key, observedBytes),
       sourceRepositories: () => readConfiguredSourceRepositories(configFile),
       agentExecution: options.agentExecution ?? agents,
       repairWorkspace,

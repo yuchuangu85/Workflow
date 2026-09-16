@@ -5,6 +5,7 @@ import { TypedError } from "@jira/shared-ipc";
 
 export type GateKind =
   | "LOG_DOWNLOAD_DECISION"
+  | "LOG_DOWNLOAD_CONFIRMATION"
   | "LOG_DOWNLOAD"
   | "LOG_ANALYSIS"
   | "SOURCE_CONFIG"

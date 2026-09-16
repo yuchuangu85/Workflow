@@ -282,13 +282,19 @@ export class JiraRestClient {
     const raw = await this.read<{ fields?: { attachment?: Array<Record<string, unknown>> } }>(
       "/rest/api/3/issue/" + suffix, "/rest/api/2/issue/" + suffix, options,
     );
-    return (raw.fields?.attachment ?? []).map((a) => ({
-      id: String(a.id ?? ""),
-      filename: String(a.filename ?? ""),
-      size: Number(a.size ?? 0),
-      mimeType: String(a.mimeType ?? ""),
-      created: String(a.created ?? ""),
-    }));
+    return (raw.fields?.attachment ?? []).map((a) => {
+      const size = Number(a.size);
+      if (!Number.isSafeInteger(size) || size < 0) {
+        throw new TypedError("E_SERVER", "Jira 附件大小无效，无法安全执行下载预算检查");
+      }
+      return {
+        id: String(a.id ?? ""),
+        filename: String(a.filename ?? ""),
+        size,
+        mimeType: String(a.mimeType ?? ""),
+        created: String(a.created ?? ""),
+      };
+    });
   }
 
   private async serverAttachmentUrl(id: string, options: JiraOperationOptions): Promise<URL> {

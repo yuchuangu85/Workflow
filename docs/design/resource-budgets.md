@@ -3,7 +3,7 @@
 > 量化目标资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级。
 >
 > 文档类型：目标设计与实现边界并列说明。
-> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。N2 自动 Jira 附件下载已在流式传输时遵从 `attachmentBytesPerSecond`，N5 日志分析已采用有界流式读取与分块证据归并，普通与 gzip 输入不会整文件载入；完整磁盘/内存/网络执行策略仍未完成。
+> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。N2 自动 Jira 附件下载已在流式传输时遵从 `attachmentBytesPerSecond`，并使用主进程生成的 canonical attachment inventory：单附件超过 100 MiB 显示警告，超过 500 MiB 需要对同一清单二次确认；确认前会重新读取 Jira 元数据，任意已选附件的 identity、filename、size、mimeType 或 created 发生变化都会重新请求首次确认。N5 日志分析已采用有界流式读取与分块证据归并，普通与 gzip 输入不会整文件载入；完整磁盘/内存/网络执行策略仍未完成。
 > 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与 `packages/llm-client/src/context-budget.ts`。
 > 关联：主设计 N3/N4/N5、toolbox 契约 §1 截断、Agent 分册 §7.1、P1-6 §5、日志分册 §7
 
@@ -39,7 +39,9 @@
 
 `TaskRunner` 的自动 Jira 附件路径会通过 `dataLifecycle` 读取解析后的 `attachmentBytesPerSecond` 软阈值，并传给 `@jira/task-core` 的 `downloadLogs()`。当 Jira 客户端提供 `downloadAttachmentStream()` 时，每个 N2 下载运行共用一个累计字节节流器，在写入临时文件前按配置速率等待；无效的速率配置会以 `E_VALIDATION` 拒绝。
 
-该实现只证明 N2 的流式附件传输受限速保护。旧的 `downloadAttachment()` 整体缓冲回退以及独立的 `JiraLogDownloader` 尚未接入同一策略；它们不能据此宣称已限速。附件 >100 MiB 提示、>500 MiB 的主进程二次确认、`logBytes` / `logLines` admission、RSS watchdog 和端到端网络预算验收仍待完成。
+自动准入只处理直接日志附件 `.log`、`.txt` 和非归档 `.gz`；`.tar.gz`、`.tgz` 和其他归档保持人工下载/解压路径。主进程拒绝空/重复/非法 attachment ID，以及缺失、负数、非整数或不安全的 Jira size；它按单附件执行 `attachmentBytes` 软/硬限，软限会显示精确 inventory 和总量，`attachmentConfirmationBytes` 的软限会创建 `LOG_DOWNLOAD_CONFIRMATION`，hard limit 则直接拒绝。Renderer 只能选择下载或跳过，不能提交或修改 inventory；二次确认前会重新拉取并比较 canonical inventory，任何漂移都会回到首次确认而不下载。
+
+该实现只证明 N2 的直接日志附件流式传输受到限速和大小准入保护。旧的 `downloadAttachment()` 整体缓冲回退以及独立的 `JiraLogDownloader` 尚未接入同一策略；压缩包仍要求人工下载/解压；`logBytes` / `logLines` admission、RSS watchdog 和端到端网络预算验收仍待完成。
 
 ---
 

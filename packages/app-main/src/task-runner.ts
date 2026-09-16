@@ -10,6 +10,7 @@ import { RepositoryWriteLocks } from "./repository-write-lock";
 import { TOPICS, TypedError } from "@jira/shared-ipc";
 import type { ProviderProfileSnapshot, ProviderProfileSnapshotService } from "@jira/core-config";
 import { createLogger } from "@jira/shared-telemetry";
+import { DEFAULT_BUDGET_RULES, evaluateBudget } from "@jira/data-lifecycle";
 import type {
   AuditWriter,
   CaseDao,
@@ -267,7 +268,92 @@ export interface LogDownloadSource {
 }
 
 const ARCHIVE_FILE_PATTERN = /\.(?:zip|rar|7z|tar|tgz|tar\.gz)(?:[?#].*)?$/i;
+const LOG_ATTACHMENT_FILE_PATTERN = /\.(?:log|txt|gz)$/i;
 const HTTP_URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+
+type AttachmentBudgetKey = "attachmentBytes" | "attachmentConfirmationBytes";
+type AttachmentBudgetEvaluation = Readonly<{
+  level: "ok" | "soft" | "hard";
+  action?: string;
+}>;
+
+interface LogAttachmentInventoryEntry {
+  attachmentId: string;
+  filename: string;
+  sizeBytes: number;
+  mimeType: string;
+  created: string;
+}
+
+interface LogDownloadAdmission {
+  inventory: LogAttachmentInventoryEntry[];
+  totalBytes: number;
+  warningCount: number;
+  requiresSecondConfirmation: boolean;
+}
+
+function isLogAttachment(attachment: JiraAttachment): boolean {
+  return (
+    LOG_ATTACHMENT_FILE_PATTERN.test(attachment.filename) &&
+    !ARCHIVE_FILE_PATTERN.test(attachment.filename)
+  );
+}
+
+function sameLogAttachmentInventory(
+  left: readonly LogAttachmentInventoryEntry[],
+  right: readonly LogAttachmentInventoryEntry[],
+): boolean {
+  return approvalPayloadHash(left) === approvalPayloadHash(right);
+}
+
+function logDownloadAdmissionFrom(value: unknown): LogDownloadAdmission | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  const totalBytes = candidate.totalBytes;
+  const warningCount = candidate.warningCount;
+  const requiresSecondConfirmation = candidate.requiresSecondConfirmation;
+  if (
+    !Array.isArray(candidate.inventory) ||
+    typeof totalBytes !== "number" ||
+    !Number.isSafeInteger(totalBytes) ||
+    totalBytes < 0
+  ) {
+    return undefined;
+  }
+  if (typeof warningCount !== "number" || !Number.isSafeInteger(warningCount) || warningCount < 0) {
+    return undefined;
+  }
+  if (typeof requiresSecondConfirmation !== "boolean") return undefined;
+  const inventory: LogAttachmentInventoryEntry[] = [];
+  for (const item of candidate.inventory) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
+    const entry = item as Record<string, unknown>;
+    const sizeBytes = entry.sizeBytes;
+    if (
+      typeof entry.attachmentId !== "string" ||
+      typeof entry.filename !== "string" ||
+      typeof sizeBytes !== "number" ||
+      !Number.isSafeInteger(sizeBytes) ||
+      sizeBytes < 0 ||
+      typeof entry.mimeType !== "string" ||
+      typeof entry.created !== "string"
+    ) {
+      return undefined;
+    }
+    inventory.push({
+      attachmentId: entry.attachmentId,
+      filename: entry.filename,
+      sizeBytes,
+      mimeType: entry.mimeType,
+      created: entry.created,
+    });
+  }
+  const ordered = [...inventory].sort((a, b) => a.attachmentId.localeCompare(b.attachmentId));
+  if (!sameLogAttachmentInventory(inventory, ordered)) return undefined;
+  const summed = ordered.reduce((total, entry) => total + entry.sizeBytes, 0);
+  if (!Number.isSafeInteger(summed) || summed !== totalBytes) return undefined;
+  return { inventory: ordered, totalBytes, warningCount, requiresSecondConfirmation };
+}
 
 function trimUrlPunctuation(value: string): string {
   return value.replace(/[),.;，。；：）】》]+$/u, "");
@@ -354,6 +440,11 @@ export interface TaskRuntimeDeps {
   downloadRootResolver?: () => string;
   /** Returns the active automatic attachment throughput ceiling, if configured. */
   attachmentDownloadBytesPerSecond?: () => number | undefined;
+  /** Evaluates the current configured attachment-size admission budget in the host process. */
+  attachmentDownloadBudget?: (
+    key: AttachmentBudgetKey,
+    observedBytes: number,
+  ) => AttachmentBudgetEvaluation;
   /** 返回当前已配置、可供 N5 选择的本地源码目录。 */
   sourceRepositories?: () => SourceRepository[];
   onEvent: TaskEventSink;
@@ -429,6 +520,7 @@ interface RestoredCheckpoint {
 
 const RESTORABLE_GATES = new Set<GateKind | "VERIFY">([
   "LOG_DOWNLOAD_DECISION",
+  "LOG_DOWNLOAD_CONFIRMATION",
   "LOG_DOWNLOAD",
   "LOG_ANALYSIS",
   "SOURCE_CONFIG",
@@ -595,9 +687,89 @@ export class TaskRunner {
     return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
   }
 
+  private attachmentBudget(
+    key: AttachmentBudgetKey,
+    observedBytes: number,
+  ): AttachmentBudgetEvaluation {
+    return (
+      this.deps.attachmentDownloadBudget?.(key, observedBytes) ??
+      evaluateBudget(DEFAULT_BUDGET_RULES[key], observedBytes)
+    );
+  }
+
+  private createLogDownloadAdmission(attachments: JiraAttachment[]): LogDownloadAdmission {
+    const seenIds = new Set<string>();
+    const inventory = attachments
+      .filter(isLogAttachment)
+      .map((attachment) => {
+        if (!attachment.id || !/^[A-Za-z0-9._-]+$/.test(attachment.id)) {
+          throw new TypedError("E_SERVER", "Jira 返回了无效的日志附件标识，已拒绝自动下载");
+        }
+        if (seenIds.has(attachment.id)) {
+          throw new TypedError("E_SERVER", "Jira 返回了重复的日志附件标识，已拒绝自动下载");
+        }
+        seenIds.add(attachment.id);
+        if (!Number.isSafeInteger(attachment.size) || attachment.size < 0) {
+          throw new TypedError("E_SERVER", "Jira 日志附件大小无效，已拒绝自动下载");
+        }
+        return {
+          attachmentId: attachment.id,
+          filename: attachment.filename,
+          sizeBytes: attachment.size,
+          mimeType: attachment.mimeType,
+          created: attachment.created,
+        };
+      })
+      .sort((left, right) => left.attachmentId.localeCompare(right.attachmentId));
+    let totalBytes = 0;
+    let warningCount = 0;
+    let requiresSecondConfirmation = false;
+    for (const entry of inventory) {
+      if (totalBytes > Number.MAX_SAFE_INTEGER - entry.sizeBytes) {
+        throw new TypedError("E_PAYLOAD_TOO_LARGE", "日志附件总大小超出可安全表示范围");
+      }
+      totalBytes += entry.sizeBytes;
+      const attachmentBudget = this.attachmentBudget("attachmentBytes", entry.sizeBytes);
+      if (attachmentBudget.level === "hard") {
+        throw new TypedError("E_PAYLOAD_TOO_LARGE", `日志附件 ${entry.filename} 超过下载大小上限`);
+      }
+      if (attachmentBudget.level === "soft") warningCount += 1;
+      const confirmationBudget = this.attachmentBudget(
+        "attachmentConfirmationBytes",
+        entry.sizeBytes,
+      );
+      if (confirmationBudget.level === "hard") {
+        throw new TypedError("E_PAYLOAD_TOO_LARGE", `日志附件 ${entry.filename} 超过确认大小上限`);
+      }
+      if (confirmationBudget.level === "soft") requiresSecondConfirmation = true;
+    }
+    return { inventory, totalBytes, warningCount, requiresSecondConfirmation };
+  }
+
+  private logDownloadDecisionPayload(input: {
+    downloadDir: string;
+    sources: LogDownloadSource[];
+    attachmentScanWarning?: string;
+    attachmentAdmission?: LogDownloadAdmission;
+    reason?: string;
+  }): Record<string, unknown> {
+    const { downloadDir, sources, attachmentScanWarning, attachmentAdmission, reason } = input;
+    return {
+      title: "是否下载日志",
+      reason:
+        reason ??
+        "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
+      downloadDir,
+      downloadSources: sources,
+      ...(attachmentScanWarning === undefined ? {} : { attachmentScanWarning }),
+      ...(attachmentAdmission === undefined ? {} : { attachmentAdmission }),
+    };
+  }
+
   private async scanLogDownloadSources(): Promise<{
     sources: LogDownloadSource[];
     attachmentScanWarning?: string;
+    attachmentAdmission?: LogDownloadAdmission;
   }> {
     const ticket = this.output.ticket as JiraTicket | undefined;
     let attachments: JiraAttachment[] = [];
@@ -613,6 +785,9 @@ export class TaskRunner {
     return {
       sources: findLogDownloadSources(ticket?.descriptionMd, attachments),
       attachmentScanWarning,
+      ...(attachmentScanWarning === undefined
+        ? { attachmentAdmission: this.createLogDownloadAdmission(attachments) }
+        : {}),
     };
   }
 
@@ -1415,17 +1590,22 @@ export class TaskRunner {
           const downloadDecision = this.output.logDownloadDecision as string | undefined;
           if (downloadDecision === "skip") return { nextPhase: "LOGS_DOWNLOADED" };
           if (downloadDecision !== "download") {
-            const { sources, attachmentScanWarning } = await this.scanLogDownloadSources();
+            const { sources, attachmentScanWarning, attachmentAdmission } =
+              await this.scanLogDownloadSources();
             // 候选来源随任务检查点保存，重启后仍能在人工确认卡里查看。
             this.output.logDownloadSources = sources;
-            this.gateRequest("LOG_DOWNLOAD_DECISION", {
-              title: "是否下载日志",
-              reason:
-                "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
-              downloadDir,
-              downloadSources: sources,
-              attachmentScanWarning,
-            });
+            this.gateRequest(
+              "LOG_DOWNLOAD_DECISION",
+              this.logDownloadDecisionPayload({
+                downloadDir,
+                sources,
+                attachmentScanWarning,
+                attachmentAdmission,
+              }),
+              attachmentAdmission === undefined
+                ? undefined
+                : { ticketKey: key, attachmentAdmission },
+            );
             return { waitingHuman: true };
           }
           // 附件下载只有 REST 能做（MCP 无附件接口）。用户已明确要求日志但无法自动下载时，
@@ -1440,7 +1620,8 @@ export class TaskRunner {
             return { waitingHuman: true };
           }
           const atts = await jira().listAttachments(key);
-          const logIds = atts.filter((a) => /\.(log|txt|gz)$/i.test(a.filename)).map((a) => a.id);
+          const attachmentAdmission = this.createLogDownloadAdmission(atts);
+          const logIds = attachmentAdmission.inventory.map((attachment) => attachment.attachmentId);
           const sources = findLogDownloadSources(
             (this.output.ticket as JiraTicket | undefined)?.descriptionMd,
             atts,
@@ -1456,6 +1637,46 @@ export class TaskRunner {
               downloadDir,
               downloadSources: sources,
             });
+            return { waitingHuman: true };
+          }
+          const approvedAdmission = logDownloadAdmissionFrom(this.output.logDownloadAdmission);
+          if (
+            !approvedAdmission ||
+            !sameLogAttachmentInventory(approvedAdmission.inventory, attachmentAdmission.inventory)
+          ) {
+            this.gateRequest(
+              "LOG_DOWNLOAD_DECISION",
+              this.logDownloadDecisionPayload({
+                downloadDir,
+                sources,
+                attachmentAdmission,
+                reason:
+                  "日志附件清单或大小已变化，请重新确认是否下载；主进程会只下载下方列出的精确附件。",
+              }),
+              { ticketKey: key, attachmentAdmission },
+            );
+            return { waitingHuman: true };
+          }
+          const confirmedAdmission = logDownloadAdmissionFrom(this.output.logDownloadConfirmation);
+          if (
+            attachmentAdmission.requiresSecondConfirmation &&
+            (!confirmedAdmission ||
+              !sameLogAttachmentInventory(
+                confirmedAdmission.inventory,
+                attachmentAdmission.inventory,
+              ))
+          ) {
+            this.gateRequest(
+              "LOG_DOWNLOAD_CONFIRMATION",
+              {
+                title: "大附件下载二次确认",
+                reason:
+                  "至少一个日志附件超过二次确认阈值。请核对精确附件清单和大小后确认自动下载。",
+                downloadDir,
+                attachmentAdmission,
+              },
+              { ticketKey: key, attachmentAdmission },
+            );
             return { waitingHuman: true };
           }
           const maxBytesPerSecond = this.deps.attachmentDownloadBytesPerSecond?.();
@@ -2352,11 +2573,20 @@ export class TaskRunner {
         throw new TypedError("E_VALIDATION", "请选择“下载日志并分析”或“不需要日志，直接源码定位”");
       }
       this.output.logDownloadDecision = mode;
-      if (mode === "skip") {
+      const admission = logDownloadAdmissionFrom(
+        (pending.payload as { attachmentAdmission?: unknown } | undefined)?.attachmentAdmission,
+      );
+      if (mode === "download") {
+        if (admission) this.output.logDownloadAdmission = admission;
+        else delete this.output.logDownloadAdmission;
+        delete this.output.logDownloadConfirmation;
+      } else {
         this.output.logFiles = [];
         this.output.logDownloadMode = "skip";
         this.output.logAnalysisMode = "skip";
         this.output.logSkipReason = "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+        delete this.output.logDownloadAdmission;
+        delete this.output.logDownloadConfirmation;
       }
       this.deps.gate.approve(approvalId, note);
       this.deps.audit.append({
@@ -2364,6 +2594,48 @@ export class TaskRunner {
         action: "log_download.decided",
         taskId: this.state.id,
         payload: { approvalId, mode },
+      });
+      this.pending = null;
+      await this.continuePipeline();
+      return;
+    }
+    if (pending.gate === "LOG_DOWNLOAD_CONFIRMATION") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "请选择确认下载或跳过日志");
+      }
+      const mode = (payload as { mode?: unknown } | undefined)?.mode;
+      if (mode !== "download" && mode !== "skip") {
+        throw new TypedError(
+          "E_VALIDATION",
+          "请选择“确认下载这些附件”或“不需要日志，直接源码定位”",
+        );
+      }
+      const admission = logDownloadAdmissionFrom(
+        (pending.payload as { attachmentAdmission?: unknown } | undefined)?.attachmentAdmission,
+      );
+      if (!admission) throw new TypedError("E_TASK_STATE", "大附件确认缺少主进程附件清单");
+      this.deps.gate.approve(approvalId, note);
+      if (mode === "download") {
+        this.output.logDownloadConfirmation = admission;
+      } else {
+        this.output.logDownloadDecision = "skip";
+        this.output.logFiles = [];
+        this.output.logDownloadMode = "skip";
+        this.output.logAnalysisMode = "skip";
+        this.output.logSkipReason = "人工确认不下载大日志附件；直接进入源码定位";
+        delete this.output.logDownloadAdmission;
+        delete this.output.logDownloadConfirmation;
+      }
+      this.deps.audit.append({
+        actor: "human",
+        action: "log_download.confirmed",
+        taskId: this.state.id,
+        payload: {
+          approvalId,
+          mode,
+          attachmentCount: admission.inventory.length,
+          totalBytes: admission.totalBytes,
+        },
       });
       this.pending = null;
       await this.continuePipeline();
