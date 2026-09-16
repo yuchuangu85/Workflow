@@ -316,6 +316,20 @@ describe("LLM context budget", () => {
     });
   });
 
+  it("reserves configured completion output from every provider input window", () => {
+    const prepared = prepareChatContext(
+      [{ role: "user", content: "small" }],
+      { modelWindowTokens: 10_000 },
+      { providerId: "provider", model: "model" },
+      3_000,
+    );
+    expect(prepared.evidence).toMatchObject({
+      modelWindowTokens: 10_000,
+      reservedOutputTokens: 3_000,
+      hardLimitTokens: 7_000,
+    });
+  });
+
   it("fails closed before dispatch when required input alone exceeds the hard limit", async () => {
     const audits: LlmAuditEvent[] = [];
     const secret = "LATEST_REQUIRED_SECRET_".repeat(40);
