@@ -96,7 +96,7 @@ Server 读取使用 v2 工单/评论/transitions/status 与附件元数据，搜
 - GitHub 自动创建或查询 Pull Request。
 - Gerrit 评审推送、Change-Id 管理与变更查询。
 
-v1 只承诺 Jira REST 和经 G3 审批的普通 Git 分支推送。远端可以由任意兼容 Git 的服务托管，但 Workflow 不识别平台类型，也不调用平台专属 API。决策见 [ADR-018](./adr/0018-v1-code-hosting-integration-scope.md)。
+v1 只承诺 Jira REST 和经 G3 审批的普通 Git 分支推送。远端可以由任意兼容 Git 的服务托管，但 Workflow 不识别平台类型，也不调用平台专属 API。决策见 [ADR-018](../adr/0018-v1-code-hosting-integration-scope.md)。
 
 ### 3.1 未来重新引入门槛
 

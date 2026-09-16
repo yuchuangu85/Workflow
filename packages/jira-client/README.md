@@ -2,7 +2,7 @@
 
 - 职责：Jira REST 兜底客户端（P0-4 端点清单落地）；S14 补走单门禁与评论回写
 - 依赖：@jira/shared-ipc、@jira/shared-telemetry
-- 对外契约：docs/rest-api-endpoints.md §2、主设计 §9.2
+- 对外契约：docs/contracts/rest-api-endpoints.md §2、主设计 §9.2
 - 测试：pnpm --filter @jira/jira-client test
 - 说明：token 经 vault 解析后由 tokenProvider 注入；写操作 Gate/approvalId 校验由上层任务服务负责，REST client 不充当审批边界
 

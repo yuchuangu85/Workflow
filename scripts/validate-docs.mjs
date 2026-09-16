@@ -8,12 +8,19 @@ const docsDir = path.join(root, "docs");
 const failures = [];
 
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
-const docsFiles = fs
-  .readdirSync(docsDir)
-  .filter((file) => file.endsWith(".md"))
-  .sort()
-  .map((file) => `docs/${file}`);
+function listMarkdownFiles(directory) {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const entryPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) return listMarkdownFiles(entryPath);
+    return entry.isFile() && entry.name.endsWith(".md") ? [entryPath] : [];
+  });
+}
+
+const docsFiles = listMarkdownFiles(docsDir)
+  .map((file) => path.relative(root, file).replaceAll(path.sep, "/"))
+  .sort();
 const markdownFiles = ["README.md", ...docsFiles];
+const docsIndex = "docs/README.md";
 
 function fail(file, line, message) {
   failures.push(`${file}${line ? `:${line}` : ""} ${message}`);
@@ -88,11 +95,19 @@ for (const relative of markdownFiles) {
   });
 }
 
-const docsReadme = read("docs/README.md");
+const indexLinks = new Set();
+for (const match of read(docsIndex).matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+  const rawTarget = match[1];
+  if (/^(?:https?:|mailto:|#)/.test(rawTarget)) continue;
+  const [filePart] = rawTarget.split("#", 1);
+  if (!filePart) continue;
+  const resolved = path.resolve(root, path.dirname(docsIndex), filePart);
+  const relative = path.relative(root, resolved).replaceAll(path.sep, "/");
+  if (docsFiles.includes(relative)) indexLinks.add(relative);
+}
 for (const relative of docsFiles) {
-  const file = path.basename(relative);
-  if (file === "README.md") continue;
-  if (!docsReadme.includes(`./${file}`)) fail("docs/README.md", 0, `未索引 ${file}`);
+  if (relative === docsIndex) continue;
+  if (!indexLinks.has(relative)) fail(docsIndex, 0, `未索引 ${relative}`);
 }
 
 for (const stale of [
@@ -114,15 +129,15 @@ for (const stale of [
   }
 }
 
-if (read("docs/config-schema-spec.md").includes('"$defs": { "$ref": "#/$defs" }')) {
-  fail("docs/config-schema-spec.md", 0, "包含无效的自引用 $defs 示例");
+if (read("docs/contracts/config-schema-spec.md").includes('"$defs": { "$ref": "#/$defs" }')) {
+  fail("docs/contracts/config-schema-spec.md", 0, "包含无效的自引用 $defs 示例");
 }
 
 const protocolSource = read("packages/shared-ipc/src/protocol.ts");
 const sourceErrorCodes = new Set(
   [...protocolSource.matchAll(/\|?\s*"(E_[A-Z_]+)"/g)].map((match) => match[1]),
 );
-for (const file of ["docs/ipc-protocol-spec.md", "docs/error-code-spec.md"]) {
+for (const file of ["docs/contracts/ipc-protocol-spec.md", "docs/contracts/error-code-spec.md"]) {
   const codes = new Set(
     [...read(file).matchAll(/^\|\s+(E_[A-Z_]+)(?:（[^）]+）)?\s+\|/gm)].map((match) => match[1]),
   );
@@ -194,7 +209,7 @@ function parseDeclaredDifference(text, label) {
     .sort();
 }
 
-const ipcDoc = read("docs/ipc-protocol-spec.md");
+const ipcDoc = read("docs/contracts/ipc-protocol-spec.md");
 for (const [label, actual] of [
   ["常量中未注册 handler", sortedDifference(channels, registeredHandlers)],
   ["已注册但未进入 CHANNELS", sortedDifference(registeredHandlers, channels)],
@@ -203,10 +218,10 @@ for (const [label, actual] of [
 ]) {
   const declared = parseDeclaredDifference(ipcDoc, label);
   if (!declared) {
-    fail("docs/ipc-protocol-spec.md", 0, `缺少覆盖差异声明：${label}`);
+    fail("docs/contracts/ipc-protocol-spec.md", 0, `缺少覆盖差异声明：${label}`);
   } else if (declared.join("\n") !== actual.join("\n")) {
     fail(
-      "docs/ipc-protocol-spec.md",
+      "docs/contracts/ipc-protocol-spec.md",
       0,
       `${label} 与源码不一致；文档=${declared.join(",") || "无"}，源码=${actual.join(",") || "无"}`,
     );
@@ -226,7 +241,7 @@ for (const match of catalogBlock.matchAll(/"([a-zA-Z][a-zA-Z0-9.]*)":\s*\{([\s\S
   if (type && scope) sourceVariables.set(match[1], { type: typeAliases[type], scope });
 }
 
-const variableDoc = read("docs/skill-variable-catalog.md");
+const variableDoc = read("docs/contracts/skill-variable-catalog.md");
 const documentedVariables = new Map();
 let variableScope;
 for (const line of variableDoc.split(/\r?\n/)) {
@@ -241,10 +256,10 @@ for (const line of variableDoc.split(/\r?\n/)) {
 for (const [name, expected] of sourceVariables) {
   const actual = documentedVariables.get(name);
   if (!actual) {
-    fail("docs/skill-variable-catalog.md", 0, `缺少变量：${name}`);
+    fail("docs/contracts/skill-variable-catalog.md", 0, `缺少变量：${name}`);
   } else if (actual.type !== expected.type || actual.scope !== expected.scope) {
     fail(
-      "docs/skill-variable-catalog.md",
+      "docs/contracts/skill-variable-catalog.md",
       0,
       `变量 ${name} 不一致；文档=${actual.type}/${actual.scope}，源码=${expected.type}/${expected.scope}`,
     );
@@ -252,10 +267,10 @@ for (const [name, expected] of sourceVariables) {
 }
 for (const name of documentedVariables.keys()) {
   if (!sourceVariables.has(name))
-    fail("docs/skill-variable-catalog.md", 0, `文档存在源码外变量：${name}`);
+    fail("docs/contracts/skill-variable-catalog.md", 0, `文档存在源码外变量：${name}`);
 }
 
-const testCatalog = read("docs/test-case-catalog.md");
+const testCatalog = read("docs/quality/test-case-catalog.md");
 const testCounts = {
   unit: new Set([...testCatalog.matchAll(/\|\s+(U-[A-Z]+-\d+)\s+\|/g)].map((match) => match[1]))
     .size,
@@ -267,15 +282,15 @@ const testCounts = {
 for (const [kind, count] of Object.entries(testCounts)) {
   const label = { unit: "单元", integration: "集成", e2e: "E2E" }[kind];
   if (!testCatalog.includes(`${label}用例（${count} 条）`)) {
-    fail("docs/test-case-catalog.md", 0, `${label}用例汇总数量未与表格一致：${count}`);
+    fail("docs/quality/test-case-catalog.md", 0, `${label}用例汇总数量未与表格一致：${count}`);
   }
 }
 
 for (const file of [
-  "docs/task-queue-concurrency.md",
-  "docs/task-scheduler-design.md",
-  "docs/evaluation-benchmark.md",
-  "docs/case-library-governance.md",
+  "docs/design/task-queue-concurrency.md",
+  "docs/design/task-scheduler-design.md",
+  "docs/quality/evaluation-benchmark.md",
+  "docs/governance/case-library-governance.md",
 ]) {
   if (!/planned|未实现/.test(read(file))) fail(file, 0, "缺少 planned/未实现状态声明");
 }

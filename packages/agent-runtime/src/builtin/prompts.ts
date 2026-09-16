@@ -1,4 +1,4 @@
-// 内置 7 Agent 的 System Prompt 正文（简化版；完整版见 docs/builtin-agents-prompts.md P2-10 契约）。
+// 内置 7 Agent 的 System Prompt 正文（简化版；完整版见 docs/architecture/builtin-agents-prompts.md P2-10 契约）。
 import type { AgentDescriptor } from "../types";
 
 export interface BuiltinAgentSpec {

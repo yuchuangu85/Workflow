@@ -2,7 +2,7 @@
 
 > 设计状态：已确认　实现状态：planned / 当前仅有实验性适配代码　基线日期：2026-09-03
 >
-> 本文定义 Workflow 如何从用户配置的本地路径发现、激活和调用 Application Skill。它不改变现有绑定 N2/N3/N8/N12/N16 的 Node Skill；领域术语见根目录 [`CONTEXT.md`](../CONTEXT.md)。
+> 本文定义 Workflow 如何从用户配置的本地路径发现、激活和调用 Application Skill。它不改变现有绑定 N2/N3/N8/N12/N16 的 Node Skill；领域术语见根目录 [`CONTEXT.md`](../../CONTEXT.md)。
 
 ## 1. 目标与边界
 
@@ -26,7 +26,7 @@
 
 ### 1.3 v1 非目标
 
-v1 不包含 Marketplace、Git 自动同步、远程安装、隐式扫描 Codex/Claude 目录、其他脚本 Runtime、Agent Run 中自动安装依赖和未授权网络/Secret/子进程访问。延期项及持续禁止项登记在 [`implementation-todo.md`](./implementation-todo.md)。
+v1 不包含 Marketplace、Git 自动同步、远程安装、隐式扫描 Codex/Claude 目录、其他脚本 Runtime、Agent Run 中自动安装依赖和未授权网络/Secret/子进程访问。延期项及持续禁止项登记在 [`implementation-todo.md`](../planning/implementation-todo.md)。
 
 ## 2. 当前代码基线与缺口
 

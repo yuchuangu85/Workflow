@@ -107,4 +107,4 @@ Task ID
 - 已完成 Playwright/renderer GUI E2E；
 - 已完成 macOS Docker/Podman 真实 Provider 验收（除非发布附带该平台成功 job 或人工验证记录）。
 
-关联契约：[`config-schema-spec.md`](./config-schema-spec.md)、[`ipc-protocol-spec.md`](./ipc-protocol-spec.md)、[`threat-model.md`](./threat-model.md)、[`implementation-todo.md`](./implementation-todo.md)。
+关联契约：[`config-schema-spec.md`](../contracts/config-schema-spec.md)、[`ipc-protocol-spec.md`](../contracts/ipc-protocol-spec.md)、[`threat-model.md`](../security/threat-model.md)、[`implementation-todo.md`](../planning/implementation-todo.md)。

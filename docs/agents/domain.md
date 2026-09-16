@@ -17,9 +17,20 @@ If either location does not exist, proceed silently. Domain documents are create
 /
 ├── CONTEXT.md
 ├── docs/
-│   └── adr/
+│   ├── README.md       # 文档总览与分类索引
+│   ├── adr/            # 架构决策记录
+│   ├── agents/         # Agent / 贡献协作约定
+│   ├── architecture/   # 系统架构与运行时设计
+│   ├── contracts/      # IPC、配置、错误码与外部接口契约
+│   ├── design/         # 产品、任务、可观测性与生命周期设计
+│   ├── governance/     # 领域与案例治理
+│   ├── planning/       # 实施计划、TODO 与 backlog
+│   ├── quality/        # 验证、测试、评测与兼容性
+│   └── security/       # 威胁模型与安全边界
 └── packages/
 ```
+
+`docs/README.md` 是所有文档的唯一导航入口。新增或移动 Markdown 文档时，必须将其放入匹配职责的分类目录，并同步更新该索引。
 
 ## Use the glossary vocabulary
 

@@ -1,4 +1,4 @@
-// IPC 契约（docs/ipc-protocol-spec.md §3/§7）的协议类型定义。
+// IPC 契约（docs/contracts/ipc-protocol-spec.md §3/§7）的协议类型定义。
 // 本文件是 main/renderer 通信的唯一事实源（编码规范 §5：契约同步）。
 
 export type IpcErrorCode =

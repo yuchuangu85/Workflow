@@ -35,6 +35,6 @@ Until those gates pass, the repository must not add placeholder clients, no-op a
 
 ## Related documents
 
-- [`docs/rest-api-endpoints.md`](../rest-api-endpoints.md), §3
-- [`docs/jira-agent-client-design.md`](../jira-agent-client-design.md), §12.3 and §17
-- [`docs/adr-decisions.md`](../adr-decisions.md)
+- [`docs/contracts/rest-api-endpoints.md`](../contracts/rest-api-endpoints.md), §3
+- [`docs/architecture/jira-agent-client-design.md`](../architecture/jira-agent-client-design.md), §12.3 and §17
+- [`docs/adr/README.md`](./README.md)

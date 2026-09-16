@@ -310,8 +310,8 @@ Jira 部署类型：`jira.deployment` 可选 `auto`（生产默认）、`cloud`�
 }
 ```
 
-- 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。文件夹导入可把 Skill 根目录或子目录内的 `.py` 规范化为 `scripts`；最多 32 个、单文件 256 KiB、总计 1 MiB，拒绝符号链接和越界路径。脚本只作为 Agent 上下文资产，不自动执行。
-- 当前 `skillManifest.scripts` 是文件夹导入实验字段，只表示内联只读源码，不构成 Script Tool 授权。目标 Application Skill Runtime 将使用标准 Skill Package + `skill.json` + Snapshot，并在迁移后从 Node Skill Manifest 删除该实验字段；见 [`application-skill-runtime-design.md`](./application-skill-runtime-design.md)。
+- 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/contracts/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。文件夹导入可把 Skill 根目录或子目录内的 `.py` 规范化为 `scripts`；最多 32 个、单文件 256 KiB、总计 1 MiB，拒绝符号链接和越界路径。脚本只作为 Agent 上下文资产，不自动执行。
+- 当前 `skillManifest.scripts` 是文件夹导入实验字段，只表示内联只读源码，不构成 Script Tool 授权。目标 Application Skill Runtime 将使用标准 Skill Package + `skill.json` + Snapshot，并在迁移后从 Node Skill Manifest 删除该实验字段；见 [`application-skill-runtime-design.md`](../architecture/application-skill-runtime-design.md)。
 - `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root`、`workspace.reports.root` 与 `workspace.validation.commands` 已属于当前 v1 Schema；验证命令使用固定 argv，不经 shell 拼接。
 
 ---

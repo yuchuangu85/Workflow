@@ -2,7 +2,7 @@
 
 - 职责：MCP 配置、stdio / Streamable HTTP / legacy SSE 传输、连接代次、工具注册与路由、熔断、健康检查和 `McpManager` 统一入口。
 - 依赖：`@jira/core-config`、`@jira/shared-ipc`、`@jira/shared-telemetry`。
-- 对外契约：`docs/mcp-multi-server-design.md` §3～§9、`docs/config-schema-spec.md` Schema 4；Jira REST 只读降级由 `@jira/app-main` 动态注册。
+- 对外契约：`docs/architecture/mcp-multi-server-design.md` §3～§9、`docs/contracts/config-schema-spec.md` Schema 4；Jira REST 只读降级由 `@jira/app-main` 动态注册。
 - 验证：`pnpm --filter @jira/mcp-client test`。
 
 ## P1-05 已实现边界（2026-09-11）

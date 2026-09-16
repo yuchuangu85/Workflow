@@ -53,7 +53,7 @@ jira-agent skill list | import <file> | export <id>
 jira-agent report export --format md|html --task <taskId> [--name <文件名>]
 ```
 
-目标兼容矩阵见 **docs/performance-compatibility.md**（macOS 13+/Win10/11/Linux；工作区与 CLI 宿主 Node ≥22.5；Electron ≥37（内置 Node）；git ≥2.30）；完整平台与外部依赖矩阵尚未全部验证。`@jira/core-storage` 使用 `node:sqlite`，因此运行 app-main 或全 workspace 前应使用 Node 22.5+。
+目标兼容矩阵见 **docs/quality/performance-compatibility.md**（macOS 13+/Win10/11/Linux；工作区与 CLI 宿主 Node ≥22.5；Electron ≥37（内置 Node）；git ≥2.30）；完整平台与外部依赖矩阵尚未全部验证。`@jira/core-storage` 使用 `node:sqlite`，因此运行 app-main 或全 workspace 前应使用 Node 22.5+。
 
 ## 架构
 
@@ -144,7 +144,7 @@ Skill 文件夹可以附带 `.py` 文件（根目录或子目录均可）。项�
 
 ## 文档
 
-- 设计：[docs/jira-agent-client-design.md](docs/jira-agent-client-design.md)（主设计总纲）
-- 分册：[MCP](docs/mcp-multi-server-design.md) · [Agent 路由](docs/agent-routing-orchestration-design.md) · [Application Skill Runtime](docs/application-skill-runtime-design.md) · [UI](docs/ui-design.md) · [日志追踪](docs/client-logging-tracing-design.md)
-- 契约：[IPC](docs/ipc-protocol-spec.md) · [配置 Schema](docs/config-schema-spec.md) · [Skill 变量目录](docs/skill-variable-catalog.md) · [REST 端点](docs/rest-api-endpoints.md)
-- 工程：[开发计划](docs/development-plan.md) · [ADR 索引](docs/adr-decisions.md) · [独立 ADR](docs/adr/) · [编码规范](docs/coding-conventions.md) · [威胁模型](docs/threat-model.md) · [测试目录](docs/test-case-catalog.md)
+- 设计：[docs/architecture/jira-agent-client-design.md](docs/architecture/jira-agent-client-design.md)（主设计总纲）
+- 分册：[MCP](docs/architecture/mcp-multi-server-design.md) · [Agent 路由](docs/architecture/agent-routing-orchestration-design.md) · [Application Skill Runtime](docs/architecture/application-skill-runtime-design.md) · [UI](docs/design/ui-design.md) · [日志追踪](docs/design/client-logging-tracing-design.md)
+- 契约：[IPC](docs/contracts/ipc-protocol-spec.md) · [配置 Schema](docs/contracts/config-schema-spec.md) · [Skill 变量目录](docs/contracts/skill-variable-catalog.md) · [REST 端点](docs/contracts/rest-api-endpoints.md)
+- 工程：[开发计划](docs/planning/development-plan.md) · [ADR 索引](docs/adr/README.md) · [独立 ADR](docs/adr/) · [编码规范](docs/quality/coding-conventions.md) · [威胁模型](docs/security/threat-model.md) · [测试目录](docs/quality/test-case-catalog.md)

@@ -47,7 +47,7 @@
 | **一键安装**                      | npm i -g 或 npx 即可运行，MCP 服务器自动拉起                                           |
 | **MCP 标准接入**                  | Jira 查询走 MCP 协议，附件下载/走单走 REST 兜底（见 §9）                               |
 
-> 客户端界面设计（工单列表/详情、流程可视化、双域搜索、状态同步与追溯）见 **docs/ui-design.md**。
+> 客户端界面设计（工单列表/详情、流程可视化、双域搜索、状态同步与追溯）见 **docs/design/ui-design.md**。
 
 ---
 
@@ -521,7 +521,7 @@ flowchart TD
 
 ## 9. MCP 集成设计
 
-> 多 MCP 服务器接入、三种传输、手动配置（UI/CLI/JSON）、路由与降级链的完整方案见 **docs/mcp-multi-server-design.md**，本节为概要。
+> 多 MCP 服务器接入、三种传输、手动配置（UI/CLI/JSON）、路由与降级链的完整方案见 **docs/architecture/mcp-multi-server-design.md**，本节为概要。
 
 ### 9.1 拓扑
 
@@ -561,7 +561,7 @@ flowchart LR
 
 ## 10. Agent 路由与多智能体设计
 
-> 详细方案（SPI 接口、三种扩展方式、两级路由、四种编排模式、Handoff/仲裁/记忆）见 **docs/agent-routing-orchestration-design.md**，本节为概要。
+> 详细方案（SPI 接口、三种扩展方式、两级路由、四种编排模式、Handoff/仲裁/记忆）见 **docs/architecture/agent-routing-orchestration-design.md**，本节为概要。
 
 ### 10.1 路由架构
 
@@ -788,7 +788,7 @@ Closes MX-1234
 ### 12.3 推送与远端集成
 
 - v1 的 push 走 G3 门禁，只执行平台无关的 `git push <remote> HEAD:refs/heads/<branch>`，随后用远端分支回读确认目标 commit；远端服务品牌不进入产品能力判断。
-- v1 不调用 GitLab/GitHub REST，不自动创建或查询 MR/PR，也不执行 Gerrit `refs/for/*` 推送或 Change-Id 管理。源码审计与范围决策见 [REST 端点清单 §3](./rest-api-endpoints.md#3-v1-不包含代码托管平台-api) 和 [ADR-018](./adr/0018-v1-code-hosting-integration-scope.md)。
+- v1 不调用 GitLab/GitHub REST，不自动创建或查询 MR/PR，也不执行 Gerrit `refs/for/*` 推送或 Change-Id 管理。源码审计与范围决策见 [REST 端点清单 §3](../contracts/rest-api-endpoints.md#3-v1-不包含代码托管平台-api) 和 [ADR-018](../adr/0018-v1-code-hosting-integration-scope.md)。
 - 未来重新引入任一平台时，必须先完成最小权限认证、完整分页、写操作幂等/未知结果对账和真实平台沙箱测试；在这些门槛通过前，不增加配置开关、空适配器或模拟成功路径。
 
 ### 12.4 Skill 动态配置机制（通用）
@@ -802,7 +802,7 @@ Closes MX-1234
 | 热加载   | 保存即生效；切换只影响后续任务，不改变进行中任务                                                                                                                                                     |
 | 版本     | skillManifest 版本化；校验失败逐字段定位（同配置校验）                                                                                                                                               |
 
-> 可视化管理（列表 / 创建 / 导入导出 / 删除恢复 / 设默认）见 UI 分册 **docs/ui-design.md §10**。
+> 可视化管理（列表 / 创建 / 导入导出 / 删除恢复 / 设默认）见 UI 分册 **docs/design/ui-design.md §10**。
 >
 > 本节定义的是固定流水线节点使用的 **Node Skill**。用户通过自定义路径配置、由 Agent 渐进加载并可调用声明式 Python Tool 的 **Application Skill** 是独立的 planned Runtime，见 [`application-skill-runtime-design.md`](./application-skill-runtime-design.md)；两者不共享 Manifest 或持久化模型。
 
@@ -890,7 +890,7 @@ sequenceDiagram
 
 ### 14.3 审计
 
-> 客户端自身开发日志与全链路追踪方案（结构化日志、trace/span、跨进程关联、崩溃诊断包）见 **docs/client-logging-tracing-design.md**。与业务审计互补：审计回答「做了什么」，开发日志回答「哪里出错、为什么慢」，两者共享 traceId 可互跳。
+> 客户端自身开发日志与全链路追踪方案（结构化日志、trace/span、跨进程关联、崩溃诊断包）见 **docs/design/client-logging-tracing-design.md**。与业务审计互补：审计回答「做了什么」，开发日志回答「哪里出错、为什么慢」，两者共享 traceId 可互跳。
 
 - 事件流：{ts, actor(human|ai:agentId|system), action, payload, result} 全量落 SQLite；工具调用记录入参与出参（脱敏版）。
 - 支持按任务回放时间线；审计库只增不改，提供导出。

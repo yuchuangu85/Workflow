@@ -5,7 +5,7 @@
 - Status: Active
 - Last refreshed: 2026-08-24
 - Primary product surfaces: Electron desktop application; shared React Web renderer
-- Evidence reviewed: `docs/ui-design.md`, `packages/app-ui/src/App.tsx`, all files under `packages/app-ui/src/components` and `packages/app-ui/src/pages`
+- Evidence reviewed: `docs/design/ui-design.md`, `packages/app-ui/src/App.tsx`, all files under `packages/app-ui/src/components` and `packages/app-ui/src/pages`
 
 ## Brand
 

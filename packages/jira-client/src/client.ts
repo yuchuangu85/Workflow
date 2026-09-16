@@ -1,4 +1,4 @@
-// Jira REST 客户端（docs/rest-api-endpoints.md §2 端点落地，MCP 通道的能力兜底）。
+// Jira REST 客户端（docs/contracts/rest-api-endpoints.md §2 端点落地，MCP 通道的能力兜底）。
 import { adfToText, toAdf, type JiraRichText } from "./adf";
 import { JiraTransport, type JiraTransportOptions, type JiraRequestOptions } from "./transport";
 import { JiraMutationJournal } from "./mutations";
