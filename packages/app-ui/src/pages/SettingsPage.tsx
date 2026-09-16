@@ -4,6 +4,10 @@ import type {
   CaseCleanupCreateResponse,
   CaseCleanupPlanView,
   CaseCleanupPreviewResponse,
+  DataLifecycleManualCleanupConfirmation,
+  DataLifecycleManualCleanupPreview,
+  DataLifecycleStorageKind,
+  DataLifecycleStorageSummary,
 } from "@jira/shared-ipc";
 import { useTranslation } from "react-i18next";
 import { readThemePreference, saveThemePreference, type ThemePreference } from "../theme";
@@ -32,6 +36,19 @@ const SETTINGS_MODULES: Array<{
   { id: "data", label: "数据与隐私", description: "本地数据、凭证与备份", icon: "▣" },
   { id: "advanced", label: "高级", description: "诊断与开发选项", icon: "⌁" },
 ];
+
+const STORAGE_KIND_LABELS: Record<DataLifecycleStorageKind, string> = {
+  logs: "日志",
+  audit: "审计记录",
+  tickets: "工单数据",
+  workspaces: "任务工作区",
+  "repository-clones": "仓库副本",
+  reports: "报告",
+  cases: "案例库",
+  backups: "备份",
+  diagnostics: "诊断包",
+  preferences: "偏好设置",
+};
 
 const OPTIONS: Array<{
   value: ThemePreference;
@@ -152,6 +169,12 @@ export function SettingsPage({
   const [reportBusy, setReportBusy] = useState(false);
   const [dataBackupMessage, setDataBackupMessage] = useState("");
   const [dataBackupBusy, setDataBackupBusy] = useState(false);
+  const [storageSummary, setStorageSummary] = useState<DataLifecycleStorageSummary | null>(null);
+  const [storageSummaryMessage, setStorageSummaryMessage] = useState("");
+  const [manualCleanupPreview, setManualCleanupPreview] = useState<DataLifecycleManualCleanupPreview | null>(null);
+  const [manualCleanupSelection, setManualCleanupSelection] = useState<Set<string>>(new Set());
+  const [manualCleanupBusy, setManualCleanupBusy] = useState(false);
+  const [manualCleanupMessage, setManualCleanupMessage] = useState("");
   const [workspaceCleanup, setWorkspaceCleanup] = useState<{
     planId: string; status: string; totalBytes: number; targets: Array<{ id: string; metadata?: { path?: string } }>; lastError?: string;
   } | null>(null);
@@ -442,6 +465,65 @@ export function SettingsPage({
     setDataBackupBusy(false);
   };
 
+  const refreshStorageSummary = async (): Promise<void> => {
+    if (!bridge) return;
+    const result = await bridge.invoke("dataLifecycle.storageSummary", {});
+    if (result.ok) {
+      setStorageSummary(result.data as DataLifecycleStorageSummary);
+      setStorageSummaryMessage("");
+    } else {
+      setStorageSummary(null);
+      setStorageSummaryMessage(result.error?.message ?? "读取本地存储用量失败");
+    }
+  };
+
+  const refreshManualCleanup = async (): Promise<void> => {
+    if (!bridge) return;
+    const result = await bridge.invoke("dataLifecycle.manualCleanup.preview", {});
+    if (result.ok) {
+      const preview = result.data as DataLifecycleManualCleanupPreview;
+      setManualCleanupPreview(preview);
+      setManualCleanupSelection((selected) => new Set([...selected].filter((handle) => preview.inventory.some((item) => item.handle === handle))));
+      setManualCleanupMessage("");
+    } else {
+      setManualCleanupPreview(null);
+      setManualCleanupSelection(new Set());
+      setManualCleanupMessage(result.error?.message ?? "读取可手动清理项失败");
+    }
+  };
+
+  const toggleManualCleanupSelection = (handle: string): void => {
+    setManualCleanupSelection((current) => {
+      const next = new Set(current);
+      if (next.has(handle)) next.delete(handle);
+      else next.add(handle);
+      return next;
+    });
+  };
+
+  const confirmManualCleanup = async (): Promise<void> => {
+    if (!bridge || !manualCleanupPreview || manualCleanupSelection.size === 0) return;
+    const handles = [...manualCleanupSelection];
+    if (!window.confirm(`确认清理 ${handles.length} 个应用托管项目？清理前会创建恢复备份。`)) return;
+    setManualCleanupBusy(true);
+    setManualCleanupMessage("");
+    const result = await bridge.invoke("dataLifecycle.manualCleanup.confirm", {
+      inventoryDigest: manualCleanupPreview.inventoryDigest,
+      handles,
+      confirmed: true,
+    });
+    if (result.ok) {
+      const confirmation = result.data as DataLifecycleManualCleanupConfirmation;
+      setManualCleanupMessage(`已清理 ${confirmation.erasedCount} 项，释放 ${formatLogSize(confirmation.totalBytes)}。`);
+      setManualCleanupSelection(new Set());
+      await Promise.all([refreshManualCleanup(), refreshStorageSummary()]);
+    } else {
+      setManualCleanupMessage(result.error?.message ?? "手动清理失败；已重新读取当前精确清单。");
+      await refreshManualCleanup();
+    }
+    setManualCleanupBusy(false);
+  };
+
   const refreshWorkspaceCleanup = async (): Promise<void> => {
     if (!bridge) return;
     const result = await bridge.invoke("dataLifecycle.workspaceCleanup.pending", {});
@@ -568,7 +650,7 @@ export function SettingsPage({
     if (activeModule !== "data") return;
     setCaseCleanupLoaded(false);
     setCaseCleanupError("");
-    void Promise.all([refreshWorkspaceCleanup(), refreshCaseCleanup()]);
+    void Promise.all([refreshStorageSummary(), refreshManualCleanup(), refreshWorkspaceCleanup(), refreshCaseCleanup()]);
   }, [activeModule, bridge]);
 
   const importDataBackup = async (): Promise<void> => {
@@ -978,6 +1060,45 @@ export function SettingsPage({
               <span className="settings-status">{t("受保护")}</span>
             </div>
           </div>
+
+          <div className="settings-view-heading">
+            <h4>本地存储用量</h4>
+            <p>仅显示按类别汇总的项目数和字节数，不显示文件名、资源 ID 或本机路径。</p>
+          </div>
+          {storageSummary ? (
+            <div className="settings-card-footer">
+              <p className="settings-feedback" role="status" aria-label={`共 ${storageSummary.totals.itemCount} 项，${formatLogSize(storageSummary.totals.totalBytes)}；自动可回收 ${formatLogSize(storageSummary.totals.automaticDeletableBytes)}。`}>
+                共 {storageSummary.totals.itemCount} 项，{formatLogSize(storageSummary.totals.totalBytes)}；自动可回收 {formatLogSize(storageSummary.totals.automaticDeletableBytes)}。
+              </p>
+              <table aria-label="本地存储用量">
+                <thead><tr><th scope="col">类别</th><th scope="col">项目</th><th scope="col">总量</th><th scope="col">自动可回收</th><th scope="col">保留 / 保护</th></tr></thead>
+                <tbody>{storageSummary.categories.map((category) => (
+                  <tr key={category.kind}><th scope="row">{STORAGE_KIND_LABELS[category.kind]}</th><td>{category.itemCount}</td><td>{formatLogSize(category.totalBytes)}</td><td>{formatLogSize(category.automaticDeletableBytes)}</td><td>{formatLogSize(category.retainedBytes + category.protectedBytes)}</td></tr>
+                ))}</tbody>
+              </table>
+              <p className="muted">自动可回收只反映当前自动保留策略；现有可确认清理入口仍仅限下方工作区和案例流程。</p>
+            </div>
+          ) : <p className="muted">{storageSummaryMessage || "正在读取本地存储用量…"}</p>}
+
+          <div className="settings-view-heading">
+            <h4>应用托管缓存清理</h4>
+            <p>仅列出应用根目录内的诊断包与仓库缓存。用户配置的本地源码目录和外部报告目录不会出现在此处。</p>
+          </div>
+          {manualCleanupPreview ? (
+            <div className="settings-card-footer">
+              {manualCleanupPreview.inventory.length === 0 ? <p className="muted">当前没有可手动清理的应用托管缓存。</p> : <>
+                <p className="settings-feedback" role="status">可选 {manualCleanupPreview.candidateCount} 项，{formatLogSize(manualCleanupPreview.totalBytes)}。</p>
+                <ul aria-label="应用托管缓存清理候选项">{manualCleanupPreview.inventory.map((item) => (
+                  <li key={item.handle}><label><input type="checkbox" checked={manualCleanupSelection.has(item.handle)} onChange={() => toggleManualCleanupSelection(item.handle)} />{STORAGE_KIND_LABELS[item.kind]} — {formatLogSize(item.bytes)}</label></li>
+                ))}</ul>
+                <div className="settings-actions">
+                  <button type="button" className="primary" disabled={manualCleanupBusy || manualCleanupSelection.size === 0} onClick={() => void confirmManualCleanup()}>{manualCleanupBusy ? "正在清理…" : `确认清理已选 ${manualCleanupSelection.size} 项`}</button>
+                  <button type="button" disabled={manualCleanupBusy || manualCleanupSelection.size === 0} onClick={() => setManualCleanupSelection(new Set())}>取消选择</button>
+                </div>
+              </>}
+              {manualCleanupMessage && <p className="settings-feedback" role="status">{manualCleanupMessage}</p>}
+            </div>
+          ) : <p className="muted">{manualCleanupMessage || "正在读取应用托管缓存…"}</p>}
 
           <div className="settings-view-heading">
             <h4>待确认工作区清理</h4>

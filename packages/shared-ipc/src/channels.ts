@@ -194,6 +194,9 @@ export const CHANNELS = {
     cancel: "case.cleanup.cancel",
   },
   dataLifecycle: {
+    storageSummary: "dataLifecycle.storageSummary",
+    manualCleanupPreview: "dataLifecycle.manualCleanup.preview",
+    manualCleanupConfirm: "dataLifecycle.manualCleanup.confirm",
     pendingWorkspaceCleanup: "dataLifecycle.workspaceCleanup.pending",
     confirmWorkspaceCleanup: "dataLifecycle.workspaceCleanup.confirm",
     cancelWorkspaceCleanup: "dataLifecycle.workspaceCleanup.cancel",
@@ -206,6 +209,69 @@ export const CHANNELS = {
   },
   diag: { export: "diag.export" },
 } as const;
+
+export type DataLifecycleStorageKind =
+  | "logs"
+  | "audit"
+  | "tickets"
+  | "workspaces"
+  | "repository-clones"
+  | "reports"
+  | "cases"
+  | "backups"
+  | "diagnostics"
+  | "preferences";
+
+/**
+ * Aggregate-only lifecycle view intended for the renderer. Resource IDs, names, paths, and
+ * metadata are deliberately excluded so the storage screen cannot disclose local filesystem
+ * layout.
+ */
+export interface DataLifecycleStorageCategory {
+  kind: DataLifecycleStorageKind;
+  itemCount: number;
+  totalBytes: number;
+  retainedBytes: number;
+  protectedBytes: number;
+  automaticDeletableBytes: number;
+}
+
+export interface DataLifecycleStorageSummary {
+  generatedAt: string;
+  categories: DataLifecycleStorageCategory[];
+  totals: Omit<DataLifecycleStorageCategory, "kind">;
+}
+
+export type DataLifecycleManualCleanupKind = "repository-clones" | "diagnostics";
+
+/** Opaque handles identify a current exact-inventory entry without disclosing its filesystem name. */
+export interface DataLifecycleManualCleanupCandidate {
+  handle: string;
+  kind: DataLifecycleManualCleanupKind;
+  bytes: number;
+  createdAt: string;
+  lastAccessedAt?: string;
+}
+
+export interface DataLifecycleManualCleanupPreview {
+  generatedAt: string;
+  inventory: DataLifecycleManualCleanupCandidate[];
+  inventoryDigest: string;
+  candidateCount: number;
+  totalBytes: number;
+}
+
+export interface DataLifecycleManualCleanupConfirmRequest {
+  inventoryDigest: string;
+  handles: string[];
+  confirmed: true;
+}
+
+export interface DataLifecycleManualCleanupConfirmation {
+  status: "completed";
+  erasedCount: number;
+  totalBytes: number;
+}
 
 export interface CaseCleanupInventoryItemView {
   id: string;

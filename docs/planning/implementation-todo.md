@@ -387,14 +387,14 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 将 `dataLifecycle` 和 `budgets` 加入 Schema、类型、迁移和运行时逻辑。
 - [x] 将 `logging.retentionDays` / `logging.maxDirMb` 接入 logs lifecycle policy；只清理日志目录直属的托管 `.log` 普通文件，拒绝目录、符号链接和非日志文件。
 - [x] 实现 workspace 的 durable pending-cleanup plan，以及备份前置、exact-inventory 的案例手动清理。
-- [ ] 实现 attachments、indexes、reports、audit、tickets、repository clones、diagnostics、preferences 等其余对象的统一保留/删除 adapter 与存储容量视图。
+- [ ] 已提供 aggregate-only 存储容量视图；应用托管 repository-clones / diagnostics 已有 opaque-handle、备份、exact-inventory 与 generation-guard 的手动清理。仍需实现 attachments、indexes、reports、audit、tickets、preferences 等对象的统一保留/删除 adapter 与逐类 exact-inventory 清理入口。
 - [x] 对低磁盘水位、源码索引 RSS 和 LLM context 建立已接入的预算行为。
 - [ ] 对主/渲染进程内存 watchdog、网络速率、附件/日志 admission、200MB 流式日志解析及所有对象的软限/硬限行为完成统一执行和端到端验证。
 - [x] 实现“抹除全部数据”、预览、审计和失败恢复。
 
-**验证边界（2026-09-16）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。logs、workspace 和 cases 的当前实现有定向自动化覆盖；其余对象 lifecycle adapter、内存/网络统一预算和生产环境恢复仍未完成。
+**验证边界（2026-09-16）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。Settings 已通过 aggregate-only IPC 展示各类受管资源容量，且不返回资源 ID 或路径；应用托管 repository-clones / diagnostics 的手动清理使用 opaque handle、绑定 generation fingerprint / root identity 的 exact inventory、备份、canonical path containment 与符号链接根/树拒绝。logs、workspace 和 cases 的当前实现有定向自动化覆盖；attachments、indexes、reports、audit、tickets、preferences lifecycle adapter、内存/网络统一预算和生产环境恢复仍未完成。
 
-**本地验证（2026-09-16）：** `pnpm --filter @jira/data-lifecycle test`（18 tests）、`pnpm --filter @jira/core-storage test`（34 tests）和 app-main lifecycle/case-cleanup 定向测试（19 tests）通过；data-lifecycle 与 core-storage 的 lint/typecheck 也通过。真实磁盘、内存、网络和恢复环境仍需独立验收。
+**本地验证（2026-09-16）：** `pnpm --filter @jira/data-lifecycle test`（19 tests）、`pnpm --filter @jira/core-storage test`（34 tests）和 app-main lifecycle/manual-cleanup 定向测试（21 tests）通过；data-lifecycle 与 core-storage 的 lint/typecheck 也通过。真实磁盘、内存、网络和恢复环境仍需独立验收。
 
 **关联：** `data-lifecycle.md`、`resource-budgets.md`
 

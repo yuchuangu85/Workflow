@@ -3,7 +3,7 @@
 > 定义全部本地数据的保留期与清理机制。原则：**用户数据（报告/审计/案例）默认不自动删；技术数据（日志/临时工作区）自动清理**；删除需确认；提供一键彻底清除。
 >
 > 文档类型：目标设计与当前安全实现边界。
-> 实现状态（2026-09-16）：`dataLifecycle` 配置、调度接线和工作区待清理计划已实现；计划必须经用户对 exact inventory 确认后才删除。全对象生命周期 adapter 与存储管理 UI 尚未完成，目标表中的其余保留期不是当前运行时保证。
+> 实现状态（2026-09-16）：`dataLifecycle` 配置、调度接线、工作区待清理计划和设置页的 aggregate-only 存储用量视图已实现；计划必须经用户对 exact inventory 确认后才删除。全对象生命周期 adapter 与逐类清理入口尚未完成，目标表中的其余保留期不是当前运行时保证。
 > 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与其集成测试。
 > 关联：日志分册 §7、P2-12 案例治理、P3-16 升级备份、P1-8 调度器
 
@@ -17,11 +17,11 @@
 | 业务审计（SQLite）             | 永久                                            | 手动                                 | 按任务归档导出后清理（90 天未活跃提示，不自动删）                                            |
 | 工单数据（TICKET 库）          | 永久                                            | 手动                                 | 按筛选范围删除 + 确认                                                                        |
 | 任务工作区（workspaces/<key>） | 任务终态后 **30 天**                            | 自动（workspace.cleanup 每日）+ 手动 | 到期提示后清理；可设为立即                                                                   |
-| 仓库 clone 副本                | 随仓库配置                                      | 手动                                 | 删除配置时提示（本地目录不受影响）                                                           |
+| 应用托管仓库 clone 缓存        | 随应用缓存                                      | 手动                                 | 仅 `<app-root>/repository-clones`；opaque handle + exact inventory 确认，绝不删除用户配置源码目录 |
 | 报告（reports/）               | 永久                                            | 手动                                 | 用户产出，永不自动删                                                                         |
 | 案例库                         | 仅 stale `needs_review` / `excluded` 可手动清理 | 手动                                 | 完整数据备份后创建 exact inventory plan；确认 digest 后删除，`builtin` / active 永不进入候选 |
 | 升级备份（backups/）           | 最近 3 版                                       | 自动（超出版本数删最旧）             | 手动                                                                                         |
-| 诊断包                         | 手动                                            | 手动                                 | 导出时提示含敏感信息                                                                         |
+| 诊断包                         | 手动                                            | 手动                                 | 仅 `<app-root>/diagnostics`；opaque handle + exact inventory 确认，导出内容仍可能含敏感信息    |
 | 筛选器/偏好                    | 永久                                            | 手动                                 | 删除确认（Skill 有回收站；筛选器直接删除）                                                   |
 
 ---
@@ -40,7 +40,9 @@
 ### 2.2 手动清理
 
 - 已实现：workspace 的 pending-cleanup plan，以及案例的“完整数据备份 → exact inventory plan → 显式确认/取消”流程。
-- planned：设置页「存储管理」的各对象体积占比视图、逐类清理按钮与可释放空间预览。
+- 已实现：设置页「本地存储用量」按类别显示项目数、总量、保留/保护与自动可回收字节；IPC 只返回聚合数据，不含资源 ID、文件名或路径。
+- 已实现：应用托管的 diagnostics 与 repository-clones 可通过 opaque handle、绑定 generation fingerprint / root identity 的 exact-inventory digest、显式确认和备份进行选择性清理；inventory 会排除符号链接根/树，确认时重新验证根目录、路径边界与 generation。不会列出或删除 `AppConfig.repositories[].path`、外部 reports root 或非托管对象。
+- planned：attachments、indexes、reports、audit、tickets、preferences 等其余对象的逐类清理按钮与可释放空间 exact-inventory 预览。
 - planned：审计归档（导出该任务审计 JSON → 标记已归档 → 删除原行，归档文件保留）。
 
 ### 2.3 彻底清除（合规）
@@ -65,7 +67,7 @@
 
 - 根级 config Schema 已提供 `dataLifecycle`：`autoCleanup`、`workspaceRetentionDays`、`backupsKeep` 与 `eraseConfirmationPhrase`；类型、默认值和危险形状校验已接入。日志由同一运行时读取 `logging.retentionDays` / `logging.maxDirMb`。
 - 运行时会为 logs、workspace、backups 和 tickets 构造当前 policy；`autoCleanup` 不是绕过 workspace/case 显式确认的删除开关。
-- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；仍缺 attachments、indexes、reports、audit、repository clones、diagnostics、preferences 等的统一 production lifecycle adapter，也缺存储管理页、容量视图与逐类清理入口。
+- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；设置页已有 aggregate-only 容量视图，以及应用托管 diagnostics / repository-clones 的确认式手动清理。仍缺 attachments、indexes、reports、audit、tickets、preferences 等对象的统一 production lifecycle adapter 与逐类清理入口。
 
 ---
 
@@ -77,7 +79,9 @@
 - [x] 案例清理先完成完整数据备份，再创建 exact inventory plan；确认时重验 digest，`builtin` / active 案例受保护。
 - [x] 运行中任务工作区受保护，路径/托管归属也会在确认时重验。
 - [x] 「抹除所有数据」已有预览、主进程确认短语、审计、持久化 journal 和失败恢复；未把本地测试当作生产恢复演练。
-- [ ] 存储管理页体积视图与逐类清理可用。
+- [x] 存储管理页提供不泄露资源身份或路径的聚合体积视图。
+- [x] 应用托管 diagnostics / repository-clones 提供 opaque-handle 的选择性清理；确认前备份，确认时重验绑定 generation fingerprint / root identity 的 inventory、路径边界、符号链接根/树和 canonical target。
+- [ ] attachments、indexes、reports、audit、tickets、preferences 等对象逐类清理可用，并在删除前提供 exact-inventory 预览与确认。
 
 ---
 

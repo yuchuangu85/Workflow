@@ -4,7 +4,7 @@
 >
 > 状态：测试设计清单（部分已实现）　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
 >
-> 实现校准（2026-09-16）：仓库以 Vitest 为主，已有本地 MCP stdio、Jira WireMock-equivalent 与 Git fixture，并新增 Playwright `_electron` production-renderer smoke。该 smoke 从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航和设置页；它不等价于主流程 E2E、安装包升级、三平台验收或真实远端协议认证。案例清理另有 storage / main-process / Settings 三层定向回归：备份取消或失败不创建 plan、digest 漂移拒绝删除、`builtin` / active 受保护、renderer 仅显示候选 ID 与状态。真实 Codex/Claude provider E2E 只会在专用 opt-in 开关与专用凭据同时提供时运行，默认跳过。
+> 实现校准（2026-09-16）：仓库以 Vitest 为主，已有本地 MCP stdio、Jira WireMock-equivalent 与 Git fixture，并新增 Playwright `_electron` production-renderer smoke。该 smoke 从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航和设置页；它不等价于主流程 E2E、安装包升级、三平台验收或真实远端协议认证。案例清理另有 storage / main-process / Settings 三层定向回归：备份取消或失败不创建 plan、digest 漂移拒绝删除、`builtin` / active 受保护、renderer 仅显示候选 ID 与状态；生命周期存储摘要也验证 totals/decision 聚合及 renderer 不接收资源 ID、metadata 或路径。应用托管 diagnostics / repository-clones 清理覆盖 opaque handle、绑定 generation fingerprint / root identity 的 exact inventory digest、重复/畸形确认载荷拒绝、确认前备份、同大小 generation drift 与符号链接根拒绝，以及审计路径脱敏。真实 Codex/Claude provider E2E 只会在专用 opt-in 开关与专用凭据同时提供时运行，默认跳过。
 
 ---
 
@@ -100,7 +100,7 @@
 
 当前新增的 `packages/app-main/e2e/electron-smoke.ts` 是独立的 build-tree smoke，不是上表的任一完整业务场景：它不设 `MX_WEB_URL`，经 Playwright `_electron` 启动 `packages/app-main/dist/main.js`，在临时 `HOME` / `MX_AGENT_HOME` 中验证 production `file://` renderer、`window.mxBridge` 的 `protocol.version` roundtrip、主导航和“设置”导航，最后关闭应用并删除测试拥有的临时目录。CI 使用 Linux 的 `xvfb-run` 运行该脚本。
 
-案例清理的定向回归位于 `packages/core-storage/test/case-lifecycle.test.ts`、`packages/app-main/test/case-cleanup-handlers.test.ts` 和 `packages/app-ui/test/SettingsPage-case-cleanup.test.tsx`：覆盖 durable plan、backup gate、exact inventory digest、取消/重复确认、`builtin` / active 保护和 renderer 隐私边界。
+案例清理的定向回归位于 `packages/core-storage/test/case-lifecycle.test.ts`、`packages/app-main/test/case-cleanup-handlers.test.ts` 和 `packages/app-ui/test/SettingsPage-case-cleanup.test.tsx`：覆盖 durable plan、backup gate、exact inventory digest、取消/重复确认、`builtin` / active 保护和 renderer 隐私边界。应用托管缓存清理的回归位于 `packages/app-main/test/data-lifecycle-runtime.test.ts` 与同一 Settings 测试：仅 diagnostics / repository-clones 可见，确认使用 opaque handle + digest；同大小的内部文件变化、符号链接根和路径逃逸均会拒删，生命周期审计不含绝对路径。
 
 ---
 

@@ -172,6 +172,229 @@ describe("data lifecycle runtime configuration", () => {
   });
 });
 
+describe("data lifecycle storage summary", () => {
+  it("returns stable aggregate totals without resource identity or local metadata", async () => {
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...memoryPorts([
+        resource("secret-log-file", "logs", {
+          bytes: 11,
+          lastAccessedAt: "2026-07-01T00:00:00.000Z",
+          metadata: { path: "/private/logs/secret-log-file" },
+        }),
+        resource("customer-report", "reports", {
+          bytes: 13,
+          metadata: { path: "/private/reports/customer-report" },
+        }),
+        resource("active-workspace", "workspaces", {
+          bytes: 17,
+          taskState: "RUNNING",
+          terminalAt: undefined,
+          metadata: { path: "/private/workspaces/active-workspace" },
+        }),
+      ]),
+      core: lifecycleCore as never,
+    });
+
+    const summary = await runtime.storageSummary(NOW);
+    const byKind = Object.fromEntries(summary.categories.map((category) => [category.kind, category]));
+
+    expect(summary.generatedAt).toBe(NOW.toISOString());
+    expect(summary.totals).toEqual({
+      itemCount: 3,
+      totalBytes: 41,
+      retainedBytes: 13,
+      protectedBytes: 17,
+      automaticDeletableBytes: 11,
+    });
+    expect(byKind.logs).toMatchObject({ itemCount: 1, totalBytes: 11, automaticDeletableBytes: 11 });
+    expect(byKind.reports).toMatchObject({ itemCount: 1, totalBytes: 13, retainedBytes: 13 });
+    expect(byKind.workspaces).toMatchObject({ itemCount: 1, totalBytes: 17, protectedBytes: 17 });
+    expect(summary.categories).toHaveLength(10);
+
+    const serialized = JSON.stringify(summary);
+    expect(serialized).not.toContain("secret-log-file");
+    expect(serialized).not.toContain("customer-report");
+    expect(serialized).not.toContain("active-workspace");
+    expect(serialized).not.toContain("/private/");
+    expect(serialized).not.toContain("metadata");
+  });
+});
+
+describe("manual application-owned cleanup", () => {
+  it("returns opaque exact candidates only for application cache kinds and requires the preview digest", async () => {
+    const ports = memoryPorts([
+      resource("clone-cache-private", "repository-clones", {
+        bytes: 11,
+        metadata: { path: "/private/repos/clone-cache-private" },
+      }),
+      resource("diagnostic-private", "diagnostics", {
+        bytes: 13,
+        metadata: { path: "/private/diagnostics/diagnostic-private" },
+      }),
+      resource("report-user-owned", "reports", {
+        bytes: 17,
+        metadata: { path: "/private/reports/report-user-owned" },
+      }),
+      resource("unmanaged-diagnostic", "diagnostics", {
+        bytes: 19,
+        managed: false,
+        metadata: { path: "/outside/diagnostics/unmanaged-diagnostic" },
+      }),
+    ]);
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+
+    const preview = await runtime.manualCleanupPreview();
+    expect(preview).toMatchObject({ candidateCount: 2, totalBytes: 24 });
+    expect(preview.inventory.map((candidate) => candidate.kind).sort()).toEqual([
+      "diagnostics",
+      "repository-clones",
+    ]);
+    expect(preview.inventory.every((candidate) => /^[a-f0-9]{64}$/.test(candidate.handle))).toBe(true);
+    const serialized = JSON.stringify(preview);
+    expect(serialized).not.toContain("clone-cache-private");
+    expect(serialized).not.toContain("diagnostic-private");
+    expect(serialized).not.toContain("report-user-owned");
+    expect(serialized).not.toContain("/private/");
+
+    await expect(
+      runtime.confirmManualCleanup({
+        inventoryDigest: "0".repeat(64),
+        handles: [preview.inventory[0]!.handle],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).rejects.toThrow("inventory changed");
+    expect(ports.erased).toEqual([]);
+
+    const selected = preview.inventory.find((candidate) => candidate.kind === "repository-clones")!;
+    await expect(
+      runtime.confirmManualCleanup({
+        inventoryDigest: preview.inventoryDigest,
+        handles: [selected.handle],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toEqual({ status: "completed", erasedCount: 1, totalBytes: 11 });
+    expect(ports.backups).toHaveLength(1);
+    expect(ports.erased).toEqual(["clone-cache-private"]);
+    expect(ports.audits).toEqual(["backup-created", "resource-erased", "erasure-completed"]);
+  });
+
+  it("rejects a preview confirmation when an application-owned tree changes without changing its total bytes", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-manual-generation-"));
+    roots.push(root);
+    const repositories = path.join(root, "repository-clones");
+    const backups = path.join(root, "backups");
+    const clone = path.join(repositories, "repo-cache");
+    const source = path.join(clone, "source.txt");
+    fs.mkdirSync(clone, { recursive: true });
+    fs.writeFileSync(source, "before");
+    const host = createFileLifecycleHost({
+      root,
+      roots: { "repository-clones": repositories, backups },
+      audit: { append: vi.fn() },
+      clock: { now: () => NOW },
+    });
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...host,
+      core: lifecycleCore as never,
+    });
+
+    const preview = await runtime.manualCleanupPreview();
+    expect(preview.candidateCount).toBe(1);
+    fs.writeFileSync(source, "after!");
+
+    await expect(
+      runtime.confirmManualCleanup({
+        inventoryDigest: preview.inventoryDigest,
+        handles: [preview.inventory[0]!.handle],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).rejects.toThrow("inventory changed");
+    expect(fs.existsSync(clone)).toBe(true);
+  });
+
+  it("excludes a symlinked managed root and refuses a crafted erase through it", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-symlink-root-"));
+    roots.push(root);
+    const diagnostics = path.join(root, "diagnostics");
+    const backups = path.join(root, "backups");
+    const external = path.join(root, "external");
+    const externalDiagnostic = path.join(external, "private.zip");
+    fs.mkdirSync(external, { recursive: true });
+    fs.writeFileSync(externalDiagnostic, "private");
+    fs.symlinkSync(external, diagnostics, "dir");
+    const host = createFileLifecycleHost({
+      root,
+      roots: { diagnostics, backups },
+      audit: { append: vi.fn() },
+      clock: { now: () => NOW },
+    });
+
+    await expect(host.inventory.listResources()).resolves.toEqual([]);
+    await expect(
+      host.erasure.erase(
+        {
+          id: "diagnostics:private.zip",
+          kind: "diagnostics",
+          bytes: 7,
+          metadata: { path: path.join(diagnostics, "private.zip") },
+        },
+        "symlink-root",
+      ),
+    ).rejects.toThrow("managed root");
+    expect(fs.existsSync(externalDiagnostic)).toBe(true);
+  });
+
+  it("refuses a changed file-host target and redacts paths from lifecycle audit payloads", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-manual-host-"));
+    roots.push(root);
+    const diagnostics = path.join(root, "diagnostics");
+    const backups = path.join(root, "backups");
+    const diagnostic = path.join(diagnostics, "private-diagnostic.zip");
+    fs.mkdirSync(diagnostics, { recursive: true });
+    fs.writeFileSync(diagnostic, "before");
+    const append = vi.fn();
+    const host = createFileLifecycleHost({
+      root,
+      roots: { diagnostics, backups },
+      audit: { append },
+      clock: { now: () => NOW },
+    });
+    const target = (await host.inventory.listResources())[0]!;
+    fs.appendFileSync(diagnostic, "-after");
+
+    await expect(
+      host.erasure.erase(
+        { id: target.id, kind: target.kind, bytes: target.bytes, metadata: target.metadata },
+        "changed-target",
+      ),
+    ).rejects.toThrow("changed target");
+    expect(fs.existsSync(diagnostic)).toBe(true);
+
+    await host.audit.record(
+      {
+        type: "resource-erased",
+        planId: "manual-plan",
+        targetId: target.id,
+        target: { id: target.id, kind: target.kind, bytes: target.bytes, metadata: target.metadata },
+        occurredAt: NOW.toISOString(),
+      },
+      "redacted-audit",
+    );
+    const payload = append.mock.calls[0]![0]!.payload;
+    expect(JSON.stringify(payload)).not.toContain(root);
+    expect(payload).toMatchObject({ target: { id: target.id, kind: "diagnostics", bytes: 6 } });
+  });
+});
+
 describe("scheduler budget enforcement", () => {
   it("warns on a soft disk budget but only the hard budget blocks new ticket pulls", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-scheduler-"));
@@ -705,12 +928,15 @@ describe("data lifecycle runtime safety and recovery", () => {
       ),
     ).rejects.toThrow("unmanaged");
 
+    const managedWorkspace = (await host.inventory.listResources()).find(
+      (resource) => resource.id === "workspaces:MX-1",
+    )!;
     await host.erasure.erase(
       {
-        id: "workspace",
-        kind: "workspaces",
-        bytes: 4,
-        metadata: { path: workspace },
+        id: managedWorkspace.id,
+        kind: managedWorkspace.kind,
+        bytes: managedWorkspace.bytes,
+        metadata: managedWorkspace.metadata,
       },
       "workspace",
     );

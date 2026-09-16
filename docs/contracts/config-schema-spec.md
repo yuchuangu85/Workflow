@@ -3,7 +3,7 @@
 > 描述 5 个逻辑 Schema 面（draft 2020-12）：① config.json ② config 内嵌的 llm ③ config 内嵌的 repository ④ mcp-servers.json ⑤ skillManifest。实际载体为 **2 个 JSON Schema 文件 + 1 个 Skill 内联校验器**。固定结构拒绝未知字段；显式 map 结构允许受值 Schema 约束的动态键。
 >
 > 文档类型：实现契约（v1）
-> 实现状态：`config.json`、`mcp-servers.json` 与 Skill Manifest Schema 已落地；`budgets`、`dataLifecycle` 尚未进入 v1。
+> 实现状态：`config.json`、`mcp-servers.json` 与 Skill Manifest Schema 已落地；`budgets`、`dataLifecycle` 已进入 v1 Schema、类型、迁移和 app-main 运行时。
 > 验证依据：`packages/core-config/schema/config.schema.json`、`packages/mcp-client/schema/mcp-servers.schema.json`、`packages/skill-engine/src/validate.ts`（以源码为事实源）。
 > 关联：主设计 §2/§10.4/§11.1/§12.4、MCP 分册 §3、Agent 分册 §4、UI 分册 §10
 
@@ -38,10 +38,9 @@ Jira 部署类型：`jira.deployment` 可选 `auto`（生产默认）、`cloud`�
 | `llm`、`repositories`、`projectRepoMapping` | 已实现                                 |
 | `logging`、`routing`、`gate`、`taskQueue`、`workspace`、`security` | 已实现                         |
 | `skills`                                    | 已实现；Application Skill Root 与发现限制 |
-| `budgets`、`dataLifecycle`                  | **planned / 未实现**；不得写入当前配置 |
+| `budgets`、`dataLifecycle`                  | 已实现；受 Schema 与运行时安全默认值约束 |
 
-当前根对象设置 `additionalProperties: false`。因此向 `config.json` 写入 `budgets`、
-`dataLifecycle` 或其他未声明根字段会校验失败，而不是被忽略或自动生效。`security.mcp.allowStdio` 默认关闭；仅显式设为 `true` 才允许 MCP stdio 启动本地子进程。
+当前根对象设置 `additionalProperties: false`。因此未知根字段会校验失败，而不是被忽略或自动生效；`budgets` 和 `dataLifecycle` 是已声明字段，但危险形状与不合法阈值仍会拒绝。`security.mcp.allowStdio` 默认关闭；仅显式设为 `true` 才允许 MCP stdio 启动本地子进程。
 
 `jira` 保留为可选的 REST 接入；仅使用 Jira MCP 或仅配置 Application Skill
 时，`config.json` 可只包含 `version` 及相关可选域。现有包含 `jira` 的 version 1
@@ -312,7 +311,7 @@ Jira 部署类型：`jira.deployment` 可选 `auto`（生产默认）、`cloud`�
 
 - 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/contracts/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。文件夹导入可把 Skill 根目录或子目录内的 `.py` 规范化为 `scripts`；最多 32 个、单文件 256 KiB、总计 1 MiB，拒绝符号链接和越界路径。脚本只作为 Agent 上下文资产，不自动执行。
 - 当前 `skillManifest.scripts` 是文件夹导入实验字段，只表示内联只读源码，不构成 Script Tool 授权。目标 Application Skill Runtime 将使用标准 Skill Package + `skill.json` + Snapshot，并在迁移后从 Node Skill Manifest 删除该实验字段；见 [`application-skill-runtime-design.md`](../architecture/application-skill-runtime-design.md)。
-- `budgets` 与 `dataLifecycle` 仍是 planned 逻辑面，不属于当前 v1 Schema；在 Schema、类型、迁移和运行时读取逻辑一并落地前不得写入。`workspace.downloads.root`、`workspace.reports.root` 与 `workspace.validation.commands` 已属于当前 v1 Schema；验证命令使用固定 argv，不经 shell 拼接。
+- `budgets` 与 `dataLifecycle` 已属于当前 v1 Schema，并由类型、兼容迁移和 app-main 安全默认值共同约束；不合法阈值或危险形状会拒绝生效。`workspace.downloads.root`、`workspace.reports.root` 与 `workspace.validation.commands` 也属于当前 v1 Schema；验证命令使用固定 argv，不经 shell 拼接。
 
 ---
 

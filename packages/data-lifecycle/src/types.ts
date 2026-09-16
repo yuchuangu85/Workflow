@@ -118,6 +118,8 @@ export interface ErasurePreview {
 
 export interface ErasureRequest extends ErasureSelection {
   confirmed: boolean;
+  /** Explicit selected-resource cleanup may request the same durable backup sequencing as erase-all. */
+  backupBeforeErase?: boolean;
   confirmationPhrase?: string;
   requestedAt: string;
 }

@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import type {
   CaseCleanupPlanView,
   CaseCleanupPreviewResponse,
+  DataLifecycleManualCleanupPreview,
+  DataLifecycleStorageSummary,
 } from "@jira/shared-ipc";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IpcBridge } from "../src/bridge";
@@ -18,6 +20,34 @@ const preview: CaseCleanupPreviewResponse = {
   inventoryDigest: digest,
   eligibleCount: 2,
 };
+const storageSummary: DataLifecycleStorageSummary = {
+  generatedAt: "2026-09-16T00:00:00.000Z",
+  categories: [
+    { kind: "logs", itemCount: 2, totalBytes: 1536, retainedBytes: 512, protectedBytes: 0, automaticDeletableBytes: 1024 },
+    { kind: "audit", itemCount: 1, totalBytes: 256, retainedBytes: 256, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "tickets", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "workspaces", itemCount: 1, totalBytes: 512, retainedBytes: 0, protectedBytes: 512, automaticDeletableBytes: 0 },
+    { kind: "repository-clones", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "reports", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "cases", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "backups", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "diagnostics", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "preferences", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+  ],
+  totals: { itemCount: 4, totalBytes: 2304, retainedBytes: 768, protectedBytes: 512, automaticDeletableBytes: 1024 },
+};
+
+const manualCleanupPreview: DataLifecycleManualCleanupPreview = {
+  generatedAt: "2026-09-16T00:00:00.000Z",
+  inventoryDigest: "c".repeat(64),
+  candidateCount: 2,
+  totalBytes: 2560,
+  inventory: [
+    { handle: "d".repeat(64), kind: "repository-clones", bytes: 2048, createdAt: "2026-09-01T00:00:00.000Z" },
+    { handle: "e".repeat(64), kind: "diagnostics", bytes: 512, createdAt: "2026-09-02T00:00:00.000Z" },
+  ],
+};
+
 const pendingPlan: CaseCleanupPlanView = {
   ...preview,
   id: "cleanup-plan-1",
@@ -41,6 +71,8 @@ function baseInvoke(options: { pending?: CaseCleanupPlanView | null; preview?: C
   return vi.fn(async (channel: string) => {
     if (channel === "case.cleanup.pending") return { ok: true, data: options.pending ?? null };
     if (channel === "case.cleanup.preview") return { ok: true, data: options.preview ?? preview };
+    if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+    if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
     if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
     return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
   });
@@ -48,6 +80,54 @@ function baseInvoke(options: { pending?: CaseCleanupPlanView | null; preview?: C
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("设置 > 数据与隐私 > 存储用量", () => {
+  it("展示聚合存储用量且不显示资源身份或本机路径", async () => {
+    const invoke = baseInvoke();
+    renderCleanup(invoke);
+
+    const table = await screen.findByRole("table", { name: "本地存储用量" });
+    expect(within(table).getByRole("row", { name: /日志 2 1\.5 KB 1\.0 KB 512 B/ })).toBeTruthy();
+    expect(within(table).getByRole("row", { name: /任务工作区 1 512 B 0 B 512 B/ })).toBeTruthy();
+    expect(screen.getByRole("status", { name: "共 4 项，2.3 KB；自动可回收 1.0 KB。" })).toBeTruthy();
+    expect(screen.queryByText(/private\/|secret-log-file|customer-report/i)).toBeNull();
+    expect(invoke).toHaveBeenCalledWith("dataLifecycle.storageSummary", {});
+  });
+});
+
+describe("设置 > 数据与隐私 > 应用托管缓存清理", () => {
+  it("只展示不透明候选并以精确 digest 和选择项确认", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let manual = manualCleanupPreview;
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manual };
+      if (channel === "dataLifecycle.manualCleanup.confirm") {
+        expect(payload).toEqual({
+          inventoryDigest: manualCleanupPreview.inventoryDigest,
+          handles: [manualCleanupPreview.inventory[0]!.handle],
+          confirmed: true,
+        });
+        manual = { ...manualCleanupPreview, inventory: [manualCleanupPreview.inventory[1]!], candidateCount: 1, totalBytes: 512, inventoryDigest: "f".repeat(64) };
+        return { ok: true, data: { status: "completed", erasedCount: 1, totalBytes: 2048 } };
+      }
+      if (channel === "case.cleanup.pending") return { ok: true, data: null };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    const candidates = await screen.findByRole("list", { name: "应用托管缓存清理候选项" });
+    expect(within(candidates).getByLabelText("仓库副本 — 2.0 KB")).toBeTruthy();
+    expect(within(candidates).getByLabelText("诊断包 — 512 B")).toBeTruthy();
+    expect(screen.queryByText(/private|\/Users|clone-cache/i)).toBeNull();
+    fireEvent.click(within(candidates).getByLabelText("仓库副本 — 2.0 KB"));
+    fireEvent.click(screen.getByRole("button", { name: "确认清理已选 1 项" }));
+    expect(await screen.findByText("已清理 1 项，释放 2.0 KB。")).toBeTruthy();
+    await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === "dataLifecycle.manualCleanup.preview")).toHaveLength(2));
+  });
 });
 
 describe("设置 > 数据与隐私 > 案例清理", () => {
@@ -88,6 +168,8 @@ describe("设置 > 数据与隐私 > 案例清理", () => {
         pending = pendingPlan;
         return { ok: true, data: { status: "created", plan: pendingPlan } };
       }
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
       if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });
@@ -119,6 +201,8 @@ describe("设置 > 数据与隐私 > 案例清理", () => {
           },
         };
       }
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
       if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });
@@ -143,6 +227,8 @@ describe("设置 > 数据与隐私 > 案例清理", () => {
         pending = null;
         return { ok: true, data: { planId: pendingPlan.id, status: "cancelled", cancelledAt: "2026-09-16T01:00:00.000Z" } };
       }
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
       if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });
@@ -160,6 +246,8 @@ describe("设置 > 数据与隐私 > 案例清理", () => {
       if (channel === "case.cleanup.create") {
         return { ok: false, error: { code: "E_BACKUP_FAILED", message: "完整数据备份失败" } };
       }
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
       if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });
@@ -183,6 +271,8 @@ describe("设置 > 数据与隐私 > 案例清理", () => {
       if (channel === "case.cleanup.confirm") {
         return { ok: false, error: { code: "E_CONFLICT", message: "案例清理确认与待处理计划不匹配" } };
       }
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
       if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });

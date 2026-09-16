@@ -78,6 +78,7 @@ import type {
 } from "@jira/mcp-client";
 import { filterFingerprint, toIpcError, TOPICS, TypedError } from "@jira/shared-ipc";
 import type {
+  DataLifecycleManualCleanupConfirmRequest,
   FilterCondition,
   FilterLogic,
   TaskQueueResponse,
@@ -3416,6 +3417,30 @@ function readMaxConcurrentTasks(configFile: string): number {
   return 3;
 }
 
+/** Validates the renderer payload before it can select any lifecycle-erasure target. */
+export function validateManualCleanupConfirmPayload(
+  payload: unknown,
+): DataLifecycleManualCleanupConfirmRequest {
+  const value = payload as { inventoryDigest?: unknown; handles?: unknown; confirmed?: unknown };
+  const handles = Array.isArray(value?.handles) ? value.handles : null;
+  if (
+    typeof value?.inventoryDigest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(value.inventoryDigest) ||
+    !handles ||
+    handles.length === 0 ||
+    !handles.every((handle) => typeof handle === "string" && /^[a-f0-9]{64}$/.test(handle)) ||
+    new Set(handles).size !== handles.length ||
+    value.confirmed !== true
+  ) {
+    throw new TypedError("E_VALIDATION", "手动清理确认载荷无效");
+  }
+  return {
+    inventoryDigest: value.inventoryDigest,
+    handles: handles as string[],
+    confirmed: true,
+  };
+}
+
 export function registerIpcHandlers(
   ipcMain: IpcMainHandlePort,
   broadcast: (topic: string, payload: unknown) => void,
@@ -3969,6 +3994,11 @@ export function registerIpcHandlers(
   ipcMain.handle("case.cleanup.create", (_e, payload: unknown) => caseCleanup.create(payload));
   ipcMain.handle("case.cleanup.confirm", (_e, payload: unknown) => caseCleanup.confirm(payload));
   ipcMain.handle("case.cleanup.cancel", (_e, payload: unknown) => caseCleanup.cancel(payload));
+  ipcMain.handle("dataLifecycle.storageSummary", () => dataLifecycle.storageSummary());
+  ipcMain.handle("dataLifecycle.manualCleanup.preview", () => dataLifecycle.manualCleanupPreview());
+  ipcMain.handle("dataLifecycle.manualCleanup.confirm", (_e, payload: unknown) =>
+    dataLifecycle.confirmManualCleanup(validateManualCleanupConfirmPayload(payload)),
+  );
   ipcMain.handle("dataLifecycle.workspaceCleanup.pending", () => dataLifecycle.pendingWorkspaceCleanup());
   ipcMain.handle("dataLifecycle.workspaceCleanup.confirm", (_e, payload: unknown) => {
     const value = payload as { planId?: unknown; itemIds?: unknown; confirmed?: unknown };

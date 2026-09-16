@@ -36,7 +36,7 @@ export function createErasurePlan(
   const planSeed = `${request.mode}|${request.requestedAt}|${targets.map((target) => `${target.kind}:${target.id}`).join("|")}`;
   const planId = `erase-${stableHash(planSeed)}`;
   const steps: ErasurePlanStep[] = [];
-  if (request.mode === "all") {
+  if (request.mode === "all" || request.backupBeforeErase === true) {
     steps.push(step(planId, 0, "backup"));
     steps.push(auditStep(planId, 1, "backup-created"));
   }

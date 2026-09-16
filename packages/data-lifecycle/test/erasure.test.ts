@@ -142,6 +142,22 @@ describe("erasure planning", () => {
     expect(new Set(plan.steps.map((step) => step.idempotencyKey)).size).toBe(plan.steps.length);
   });
 
+  it("can back up an explicitly selected exact set without using erase-all confirmation", () => {
+    const plan = createErasurePlan(
+      {
+        mode: "selected",
+        resources: [resource("log"), resource("report-a")],
+        selectedIds: ["report-a"],
+        confirmed: true,
+        backupBeforeErase: true,
+        requestedAt: REQUESTED_AT,
+      },
+      createDataLifecyclePolicy(),
+    );
+    expect(plan.targets.map((target) => target.id)).toEqual(["report-a"]);
+    expect(plan.steps.map((step) => step.kind)).toEqual(["backup", "audit", "erase", "audit", "audit"]);
+  });
+
   it("rejects unknown selected ids instead of silently broadening or narrowing scope", () => {
     expect(() =>
       createErasurePlan(
