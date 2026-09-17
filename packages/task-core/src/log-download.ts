@@ -28,7 +28,7 @@ export interface LogDownloadOptions {
   sleep?: (milliseconds: number) => Promise<void>;
 }
 
-function transferThrottle(
+export function createTransferThrottle(
   options: Pick<LogDownloadOptions, "maxBytesPerSecond" | "now" | "sleep">,
 ): (bytes: number) => Promise<void> {
   const limit = options.maxBytesPerSecond;
@@ -168,7 +168,7 @@ export async function downloadLogs(
     throw new TypedError("E_VALIDATION", "工单号格式无效");
   }
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024 * 1024;
-  const throttle = transferThrottle(opts);
+  const throttle = createTransferThrottle(opts);
   const staging = createPrivateStagingDirectory(opts.artifactRoot);
   const out: string[] = [];
   const seenIds = new Set<string>();

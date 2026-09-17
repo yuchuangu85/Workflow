@@ -86,7 +86,7 @@ import type {
   TaskQueueResponse,
   TaskQueueSnapshot,
 } from "@jira/shared-ipc";
-import { GateManager, JiraWorkflowService } from "@jira/task-core";
+import { createTransferThrottle, GateManager, JiraWorkflowService } from "@jira/task-core";
 import type {
   ApprovalRecord,
   ApprovalStore,
@@ -621,6 +621,8 @@ export interface TicketHandlersDeps {
   downloadRootResolver?: () => string;
   /** 大文件下载器（aria2 分片/续传）；缺省或二进制不可用时回退 Jira 流式下载。 */
   aria2?: AttachmentDownloader;
+  /** Host-owned throughput ceiling shared by all attachment download paths. */
+  attachmentDownloadBytesPerSecond?: () => number | undefined;
   /** 事件推送（ticket.pulled / task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
 }
@@ -1020,6 +1022,7 @@ async function streamTicketAttachmentToStaging(
   jira: JiraRestClient,
   attachmentId: string,
   staging: string,
+  maxBytesPerSecond?: number,
 ): Promise<void> {
   const downloadAttachmentStream = jira.downloadAttachmentStream;
   if (typeof downloadAttachmentStream !== "function") {
@@ -1041,6 +1044,7 @@ async function streamTicketAttachmentToStaging(
 
   const reader = response.body.getReader();
   const writer = fs.createWriteStream(staging, { flags: "wx", mode: 0o600 });
+  const throttle = createTransferThrottle({ maxBytesPerSecond });
   const writerFailed = new Promise<never>((_resolve, reject) => writer.once("error", reject));
   let total = 0;
   try {
@@ -1051,6 +1055,7 @@ async function streamTicketAttachmentToStaging(
       if (total > TICKET_ATTACHMENT_MAX_BYTES) {
         throw new TypedError("E_PAYLOAD_TOO_LARGE", "Jira 附件超过 2 GiB 下载上限");
       }
+      await throttle(chunk.value.byteLength);
       if (!writer.write(Buffer.from(chunk.value))) {
         await Promise.race([
           new Promise<void>((resolve) => writer.once("drain", resolve)),
@@ -1268,6 +1273,7 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
             filename,
             jobId,
           );
+          const maxBytesPerSecond = deps.attachmentDownloadBytesPerSecond?.();
 
           if (aria2 && (await aria2.isAvailable())) {
             const stagingHandle = fs.openSync(trustedDestination.staging, "wx", 0o600);
@@ -1278,6 +1284,7 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
               headers,
               dir: trustedDestination.stagingDirectory,
               filename: path.basename(trustedDestination.staging),
+              ...(maxBytesPerSecond === undefined ? {} : { maxBytesPerSecond }),
               onProgress: ({ percent }) =>
                 deps.onEvent?.("task.progress", {
                   jobId,
@@ -1287,7 +1294,12 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
                 }),
             });
           } else {
-            await streamTicketAttachmentToStaging(jira, attachmentId, trustedDestination.staging);
+            await streamTicketAttachmentToStaging(
+              jira,
+              attachmentId,
+              trustedDestination.staging,
+              maxBytesPerSecond,
+            );
           }
           publishAttachment(trustedDestination);
           deps.onEvent?.("task.progress", {
@@ -4085,6 +4097,8 @@ export function registerIpcHandlers(
     downloadRoot: defaultDownloadRoot,
     downloadRootResolver,
     aria2,
+    attachmentDownloadBytesPerSecond: () =>
+      dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
     onEvent: broadcast,
   });
   const filter = createFilterHandlers({ filters: new FilterDao(db) });
@@ -4112,7 +4126,12 @@ export function registerIpcHandlers(
       onLlmAudit: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
       onLlmUsage: (event) => audit.append({ actor: "system", action: "llm.usage", payload: event }),
       jiraLogDownloader: effectiveJira
-        ? new JiraLogDownloader({ jira: effectiveJira, downloadRoot: downloadRootResolver })
+        ? new JiraLogDownloader({
+            jira: effectiveJira,
+            downloadRoot: downloadRootResolver,
+            maxBytesPerSecond: () =>
+              dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
+          })
         : undefined,
       toolbox,
     },

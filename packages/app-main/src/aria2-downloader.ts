@@ -20,6 +20,7 @@ export interface Aria2DownloadRequest {
   /** 轮询间隔（ms），默认 500。 */
   pollIntervalMs?: number;
   signal?: AbortSignal;
+  maxBytesPerSecond?: number;
 }
 
 export interface Aria2Progress {
@@ -180,7 +181,9 @@ export class Aria2Downloader {
         this.endpoint = null;
         reject(new TypedError("E_INTERNAL", "aria2c 退出（" + code + "）" + stderr.trim()));
       });
-      child.once("error", (err) => reject(new TypedError("E_INTERNAL", "aria2c 启动失败：" + err.message)));
+      child.once("error", (err) =>
+        reject(new TypedError("E_INTERNAL", "aria2c 启动失败：" + err.message)),
+      );
     });
     const ready = this.waitForReady();
     await Promise.race([ready, exited]);
@@ -216,7 +219,8 @@ export class Aria2Downloader {
     });
     if (!resp.ok) throw new TypedError("E_INTERNAL", "aria2 RPC HTTP " + resp.status);
     const json = (await resp.json()) as { result?: T; error?: { message?: string } };
-    if (json.error) throw new TypedError("E_INTERNAL", "aria2 RPC 错误：" + (json.error.message ?? ""));
+    if (json.error)
+      throw new TypedError("E_INTERNAL", "aria2 RPC 错误：" + (json.error.message ?? ""));
     return json.result as T;
   }
 
@@ -231,7 +235,14 @@ export class Aria2Downloader {
     // aria2.addUri 直接返回 GID 字符串。
     const gid = await this.call<string>("aria2.addUri", [
       [req.url],
-      { dir: req.dir, out: req.filename, header: headerLines },
+      {
+        dir: req.dir,
+        out: req.filename,
+        header: headerLines,
+        ...(req.maxBytesPerSecond === undefined
+          ? {}
+          : { "max-download-limit": String(req.maxBytesPerSecond) }),
+      },
     ]);
 
     const interval = req.pollIntervalMs ?? DEFAULT_POLL_INTERVAL;
@@ -278,4 +289,3 @@ export class Aria2Downloader {
     if (!child.killed) child.kill();
   }
 }
-

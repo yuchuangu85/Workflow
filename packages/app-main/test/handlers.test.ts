@@ -554,11 +554,13 @@ describe("ticket.attachmentDownload aria2 接入与流式回退", () => {
         onProgress?: (p: { percent: number }) => void;
         dir: string;
         filename: string;
+        maxBytesPerSecond?: number;
       }) => {
         expect(req.dir).toBe(fs.realpathSync.native(path.join(dlDir, ".jira-attachment-staging")));
         expect(fs.statSync(req.dir).mode & 0o777).toBe(0o700);
         expect(req.filename).toMatch(/^download-dl_.+\.part$/);
         expect(req.filename).not.toBe("big.zip");
+        expect(req.maxBytesPerSecond).toBe(4096);
         req.onProgress?.({ percent: 42 });
         const staging = path.join(req.dir, req.filename);
         expect(fs.statSync(staging).mode & 0o777).toBe(0o600);
@@ -572,6 +574,7 @@ describe("ticket.attachmentDownload aria2 接入与流式回退", () => {
       tickets: attachDao,
       jira,
       aria2,
+      attachmentDownloadBytesPerSecond: () => 4096,
       downloadRoot: dlDir,
       onEvent: (_topic, payload) => events.push(payload as ProgressEvt),
     });

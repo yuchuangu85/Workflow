@@ -4,6 +4,7 @@ import { isIP } from "net";
 import * as path from "path";
 import type { JiraAttachment, JiraComment, JiraTicket } from "@jira/jira-client";
 import { TypedError } from "@jira/shared-ipc";
+import { createTransferThrottle } from "@jira/task-core";
 
 const ISSUE_KEY = /^[A-Z][A-Z0-9_]*-\d+$/;
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
@@ -61,6 +62,7 @@ export interface JiraLogDownloaderOptions {
   fetch?: typeof fetch;
   now?: () => Date;
   archiveCommand?: string;
+  maxBytesPerSecond?: () => number | undefined;
 }
 
 interface DownloadTask {
@@ -467,6 +469,7 @@ export class JiraLogDownloader {
     const temporary = `${destination}.part-${process.pid}-${Date.now()}`;
     const writer = fs.createWriteStream(temporary, { flags: "w" });
     const reader = response.body.getReader();
+    const throttle = createTransferThrottle({ maxBytesPerSecond: this.options.maxBytesPerSecond?.() });
     let size = 0;
     try {
       for (;;) {
@@ -477,6 +480,7 @@ export class JiraLogDownloader {
           await reader.cancel();
           throw new TypedError("E_PAYLOAD_TOO_LARGE", "文件超过大小上限");
         }
+        await throttle(chunk.value.byteLength);
         if (!writer.write(Buffer.from(chunk.value))) {
           await new Promise<void>((resolve, reject) => {
             writer.once("drain", resolve);

@@ -72,6 +72,7 @@ describe("JiraLogDownloader", () => {
       }),
       downloadRoot: () => root,
       fetch: fetchMock as typeof fetch,
+      maxBytesPerSecond: vi.fn(() => 1024 * 1024 * 1024),
       now: () => new Date("2026-09-10T00:00:00Z"),
     });
 
