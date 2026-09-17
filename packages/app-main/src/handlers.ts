@@ -122,6 +122,7 @@ import {
   createLogicalAggregateLifecycleAdapter,
   createPreferencesLifecycleAdapter,
   createSourceIndexLifecycleAdapter,
+  createTicketLifecycleAdapter,
 } from "./data-lifecycle-runtime";
 import { readAppConfig, updateAppConfig } from "./app-config-store";
 import { writeStoredZip } from "./diagnostic-archive";
@@ -4269,9 +4270,43 @@ export function registerIpcHandlers(
       return protectedDirectories;
     },
   });
-  const ticketLifecycle = createLogicalAggregateLifecycleAdapter({
-    kind: "tickets",
-    inventory: () => deps.tickets.lifecycleInventory(),
+  const ticketLifecycleReceiptRoot = path.join(paths.root, "lifecycle-idempotency", "tickets");
+  const ticketLifecycle = createTicketLifecycleAdapter({
+    inventory: (now, retentionDays) => deps.tickets.lifecycleCleanupInventory(now, retentionDays),
+    retentionDays: () => readAppConfig(configFile).dataLifecycle?.ticketRetentionDays ?? 0,
+    backup: {
+      async createBackup(_plan, idempotencyKey): Promise<void> {
+        const receipt = path.join(
+          ticketLifecycleReceiptRoot,
+          `${createHash("sha256").update(idempotencyKey).digest("hex")}.backup.json`,
+        );
+        if (fs.existsSync(receipt)) return;
+        const result = await dataBackup.export();
+        if (result.canceled || !result.path)
+          throw new Error("ticket lifecycle backup was cancelled");
+        fs.mkdirSync(ticketLifecycleReceiptRoot, { recursive: true });
+        fs.writeFileSync(receipt, JSON.stringify({ idempotencyKey, backupPath: result.path }), {
+          mode: 0o600,
+        });
+      },
+    },
+    erasure: {
+      async assertErasable(targets): Promise<void> {
+        if (targets.some((target) => target.metadata?.protection !== "cleanup-eligible"))
+          throw new Error("generic ticket erasure may only target cleanup-eligible tickets");
+      },
+      async erase(target, idempotencyKey): Promise<void> {
+        const keys = JSON.parse(target.metadata?.lifecycleInventory ?? "[]") as unknown;
+        if (!Array.isArray(keys) || !keys.every((key) => typeof key === "string"))
+          throw new Error("ticket lifecycle inventory is invalid");
+        deps.tickets.deleteLifecycleInventory({
+          keys,
+          inventoryDigest: target.metadata?.lifecycleFingerprint ?? "",
+          cutoffAt: target.metadata?.lifecycleCutoffAt ?? "",
+          idempotencyKey,
+        });
+      },
+    },
   });
   const auditLifecycle = createLogicalAggregateLifecycleAdapter({
     kind: "audit",
@@ -4294,7 +4329,9 @@ export function registerIpcHandlers(
         if (result.canceled || !result.path)
           throw new Error("preferences lifecycle backup was cancelled");
         fs.mkdirSync(path.dirname(receipt), { recursive: true });
-        fs.writeFileSync(receipt, JSON.stringify({ idempotencyKey, backupPath: result.path }), { mode: 0o600 });
+        fs.writeFileSync(receipt, JSON.stringify({ idempotencyKey, backupPath: result.path }), {
+          mode: 0o600,
+        });
       },
     },
   });

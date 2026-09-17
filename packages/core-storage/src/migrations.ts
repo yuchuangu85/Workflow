@@ -244,4 +244,14 @@ export const MIGRATIONS: string[] = [
     ");",
     "CREATE INDEX idx_case_cleanup_plan_status_created ON case_cleanup_plan(status, created_at DESC);",
   ].join("\n"),
+  // v11：ticket lifecycle exact inventory deletion receipt。
+  [
+    "CREATE TABLE ticket_cleanup_receipt (",
+    "  idempotency_key TEXT PRIMARY KEY,",
+    "  inventory_digest TEXT NOT NULL,",
+    "  cutoff_at TEXT NOT NULL,",
+    "  deleted_count INTEGER NOT NULL CHECK(deleted_count >= 0),",
+    "  completed_at TEXT NOT NULL",
+    ");",
+  ].join("\n"),
 ];

@@ -10,6 +10,7 @@ import {
   createLogicalAggregateLifecycleAdapter,
   createManagedTreeAggregateLifecycleAdapter,
   createPreferencesLifecycleAdapter,
+  createTicketLifecycleAdapter,
   type HostLifecycleResource,
   type LifecycleExecutionPorts,
 } from "../src/data-lifecycle-runtime";
@@ -267,6 +268,65 @@ describe("aggregate lifecycle adapters", () => {
       expect(base.effects).toEqual({ journal: 0, backup: 0, audit: 0, erase: 0 });
     },
   );
+
+  it("routes cleanup-eligible tickets through backup while protected tickets stay fail-closed", async () => {
+    const backup = vi.fn(async () => undefined);
+    const erase = vi.fn(async () => undefined);
+    const adapter = createTicketLifecycleAdapter({
+      retentionDays: () => 180,
+      inventory: () => ({
+        cutoffAt: "2026-03-21T00:00:00.000Z",
+        generationDigest: "a".repeat(64),
+        groups: [
+          {
+            protection: "cleanup-eligible",
+            itemCount: 1,
+            logicalBytes: 10,
+            oldestCreatedAt: OLD,
+            newestUpdatedAt: OLD,
+            generationDigest: "b".repeat(64),
+            keys: ["MX-OLD"],
+          },
+          {
+            protection: "protected",
+            itemCount: 1,
+            logicalBytes: 20,
+            oldestCreatedAt: OLD,
+            newestUpdatedAt: NOW.toISOString(),
+            generationDigest: "c".repeat(64),
+            keys: ["MX-ACTIVE"],
+          },
+        ],
+      }),
+      backup: { createBackup: backup },
+      erasure: {
+        assertErasable: async (targets) => {
+          if (targets.some((target) => target.metadata?.protection !== "cleanup-eligible"))
+            throw new Error("protected ticket group");
+        },
+        erase,
+      },
+    });
+    const { lifecycle } = runtime([adapter]);
+    const preview = await lifecycle.manualCleanupPreview();
+    const candidate = preview.inventory.find((item) => item.kind === "tickets")!;
+    await lifecycle.confirmManualCleanup({
+      inventoryDigest: preview.inventoryDigest,
+      handles: [candidate.handle],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    });
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(erase).toHaveBeenCalledTimes(1);
+    await expect(
+      lifecycle.executeErasure({
+        mode: "all",
+        confirmed: true,
+        confirmationPhrase: "ERASE ALL DATA",
+        requestedAt: NOW.toISOString(),
+      }),
+    ).rejects.toThrow("protected ticket group");
+  });
 
   it("backs up and atomically removes only allowlisted preference files", async () => {
     const root = temporaryRoot("workflow-preferences-cleanup-");

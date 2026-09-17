@@ -8,7 +8,11 @@ import type {
   DataLifecycleConfig,
   LoggingConfig,
 } from "@jira/core-config";
-import type { CaseLifecycleInventory, LogicalLifecycleInventory } from "@jira/core-storage";
+import type {
+  CaseLifecycleInventory,
+  LogicalLifecycleInventory,
+  TicketLifecycleInventory,
+} from "@jira/core-storage";
 import type {
   DataLifecycleManualCleanupCandidate,
   DataLifecycleManualCleanupConfirmation,
@@ -41,6 +45,7 @@ const LIFECYCLE_KINDS: readonly LifecycleKind[] = [
   "workspaces",
   "repository-clones",
   "source-index",
+  "tickets",
   "reports",
   "cases",
   "backups",
@@ -52,6 +57,7 @@ const MANUAL_CLEANUP_KINDS: readonly DataLifecycleManualCleanupKind[] = [
   "attachments",
   "repository-clones",
   "source-index",
+  "tickets",
   "reports",
   "diagnostics",
   "preferences",
@@ -910,6 +916,47 @@ export function createCasesLifecycleAdapter(options: {
             lifecycleGeneration: inventory.generationDigest,
             lifecycleFingerprint: group.generationDigest,
             protection: group.protection,
+          },
+        }));
+      },
+    },
+  };
+}
+
+export function createTicketLifecycleAdapter(options: {
+  inventory(now?: string, retentionDays?: number): TicketLifecycleInventory;
+  retentionDays(): number;
+  now?: () => Date;
+  backup: LifecycleExecutionPorts["backup"];
+  erasure: LifecycleExecutionPorts["erasure"];
+}): LifecycleAdapter {
+  return {
+    kinds: ["tickets"],
+    backup: options.backup,
+    erasure: options.erasure,
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        const inventory = options.inventory(
+          (options.now?.() ?? new Date()).toISOString(),
+          options.retentionDays(),
+        );
+        return inventory.groups.map((group) => ({
+          id: `tickets:${hash(`tickets-lifecycle-v1\0${group.protection}`)}`,
+          kind: "tickets" as const,
+          bytes: group.logicalBytes,
+          createdAt: group.oldestCreatedAt,
+          lastAccessedAt: group.newestUpdatedAt,
+          managed: group.protection === "cleanup-eligible",
+          recovery: "backup" as const,
+          metadata: {
+            aggregateItemCount: String(group.itemCount),
+            byteEstimateBasis: "logical-bytes",
+            lifecycleIdentity: `tickets:${group.protection}`,
+            lifecycleGeneration: inventory.generationDigest,
+            lifecycleFingerprint: group.generationDigest,
+            protection: group.protection,
+            lifecycleCutoffAt: inventory.cutoffAt,
+            lifecycleInventory: JSON.stringify(group.keys),
           },
         }));
       },

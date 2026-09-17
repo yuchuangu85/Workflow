@@ -26,6 +26,24 @@ import {
 import type { CaseLibraryMetrics, FilterCondition, FilterLogic } from "@jira/shared-ipc";
 import type { Db } from "./db";
 
+export type TicketLifecycleProtection = "cleanup-eligible" | "protected";
+
+export interface TicketLifecycleInventoryGroup {
+  protection: TicketLifecycleProtection;
+  itemCount: number;
+  logicalBytes: number;
+  oldestCreatedAt: string;
+  newestUpdatedAt: string;
+  generationDigest: string;
+  keys: string[];
+}
+
+export interface TicketLifecycleInventory {
+  cutoffAt: string;
+  generationDigest: string;
+  groups: TicketLifecycleInventoryGroup[];
+}
+
 export class TicketDao {
   private readonly upsertStmt: StatementSync;
   private readonly getStmt: StatementSync;
@@ -121,6 +139,117 @@ export class TicketDao {
       return value;
     } finally {
       if (this.lifecycleScan?.revision === revision) this.lifecycleScan = undefined;
+    }
+  }
+
+  lifecycleCleanupInventory(
+    now = new Date().toISOString(),
+    retentionDays = 0,
+  ): TicketLifecycleInventory {
+    const checkedNow = requireTimestamp(now, "now");
+    requireInteger(retentionDays, "retentionDays", 0, 3650);
+    const cutoffAt = new Date(Date.parse(checkedNow) - retentionDays * 86400000).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT t.*, EXISTS(SELECT 1 FROM task_session ts WHERE ts.ticket_key = t.key) AS referenced FROM ticket t ORDER BY t.key ASC`,
+      )
+      .all() as unknown as Array<TicketRow & { referenced: number }>;
+    const entries = rows.map((row) => {
+      const { referenced, ...ticket } = row;
+      const canonical = JSON.stringify(ticket);
+      return {
+        key: ticket.key,
+        canonical,
+        logicalBytes: Buffer.byteLength(canonical, "utf8"),
+        createdAt: ticket.created_at ?? ticket.updated_at,
+        updatedAt: ticket.updated_at,
+        protection:
+          retentionDays > 0 && referenced === 0 && ticket.updated_at < cutoffAt
+            ? ("cleanup-eligible" as const)
+            : ("protected" as const),
+      };
+    });
+    const generationDigest = createHash("sha256")
+      .update(
+        entries
+          .map((entry) => JSON.stringify([entry.protection, entry.key, entry.canonical]))
+          .join("\n"),
+      )
+      .digest("hex");
+    const groups: TicketLifecycleInventoryGroup[] = [];
+    for (const protection of ["cleanup-eligible", "protected"] as const) {
+      const group = entries.filter((entry) => entry.protection === protection);
+      if (group.length === 0) continue;
+      groups.push({
+        protection,
+        itemCount: group.length,
+        keys: group.map((entry) => entry.key),
+        logicalBytes: group.reduce((total, entry) => total + entry.logicalBytes, 0),
+        oldestCreatedAt: group.reduce(
+          (value, entry) => (entry.createdAt < value ? entry.createdAt : value),
+          group[0]!.createdAt,
+        ),
+        newestUpdatedAt: group.reduce(
+          (value, entry) => (entry.updatedAt > value ? entry.updatedAt : value),
+          group[0]!.updatedAt,
+        ),
+        generationDigest: createHash("sha256")
+          .update(group.map((entry) => JSON.stringify([entry.key, entry.canonical])).join("\n"))
+          .digest("hex"),
+      });
+    }
+    return { cutoffAt, generationDigest, groups };
+  }
+
+  deleteLifecycleInventory(input: {
+    keys: readonly string[];
+    inventoryDigest: string;
+    cutoffAt: string;
+    idempotencyKey: string;
+    now?: string;
+  }): { deletedCount: number; alreadyCompleted: boolean } {
+    const completedAt = requireTimestamp(input.now ?? new Date().toISOString(), "now");
+    const cutoffAt = requireTimestamp(input.cutoffAt, "cutoffAt");
+    const keys = [...input.keys].sort();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const receipt = this.db
+        .prepare("SELECT deleted_count FROM ticket_cleanup_receipt WHERE idempotency_key = ?")
+        .get(input.idempotencyKey) as { deleted_count: number } | undefined;
+      if (receipt) {
+        this.db.exec("COMMIT");
+        return { deletedCount: receipt.deleted_count, alreadyCompleted: true };
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT t.* FROM ticket t WHERE t.updated_at < ? AND NOT EXISTS(SELECT 1 FROM task_session ts WHERE ts.ticket_key = t.key) ORDER BY t.key ASC`,
+        )
+        .all(cutoffAt) as unknown as TicketRow[];
+      const digest = createHash("sha256")
+        .update(rows.map((row) => JSON.stringify([row.key, JSON.stringify(row)])).join("\n"))
+        .digest("hex");
+      if (
+        digest !== input.inventoryDigest ||
+        JSON.stringify(rows.map((row) => row.key)) !== JSON.stringify(keys)
+      )
+        throw new Error("ticket lifecycle inventory changed");
+      const deletion = this.db.prepare(
+        "DELETE FROM ticket WHERE key = ? AND updated_at < ? AND NOT EXISTS(SELECT 1 FROM task_session ts WHERE ts.ticket_key = ticket.key)",
+      );
+      for (const key of keys)
+        if (Number(deletion.run(key, cutoffAt).changes) !== 1)
+          throw new Error(`ticket lifecycle inventory changed: ${key}`);
+      this.db
+        .prepare(
+          "INSERT INTO ticket_cleanup_receipt (idempotency_key, inventory_digest, cutoff_at, deleted_count, completed_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(input.idempotencyKey, input.inventoryDigest, cutoffAt, keys.length, completedAt);
+      this.db.exec("COMMIT");
+      this.invalidateLifecycleInventory();
+      return { deletedCount: keys.length, alreadyCompleted: false };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
   }
 
@@ -404,7 +533,9 @@ export class TaskDao {
 
   lifecycleArtifactOutputs(): Array<Pick<TaskSessionRow, "id" | "output_json">> {
     return this.db
-      .prepare("SELECT id, output_json FROM task_session WHERE output_json LIKE '%_logArtifact%' ORDER BY id")
+      .prepare(
+        "SELECT id, output_json FROM task_session WHERE output_json LIKE '%_logArtifact%' ORDER BY id",
+      )
       .all() as unknown as Array<Pick<TaskSessionRow, "id" | "output_json">>;
   }
 }

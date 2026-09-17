@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AuditWriter, openDatabase, TicketDao, type Db, type TicketRow } from "../src";
+import { AuditWriter, openDatabase, TaskDao, TicketDao, type Db, type TicketRow } from "../src";
 
 const roots: string[] = [];
 const databases: Db[] = [];
@@ -65,6 +65,75 @@ describe("logical lifecycle inventories", () => {
     expect((await tickets.lifecycleInventory())!.generationDigest).not.toBe(
       first!.generationDigest,
     );
+  });
+
+  it("deletes only stale unreferenced tickets with exact inventory and a transactional receipt", () => {
+    const db = database();
+    const tickets = new TicketDao(db);
+    tickets.upsert(ticket("MX-OLD", "2025-01-01T00:00:00.000Z"));
+    tickets.upsert(ticket("MX-RECENT", "2026-09-16T00:00:00.000Z"));
+    tickets.upsert(ticket("MX-REFERENCED", "2025-01-01T00:00:00.000Z"));
+    new TaskDao(db).upsert({
+      id: "task-ref",
+      ticket_key: "MX-REFERENCED",
+      phase: "DONE",
+      queue_state: "RUNNING",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 18,
+      output_json: "{}",
+      pending_json: null,
+      last_error: null,
+      created_at: "2025-01-01T00:00:00.000Z",
+      updated_at: "2025-01-02T00:00:00.000Z",
+    });
+    const inventory = tickets.lifecycleCleanupInventory("2026-09-17T00:00:00.000Z", 180);
+    const eligible = inventory.groups.find((group) => group.protection === "cleanup-eligible")!;
+    expect(eligible.keys).toEqual(["MX-OLD"]);
+    expect(inventory.groups.find((group) => group.protection === "protected")?.keys).toEqual([
+      "MX-RECENT",
+      "MX-REFERENCED",
+    ]);
+
+    expect(
+      tickets.deleteLifecycleInventory({
+        keys: eligible.keys,
+        inventoryDigest: eligible.generationDigest,
+        cutoffAt: inventory.cutoffAt,
+        idempotencyKey: "ticket-cleanup-1",
+        now: "2026-09-17T00:01:00.000Z",
+      }),
+    ).toEqual({ deletedCount: 1, alreadyCompleted: false });
+    expect(tickets.get("MX-OLD")).toBeUndefined();
+    expect(tickets.get("MX-REFERENCED")).toBeDefined();
+    expect(
+      tickets.deleteLifecycleInventory({
+        keys: eligible.keys,
+        inventoryDigest: eligible.generationDigest,
+        cutoffAt: inventory.cutoffAt,
+        idempotencyKey: "ticket-cleanup-1",
+        now: "2026-09-17T00:02:00.000Z",
+      }),
+    ).toEqual({ deletedCount: 1, alreadyCompleted: true });
+  });
+
+  it("rejects ticket cleanup when a new eligible ticket appears after inventory", () => {
+    const tickets = new TicketDao(database());
+    tickets.upsert(ticket("MX-OLD", "2025-01-01T00:00:00.000Z"));
+    const inventory = tickets.lifecycleCleanupInventory("2026-09-17T00:00:00.000Z", 180);
+    const eligible = inventory.groups.find((group) => group.protection === "cleanup-eligible")!;
+    tickets.upsert(ticket("MX-DRIFT", "2025-01-02T00:00:00.000Z"));
+    expect(() =>
+      tickets.deleteLifecycleInventory({
+        keys: eligible.keys,
+        inventoryDigest: eligible.generationDigest,
+        cutoffAt: inventory.cutoffAt,
+        idempotencyKey: "ticket-cleanup-drift",
+        now: "2026-09-17T00:01:00.000Z",
+      }),
+    ).toThrow("inventory changed");
+    expect(tickets.get("MX-OLD")).toBeDefined();
   });
 
   it("summarizes append-only audit rows without returning payload or trace identity", async () => {
