@@ -3,6 +3,7 @@ import {
   isMemoryDegradedAlert,
   limitForMemoryPressure,
   MEMORY_PRESSURE_RENDER_LIMIT,
+  windowForMemoryPressure,
 } from "../src/memory-pressure";
 
 describe("renderer memory pressure degradation", () => {
@@ -23,5 +24,8 @@ describe("renderer memory pressure degradation", () => {
     const rows = Array.from({ length: 150 }, (_, index) => index);
     expect(limitForMemoryPressure(rows, true)).toHaveLength(MEMORY_PRESSURE_RENDER_LIMIT);
     expect(limitForMemoryPressure(rows, false)).toEqual(rows);
+    const second = windowForMemoryPressure(rows, true, 100);
+    expect(second.items).toEqual(rows.slice(100));
+    expect(second).toMatchObject({ offset: 100, hasPrevious: true, hasNext: false });
   });
 });

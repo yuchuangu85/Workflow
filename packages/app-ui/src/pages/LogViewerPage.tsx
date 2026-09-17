@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { useTranslation } from "react-i18next";
 import type { LogEntryView, LogQueryFilters, LogQueryResponse } from "@jira/shared-ipc";
 import type { IpcBridge } from "../bridge";
-import { limitForMemoryPressure } from "../memory-pressure";
+import { MEMORY_PRESSURE_RENDER_LIMIT, windowForMemoryPressure } from "../memory-pressure";
 
 export type LogEntry = LogEntryView;
 type LogFilters = LogQueryFilters;
@@ -115,6 +115,7 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
   const [stats, setStats] = useState<Omit<LogQueryResult, "entries"> | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
+  const [memoryWindowOffset, setMemoryWindowOffset] = useState(0);
   const [error, setError] = useState("");
   const initialQueryStarted = useRef(false);
   const queryRequest = useRef(0);
@@ -181,7 +182,8 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
   }, [appliedFilters, bridge, t]);
 
   const allRows = useMemo(() => buildLogDisplayRows(entries), [entries]);
-  const rows = limitForMemoryPressure(allRows, memoryDegraded);
+  const memoryWindow = windowForMemoryPressure(allRows, memoryDegraded, memoryWindowOffset);
+  const rows = memoryWindow.items;
 
   const toggleLevel = (level: string): void => {
     setLevels((current) => {
@@ -283,8 +285,12 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
       </div>
 
       {error && <p className="error-message">{error}</p>}
-      {memoryDegraded && allRows.length > rows.length ? (
-        <p className="settings-feedback" role="status">内存压力模式：当前仅渲染前 {rows.length} 条日志，共 {allRows.length} 条。</p>
+      {memoryDegraded && allRows.length > MEMORY_PRESSURE_RENDER_LIMIT ? (
+        <div className="settings-feedback" role="status">
+          内存压力模式：当前显示 {memoryWindow.offset + 1}–{memoryWindow.offset + rows.length}，共 {allRows.length} 条日志。
+          <button disabled={!memoryWindow.hasPrevious} onClick={() => setMemoryWindowOffset(Math.max(0, memoryWindow.offset - MEMORY_PRESSURE_RENDER_LIMIT))}>上一页</button>
+          <button disabled={!memoryWindow.hasNext} onClick={() => setMemoryWindowOffset(memoryWindow.offset + MEMORY_PRESSURE_RENDER_LIMIT)}>下一页</button>
+        </div>
       ) : null}
       {rows.length === 0 && !loading ? (
         <div className="empty-state"><p>{t("暂无日志记录")}</p></div>

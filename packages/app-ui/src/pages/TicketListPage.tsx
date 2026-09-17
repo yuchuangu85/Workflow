@@ -16,7 +16,7 @@ import {
   MCP_PROMPT_GROUPS,
 } from "../mcp-prompt-templates";
 import { useTranslation } from "react-i18next";
-import { limitForMemoryPressure } from "../memory-pressure";
+import { MEMORY_PRESSURE_RENDER_LIMIT, windowForMemoryPressure } from "../memory-pressure";
 
 interface Props {
   bridge: IpcBridge;
@@ -115,6 +115,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [showDup, setShowDup] = useState(false);
+  const [memoryWindowOffset, setMemoryWindowOffset] = useState(0);
   const [showPromptHints, setShowPromptHints] = useState(false);
   const [jiraMcpConfigured, setJiraMcpConfigured] = useState<boolean | null>(null);
   const [starting, setStarting] = useState("");
@@ -389,7 +390,8 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
   }, [bridge]);
 
   const filtered = group === "all" ? rows : rows.filter((r) => (r.localStatus ?? "none") === group);
-  const renderedRows = limitForMemoryPressure(filtered, memoryDegraded);
+  const memoryWindow = windowForMemoryPressure(filtered, memoryDegraded, memoryWindowOffset);
+  const renderedRows = memoryWindow.items;
   const toggle = (key: string): void => {
     const next = new Set(selected);
     if (next.has(key)) next.delete(key);
@@ -621,8 +623,12 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
         </p>
       )}
 
-      {memoryDegraded && filtered.length > renderedRows.length ? (
-        <p className="settings-feedback" role="status">内存压力模式：当前仅渲染前 {renderedRows.length} 条，共 {filtered.length} 条。</p>
+      {memoryDegraded && filtered.length > MEMORY_PRESSURE_RENDER_LIMIT ? (
+        <div className="settings-feedback" role="status">
+          内存压力模式：当前显示 {memoryWindow.offset + 1}–{memoryWindow.offset + renderedRows.length}，共 {filtered.length} 条。
+          <button disabled={!memoryWindow.hasPrevious} onClick={() => setMemoryWindowOffset(Math.max(0, memoryWindow.offset - MEMORY_PRESSURE_RENDER_LIMIT))}>上一页</button>
+          <button disabled={!memoryWindow.hasNext} onClick={() => setMemoryWindowOffset(memoryWindow.offset + MEMORY_PRESSURE_RENDER_LIMIT)}>下一页</button>
+        </div>
       ) : null}
       <table style={{ width: "100%", borderCollapse: "collapse" }}>
         <thead>
