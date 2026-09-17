@@ -217,6 +217,7 @@ export interface SchedulerConfig {
       | "workspace.cleanup"
       | "case.governance"
       | "disk.watermark"
+      | "memory.watermark"
       | "queue.tick"
       | "scheduler.watchdog",
       SchedulerJobConfig

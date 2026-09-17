@@ -174,6 +174,27 @@ async function startApplication(): Promise<void> {
     fileSink,
     vaultKeyProtector: createElectronVaultKeyProtector(safeStorage),
     localAgentSourcePreflight: { check: () => localAgentService.preflight() },
+    processMemoryUsage: () => {
+      const rendererPids = new Set(
+        BrowserWindow.getAllWindows().map((window) => window.webContents.getOSProcessId()),
+      );
+      const rendererMetrics = app.getAppMetrics().filter((metric) => rendererPids.has(metric.pid));
+      return {
+        mainRssBytes: process.memoryUsage().rss,
+        rendererRssBytes: rendererMetrics.length === 0
+          ? null
+          : rendererMetrics.reduce((total, metric) => total + metric.memory.workingSetSize * 1024, 0),
+      };
+    },
+    captureMemoryReport: (snapshot) => {
+      try {
+        const reportFile = path.join(observabilityPaths.root, "crashes", `memory-${snapshot.level}-${Date.now()}.json`);
+        process.report?.writeReport(reportFile);
+        logger.warn({ ...snapshot }, "Process memory budget exceeded; local report captured");
+      } catch (error) {
+        logger.warn({ error, ...snapshot }, "Process memory report capture failed");
+      }
+    },
     confirmMcpTool: async (request) => {
       const result = await dialog.showMessageBox({
         type: "warning", title: "MCP 工具调用审批",

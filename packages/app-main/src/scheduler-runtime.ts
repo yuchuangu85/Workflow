@@ -24,6 +24,7 @@ export const SCHEDULED_JOB_IDS = [
   "workspace.cleanup",
   "case.governance",
   "disk.watermark",
+  "memory.watermark",
   "queue.tick",
   "scheduler.watchdog",
 ] as const;
@@ -45,7 +46,7 @@ interface DataLifecycleSchedulerPort {
     configError?: string;
   }>;
   evaluateBudget(
-    key: "freeDiskBytes",
+    key: "freeDiskBytes" | "mainProcessRssBytes" | "rendererRssBytes",
     observed: number,
   ): { level: "ok" | "soft" | "hard"; action?: string };
 }
@@ -70,6 +71,14 @@ export interface SchedulerRuntimeDeps {
   sourceIndex: Pick<SourceIndexHandlers, "scheduledSync" | "scheduledIndex">;
   logDownload: DownloadLogCleanupPort;
   dataLifecycle?: DataLifecycleSchedulerPort;
+  memoryUsage?: () =>
+    | Promise<{ mainRssBytes: number; rendererRssBytes: number | null }>
+    | { mainRssBytes: number; rendererRssBytes: number | null };
+  captureMemoryReport?: (snapshot: {
+    mainRssBytes: number;
+    rendererRssBytes: number | null;
+    level: "soft" | "hard";
+  }) => void;
   cases: CaseGovernancePort;
   audit?: Pick<AuditWriter, "append">;
   registry: Pick<TaskRegistry, "queueCounts" | "queueSnapshot" | "tick">;
@@ -96,6 +105,7 @@ const DEFAULTS: Readonly<
   "workspace.cleanup": { intervalMs: 24 * 60 * 60_000, enabled: true, retryPolicy: "never" },
   "case.governance": { intervalMs: 7 * 24 * 60 * 60_000, enabled: true, retryPolicy: "never" },
   "disk.watermark": { intervalMs: 5 * 60_000, enabled: true, retryPolicy: "never" },
+  "memory.watermark": { intervalMs: 30_000, enabled: true, retryPolicy: "never" },
   "queue.tick": { intervalMs: 500, enabled: true, budgetMs: 1_000 },
   "scheduler.watchdog": { intervalMs: 30_000, enabled: true, retryPolicy: "never" },
 };
@@ -202,6 +212,8 @@ function freeBytes(root: string): number | null {
 export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Scheduler {
   const config = readSchedulerConfig(deps.configFile);
   let diskLow = false;
+  let memoryHard = false;
+  let lastMainMemoryLevel: "ok" | "soft" | "hard" = "ok";
   const scheduler = new Scheduler({
     onStatusChanged: (status: SchedulerJobStatus) =>
       deps.broadcast(TOPICS.schedulerStatusChanged, status),
@@ -224,6 +236,7 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
       definition(config, "ticket.pullIncremental", async () => {
         const intervalMs = scheduler.status("ticket.pullIncremental")!.intervalMs;
         if (diskLow) return defer("disk_watermark", intervalMs);
+        if (memoryHard) return defer("memory_watermark", intervalMs);
         if (queueIsSaturated(deps.registry)) return defer("task_queue_saturated", intervalMs, 2);
         const projectName = defaultProject(deps.configFile);
         if (!projectName) return defer("jira_default_project_not_configured", intervalMs);
@@ -255,7 +268,8 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
     )
     .register(
       definition(config, "workspace.cleanup", async () => {
-        if (!deps.dataLifecycle) return { kind: "skipped", reason: "data_lifecycle_not_configured" };
+        if (!deps.dataLifecycle)
+          return { kind: "skipped", reason: "data_lifecycle_not_configured" };
         const result = await deps.dataLifecycle.runScheduledRetention();
         return {
           reason: [
@@ -275,7 +289,10 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
           deps.audit?.append({
             actor: "system",
             action: "case.downgraded",
-            payload: { caseId, reason: result.contradictions.includes(caseId) ? "contradiction" : "stale" },
+            payload: {
+              caseId,
+              reason: result.contradictions.includes(caseId) ? "contradiction" : "stale",
+            },
           });
         }
         for (const caseId of result.excluded) {
@@ -311,11 +328,48 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
             reason: `freeBytes=${bytes};level=${budget?.level ?? "hard"};action=${budget?.action ?? "reject-new-task"}`,
           });
         }
-        return { reason: budget ? `${budget.level}:${budget.action ?? "none"}` : diskLow ? "below_1gb" : "healthy" };
+        return {
+          reason: budget
+            ? `${budget.level}:${budget.action ?? "none"}`
+            : diskLow
+              ? "below_1gb"
+              : "healthy",
+        };
+      }),
+    )
+    .register(
+      definition(config, "memory.watermark", async () => {
+        if (!deps.memoryUsage || !deps.dataLifecycle) {
+          memoryHard = false;
+          return { kind: "skipped", reason: "memory_metrics_not_configured" };
+        }
+        const snapshot = await deps.memoryUsage();
+        const main = deps.dataLifecycle.evaluateBudget(
+          "mainProcessRssBytes",
+          snapshot.mainRssBytes,
+        );
+        const renderer =
+          snapshot.rendererRssBytes === null
+            ? null
+            : deps.dataLifecycle.evaluateBudget("rendererRssBytes", snapshot.rendererRssBytes);
+        memoryHard = main.level === "hard";
+        if (main.level !== "ok" || (renderer && renderer.level !== "ok")) {
+          scheduler.reportAlert({
+            type: "watermark",
+            jobId: "memory.watermark",
+            reason: `mainRssBytes=${snapshot.mainRssBytes};mainLevel=${main.level};mainAction=${main.action ?? "none"};rendererRssBytes=${snapshot.rendererRssBytes ?? "unknown"};rendererLevel=${renderer?.level ?? "unknown"};rendererAction=${renderer?.action ?? "none"}`,
+          });
+        }
+        if (main.level !== "ok" && main.level !== lastMainMemoryLevel) {
+          deps.captureMemoryReport?.({ ...snapshot, level: main.level });
+        }
+        lastMainMemoryLevel = main.level;
+        return { reason: `main=${main.level};renderer=${renderer?.level ?? "unknown"}` };
       }),
     )
     .register(
       definition(config, "queue.tick", () => {
+        if (memoryHard) return defer("memory_watermark", 500);
         deps.registry.tick();
       }),
     )

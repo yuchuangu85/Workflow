@@ -44,6 +44,23 @@ function fixture(config: Record<string, unknown> = {}) {
     })),
   };
   const audit = { append: vi.fn() };
+  const memoryUsage = vi.fn(async () => ({
+    mainRssBytes: 128 * 1024 ** 2,
+    rendererRssBytes: 128 * 1024 ** 2,
+  }));
+  const captureMemoryReport = vi.fn();
+  const dataLifecycle = {
+    evaluateBudget: vi.fn((key: string, observed: number) => {
+      if (key === "freeDiskBytes") return { level: "ok" as const };
+      const hard = key === "mainProcessRssBytes" && observed > 1536 * 1024 ** 2;
+      const soft = observed > 512 * 1024 ** 2;
+      return hard
+        ? { level: "hard" as const, action: "stop-analysis" }
+        : soft
+          ? { level: "soft" as const, action: "degrade" }
+          : { level: "ok" as const };
+    }),
+  };
   const broadcast = vi.fn();
   return {
     root,
@@ -55,6 +72,9 @@ function fixture(config: Record<string, unknown> = {}) {
     logDownload,
     cases,
     audit,
+    memoryUsage,
+    captureMemoryReport,
+    dataLifecycle,
     broadcast,
     scheduler: createApplicationScheduler({
       configFile,
@@ -63,6 +83,9 @@ function fixture(config: Record<string, unknown> = {}) {
       ticket,
       sourceIndex,
       logDownload,
+      dataLifecycle,
+      memoryUsage,
+      captureMemoryReport,
       cases,
       audit,
       registry,
@@ -101,10 +124,16 @@ describe("application Scheduler runtime", () => {
     expect(f.logDownload.cleanup).toHaveBeenCalledTimes(1);
     expect(f.cases.govern).toHaveBeenCalledTimes(1);
     expect(f.audit.append).toHaveBeenCalledWith(
-      expect.objectContaining({ action: "case.downgraded", payload: expect.objectContaining({ caseId: "case-conflict", reason: "contradiction" }) }),
+      expect.objectContaining({
+        action: "case.downgraded",
+        payload: expect.objectContaining({ caseId: "case-conflict", reason: "contradiction" }),
+      }),
     );
     expect(f.audit.append).toHaveBeenCalledWith(
-      expect.objectContaining({ action: "case.excluded", payload: expect.objectContaining({ caseId: "case-polluted" }) }),
+      expect.objectContaining({
+        action: "case.excluded",
+        payload: expect.objectContaining({ caseId: "case-polluted" }),
+      }),
     );
     expect(f.audit.append).toHaveBeenCalledWith(
       expect.objectContaining({ action: "case.governance" }),
@@ -151,6 +180,42 @@ describe("application Scheduler runtime", () => {
     });
     await f.scheduler.runNow("repo.sync");
     expect(f.scheduler.status("repo.sync")).toMatchObject({ lastReason: "task_queue_saturated" });
+  });
+
+  it("reports memory pressure, captures once per level, and blocks queue admission at hard main RSS", async () => {
+    const f = fixture();
+    vi.mocked(f.memoryUsage).mockResolvedValue({
+      mainRssBytes: 600 * 1024 ** 2,
+      rendererRssBytes: 700 * 1024 ** 2,
+    });
+    await f.scheduler.runNow("memory.watermark");
+    await f.scheduler.runNow("memory.watermark");
+    expect(f.captureMemoryReport).toHaveBeenCalledTimes(1);
+    expect(f.captureMemoryReport).toHaveBeenCalledWith(expect.objectContaining({ level: "soft" }));
+    expect(f.broadcast).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ jobId: "memory.watermark", type: "watermark" }),
+    );
+
+    vi.mocked(f.memoryUsage).mockResolvedValue({
+      mainRssBytes: 2 * 1024 ** 3,
+      rendererRssBytes: 128 * 1024 ** 2,
+    });
+    await f.scheduler.runNow("memory.watermark");
+    await f.scheduler.runNow("queue.tick");
+    expect(f.captureMemoryReport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ level: "hard" }),
+    );
+    expect(f.registry.tick).not.toHaveBeenCalled();
+    expect(f.scheduler.status("queue.tick")).toMatchObject({ lastReason: "memory_watermark" });
+
+    vi.mocked(f.memoryUsage).mockResolvedValue({
+      mainRssBytes: 128 * 1024 ** 2,
+      rendererRssBytes: 128 * 1024 ** 2,
+    });
+    await f.scheduler.runNow("memory.watermark");
+    await f.scheduler.runNow("queue.tick");
+    expect(f.registry.tick).toHaveBeenCalledTimes(1);
   });
 
   it("rejects malformed scheduler configuration instead of accepting unsafe intervals", () => {

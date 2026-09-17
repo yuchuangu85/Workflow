@@ -267,6 +267,9 @@
             "disk.watermark": {
               "$ref": "#/$defs/schedulerJob"
             },
+            "memory.watermark": {
+              "$ref": "#/$defs/schedulerJob"
+            },
             "queue.tick": {
               "$ref": "#/$defs/schedulerJob"
             },

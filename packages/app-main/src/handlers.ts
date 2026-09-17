@@ -3744,6 +3744,16 @@ export interface IpcRegistrationOptions {
   localAgentSourcePreflight?: LocalAgentSourcePreflight;
   /** Main-process structured log sink shared with query/stream/renderer ingest. */
   fileSink?: FileSink;
+  /** Host-owned process memory snapshot; renderer cannot supply measurements. */
+  processMemoryUsage?: () =>
+    | Promise<{ mainRssBytes: number; rendererRssBytes: number | null }>
+    | { mainRssBytes: number; rendererRssBytes: number | null };
+  /** Local-only diagnostic capture on a new main-process soft/hard memory level. */
+  captureMemoryReport?: (snapshot: {
+    mainRssBytes: number;
+    rendererRssBytes: number | null;
+    level: "soft" | "hard";
+  }) => void;
 }
 
 function readAllowMcpStdio(configFile: string): boolean {
@@ -4286,6 +4296,8 @@ export function registerIpcHandlers(
     sourceIndex,
     logDownload,
     dataLifecycle,
+    memoryUsage: options.processMemoryUsage,
+    captureMemoryReport: options.captureMemoryReport,
     cases,
     audit,
     registry,
