@@ -49,6 +49,7 @@ const LIFECYCLE_KINDS: readonly LifecycleKind[] = [
 ];
 
 const MANUAL_CLEANUP_KINDS: readonly DataLifecycleManualCleanupKind[] = [
+  "attachments",
   "repository-clones",
   "source-index",
   "reports",
@@ -591,6 +592,84 @@ export function createManagedTreeAggregateLifecycleAdapter(options: {
       };
     },
   });
+}
+
+export function createAttachmentLifecycleAdapter(options: {
+  root: string;
+  protectedDirectories(): ReadonlySet<string>;
+  receiptRoot: string;
+}): LifecycleAdapter {
+  const scan = (): Map<string, { resource: HostLifecycleResource; path: string }> => {
+    const configuredRoot = path.resolve(options.root);
+    if (!fs.existsSync(configuredRoot)) return new Map();
+    const rootStat = fs.lstatSync(configuredRoot);
+    const root = fs.realpathSync(configuredRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory())
+      throw new Error("attachments lifecycle root is not trusted");
+    const protectedDirectories = new Set(
+      [...options.protectedDirectories()].map((directory) => path.resolve(directory)),
+    );
+    const resources = new Map<string, { resource: HostLifecycleResource; path: string }>();
+    for (const name of fs.readdirSync(root).sort()) {
+      if (!name.startsWith("jira-log-download-")) continue;
+      const target = path.join(root, name);
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink() || !stat.isDirectory())
+        throw new Error("attachment artifact is not a trusted directory");
+      const realTarget = fs.realpathSync(target);
+      if (path.dirname(realTarget) !== root) throw new Error("attachment artifact escaped root");
+      const state = treeState(realTarget);
+      const id = `attachments:${hash(name)}`;
+      const isProtected = protectedDirectories.has(realTarget);
+      resources.set(id, {
+        path: realTarget,
+        resource: {
+          id,
+          kind: "attachments",
+          bytes: state.bytes,
+          createdAt: new Date(state.oldestCreatedAtMs).toISOString(),
+          lastAccessedAt: new Date(state.newestModifiedAtMs).toISOString(),
+          managed: !isProtected,
+          recovery: "rebuildable",
+          metadata: {
+            byteEstimateBasis: "filesystem-bytes",
+            lifecycleFingerprint: state.fingerprint,
+            lifecycleRootIdentity: `${rootStat.dev}:${rootStat.ino}`,
+            protection: isProtected ? "task-referenced" : "cleanup-eligible",
+          },
+        },
+      });
+    }
+    return resources;
+  };
+  return {
+    kinds: ["attachments"],
+    inventory: { listResources: async () => [...scan().values()].map((entry) => entry.resource) },
+    erasure: {
+      async assertErasable(targets): Promise<void> {
+        if (targets.some((target) => target.metadata?.protection !== "cleanup-eligible"))
+          throw new Error("task-referenced attachment artifacts are protected");
+      },
+      async erase(target, idempotencyKey): Promise<void> {
+        const receipt = path.join(options.receiptRoot, `${hash(idempotencyKey)}.json`);
+        if (fs.existsSync(receipt)) return;
+        const current = scan().get(target.id);
+        if (!current || current.resource.metadata?.protection !== "cleanup-eligible")
+          throw new Error("attachment artifact is no longer cleanup-eligible");
+        if (
+          current.resource.metadata?.lifecycleFingerprint !== target.metadata?.lifecycleFingerprint
+        )
+          throw new Error("attachment artifact generation changed");
+        const tombstone = path.join(
+          path.dirname(current.path),
+          `.attachment-cleanup-${process.pid}-${crypto.randomUUID()}`,
+        );
+        fs.renameSync(current.path, tombstone);
+        fs.rmSync(tombstone, { recursive: true, force: true });
+        atomicJson(receipt, { targetId: target.id, idempotencyKey });
+      },
+    },
+  };
 }
 
 export function createLogicalAggregateLifecycleAdapter(options: {

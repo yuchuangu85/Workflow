@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as lifecycleCore from "../../data-lifecycle/src";
 import {
   composeLifecycleHosts,
+  createAttachmentLifecycleAdapter,
   createDataLifecycleRuntime,
   createLogicalAggregateLifecycleAdapter,
   createManagedTreeAggregateLifecycleAdapter,
@@ -140,6 +141,36 @@ describe("aggregate lifecycle adapters", () => {
     });
     const serialized = JSON.stringify(summary);
     expect(serialized).not.toMatch(/private-config|private-url|config\.json|mcp-servers/);
+  });
+
+  it("cleans only orphan attachment artifacts and preserves task-referenced directories", async () => {
+    const root = temporaryRoot("workflow-attachment-cleanup-");
+    const active = path.join(root, "jira-log-download-active");
+    const orphan = path.join(root, "jira-log-download-orphan");
+    fs.mkdirSync(active, { mode: 0o700 });
+    fs.mkdirSync(orphan, { mode: 0o700 });
+    fs.writeFileSync(path.join(active, "active.log"), "active");
+    fs.writeFileSync(path.join(orphan, "orphan.log"), "orphan");
+    const adapter = createAttachmentLifecycleAdapter({
+      root,
+      receiptRoot: temporaryRoot("workflow-attachment-receipts-"),
+      protectedDirectories: () => new Set([fs.realpathSync(active)]),
+    });
+    const { lifecycle } = runtime([adapter]);
+    const preview = await lifecycle.manualCleanupPreview();
+    expect(preview.inventory).toHaveLength(1);
+    expect(preview.inventory[0]).toMatchObject({ kind: "attachments", recovery: "rebuildable" });
+
+    await expect(
+      lifecycle.confirmManualCleanup({
+        inventoryDigest: preview.inventoryDigest,
+        handles: [preview.inventory[0]!.handle],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toMatchObject({ status: "completed", erasedCount: 1 });
+    expect(fs.existsSync(orphan)).toBe(false);
+    expect(fs.existsSync(active)).toBe(true);
   });
 
   it("summarizes app-owned attachment artifacts while keeping paths opaque", async () => {

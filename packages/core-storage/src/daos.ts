@@ -401,6 +401,12 @@ export class TaskDao {
       .prepare("SELECT * FROM task_session ORDER BY updated_at DESC LIMIT ?")
       .all(limit) as unknown as TaskSessionRow[];
   }
+
+  lifecycleArtifactOutputs(): Array<Pick<TaskSessionRow, "id" | "output_json">> {
+    return this.db
+      .prepare("SELECT id, output_json FROM task_session WHERE output_json LIKE '%_logArtifact%' ORDER BY id")
+      .all() as unknown as Array<Pick<TaskSessionRow, "id" | "output_json">>;
+  }
 }
 
 const MAX_TASK_LOG_QUERY_LIMIT = 100;

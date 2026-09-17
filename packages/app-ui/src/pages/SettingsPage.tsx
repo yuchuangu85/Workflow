@@ -1343,7 +1343,7 @@ export function SettingsPage({
 
           <div className="settings-view-heading">
             <h4>应用托管数据清理</h4>
-            <p>仅列出应用托管的诊断包、仓库缓存、源码索引和默认报告目录。用户配置的本地源码目录和外部报告目录不会出现在此处。</p>
+            <p>仅列出应用托管的自动下载附件、诊断包、仓库缓存、源码索引和默认报告目录。用户配置的本地源码目录和外部报告目录不会出现在此处。</p>
           </div>
           {manualCleanupPreview ? (
             <div className="settings-card-footer">

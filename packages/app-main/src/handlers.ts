@@ -115,11 +115,11 @@ import {
 import { createApplicationScheduler } from "./scheduler-runtime";
 import {
   composeLifecycleHosts,
+  createAttachmentLifecycleAdapter,
   createCasesLifecycleAdapter,
   createDataLifecycleRuntime,
   createFileLifecycleHost,
   createLogicalAggregateLifecycleAdapter,
-  createManagedTreeAggregateLifecycleAdapter,
   createPreferencesLifecycleAdapter,
   createSourceIndexLifecycleAdapter,
 } from "./data-lifecycle-runtime";
@@ -4236,9 +4236,38 @@ export function registerIpcHandlers(
     },
   });
   const attachmentRoot = path.join(paths.root, "attachments");
-  const attachmentLifecycle = createManagedTreeAggregateLifecycleAdapter({
-    kind: "attachments",
+  const attachmentLifecycle = createAttachmentLifecycleAdapter({
     root: attachmentRoot,
+    receiptRoot: path.join(paths.root, "lifecycle-idempotency", "attachments"),
+    protectedDirectories: () => {
+      const protectedDirectories = new Set<string>();
+      const protectAll = (): void => {
+        if (!fs.existsSync(attachmentRoot)) return;
+        for (const name of fs.readdirSync(attachmentRoot)) {
+          const candidate = path.join(attachmentRoot, name);
+          try {
+            const stat = fs.lstatSync(candidate);
+            if (!stat.isSymbolicLink() && stat.isDirectory())
+              protectedDirectories.add(fs.realpathSync(candidate));
+          } catch {
+            // Unreadable entries remain unavailable to cleanup inventory.
+          }
+        }
+      };
+      for (const row of taskDao.lifecycleArtifactOutputs()) {
+        try {
+          const output = JSON.parse(row.output_json ?? "{}") as {
+            _logArtifact?: { directory?: unknown };
+          };
+          if (typeof output._logArtifact?.directory === "string")
+            protectedDirectories.add(path.resolve(output._logArtifact.directory));
+          else if (output._logArtifact !== undefined) protectAll();
+        } catch {
+          protectAll();
+        }
+      }
+      return protectedDirectories;
+    },
   });
   const ticketLifecycle = createLogicalAggregateLifecycleAdapter({
     kind: "tickets",
