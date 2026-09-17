@@ -236,7 +236,7 @@ interface IpcError {
 | dataLifecycle.workspaceCleanup.confirm | `{ planId, itemIds, confirmed: true }`         | cleanup result                                                       | 重验任务状态、托管归属、路径边界和 inventory。                                |
 | dataLifecycle.workspaceCleanup.cancel  | `{ planId }`                                   | cleanup result                                                       | 取消 workspace pending-cleanup plan。                                         |
 
-`tickets`、`audit`、`preferences` 的通用 lifecycle 接线当前是 inventory-only。attachments 仅允许清理未被持久化任务引用的应用私有 artifact；task-referenced 目录保持 protected。任何 generic selected erasure 只要选择这些 aggregate（包括 preview 会排除的 protected 分组），以及任何 generic erase-all 请求只要在完整 inventory 中发现任一 inventory-only resource，都必须在创建 erasure plan 或写入 journal、backup、audit、erase 前整体拒绝。cases 删除仍只能通过 `case.cleanup.create` → `case.cleanup.confirm` 委托 CaseDao exact-plan 流程；cases selected cleanup-eligible bridge 已实现；其余对象以及 cases protected/erase-all bridge 尚未实现。
+`tickets`、`audit` 的通用 lifecycle 接线当前是 inventory-only。preferences 只允许在完整备份后删除精确 allowlist 文件，并以 generation 复验和 tombstone rollback 保证一致性。attachments 仅允许清理未被持久化任务引用的应用私有 artifact；task-referenced 目录保持 protected。任何 generic selected erasure 只要选择这些 aggregate（包括 preview 会排除的 protected 分组），以及任何 generic erase-all 请求只要在完整 inventory 中发现任一 inventory-only resource，都必须在创建 erasure plan 或写入 journal、backup、audit、erase 前整体拒绝。cases 删除仍只能通过 `case.cleanup.create` → `case.cleanup.confirm` 委托 CaseDao exact-plan 流程；cases selected cleanup-eligible bridge 已实现；其余对象以及 cases protected/erase-all bridge 尚未实现。
 
 ---
 

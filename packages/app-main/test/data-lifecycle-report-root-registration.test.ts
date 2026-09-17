@@ -53,8 +53,8 @@ describe("production report lifecycle wiring", () => {
       inventoryDigest: string;
       inventory: Array<{ handle: string; kind: string; bytes: number }>;
     };
-    expect(preview).toMatchObject({ candidateCount: 1, totalBytes: 5 });
-    expect(preview.inventory).toMatchObject([{ kind: "reports", bytes: 5 }]);
+    const reportCandidate = preview.inventory.find((item) => item.kind === "reports");
+    expect(reportCandidate).toMatchObject({ kind: "reports", bytes: 5 });
     expect(JSON.stringify(preview)).not.toContain("MX-100");
     expect(JSON.stringify(preview)).not.toContain("customer-report");
     expect(JSON.stringify(preview)).not.toContain(root);
@@ -62,7 +62,7 @@ describe("production report lifecycle wiring", () => {
     await expect(
       registered.get("dataLifecycle.manualCleanup.confirm")?.({}, {
         inventoryDigest: preview.inventoryDigest,
-        handles: [preview.inventory[0]!.handle],
+        handles: [reportCandidate!.handle],
         confirmed: true,
       }),
     ).resolves.toEqual({ status: "completed", erasedCount: 1, totalBytes: 5 });
@@ -104,7 +104,8 @@ describe("production report lifecycle wiring", () => {
       inventoryDigest: string;
       inventory: Array<{ handle: string; kind: string }>;
     };
-    expect(preview.inventory).toMatchObject([{ kind: "reports" }]);
+    const reportCandidate = preview.inventory.find((item) => item.kind === "reports");
+    expect(reportCandidate).toBeDefined();
 
     const replacedRoot = path.join(home, "reports-before-replacement");
     fs.renameSync(paths.reports, replacedRoot);
@@ -114,7 +115,7 @@ describe("production report lifecycle wiring", () => {
     await expect(
       registered.get("dataLifecycle.manualCleanup.confirm")?.({}, {
         inventoryDigest: preview.inventoryDigest,
-        handles: [preview.inventory[0]!.handle],
+        handles: [reportCandidate!.handle],
         confirmed: true,
       }),
     ).rejects.toThrow("手动清理清单已变化");

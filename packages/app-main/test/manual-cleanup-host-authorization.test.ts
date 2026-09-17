@@ -55,12 +55,13 @@ async function previewAndRequest(invoke: (channel: string, payload?: unknown) =>
     inventoryDigest: string;
     inventory: Array<{ handle: string; kind: string; bytes: number }>;
   };
-  expect(preview.inventory).toHaveLength(1);
+  const reportCandidate = preview.inventory.find((item) => item.kind === "reports");
+  expect(reportCandidate).toBeDefined();
   return {
     preview,
     request: {
       inventoryDigest: preview.inventoryDigest,
-      handles: [preview.inventory[0]!.handle],
+      handles: [reportCandidate!.handle],
       confirmed: true,
     },
   };

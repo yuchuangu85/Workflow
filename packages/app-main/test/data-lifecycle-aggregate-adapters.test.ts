@@ -268,6 +268,36 @@ describe("aggregate lifecycle adapters", () => {
     },
   );
 
+  it("backs up and atomically removes only allowlisted preference files", async () => {
+    const root = temporaryRoot("workflow-preferences-cleanup-");
+    fs.writeFileSync(path.join(root, "config.json"), "config");
+    fs.writeFileSync(path.join(root, "mcp-servers.json"), "mcp");
+    fs.writeFileSync(path.join(root, "keep.txt"), "keep");
+    const backup = vi.fn(async () => undefined);
+    const adapter = createPreferencesLifecycleAdapter({
+      root,
+      relativeFiles: ["config.json", "mcp-servers.json"],
+      receiptRoot: temporaryRoot("workflow-preferences-cleanup-receipts-"),
+      backup: { createBackup: backup },
+    });
+    const { lifecycle } = runtime([adapter]);
+    const preview = await lifecycle.manualCleanupPreview();
+    const candidate = preview.inventory.find((item) => item.kind === "preferences")!;
+
+    await expect(
+      lifecycle.confirmManualCleanup({
+        inventoryDigest: preview.inventoryDigest,
+        handles: [candidate.handle],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toMatchObject({ status: "completed", erasedCount: 1 });
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(path.join(root, "config.json"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "mcp-servers.json"))).toBe(false);
+    expect(fs.readFileSync(path.join(root, "keep.txt"), "utf8")).toBe("keep");
+  });
+
   it("changes preferences generation when same-size content changes with restored mtime", async () => {
     const root = temporaryRoot("workflow-preferences-generation-");
     const file = path.join(root, "config.json");

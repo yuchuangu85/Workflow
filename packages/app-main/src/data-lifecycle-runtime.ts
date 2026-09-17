@@ -54,6 +54,7 @@ const MANUAL_CLEANUP_KINDS: readonly DataLifecycleManualCleanupKind[] = [
   "source-index",
   "reports",
   "diagnostics",
+  "preferences",
 ];
 
 export interface HostLifecycleResource {
@@ -689,12 +690,14 @@ export function createLogicalAggregateLifecycleAdapter(options: {
 export function createPreferencesLifecycleAdapter(options: {
   root: string;
   relativeFiles: readonly string[];
+  backup?: LifecycleExecutionPorts["backup"];
+  receiptRoot?: string;
 }): LifecycleAdapter {
   const sameIdentity = (left: fs.Stats, right: fs.Stats): boolean =>
     left.dev === right.dev && left.ino === right.ino;
   const sameSnapshot = (left: fs.Stats, right: fs.Stats): boolean =>
     sameIdentity(left, right) && left.size === right.size && left.mtimeMs === right.mtimeMs;
-  return createAggregateLifecycleAdapter({
+  const adapter = createAggregateLifecycleAdapter({
     kind: "preferences",
     byteEstimateBasis: "filesystem-bytes",
     inventory: async () => {
@@ -810,6 +813,69 @@ export function createPreferencesLifecycleAdapter(options: {
       };
     },
   });
+  if (!options.backup || !options.receiptRoot) return adapter;
+  return {
+    ...adapter,
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        return (await adapter.inventory.listResources()).map((resource) => ({
+          ...resource,
+          managed: true,
+          recovery: "backup" as const,
+        }));
+      },
+    },
+    backup: options.backup,
+    erasure: {
+      async assertErasable(targets): Promise<void> {
+        if (targets.some((target) => target.kind !== "preferences"))
+          throw new Error("preferences lifecycle target is invalid");
+      },
+      async erase(target, idempotencyKey): Promise<void> {
+        const receipt = path.join(options.receiptRoot!, `${hash(idempotencyKey)}.json`);
+        if (fs.existsSync(receipt)) return;
+        const root = await fs.promises.realpath(path.resolve(options.root));
+        const tombstone = path.join(root, `.preferences-cleanup-${hash(idempotencyKey)}`);
+        if (fs.existsSync(tombstone)) {
+          const stat = fs.lstatSync(tombstone);
+          if (stat.isSymbolicLink() || !stat.isDirectory())
+            throw new Error("preferences cleanup tombstone is invalid");
+          fs.rmSync(tombstone, { recursive: true, force: true });
+          atomicJson(receipt, { targetId: target.id, idempotencyKey, recovered: true });
+          return;
+        }
+        const current = (await adapter.inventory.listResources())[0];
+        if (
+          !current ||
+          current.metadata?.lifecycleFingerprint !== target.metadata?.lifecycleFingerprint
+        )
+          throw new Error("preferences lifecycle generation changed");
+        fs.mkdirSync(tombstone, { mode: 0o700 });
+        const moved: Array<{ source: string; destination: string }> = [];
+        try {
+          for (const relativeFile of [...new Set(options.relativeFiles)].sort()) {
+            const source = path.resolve(root, relativeFile);
+            if (!fs.existsSync(source)) continue;
+            const stat = fs.lstatSync(source);
+            if (stat.isSymbolicLink() || !stat.isFile())
+              throw new Error(`preferences lifecycle file is not a regular file: ${relativeFile}`);
+            const destination = path.join(tombstone, relativeFile);
+            fs.renameSync(source, destination);
+            moved.push({ source, destination });
+          }
+        } catch (error) {
+          for (const entry of moved.reverse()) {
+            if (fs.existsSync(entry.destination) && !fs.existsSync(entry.source))
+              fs.renameSync(entry.destination, entry.source);
+          }
+          fs.rmSync(tombstone, { recursive: true, force: true });
+          throw error;
+        }
+        fs.rmSync(tombstone, { recursive: true, force: true });
+        atomicJson(receipt, { targetId: target.id, idempotencyKey });
+      },
+    },
+  };
 }
 
 export function createCasesLifecycleAdapter(options: {

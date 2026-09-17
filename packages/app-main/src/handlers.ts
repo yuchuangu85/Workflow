@@ -4280,6 +4280,23 @@ export function registerIpcHandlers(
   const preferencesLifecycle = createPreferencesLifecycleAdapter({
     root: paths.root,
     relativeFiles: ["config.json", "mcp-servers.json", "jira-mcp.json", "skills-state.json"],
+    receiptRoot: path.join(paths.root, "lifecycle-idempotency", "preferences"),
+    backup: {
+      async createBackup(_plan, idempotencyKey): Promise<void> {
+        const receipt = path.join(
+          paths.root,
+          "lifecycle-idempotency",
+          "preferences",
+          `${createHash("sha256").update(idempotencyKey).digest("hex")}.backup.json`,
+        );
+        if (fs.existsSync(receipt)) return;
+        const result = await dataBackup.export();
+        if (result.canceled || !result.path)
+          throw new Error("preferences lifecycle backup was cancelled");
+        fs.mkdirSync(path.dirname(receipt), { recursive: true });
+        fs.writeFileSync(receipt, JSON.stringify({ idempotencyKey, backupPath: result.path }), { mode: 0o600 });
+      },
+    },
   });
   const sourceIndexLifecycle = createSourceIndexLifecycleAdapter({
     listCurrent: () =>
