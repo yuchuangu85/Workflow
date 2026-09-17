@@ -24,8 +24,8 @@ function resource(
 }
 
 describe("data lifecycle policy", () => {
-  it("covers all eleven lifecycle classes with conservative defaults", () => {
-    expect(Object.keys(DEFAULT_DATA_LIFECYCLE_POLICY.rules)).toHaveLength(11);
+  it("covers all twelve lifecycle classes with conservative defaults", () => {
+    expect(Object.keys(DEFAULT_DATA_LIFECYCLE_POLICY.rules)).toHaveLength(12);
     expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.logs).toMatchObject({
       mode: "automatic",
       retentionDays: 7,
@@ -33,6 +33,10 @@ describe("data lifecycle policy", () => {
     });
     expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.reports.mode).toBe("permanent");
     expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules["source-index"]).toEqual({
+      mode: "manual",
+      recovery: "rebuildable",
+    });
+    expect(DEFAULT_DATA_LIFECYCLE_POLICY.rules.attachments).toEqual({
       mode: "manual",
       recovery: "rebuildable",
     });

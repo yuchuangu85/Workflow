@@ -23,6 +23,7 @@ export type LifecycleKind =
   | "logs"
   | "audit"
   | "tickets"
+  | "attachments"
   | "workspaces"
   | "repository-clones"
   | "source-index"
@@ -36,6 +37,7 @@ const LIFECYCLE_KINDS: readonly LifecycleKind[] = [
   "logs",
   "audit",
   "tickets",
+  "attachments",
   "workspaces",
   "repository-clones",
   "source-index",
@@ -500,7 +502,7 @@ export interface LifecycleAggregateSnapshot {
 }
 
 export function createAggregateLifecycleAdapter(options: {
-  kind: Extract<LifecycleKind, "audit" | "tickets" | "preferences">;
+  kind: Extract<LifecycleKind, "attachments" | "audit" | "tickets" | "preferences">;
   byteEstimateBasis: Extract<
     DataLifecycleStorageByteEstimateBasis,
     "filesystem-bytes" | "logical-bytes"
@@ -534,6 +536,34 @@ export function createAggregateLifecycleAdapter(options: {
       },
     },
   };
+}
+
+export function createManagedTreeAggregateLifecycleAdapter(options: {
+  kind: "attachments";
+  root: string;
+}): LifecycleAdapter {
+  return createAggregateLifecycleAdapter({
+    kind: options.kind,
+    byteEstimateBasis: "filesystem-bytes",
+    inventory: () => {
+      const configuredRoot = path.resolve(options.root);
+      if (!fs.existsSync(configuredRoot)) return null;
+      const rootStat = fs.lstatSync(configuredRoot);
+      const root = fs.realpathSync(configuredRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new Error(`${options.kind} lifecycle root is not a trusted directory`);
+      }
+      const state = treeState(root);
+      if (state.itemCount === 0) return null;
+      return {
+        itemCount: state.itemCount,
+        bytes: state.bytes,
+        oldestCreatedAt: new Date(state.oldestCreatedAtMs).toISOString(),
+        newestUpdatedAt: new Date(state.newestModifiedAtMs).toISOString(),
+        generationDigest: state.fingerprint,
+      };
+    },
+  });
 }
 
 export function createLogicalAggregateLifecycleAdapter(options: {
@@ -1691,7 +1721,9 @@ function assertCurrentManagedRoot(
 
 interface TreeState {
   bytes: number;
+  itemCount: number;
   fingerprint: string;
+  oldestCreatedAtMs: number;
   newestModifiedAtMs: number;
 }
 
@@ -1703,9 +1735,11 @@ function treeState(target: string): TreeState {
   if (stat.isFile()) {
     return {
       bytes: stat.size,
+      itemCount: 1,
       fingerprint: hash(
         `file:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
       ),
+      oldestCreatedAtMs: stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs,
       newestModifiedAtMs: stat.mtimeMs,
     };
   }
@@ -1718,10 +1752,15 @@ function treeState(target: string): TreeState {
     .map((child) => [child, treeState(path.join(target, child))] as const);
   return {
     bytes: children.reduce((total, [, child]) => total + child.bytes, 0),
+    itemCount: children.reduce((total, [, child]) => total + child.itemCount, 0),
     fingerprint: hash(
       `directory:${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${children
         .map(([name, child]) => `${name}:${child.fingerprint}`)
         .join("|")}`,
+    ),
+    oldestCreatedAtMs: Math.min(
+      stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs,
+      ...children.map(([, child]) => child.oldestCreatedAtMs),
     ),
     newestModifiedAtMs: Math.max(
       stat.mtimeMs,

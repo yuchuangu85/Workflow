@@ -7,6 +7,7 @@ import {
   composeLifecycleHosts,
   createDataLifecycleRuntime,
   createLogicalAggregateLifecycleAdapter,
+  createManagedTreeAggregateLifecycleAdapter,
   createPreferencesLifecycleAdapter,
   type HostLifecycleResource,
   type LifecycleExecutionPorts,
@@ -141,7 +142,26 @@ describe("aggregate lifecycle adapters", () => {
     expect(serialized).not.toMatch(/private-config|private-url|config\.json|mcp-servers/);
   });
 
-  it.each(["tickets", "audit", "preferences"] as const)(
+  it("summarizes app-owned attachment artifacts while keeping paths opaque", async () => {
+    const root = temporaryRoot("workflow-attachment-lifecycle-");
+    const artifact = path.join(root, "jira-log-download-owned");
+    fs.mkdirSync(artifact, { mode: 0o700 });
+    fs.writeFileSync(path.join(artifact, "a.log"), "fatal");
+    fs.writeFileSync(path.join(artifact, "b.txt"), "error");
+    const { lifecycle } = runtime([
+      createManagedTreeAggregateLifecycleAdapter({ kind: "attachments", root }),
+    ]);
+    const summary = await lifecycle.storageSummary(NOW);
+    expect(summary.categories.find((item) => item.kind === "attachments")).toMatchObject({
+      itemCount: 2,
+      totalBytes: 10,
+      protectedBytes: 10,
+      byteEstimateBasis: "filesystem-bytes",
+    });
+    expect(JSON.stringify(summary)).not.toMatch(/jira-log-download-owned|a\.log|b\.txt/);
+  });
+
+  it.each(["attachments", "tickets", "audit", "preferences"] as const)(
     "fails mixed selected erasure closed for inventory-only %s before any side effect",
     async (kind) => {
       const preferencesRoot = temporaryRoot("workflow-preferences-selected-");
@@ -152,7 +172,9 @@ describe("aggregate lifecycle adapters", () => {
               root: preferencesRoot,
               relativeFiles: ["config.json"],
             })
-          : logical(kind, "c".repeat(64));
+          : kind === "attachments"
+            ? createManagedTreeAggregateLifecycleAdapter({ kind, root: preferencesRoot })
+            : logical(kind, "c".repeat(64));
       const log: HostLifecycleResource = {
         id: "managed-log",
         kind: "logs",
@@ -178,7 +200,7 @@ describe("aggregate lifecycle adapters", () => {
     },
   );
 
-  it.each(["tickets", "audit", "preferences"] as const)(
+  it.each(["attachments", "tickets", "audit", "preferences"] as const)(
     "fails erase-all closed for inventory-only %s before any side effect",
     async (kind) => {
       const preferencesRoot = temporaryRoot("workflow-preferences-erase-all-");
@@ -189,7 +211,9 @@ describe("aggregate lifecycle adapters", () => {
               root: preferencesRoot,
               relativeFiles: ["config.json"],
             })
-          : logical(kind, "d".repeat(64));
+          : kind === "attachments"
+            ? createManagedTreeAggregateLifecycleAdapter({ kind, root: preferencesRoot })
+            : logical(kind, "d".repeat(64));
       const log: HostLifecycleResource = {
         id: "managed-log",
         kind: "logs",

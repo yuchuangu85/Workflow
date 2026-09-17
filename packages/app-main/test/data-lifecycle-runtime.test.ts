@@ -255,7 +255,7 @@ describe("data lifecycle storage summary", () => {
       automaticDeletableByteEstimateBasis: "filesystem-bytes",
       retainedOrProtectedByteEstimateBasis: "filesystem-bytes",
     });
-    expect(summary.categories).toHaveLength(11);
+    expect(summary.categories).toHaveLength(12);
 
     const serialized = JSON.stringify(summary);
     expect(serialized).not.toContain("secret-log-file");

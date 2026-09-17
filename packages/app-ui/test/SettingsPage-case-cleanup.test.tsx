@@ -26,6 +26,7 @@ const storageSummary: DataLifecycleStorageSummary = {
     { kind: "logs", itemCount: 2, totalBytes: 1536, retainedBytes: 512, protectedBytes: 0, automaticDeletableBytes: 1024 },
     { kind: "audit", itemCount: 1, totalBytes: 256, retainedBytes: 256, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "tickets", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "attachments", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "workspaces", itemCount: 1, totalBytes: 512, retainedBytes: 0, protectedBytes: 512, automaticDeletableBytes: 0 },
     { kind: "repository-clones", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "source-index", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },

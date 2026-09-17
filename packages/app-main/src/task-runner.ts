@@ -530,6 +530,8 @@ export interface TaskRuntimeDeps {
   downloadRoot: string;
   /** 可选的下载目录动态解析器；设置保存后无需重启即可应用于后续节点。 */
   downloadRootResolver?: () => string;
+  /** App-owned root for automatic private attachment artifacts. */
+  attachmentArtifactRoot?: string;
   /** Returns the active automatic attachment throughput ceiling, if configured. */
   attachmentDownloadBytesPerSecond?: () => number | undefined;
   /** Evaluates the current configured attachment-size admission budget in the host process. */
@@ -2045,6 +2047,9 @@ export class TaskRunner {
           const files = await downloadLogs(key, logIds, {
             jira: jira(),
             destRoot: this.downloadRoot(),
+            ...(this.deps.attachmentArtifactRoot === undefined
+              ? {}
+              : { artifactRoot: this.deps.attachmentArtifactRoot }),
             // N2 inventory is host-revalidated immediately before download. Preserve only its direct
             // log extension so N3 can discover the file without trusting a renderer-provided path.
             attachmentFileNames: Object.fromEntries(

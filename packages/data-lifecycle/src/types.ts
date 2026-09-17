@@ -2,6 +2,7 @@ export const DATA_KINDS = [
   "logs",
   "audit",
   "tickets",
+  "attachments",
   "workspaces",
   "repository-clones",
   "source-index",

@@ -45,13 +45,16 @@ describe("LogDownloader（S13）", () => {
   it("按单号目录落盘 + gz 自动解压", async () => {
     const jira = new JiraRestClient({ baseUrl: base, tokenProvider: async () => "t" });
     const dest = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-"));
-    const files = await downloadLogs("MX-1", ["1"], { jira, destRoot: dest });
+    const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mx-dl-artifacts-"));
+    const files = await downloadLogs("MX-1", ["1"], { jira, destRoot: dest, artifactRoot });
     expect(files.length).toBe(1);
     expect(files[0].endsWith(".log")).toBe(true);
     expect(fs.readFileSync(files[0], "utf8")).toContain("FATAL test");
     expect(path.basename(files[0]!)).toBe("1.log");
     expect(fs.existsSync(path.join(dest, "MX-1"))).toBe(false);
+    expect(path.dirname(files[0]!).startsWith(fs.realpathSync(artifactRoot) + path.sep)).toBe(true);
     fs.rmSync(path.dirname(files[0]!), { recursive: true, force: true });
+    fs.rmSync(artifactRoot, { recursive: true, force: true });
   });
 
   it("大小超限拒绝（E_PAYLOAD_TOO_LARGE）", async () => {

@@ -10,6 +10,7 @@ export const DEFAULT_DATA_LIFECYCLE_POLICY: DataLifecyclePolicy = {
     logs: { mode: "automatic", retentionDays: 7, maxBytes: 500 * 1024 * 1024 },
     audit: { mode: "manual", retentionDays: 0, requiresArchive: true },
     tickets: { mode: "permanent", retentionDays: 0 },
+    attachments: { mode: "manual", recovery: "rebuildable" },
     workspaces: { mode: "automatic", retentionDays: 30, softDelete: true },
     "repository-clones": { mode: "manual" },
     "source-index": { mode: "manual", recovery: "rebuildable" },
@@ -51,7 +52,11 @@ export function validateDataLifecyclePolicy(policy: DataLifecyclePolicy): void {
 }
 
 function validateRule(kind: DataKind, rule: RetentionRule): void {
-  if (rule.recovery !== undefined && rule.recovery !== "backup" && rule.recovery !== "rebuildable") {
+  if (
+    rule.recovery !== undefined &&
+    rule.recovery !== "backup" &&
+    rule.recovery !== "rebuildable"
+  ) {
     throw new Error(`${kind}.recovery is invalid`);
   }
   if (

@@ -119,6 +119,7 @@ import {
   createDataLifecycleRuntime,
   createFileLifecycleHost,
   createLogicalAggregateLifecycleAdapter,
+  createManagedTreeAggregateLifecycleAdapter,
   createPreferencesLifecycleAdapter,
   createSourceIndexLifecycleAdapter,
 } from "./data-lifecycle-runtime";
@@ -4154,6 +4155,11 @@ export function registerIpcHandlers(
   const casesLifecycle = createCasesLifecycleAdapter({
     inventory: (now, staleDays) => cases.lifecycleInventory(now, staleDays),
   });
+  const attachmentRoot = path.join(paths.root, "attachments");
+  const attachmentLifecycle = createManagedTreeAggregateLifecycleAdapter({
+    kind: "attachments",
+    root: attachmentRoot,
+  });
   const ticketLifecycle = createLogicalAggregateLifecycleAdapter({
     kind: "tickets",
     inventory: () => deps.tickets.lifecycleInventory(),
@@ -4181,6 +4187,7 @@ export function registerIpcHandlers(
     configFile,
     ...composeLifecycleHosts(dataLifecycleHost, [
       casesLifecycle,
+      attachmentLifecycle,
       ticketLifecycle,
       auditLifecycle,
       preferencesLifecycle,
@@ -4205,6 +4212,7 @@ export function registerIpcHandlers(
       workflow,
       downloadRoot: defaultDownloadRoot,
       downloadRootResolver,
+      attachmentArtifactRoot: attachmentRoot,
       attachmentDownloadBytesPerSecond: () =>
         dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
       attachmentDownloadBudget: (key, observedBytes) =>

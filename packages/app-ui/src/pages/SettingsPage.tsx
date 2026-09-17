@@ -45,6 +45,7 @@ const STORAGE_KIND_LABELS: Record<DataLifecycleStorageKind, string> = {
   logs: "日志",
   audit: "审计记录",
   tickets: "工单数据",
+  attachments: "自动下载附件",
   workspaces: "任务工作区",
   "repository-clones": "仓库副本",
   "source-index": "源码索引",

@@ -13,8 +13,10 @@ export interface LogDownloadOptions {
   jira: JiraRestClient & {
     downloadAttachmentStream?: (id: string) => Promise<Response>;
   };
-  /** Retained for call-site compatibility; automatic raw artifacts remain in private staging. */
+  /** Retained for call-site compatibility; manual downloads continue to use the configured root. */
   destRoot: string;
+  /** App-owned root for automatic private artifacts; omitted only by isolated legacy callers. */
+  artifactRoot?: string;
   maxBytes?: number;
   retries?: number;
   /** Canonical Jira attachment filenames keyed by attachment id; only direct log extensions are accepted. */
@@ -137,8 +139,18 @@ function targetFilename(id: string, names: LogDownloadOptions["attachmentFileNam
  * This deliberately avoids a path-based final rename whose parent could be swapped while a
  * provider request is in flight.
  */
-function createPrivateStagingDirectory(): string {
-  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "jira-log-download-"));
+function createPrivateStagingDirectory(artifactRoot?: string): string {
+  const configuredBase = artifactRoot === undefined ? os.tmpdir() : path.resolve(artifactRoot);
+  if (artifactRoot !== undefined) {
+    fs.mkdirSync(configuredBase, { recursive: true, mode: 0o700 });
+    const baseStat = fs.lstatSync(configuredBase);
+    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+      throw new TypedError("E_VALIDATION", "自动附件 artifact 根目录无效");
+    }
+    fs.chmodSync(configuredBase, 0o700);
+  }
+  const base = fs.realpathSync(configuredBase);
+  const staging = fs.mkdtempSync(path.join(base, "jira-log-download-"));
   fs.chmodSync(staging, 0o700);
   const stat = fs.lstatSync(staging);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -157,7 +169,7 @@ export async function downloadLogs(
   }
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024 * 1024;
   const throttle = transferThrottle(opts);
-  const staging = createPrivateStagingDirectory();
+  const staging = createPrivateStagingDirectory(opts.artifactRoot);
   const out: string[] = [];
   const seenIds = new Set<string>();
   let completed = false;
