@@ -116,10 +116,10 @@ import { createApplicationScheduler } from "./scheduler-runtime";
 import {
   composeLifecycleHosts,
   createAttachmentLifecycleAdapter,
+  createAuditLifecycleAdapter,
   createCasesLifecycleAdapter,
   createDataLifecycleRuntime,
   createFileLifecycleHost,
-  createLogicalAggregateLifecycleAdapter,
   createPreferencesLifecycleAdapter,
   createSourceIndexLifecycleAdapter,
   createTicketLifecycleAdapter,
@@ -4308,9 +4308,40 @@ export function registerIpcHandlers(
       },
     },
   });
-  const auditLifecycle = createLogicalAggregateLifecycleAdapter({
-    kind: "audit",
-    inventory: () => audit.lifecycleInventory(),
+  const auditLifecycleReceiptRoot = path.join(paths.root, "lifecycle-idempotency", "audit");
+  const auditLifecycle = createAuditLifecycleAdapter({
+    inventory: () => audit.lifecycleArchiveSnapshot(),
+    backup: {
+      async createBackup(_plan, idempotencyKey): Promise<void> {
+        const receipt = path.join(
+          auditLifecycleReceiptRoot,
+          `${createHash("sha256").update(idempotencyKey).digest("hex")}.backup.json`,
+        );
+        if (fs.existsSync(receipt)) return;
+        const result = await dataBackup.export();
+        if (result.canceled || !result.path)
+          throw new Error("audit lifecycle backup was cancelled");
+        fs.mkdirSync(auditLifecycleReceiptRoot, { recursive: true });
+        fs.writeFileSync(receipt, JSON.stringify({ idempotencyKey, backupPath: result.path }), {
+          mode: 0o600,
+        });
+      },
+    },
+    erasure: {
+      async assertErasable(targets): Promise<void> {
+        if (targets.some((target) => target.kind !== "audit"))
+          throw new Error("audit lifecycle target is invalid");
+      },
+      async erase(target, idempotencyKey): Promise<void> {
+        const highWatermark = Number(target.metadata?.lifecycleHighWatermark);
+        audit.archiveLifecycleInventory({
+          highWatermark,
+          inventoryDigest: target.metadata?.lifecycleFingerprint ?? "",
+          archiveRoot: path.join(paths.root, "audit-archives"),
+          idempotencyKey,
+        });
+      },
+    },
   });
   const preferencesLifecycle = createPreferencesLifecycleAdapter({
     root: paths.root,

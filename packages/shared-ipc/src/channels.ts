@@ -261,7 +261,14 @@ export interface DataLifecycleStorageSummary {
 }
 
 export type DataLifecycleManualCleanupKind =
-  "attachments" | "repository-clones" | "source-index" | "tickets" | "reports" | "diagnostics" | "preferences";
+  | "attachments"
+  | "audit"
+  | "repository-clones"
+  | "source-index"
+  | "tickets"
+  | "reports"
+  | "diagnostics"
+  | "preferences";
 
 /** Opaque handles identify a current exact-inventory entry without disclosing its filesystem name. */
 export type DataLifecycleRecoveryMode = "backup" | "rebuildable";

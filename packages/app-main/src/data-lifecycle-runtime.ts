@@ -9,6 +9,7 @@ import type {
   LoggingConfig,
 } from "@jira/core-config";
 import type {
+  AuditLifecycleArchiveSnapshot,
   CaseLifecycleInventory,
   LogicalLifecycleInventory,
   TicketLifecycleInventory,
@@ -55,6 +56,7 @@ const LIFECYCLE_KINDS: readonly LifecycleKind[] = [
 
 const MANUAL_CLEANUP_KINDS: readonly DataLifecycleManualCleanupKind[] = [
   "attachments",
+  "audit",
   "repository-clones",
   "source-index",
   "tickets",
@@ -918,6 +920,43 @@ export function createCasesLifecycleAdapter(options: {
             protection: group.protection,
           },
         }));
+      },
+    },
+  };
+}
+
+export function createAuditLifecycleAdapter(options: {
+  inventory(): Promise<AuditLifecycleArchiveSnapshot | null>;
+  backup: LifecycleExecutionPorts["backup"];
+  erasure: LifecycleExecutionPorts["erasure"];
+}): LifecycleAdapter {
+  return {
+    kinds: ["audit"],
+    backup: options.backup,
+    erasure: options.erasure,
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        const inventory = await options.inventory();
+        if (!inventory) return [];
+        return [
+          {
+            id: `audit:${hash("audit-lifecycle-v1\0archive-prefix")}`,
+            kind: "audit",
+            bytes: inventory.logicalBytes,
+            createdAt: inventory.oldestCreatedAt,
+            lastAccessedAt: inventory.newestUpdatedAt,
+            managed: true,
+            recovery: "backup",
+            metadata: {
+              aggregateItemCount: String(inventory.itemCount),
+              byteEstimateBasis: "logical-bytes",
+              lifecycleIdentity: "audit:archive-prefix",
+              lifecycleGeneration: inventory.generationDigest,
+              lifecycleFingerprint: inventory.generationDigest,
+              lifecycleHighWatermark: String(inventory.highWatermark),
+            },
+          },
+        ];
       },
     },
   };

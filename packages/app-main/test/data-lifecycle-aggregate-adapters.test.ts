@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as lifecycleCore from "../../data-lifecycle/src";
 import {
   composeLifecycleHosts,
+  createAuditLifecycleAdapter,
   createAttachmentLifecycleAdapter,
   createDataLifecycleRuntime,
   createLogicalAggregateLifecycleAdapter,
@@ -268,6 +269,40 @@ describe("aggregate lifecycle adapters", () => {
       expect(base.effects).toEqual({ journal: 0, backup: 0, audit: 0, erase: 0 });
     },
   );
+
+  it("routes audit cleanup through backup and exact archive erasure", async () => {
+    const backup = vi.fn(async () => undefined);
+    const erase = vi.fn(async () => undefined);
+    const adapter = createAuditLifecycleAdapter({
+      inventory: async () => ({
+        itemCount: 2,
+        logicalBytes: 200,
+        oldestCreatedAt: OLD,
+        newestUpdatedAt: NOW.toISOString(),
+        generationDigest: "e".repeat(64),
+        highWatermark: 2,
+      }),
+      backup: { createBackup: backup },
+      erasure: { erase },
+    });
+    const { lifecycle } = runtime([adapter]);
+    const preview = await lifecycle.manualCleanupPreview();
+    const candidate = preview.inventory.find((item) => item.kind === "audit")!;
+    await lifecycle.confirmManualCleanup({
+      inventoryDigest: preview.inventoryDigest,
+      handles: [candidate.handle],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    });
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(erase).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "audit",
+        metadata: expect.objectContaining({ lifecycleHighWatermark: "2" }),
+      }),
+      expect.any(String),
+    );
+  });
 
   it("routes cleanup-eligible tickets through backup while protected tickets stay fail-closed", async () => {
     const backup = vi.fn(async () => undefined);

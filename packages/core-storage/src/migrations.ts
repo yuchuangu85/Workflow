@@ -254,4 +254,15 @@ export const MIGRATIONS: string[] = [
     "  completed_at TEXT NOT NULL",
     ");",
   ].join("\n"),
+  // v12：audit lifecycle archive receipt。
+  [
+    "CREATE TABLE audit_archive_receipt (",
+    "  idempotency_key TEXT PRIMARY KEY,",
+    "  inventory_digest TEXT NOT NULL,",
+    "  high_watermark INTEGER NOT NULL CHECK(high_watermark >= 0),",
+    "  archive_file TEXT NOT NULL,",
+    "  archived_count INTEGER NOT NULL CHECK(archived_count >= 0),",
+    "  completed_at TEXT NOT NULL",
+    ");",
+  ].join("\n"),
 ];

@@ -1,4 +1,7 @@
 // 审计写入器（主设计 §14.3）：只增不改（无更新/删除接口）、先脱敏再落库、按范围导出。
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { createLogger, redactObject } from "@jira/shared-telemetry";
 import type { SQLInputValue } from "node:sqlite";
 import type { AuditRow } from "./entities";
@@ -26,6 +29,16 @@ export interface AuditTimelinePage {
   nextCursor: number;
   /** Largest task-local audit id observed in this read. */
   highWatermark: number;
+}
+
+export interface AuditLifecycleArchiveSnapshot extends LogicalLifecycleInventory {
+  highWatermark: number;
+}
+
+export interface AuditLifecycleArchiveResult {
+  archivedCount: number;
+  archiveFile: string;
+  alreadyCompleted: boolean;
 }
 
 export class AuditWriter {
@@ -115,6 +128,99 @@ export class AuditWriter {
       return value;
     } finally {
       if (this.lifecycleScan?.revision === revision) this.lifecycleScan = undefined;
+    }
+  }
+
+  async lifecycleArchiveSnapshot(): Promise<AuditLifecycleArchiveSnapshot | null> {
+    const inventory = await this.lifecycleInventory();
+    if (!inventory) return null;
+    const row = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM audit_event").get() as {
+      id: number | bigint;
+    };
+    return { ...inventory, highWatermark: Number(row.id) };
+  }
+
+  archiveLifecycleInventory(input: {
+    highWatermark: number;
+    inventoryDigest: string;
+    archiveRoot: string;
+    idempotencyKey: string;
+    now?: string;
+  }): AuditLifecycleArchiveResult {
+    if (!Number.isSafeInteger(input.highWatermark) || input.highWatermark < 1)
+      throw new TypeError("audit highWatermark is invalid");
+    const completedAt = new Date(input.now ?? new Date().toISOString()).toISOString();
+    const existing = this.db
+      .prepare(
+        "SELECT archive_file, archived_count FROM audit_archive_receipt WHERE idempotency_key = ?",
+      )
+      .get(input.idempotencyKey) as { archive_file: string; archived_count: number } | undefined;
+    if (existing)
+      return {
+        archiveFile: existing.archive_file,
+        archivedCount: existing.archived_count,
+        alreadyCompleted: true,
+      };
+    fs.mkdirSync(input.archiveRoot, { recursive: true, mode: 0o700 });
+    const rootStat = fs.lstatSync(input.archiveRoot);
+    const root = fs.realpathSync(input.archiveRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory())
+      throw new Error("audit archive root is invalid");
+    const rows = this.db
+      .prepare("SELECT * FROM audit_event WHERE id <= ? ORDER BY id ASC")
+      .all(input.highWatermark) as unknown as AuditRow[];
+    const digest = createHash("sha256")
+      .update(rows.map((row) => JSON.stringify([String(row.id), JSON.stringify(row)])).join("\n"))
+      .digest("hex");
+    if (digest !== input.inventoryDigest) throw new Error("audit lifecycle inventory changed");
+    const archiveFile = path.join(
+      root,
+      `audit-${input.highWatermark}-${input.inventoryDigest}.jsonl`,
+    );
+    const temporary = `${archiveFile}.${process.pid}.tmp`;
+    const fd = fs.openSync(temporary, "wx", 0o600);
+    try {
+      for (const row of rows) fs.writeSync(fd, JSON.stringify(row) + "\n");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (fs.existsSync(archiveFile)) fs.rmSync(archiveFile);
+    fs.renameSync(temporary, archiveFile);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db
+        .prepare("SELECT * FROM audit_event WHERE id <= ? ORDER BY id ASC")
+        .all(input.highWatermark) as unknown as AuditRow[];
+      const currentDigest = createHash("sha256")
+        .update(
+          current.map((row) => JSON.stringify([String(row.id), JSON.stringify(row)])).join("\n"),
+        )
+        .digest("hex");
+      if (currentDigest !== input.inventoryDigest)
+        throw new Error("audit lifecycle inventory changed");
+      const deleted = Number(
+        this.db.prepare("DELETE FROM audit_event WHERE id <= ?").run(input.highWatermark).changes,
+      );
+      if (deleted !== rows.length) throw new Error("audit lifecycle delete count changed");
+      this.db
+        .prepare(
+          "INSERT INTO audit_archive_receipt (idempotency_key, inventory_digest, high_watermark, archive_file, archived_count, completed_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          input.idempotencyKey,
+          input.inventoryDigest,
+          input.highWatermark,
+          archiveFile,
+          deleted,
+          completedAt,
+        );
+      this.db.exec("COMMIT");
+      this.invalidateLifecycleInventory();
+      return { archiveFile, archivedCount: deleted, alreadyCompleted: false };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
   }
 

@@ -158,6 +158,27 @@ describe("logical lifecycle inventories", () => {
     expect(second!.generationDigest).not.toBe(first!.generationDigest);
   });
 
+  it("archives an exact audit prefix while preserving later rows and retrying idempotently", async () => {
+    const audit = new AuditWriter(database());
+    audit.append({ actor: "system", action: "first", payload: { value: 1 } });
+    audit.append({ actor: "system", action: "second", payload: { value: 2 } });
+    const snapshot = (await audit.lifecycleArchiveSnapshot())!;
+    audit.append({ actor: "system", action: "later", payload: { value: 3 } });
+    const archiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-audit-archive-"));
+    roots.push(archiveRoot);
+    const first = audit.archiveLifecycleInventory({
+      highWatermark: snapshot.highWatermark, inventoryDigest: snapshot.generationDigest,
+      archiveRoot, idempotencyKey: "audit-archive-1", now: "2026-09-17T00:00:00.000Z",
+    });
+    expect(first).toMatchObject({ archivedCount: 2, alreadyCompleted: false });
+    expect(fs.readFileSync(first.archiveFile, "utf8").trim().split("\n")).toHaveLength(2);
+    expect(audit.query({ limit: 10 }).map((row) => row.action)).toEqual(["later"]);
+    expect(audit.archiveLifecycleInventory({
+      highWatermark: snapshot.highWatermark, inventoryDigest: snapshot.generationDigest,
+      archiveRoot, idempotencyKey: "audit-archive-1", now: "2026-09-17T00:01:00.000Z",
+    })).toMatchObject({ archivedCount: 2, alreadyCompleted: true, archiveFile: first.archiveFile });
+  });
+
   it("supports explicit cache invalidation after an external database merge", async () => {
     const db = database();
     const tickets = new TicketDao(db);

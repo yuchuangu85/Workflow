@@ -11,7 +11,7 @@ import { TypedError } from "@jira/shared-ipc";
 const FORMAT = "mx-jira-agent-backup";
 const VERSION = 1;
 const ROOT_FILES = ["config.json", "mcp-servers.json", "jira-mcp.json", "skills-state.json"];
-const ROOT_DIRECTORIES = ["skills", "agents", "reports"];
+const ROOT_DIRECTORIES = ["skills", "agents", "reports", "audit-archives"];
 const DATABASE_FILE = "storage.db";
 const MANIFEST_FILE = "manifest.json";
 const IMPORT_STAGING_PREFIX = ".mx-data-backup-import-";

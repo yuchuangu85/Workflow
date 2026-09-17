@@ -157,7 +157,7 @@ describe("main.ts 装配（S21）", () => {
     const previewHandler = map.get("dataLifecycle.manualCleanup.preview") as (
       event: unknown,
       request: unknown,
-    ) => Promise<{ ok: true; data: { inventoryDigest: string; inventory: Array<{ handle: string }> } }>;
+    ) => Promise<{ ok: true; data: { inventoryDigest: string; inventory: Array<{ handle: string; kind: string }> } }>;
     const previewResponse = await previewHandler(trustedEvent, {
       kind: "req",
       requestId: "manual-cleanup-preview",
@@ -166,7 +166,8 @@ describe("main.ts 装配（S21）", () => {
       meta: { ts: Date.now() },
     });
     expect(previewResponse.ok).toBe(true);
-    const reportCandidate = previewResponse.data.inventory[0]!;
+    const reportCandidate = previewResponse.data.inventory.find((item) => item.kind === "reports")!;
+    expect(reportCandidate).toBeDefined();
     const showMessageBox = (electron.dialog as unknown as {
       showMessageBox: ReturnType<typeof vi.fn>;
     }).showMessageBox;
