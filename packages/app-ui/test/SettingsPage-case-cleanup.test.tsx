@@ -28,6 +28,7 @@ const storageSummary: DataLifecycleStorageSummary = {
     { kind: "tickets", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "workspaces", itemCount: 1, totalBytes: 512, retainedBytes: 0, protectedBytes: 512, automaticDeletableBytes: 0 },
     { kind: "repository-clones", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
+    { kind: "source-index", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "reports", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "cases", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
     { kind: "backups", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0 },
@@ -95,6 +96,36 @@ describe("设置 > 数据与隐私 > 存储用量", () => {
     expect(screen.getByRole("status", { name: "共 4 项，2.3 KB；自动可回收 1.0 KB。" })).toBeTruthy();
     expect(screen.queryByText(/private\/|secret-log-file|customer-report/i)).toBeNull();
     expect(invoke).toHaveBeenCalledWith("dataLifecycle.storageSummary", {});
+  });
+
+  it("按字节估算口径展示文件、案例逻辑大小和未知项，并抑制 mixed 汇总", async () => {
+    const mixedSummary: DataLifecycleStorageSummary = {
+      generatedAt: storageSummary.generatedAt,
+      categories: [
+        { kind: "logs", itemCount: 1, totalBytes: 1536, retainedBytes: 1536, protectedBytes: 0, automaticDeletableBytes: 0, byteEstimateBasis: "filesystem-bytes", automaticDeletableByteEstimateBasis: "filesystem-bytes", retainedOrProtectedByteEstimateBasis: "filesystem-bytes", unknownByteItemCount: 0 },
+        { kind: "cases", itemCount: 2, totalBytes: 4096, retainedBytes: 1024, protectedBytes: 3072, automaticDeletableBytes: 0, byteEstimateBasis: "logical-bytes", automaticDeletableByteEstimateBasis: "filesystem-bytes", retainedOrProtectedByteEstimateBasis: "logical-bytes", unknownByteItemCount: 0 },
+        { kind: "source-index", itemCount: 1, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0, byteEstimateBasis: "unknown", automaticDeletableByteEstimateBasis: "filesystem-bytes", retainedOrProtectedByteEstimateBasis: "unknown", unknownByteItemCount: 1 },
+        { kind: "tickets", itemCount: 0, totalBytes: 0, retainedBytes: 0, protectedBytes: 0, automaticDeletableBytes: 0, byteEstimateBasis: "filesystem-bytes", automaticDeletableByteEstimateBasis: "filesystem-bytes", retainedOrProtectedByteEstimateBasis: "filesystem-bytes", unknownByteItemCount: 0 },
+      ],
+      totals: { itemCount: 4, totalBytes: 5632, retainedBytes: 2560, protectedBytes: 3072, automaticDeletableBytes: 0, byteEstimateBasis: "mixed", automaticDeletableByteEstimateBasis: "filesystem-bytes", retainedOrProtectedByteEstimateBasis: "mixed", unknownByteItemCount: 1 },
+    };
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: mixedSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      if (channel === "case.cleanup.pending") return { ok: true, data: null };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    const table = await screen.findByRole("table", { name: "本地存储用量" });
+    expect(within(table).getByRole("row", { name: /日志 1 1\.5 KB 0 B 1\.5 KB/ })).toBeTruthy();
+    expect(within(table).getByRole("row", { name: /案例库 2 4\.0 KB（序列化逻辑大小） 0 B 4\.0 KB（序列化逻辑大小）/ })).toBeTruthy();
+    expect(within(table).getByRole("row", { name: /源码索引 1 大小未知 0 B 大小未知/ })).toBeTruthy();
+    expect(within(table).getByRole("row", { name: /工单数据 0 0 B 0 B 0 B/ })).toBeTruthy();
+    const aggregate = screen.getByRole("status", { name: "共 4 项；总量为混合口径，无法汇总；自动可回收 0 B。" });
+    expect(aggregate.textContent).not.toContain("5.5 KB");
   });
 });
 

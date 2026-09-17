@@ -827,6 +827,26 @@ export interface CaseCleanupPreview {
   eligibleCount: number;
 }
 
+export type CaseLifecycleProtection =
+  | "cleanup-eligible"
+  | "builtin"
+  | "active"
+  | "other-protected";
+
+export interface CaseLifecycleInventoryGroup {
+  protection: CaseLifecycleProtection;
+  itemCount: number;
+  logicalBytes: number;
+  oldestCreatedAt: string;
+  newestUpdatedAt: string;
+  generationDigest: string;
+}
+
+export interface CaseLifecycleInventory {
+  generationDigest: string;
+  groups: CaseLifecycleInventoryGroup[];
+}
+
 export interface CaseCleanupPlan extends CaseCleanupPreview {
   id: string;
   status: "pending" | "cancelled" | "completed";
@@ -1324,6 +1344,74 @@ export class CaseDao {
       Date.parse(checkedNow) - staleDays * 24 * 60 * 60 * 1000,
     ).toISOString();
     return this.cleanupPreviewAtCutoff(cutoffAt, staleDays);
+  }
+
+  /**
+   * Returns an aggregate lifecycle snapshot without exposing case IDs or case content. Logical
+   * bytes are the UTF-8 size of the canonical CaseSummary JSON, not SQLite file or reclaimable
+   * disk bytes. Cleanup eligibility is delegated to the same exact preview used by case.cleanup.
+   */
+  lifecycleInventory(now = new Date().toISOString(), staleDays = 180): CaseLifecycleInventory {
+    const checkedNow = requireTimestamp(now, "now");
+    requireInteger(staleDays, "staleDays", 1, 3650);
+    const eligible = new Set(
+      this.previewCleanup(checkedNow, staleDays).inventory.map((item) => item.id),
+    );
+    const rows = this.db
+      .prepare("SELECT * FROM case_summary ORDER BY id ASC")
+      .all() as unknown as CaseSummaryDbRow[];
+    const entries = rows.map((row) => {
+      const item = toCaseSummary(row);
+      const protection: CaseLifecycleProtection =
+        item.source === "builtin"
+          ? "builtin"
+          : item.status === "active"
+            ? "active"
+            : eligible.has(item.id)
+              ? "cleanup-eligible"
+              : "other-protected";
+      const canonical = JSON.stringify(item);
+      return {
+        id: item.id,
+        protection,
+        logicalBytes: Buffer.byteLength(canonical, "utf8"),
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        canonical,
+      };
+    });
+    const generationDigest = createHash("sha256")
+      .update(
+        entries.map((entry) => `${entry.protection}\0${entry.id}\0${entry.canonical}`).join("\n"),
+      )
+      .digest("hex");
+    const groups: CaseLifecycleInventoryGroup[] = [];
+    for (const protection of [
+      "cleanup-eligible",
+      "builtin",
+      "active",
+      "other-protected",
+    ] as const) {
+      const group = entries.filter((entry) => entry.protection === protection);
+      if (group.length === 0) continue;
+      groups.push({
+        protection,
+        itemCount: group.length,
+        logicalBytes: group.reduce((total, entry) => total + entry.logicalBytes, 0),
+        oldestCreatedAt: group.reduce(
+          (oldest, entry) => (entry.createdAt < oldest ? entry.createdAt : oldest),
+          group[0]!.createdAt,
+        ),
+        newestUpdatedAt: group.reduce(
+          (newest, entry) => (entry.updatedAt > newest ? entry.updatedAt : newest),
+          group[0]!.updatedAt,
+        ),
+        generationDigest: createHash("sha256")
+          .update(group.map((entry) => `${entry.id}\0${entry.canonical}`).join("\n"))
+          .digest("hex"),
+      });
+    }
+    return { generationDigest, groups };
   }
 
   createCleanupPlan(input: { id: string; now?: string; staleDays?: number }): CaseCleanupPlan {

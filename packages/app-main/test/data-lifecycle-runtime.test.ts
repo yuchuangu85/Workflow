@@ -234,6 +234,10 @@ describe("data lifecycle storage summary", () => {
       retainedBytes: 13,
       protectedBytes: 17,
       automaticDeletableBytes: 11,
+      byteEstimateBasis: "filesystem-bytes",
+      automaticDeletableByteEstimateBasis: "filesystem-bytes",
+      retainedOrProtectedByteEstimateBasis: "filesystem-bytes",
+      unknownByteItemCount: 0,
     });
     expect(byKind.logs).toMatchObject({
       itemCount: 1,
@@ -242,6 +246,13 @@ describe("data lifecycle storage summary", () => {
     });
     expect(byKind.reports).toMatchObject({ itemCount: 1, totalBytes: 13, retainedBytes: 13 });
     expect(byKind.workspaces).toMatchObject({ itemCount: 1, totalBytes: 17, protectedBytes: 17 });
+    expect(byKind.tickets).toMatchObject({
+      itemCount: 0,
+      totalBytes: 0,
+      byteEstimateBasis: "filesystem-bytes",
+      automaticDeletableByteEstimateBasis: "filesystem-bytes",
+      retainedOrProtectedByteEstimateBasis: "filesystem-bytes",
+    });
     expect(summary.categories).toHaveLength(11);
 
     const serialized = JSON.stringify(summary);

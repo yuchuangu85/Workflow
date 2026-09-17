@@ -8,11 +8,13 @@ import type {
   DataLifecycleConfig,
   LoggingConfig,
 } from "@jira/core-config";
+import type { CaseLifecycleInventory } from "@jira/core-storage";
 import type {
   DataLifecycleManualCleanupCandidate,
   DataLifecycleManualCleanupConfirmation,
   DataLifecycleManualCleanupKind,
   DataLifecycleManualCleanupPreview,
+  DataLifecycleStorageByteEstimateBasis,
   DataLifecycleStorageSummary,
 } from "@jira/shared-ipc";
 import { readAppConfig } from "./app-config-store";
@@ -197,31 +199,91 @@ interface RetentionPreview {
  * metadata, paths, timestamps, or filenames here: the summary is deliberately non-identifying.
  */
 export function summarizeLifecycleStorage(preview: RetentionPreview): DataLifecycleStorageSummary {
+  type BasisSetName = "total" | "automatic" | "retainedOrProtected";
+  type BasisSets = Record<BasisSetName, Set<DataLifecycleStorageByteEstimateBasis>>;
+  const basisSets = new Map<LifecycleKind, BasisSets>();
   const categories = new Map(
-    LIFECYCLE_KINDS.map((kind) => [
-      kind,
-      {
+    LIFECYCLE_KINDS.map((kind) => {
+      basisSets.set(kind, {
+        total: new Set(),
+        automatic: new Set(),
+        retainedOrProtected: new Set(),
+      });
+      return [
         kind,
-        itemCount: 0,
-        totalBytes: 0,
-        retainedBytes: 0,
-        protectedBytes: 0,
-        automaticDeletableBytes: 0,
-      },
-    ]),
+        {
+          kind,
+          itemCount: 0,
+          totalBytes: 0,
+          retainedBytes: 0,
+          protectedBytes: 0,
+          automaticDeletableBytes: 0,
+          byteEstimateBasis: "filesystem-bytes" as DataLifecycleStorageByteEstimateBasis,
+          automaticDeletableByteEstimateBasis:
+            "filesystem-bytes" as DataLifecycleStorageByteEstimateBasis,
+          retainedOrProtectedByteEstimateBasis:
+            "filesystem-bytes" as DataLifecycleStorageByteEstimateBasis,
+          unknownByteItemCount: 0,
+        },
+      ];
+    }),
   );
+
+  const summarizeBasis = (
+    values: ReadonlySet<DataLifecycleStorageByteEstimateBasis>,
+  ): DataLifecycleStorageByteEstimateBasis => {
+    if (values.size === 0) return "filesystem-bytes";
+    if (values.size === 1) return [...values][0]!;
+    return "mixed";
+  };
 
   for (const item of preview.items) {
     const category = categories.get(item.resource.kind);
     if (!category) throw new Error(`unknown lifecycle kind: ${item.resource.kind}`);
-    category.itemCount += 1;
+    const aggregateItemCount = Number(item.resource.metadata?.aggregateItemCount ?? 1);
+    const itemCount =
+      Number.isSafeInteger(aggregateItemCount) && aggregateItemCount > 0 ? aggregateItemCount : 1;
+    const basis =
+      item.resource.metadata?.byteEstimateBasis === "unknown" ||
+      item.resource.metadata?.byteEstimateBasis === "logical-bytes"
+        ? item.resource.metadata.byteEstimateBasis
+        : "filesystem-bytes";
+    const categoryBasisSets = basisSets.get(item.resource.kind)!;
+    category.itemCount += itemCount;
     category.totalBytes += item.resource.bytes;
-    if (item.decision === "retain") category.retainedBytes += item.resource.bytes;
-    else if (item.decision === "protected") category.protectedBytes += item.resource.bytes;
-    else if (item.automatic) category.automaticDeletableBytes += item.resource.bytes;
+    if (basis === "unknown") category.unknownByteItemCount += itemCount;
+    categoryBasisSets.total.add(basis);
+    if (item.decision === "retain") {
+      category.retainedBytes += item.resource.bytes;
+      categoryBasisSets.retainedOrProtected.add(basis);
+    } else if (item.decision === "protected") {
+      category.protectedBytes += item.resource.bytes;
+      categoryBasisSets.retainedOrProtected.add(basis);
+    } else if (item.automatic) {
+      category.automaticDeletableBytes += item.resource.bytes;
+      categoryBasisSets.automatic.add(basis);
+    }
   }
 
-  const categoryList = [...categories.values()];
+  const categoryList = [...categories.values()].map((category) => {
+    const categoryBasisSets = basisSets.get(category.kind)!;
+    return {
+      ...category,
+      byteEstimateBasis: summarizeBasis(categoryBasisSets.total),
+      automaticDeletableByteEstimateBasis: summarizeBasis(categoryBasisSets.automatic),
+      retainedOrProtectedByteEstimateBasis: summarizeBasis(categoryBasisSets.retainedOrProtected),
+    };
+  });
+  const totalBasisSets: BasisSets = {
+    total: new Set(),
+    automatic: new Set(),
+    retainedOrProtected: new Set(),
+  };
+  for (const categoryBasisSets of basisSets.values()) {
+    for (const name of ["total", "automatic", "retainedOrProtected"] as const) {
+      for (const basis of categoryBasisSets[name]) totalBasisSets[name].add(basis);
+    }
+  }
   const totals = categoryList.reduce(
     (total, category) => ({
       itemCount: total.itemCount + category.itemCount,
@@ -229,6 +291,10 @@ export function summarizeLifecycleStorage(preview: RetentionPreview): DataLifecy
       retainedBytes: total.retainedBytes + category.retainedBytes,
       protectedBytes: total.protectedBytes + category.protectedBytes,
       automaticDeletableBytes: total.automaticDeletableBytes + category.automaticDeletableBytes,
+      byteEstimateBasis: summarizeBasis(totalBasisSets.total),
+      automaticDeletableByteEstimateBasis: summarizeBasis(totalBasisSets.automatic),
+      retainedOrProtectedByteEstimateBasis: summarizeBasis(totalBasisSets.retainedOrProtected),
+      unknownByteItemCount: total.unknownByteItemCount + category.unknownByteItemCount,
     }),
     {
       itemCount: 0,
@@ -236,6 +302,12 @@ export function summarizeLifecycleStorage(preview: RetentionPreview): DataLifecy
       retainedBytes: 0,
       protectedBytes: 0,
       automaticDeletableBytes: 0,
+      byteEstimateBasis: "filesystem-bytes" as DataLifecycleStorageByteEstimateBasis,
+      automaticDeletableByteEstimateBasis:
+        "filesystem-bytes" as DataLifecycleStorageByteEstimateBasis,
+      retainedOrProtectedByteEstimateBasis:
+        "filesystem-bytes" as DataLifecycleStorageByteEstimateBasis,
+      unknownByteItemCount: 0,
     },
   );
 
@@ -342,6 +414,7 @@ export interface LifecycleExecutionPorts {
   };
   backup: { createBackup(plan: ErasurePlan, idempotencyKey: string): Promise<void> };
   erasure: {
+    assertErasable?(targets: readonly ErasurePreview["targets"][number][]): Promise<void>;
     erase(target: ErasurePreview["targets"][number], idempotencyKey: string): Promise<void>;
   };
   audit: {
@@ -364,11 +437,11 @@ export interface DataLifecycleRuntimeOptions extends LifecycleExecutionPorts {
   core?: LifecycleCore;
 }
 
-/** One non-filesystem lifecycle owner. Composition dispatches erase by stable lifecycle kind. */
+/** One non-filesystem lifecycle owner. Inventory-only adapters intentionally omit erasure. */
 export interface LifecycleAdapter {
   kinds: readonly LifecycleKind[];
   inventory: { listResources(): Promise<readonly HostLifecycleResource[]> };
-  erasure: LifecycleExecutionPorts["erasure"];
+  erasure?: LifecycleExecutionPorts["erasure"];
 }
 
 export function composeLifecycleHosts(
@@ -394,13 +467,59 @@ export function composeLifecycleHosts(
       },
     },
     erasure: {
+      async assertErasable(targets): Promise<void> {
+        for (const target of targets) {
+          const owner = owners.get(target.kind);
+          if (owner && !owner.erasure) {
+            throw new Error(`lifecycle adapter for ${target.kind} is inventory-only`);
+          }
+        }
+      },
       async erase(target, idempotencyKey): Promise<void> {
         const owner = owners.get(target.kind);
         if (owner) {
+          if (!owner.erasure) {
+            throw new Error(`lifecycle adapter for ${target.kind} is inventory-only`);
+          }
           await owner.erasure.erase(target, idempotencyKey);
           return;
         }
         await host.erasure.erase(target, idempotencyKey);
+      },
+    },
+  };
+}
+
+export function createCasesLifecycleAdapter(options: {
+  inventory(now?: string, staleDays?: number): CaseLifecycleInventory;
+  now?: () => Date;
+  staleDays?: number;
+}): LifecycleAdapter {
+  return {
+    kinds: ["cases"],
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        const inventory = options.inventory(
+          (options.now?.() ?? new Date()).toISOString(),
+          options.staleDays ?? 180,
+        );
+        return inventory.groups.map((group) => ({
+          id: `cases:${hash(`cases-lifecycle-v1\0${group.protection}`)}`,
+          kind: "cases" as const,
+          bytes: group.logicalBytes,
+          createdAt: group.oldestCreatedAt,
+          lastAccessedAt: group.newestUpdatedAt,
+          managed: group.protection === "cleanup-eligible",
+          recovery: "backup" as const,
+          metadata: {
+            aggregateItemCount: String(group.itemCount),
+            byteEstimateBasis: "logical-bytes",
+            lifecycleIdentity: `cases:${group.protection}`,
+            lifecycleGeneration: inventory.generationDigest,
+            lifecycleFingerprint: group.generationDigest,
+            protection: group.protection,
+          },
+        }));
       },
     },
   };
@@ -967,6 +1086,15 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
             throw new Error("manual cleanup conflict: contains unknown handles");
           }
           const selectedResources = resources as HostLifecycleResource[];
+          await options.erasure.assertErasable?.(
+            selectedResources.map((resource) => ({
+              id: resource.id,
+              kind: resource.kind,
+              bytes: resource.bytes,
+              ...(resource.recovery === undefined ? {} : { recovery: resource.recovery }),
+              ...(resource.metadata === undefined ? {} : { metadata: resource.metadata }),
+            })),
+          );
           const core = lifecycleCore();
           const configuration = safeConfiguration();
           if (configuration.configError) throw new Error(configuration.configError);
@@ -1233,10 +1361,27 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       const core = lifecycleCore();
       const configuration = safeConfiguration();
       if (configuration.configError) throw new Error(configuration.configError);
+      const resources = await protectedInventory();
+      const selectedIds = new Set(request.selectedIds ?? []);
+      const includesCases = resources.some(
+        (resource) =>
+          resource.kind === "cases" && (request.mode === "all" || selectedIds.has(resource.id)),
+      );
+      if (includesCases) {
+        throw new Error(
+          "generic erasure cannot include cases until it delegates through case.cleanup",
+        );
+      }
+      const preview = core.createErasurePreview({
+        mode: request.mode,
+        resources,
+        ...(request.selectedIds === undefined ? {} : { selectedIds: request.selectedIds }),
+      });
+      await options.erasure.assertErasable?.(preview.targets);
       const plan = core.createErasurePlan(
         {
           ...request,
-          resources: await protectedInventory(),
+          resources,
           requestedAt: request.requestedAt ?? timestamp(options),
         },
         configuration.policy,

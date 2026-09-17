@@ -7,6 +7,7 @@ import type {
   CaseCleanupPreviewResponse,
   DataLifecycleManualCleanupConfirmation,
   DataLifecycleManualCleanupPreview,
+  DataLifecycleStorageByteEstimateBasis,
   DataLifecycleStorageKind,
   DataLifecycleStorageSummary,
 } from "@jira/shared-ipc";
@@ -526,6 +527,32 @@ export function SettingsPage({
     if (size < 1024) return `${size} B`;
     if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
     return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const formatStorageEstimate = (
+    bytes: number,
+    basis: DataLifecycleStorageByteEstimateBasis | undefined,
+  ): string => {
+    if (basis === "unknown") return "大小未知";
+    if (basis === "mixed") return "混合口径，无法汇总";
+    const formatted = formatLogSize(bytes);
+    return basis === "logical-bytes" ? `${formatted}（序列化逻辑大小）` : formatted;
+  };
+
+  const storageSummaryText = (summary: DataLifecycleStorageSummary): string => {
+    const prefix = `共 ${summary.totals.itemCount} 项`;
+    const automatic = formatStorageEstimate(
+      summary.totals.automaticDeletableBytes,
+      summary.totals.automaticDeletableByteEstimateBasis ?? summary.totals.byteEstimateBasis,
+    );
+    if (summary.totals.byteEstimateBasis === "mixed") {
+      return `${prefix}；总量为混合口径，无法汇总；自动可回收 ${automatic}。`;
+    }
+    if (summary.totals.byteEstimateBasis === "unknown") {
+      return `${prefix}；总量未知；自动可回收 ${automatic}。`;
+    }
+    const total = formatStorageEstimate(summary.totals.totalBytes, summary.totals.byteEstimateBasis);
+    return `${prefix}，${total}；自动可回收 ${automatic}。`;
   };
 
   const exportDataBackup = async (): Promise<void> => {
@@ -1300,13 +1327,13 @@ export function SettingsPage({
           </div>
           {storageSummary ? (
             <div className="settings-card-footer">
-              <p className="settings-feedback" role="status" aria-label={`共 ${storageSummary.totals.itemCount} 项，${formatLogSize(storageSummary.totals.totalBytes)}；自动可回收 ${formatLogSize(storageSummary.totals.automaticDeletableBytes)}。`}>
-                共 {storageSummary.totals.itemCount} 项，{formatLogSize(storageSummary.totals.totalBytes)}；自动可回收 {formatLogSize(storageSummary.totals.automaticDeletableBytes)}。
+              <p className="settings-feedback" role="status" aria-label={storageSummaryText(storageSummary)}>
+                {storageSummaryText(storageSummary)}
               </p>
               <table aria-label="本地存储用量">
                 <thead><tr><th scope="col">类别</th><th scope="col">项目</th><th scope="col">总量</th><th scope="col">自动可回收</th><th scope="col">保留 / 保护</th></tr></thead>
                 <tbody>{storageSummary.categories.map((category) => (
-                  <tr key={category.kind}><th scope="row">{STORAGE_KIND_LABELS[category.kind]}</th><td>{category.itemCount}</td><td>{formatLogSize(category.totalBytes)}</td><td>{formatLogSize(category.automaticDeletableBytes)}</td><td>{formatLogSize(category.retainedBytes + category.protectedBytes)}</td></tr>
+                  <tr key={category.kind}><th scope="row">{STORAGE_KIND_LABELS[category.kind]}</th><td>{category.itemCount}</td><td>{formatStorageEstimate(category.totalBytes, category.byteEstimateBasis)}</td><td>{formatStorageEstimate(category.automaticDeletableBytes, category.automaticDeletableByteEstimateBasis ?? category.byteEstimateBasis)}</td><td>{formatStorageEstimate(category.retainedBytes + category.protectedBytes, category.retainedOrProtectedByteEstimateBasis ?? category.byteEstimateBasis)}</td></tr>
                 ))}</tbody>
               </table>
               <p className="muted">自动可回收只反映当前自动保留策略；现有可确认清理入口仍仅限下方工作区和案例流程。</p>

@@ -232,6 +232,10 @@ export type DataLifecycleStorageKind =
  * metadata are deliberately excluded so the storage screen cannot disclose local filesystem
  * layout.
  */
+export type DataLifecycleByteEstimateBasis = "filesystem-bytes" | "unknown";
+export type DataLifecycleStorageByteEstimateBasis =
+  DataLifecycleByteEstimateBasis | "logical-bytes" | "mixed";
+
 export interface DataLifecycleStorageCategory {
   kind: DataLifecycleStorageKind;
   itemCount: number;
@@ -239,6 +243,13 @@ export interface DataLifecycleStorageCategory {
   retainedBytes: number;
   protectedBytes: number;
   automaticDeletableBytes: number;
+  /** Describes what totalBytes measures; logical bytes are not filesystem reclaim estimates. */
+  byteEstimateBasis?: DataLifecycleStorageByteEstimateBasis;
+  /** Byte basis for automaticDeletableBytes; an empty subset is a known filesystem-byte zero. */
+  automaticDeletableByteEstimateBasis?: DataLifecycleStorageByteEstimateBasis;
+  /** Byte basis for retainedBytes + protectedBytes; an empty subset is a known filesystem-byte zero. */
+  retainedOrProtectedByteEstimateBasis?: DataLifecycleStorageByteEstimateBasis;
+  unknownByteItemCount?: number;
 }
 
 export interface DataLifecycleStorageSummary {
@@ -248,13 +259,9 @@ export interface DataLifecycleStorageSummary {
 }
 
 export type DataLifecycleManualCleanupKind =
-  | "repository-clones"
-  | "source-index"
-  | "reports"
-  | "diagnostics";
+  "repository-clones" | "source-index" | "reports" | "diagnostics";
 
 /** Opaque handles identify a current exact-inventory entry without disclosing its filesystem name. */
-export type DataLifecycleByteEstimateBasis = "filesystem-bytes" | "unknown";
 export type DataLifecycleRecoveryMode = "backup" | "rebuildable";
 
 export interface DataLifecycleManualCleanupCandidate {

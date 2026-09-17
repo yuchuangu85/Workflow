@@ -40,7 +40,7 @@
 ### 2.2 手动清理
 
 - 已实现：workspace 的 pending-cleanup plan，以及案例的“完整数据备份 → exact inventory plan → 显式确认/取消”流程。
-- 已实现：设置页「本地存储用量」按类别显示项目数、总量、保留/保护与自动可回收字节；IPC 只返回聚合数据，不含资源 ID、文件名或路径。
+- 已实现：设置页「本地存储用量」按类别显示项目数、总量、保留/保护与自动可回收估算；IPC 只返回聚合数据，不含资源 ID、文件名或路径。总量、自动可回收、保留/保护分别携带 byte-estimate basis：filesystem bytes、案例 canonical JSON 的 serialized logical bytes 或 unknown；空子集显示确定的 `0 B`，mixed 汇总不伪装成统一磁盘占用。
 - 已实现：应用托管的 diagnostics、repository-clones 与默认 reports root 可通过 opaque handle、绑定 generation fingerprint / root identity 的 exact-inventory digest、主机原生显式确认和备份进行选择性清理；Renderer 的 `confirmed` 不能授权删除，主进程会从 fresh preview 重建无路径 aggregate 后请求主机确认。inventory 会排除符号链接根/树，确认时重新验证根目录、路径边界与 generation。不会列出或删除 `AppConfig.repositories[].path`、用户配置的外部 reports root 或非托管对象。
 - 已实现：source-index 已作为 `source-index` 可重建资源接入通用 lifecycle inventory、opaque manual cleanup、durable claim/journal 与主机确认；清理由共享 `SourceIndexService.clear()` 在串行临界区执行 expected generation CAS，并在同一原子 snapshot 中持久化 operation tombstone；只移除该仓库的 symbols / vectors / fingerprint，不备份，也不会删除源码、仓库配置或 clone 缓存。直接 `index.clear { repoId }` 兼容入口仍保留。
 - planned：attachments、audit、tickets、preferences 等其余对象的逐类清理按钮与可释放空间 exact-inventory 预览。
@@ -68,7 +68,7 @@
 
 - 根级 config Schema 已提供 `dataLifecycle`：`autoCleanup`、`workspaceRetentionDays`、`backupsKeep` 与 `eraseConfirmationPhrase`；类型、默认值和危险形状校验已接入。日志由同一运行时读取 `logging.retentionDays` / `logging.maxDirMb`。
 - 运行时会为 logs、workspace、backups 和 tickets 构造当前 policy；`autoCleanup` 不是绕过 workspace/case 显式确认的删除开关。
-- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；设置页已有 aggregate-only 容量视图，以及 diagnostics / repository-clones / 默认 reports root / source-index 的主机原生确认式手动清理。source-index 明确为可重建免备份且大小未知；仍缺 attachments、audit、tickets、preferences 等对象的统一 production lifecycle adapter 与逐类清理入口。
+- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；cases 通用 adapter 当前仅提供 inventory aggregate、稳定 generation digest 与 serialized logical-byte estimate，不提供 erase。generic selected erasure 只要选择任一 cases aggregate（包括 preview 会排除的 protected 分组），以及 generic erase-all 只要完整 inventory 中存在任一 cases resource，都会在 plan、journal、backup、audit、erase 之前 fail closed；删除仍由 `case.cleanup` 独占。设置页已有 aggregate-only 容量视图，以及 diagnostics / repository-clones / 默认 reports root / source-index 的主机原生确认式手动清理。source-index 明确为可重建免备份且大小未知；仍缺 attachments、audit、tickets、preferences 等对象的统一 production lifecycle adapter 与逐类清理入口。
 
 ---
 

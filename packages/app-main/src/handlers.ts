@@ -115,6 +115,7 @@ import {
 import { createApplicationScheduler } from "./scheduler-runtime";
 import {
   composeLifecycleHosts,
+  createCasesLifecycleAdapter,
   createDataLifecycleRuntime,
   createFileLifecycleHost,
   createSourceIndexLifecycleAdapter,
@@ -4149,6 +4150,9 @@ export function registerIpcHandlers(
     tasks: taskDao,
     audit,
   });
+  const casesLifecycle = createCasesLifecycleAdapter({
+    inventory: (now, staleDays) => cases.lifecycleInventory(now, staleDays),
+  });
   const sourceIndexLifecycle = createSourceIndexLifecycleAdapter({
     listCurrent: () =>
       sourceIndex.list().map((repository) => ({
@@ -4162,7 +4166,7 @@ export function registerIpcHandlers(
   });
   const dataLifecycle = createDataLifecycleRuntime({
     configFile,
-    ...composeLifecycleHosts(dataLifecycleHost, [sourceIndexLifecycle]),
+    ...composeLifecycleHosts(dataLifecycleHost, [casesLifecycle, sourceIndexLifecycle]),
   });
   const repairWorkspace =
     options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
