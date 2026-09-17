@@ -4168,6 +4168,18 @@ export function registerIpcHandlers(
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
   const taskDao = new TaskDao(db);
+  const dataBackup = createDataBackupHandlers({
+    workspaceRoot: paths.root,
+    backupsRoot: paths.backups,
+    db,
+    selectExportDirectory: options.selectDataBackupExportDirectory,
+    selectImportDirectory: options.selectDataBackupImportDirectory,
+    onImported: () => {
+      deps.tickets.invalidateLifecycleInventory();
+      audit.invalidateLifecycleInventory();
+      syncMcp();
+    },
+  });
   const dataLifecycleHost = createFileLifecycleHost({
     root: paths.root,
     roots: {
@@ -4181,8 +4193,47 @@ export function registerIpcHandlers(
     tasks: taskDao,
     audit,
   });
+  const caseLifecycleReceiptRoot = path.join(paths.root, "lifecycle-idempotency", "cases");
   const casesLifecycle = createCasesLifecycleAdapter({
     inventory: (now, staleDays) => cases.lifecycleInventory(now, staleDays),
+    backup: {
+      async createBackup(_plan, idempotencyKey): Promise<void> {
+        const receipt = path.join(
+          caseLifecycleReceiptRoot,
+          `${createHash("sha256").update(idempotencyKey).digest("hex")}.backup.json`,
+        );
+        if (fs.existsSync(receipt)) return;
+        const result = await dataBackup.export();
+        if (result.canceled || !result.path) throw new Error("case lifecycle backup was cancelled");
+        fs.mkdirSync(caseLifecycleReceiptRoot, { recursive: true });
+        fs.writeFileSync(receipt, JSON.stringify({ idempotencyKey, backupPath: result.path }), {
+          mode: 0o600,
+        });
+      },
+    },
+    erasure: {
+      async assertErasable(targets): Promise<void> {
+        if (targets.some((target) => target.metadata?.protection !== "cleanup-eligible")) {
+          throw new Error("generic case erasure may only target cleanup-eligible cases");
+        }
+      },
+      async erase(target, idempotencyKey): Promise<void> {
+        const inventory = cases.lifecycleInventory();
+        const eligible = inventory.groups.find((group) => group.protection === "cleanup-eligible");
+        if (
+          !eligible ||
+          target.metadata?.lifecycleGeneration !== inventory.generationDigest ||
+          target.metadata?.lifecycleFingerprint !== eligible.generationDigest
+        )
+          throw new Error("case lifecycle inventory changed");
+        const planId = `case-lifecycle-${createHash("sha256").update(idempotencyKey).digest("hex")}`;
+        const plan = cases.getCleanupPlan(planId) ?? cases.createCleanupPlan({ id: planId });
+        const result = cases.confirmCleanupPlan(plan.id);
+        if (result.status !== "completed" && result.status !== "already_completed") {
+          throw new Error(`case lifecycle cleanup did not complete: ${result.status}`);
+        }
+      },
+    },
   });
   const attachmentRoot = path.join(paths.root, "attachments");
   const attachmentLifecycle = createManagedTreeAggregateLifecycleAdapter({
@@ -4382,18 +4433,6 @@ export function registerIpcHandlers(
     store: jiraMcpStore,
     source: jiraMcpSource,
     mcpStore,
-  });
-  const dataBackup = createDataBackupHandlers({
-    workspaceRoot: paths.root,
-    backupsRoot: paths.backups,
-    db,
-    selectExportDirectory: options.selectDataBackupExportDirectory,
-    selectImportDirectory: options.selectDataBackupImportDirectory,
-    onImported: () => {
-      deps.tickets.invalidateLifecycleInventory();
-      audit.invalidateLifecycleInventory();
-      syncMcp();
-    },
   });
   const caseLibrary = createCaseLibraryHandlers({ cases });
   const caseCleanup = createCaseCleanupHandlers({ cases, audit, dataBackup });

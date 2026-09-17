@@ -443,6 +443,7 @@ export interface DataLifecycleRuntimeOptions extends LifecycleExecutionPorts {
 export interface LifecycleAdapter {
   kinds: readonly LifecycleKind[];
   inventory: { listResources(): Promise<readonly HostLifecycleResource[]> };
+  backup?: LifecycleExecutionPorts["backup"];
   erasure?: LifecycleExecutionPorts["erasure"];
 }
 
@@ -468,15 +469,41 @@ export function composeLifecycleHosts(
         return inventories.flat();
       },
     },
+    backup: {
+      async createBackup(plan, idempotencyKey): Promise<void> {
+        const hostTargets = plan.backupTargets.filter((target) => !owners.has(target.kind));
+        if (hostTargets.length > 0) {
+          await host.backup.createBackup(
+            { ...plan, targets: hostTargets, backupTargets: hostTargets },
+            `${idempotencyKey}:host`,
+          );
+        }
+        for (const adapter of new Set(
+          plan.backupTargets.map((target) => owners.get(target.kind)).filter(Boolean),
+        )) {
+          if (!adapter?.backup) throw new Error(`lifecycle adapter backup is unavailable`);
+          const targets = plan.backupTargets.filter((target) =>
+            adapter.kinds.includes(target.kind),
+          );
+          await adapter.backup.createBackup(
+            { ...plan, targets, backupTargets: targets },
+            `${idempotencyKey}:${adapter.kinds.join("+")}`,
+          );
+        }
+      },
+    },
     erasure: {
       async assertErasable(targets): Promise<void> {
-        for (const target of targets) {
-          const owner = owners.get(target.kind);
-          if (owner && !owner.erasure) {
-            throw new Error(`lifecycle adapter for ${target.kind} is inventory-only`);
-          }
+        const hostTargets = targets.filter((target) => !owners.has(target.kind));
+        for (const adapter of new Set(
+          targets.map((target) => owners.get(target.kind)).filter(Boolean),
+        )) {
+          const owned = targets.filter((target) => adapter!.kinds.includes(target.kind));
+          if (!adapter?.erasure)
+            throw new Error(`lifecycle adapter for ${owned[0]!.kind} is inventory-only`);
+          await adapter.erasure.assertErasable?.(owned);
         }
-        await host.erasure.assertErasable?.(targets);
+        await host.erasure.assertErasable?.(hostTargets);
       },
       async erase(target, idempotencyKey): Promise<void> {
         const owner = owners.get(target.kind);
@@ -710,9 +737,13 @@ export function createCasesLifecycleAdapter(options: {
   inventory(now?: string, staleDays?: number): CaseLifecycleInventory;
   now?: () => Date;
   staleDays?: number;
+  backup?: LifecycleExecutionPorts["backup"];
+  erasure?: LifecycleExecutionPorts["erasure"];
 }): LifecycleAdapter {
   return {
     kinds: ["cases"],
+    ...(options.backup === undefined ? {} : { backup: options.backup }),
+    ...(options.erasure === undefined ? {} : { erasure: options.erasure }),
     inventory: {
       async listResources(): Promise<readonly HostLifecycleResource[]> {
         const inventory = options.inventory(
@@ -1579,6 +1610,7 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       mode: "selected" | "all";
       selectedIds?: readonly string[];
       confirmed: boolean;
+      backupBeforeErase?: boolean;
       confirmationPhrase?: string;
       requestedAt?: string;
     }): Promise<ErasureJournal> {
@@ -1603,6 +1635,9 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       const plan = core.createErasurePlan(
         {
           ...request,
+          backupBeforeErase:
+            request.backupBeforeErase === true ||
+            selectedResources.some((resource) => resource.kind === "cases"),
           resources,
           requestedAt: request.requestedAt ?? timestamp(options),
         },

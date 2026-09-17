@@ -281,6 +281,51 @@ describe("cases lifecycle adapter", () => {
     },
   );
 
+  it("bridges selected cleanup-eligible cases through backup and the CaseDao exact plan", async () => {
+    const cases = createCases();
+    addCase(cases, "bridge-delete", { status: "excluded" });
+    const base = host();
+    const backup = vi.fn(async () => undefined);
+    const adapter = createCasesLifecycleAdapter({
+      inventory: (now, staleDays) => cases.lifecycleInventory(now, staleDays),
+      now: () => NOW,
+      backup: { createBackup: backup },
+      erasure: {
+        assertErasable: async (targets) => {
+          if (targets.some((target) => target.metadata?.protection !== "cleanup-eligible"))
+            throw new Error("protected case group");
+        },
+        erase: async (_target, idempotencyKey) => {
+          const id = `bridge-${idempotencyKey.replace(/[^A-Za-z0-9_-]/g, "-").slice(-120)}`;
+          const plan =
+            cases.getCleanupPlan(id) ?? cases.createCleanupPlan({ id, now: NOW.toISOString() });
+          const result = cases.confirmCleanupPlan(plan.id, NOW.toISOString());
+          if (result.status !== "completed" && result.status !== "already_completed")
+            throw new Error(result.status);
+        },
+      },
+    });
+    const lifecycle = createDataLifecycleRuntime({
+      configFile: configFile(),
+      ...composeLifecycleHosts(base, [adapter]),
+      core: lifecycleCore as never,
+    });
+    const target = (await lifecycle.inventory()).find(
+      (item) => item.kind === "cases" && item.metadata?.protection === "cleanup-eligible",
+    )!;
+
+    await expect(
+      lifecycle.executeErasure({
+        mode: "selected",
+        selectedIds: [target.id],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toMatchObject({ status: "completed" });
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(cases.get("bridge-delete")).toBeUndefined();
+  });
+
   it("leaves the existing exact-plan case cleanup path authoritative", async () => {
     const cases = createCases();
     addCase(cases, "delete-through-case-cleanup", { status: "excluded" });
