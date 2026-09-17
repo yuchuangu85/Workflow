@@ -798,11 +798,12 @@ function privateLogArtifactFrom(value: unknown): LogArtifactDescriptor | null {
   return artifact as LogArtifactDescriptor;
 }
 
-function isPrivateLogArtifactDirectory(directory: string): boolean {
+function isPrivateLogArtifactDirectory(directory: string, artifactRoot?: string): boolean {
   try {
-    const temporaryRoot = fs.realpathSync(os.tmpdir());
+    const allowedRoots = [fs.realpathSync(os.tmpdir())];
+    if (artifactRoot && fs.existsSync(artifactRoot)) allowedRoots.push(fs.realpathSync(artifactRoot));
     return (
-      path.dirname(directory) === temporaryRoot &&
+      allowedRoots.includes(path.dirname(directory)) &&
       path.basename(directory).startsWith(PRIVATE_LOG_STAGING_PREFIX)
     );
   } catch {
@@ -943,7 +944,7 @@ export class TaskRunner {
 
   private privateLogArtifactOrThrow(): LogArtifactDescriptor {
     const artifact = privateLogArtifactFrom(this.output._logArtifact);
-    if (!artifact || !isPrivateLogArtifactDirectory(artifact.directory)) {
+    if (!artifact || !isPrivateLogArtifactDirectory(artifact.directory, this.deps.attachmentArtifactRoot)) {
       throw new TypedError("E_VALIDATION", "自动下载日志 artifact 快照无效或已失效");
     }
     verifyLogArtifacts(artifact);
@@ -964,7 +965,7 @@ export class TaskRunner {
 
     let outcome: "removed" | "missing" | "identity_mismatch" | "error" = "missing";
     try {
-      if (!isPrivateLogArtifactDirectory(artifact.directory)) {
+      if (!isPrivateLogArtifactDirectory(artifact.directory, this.deps.attachmentArtifactRoot)) {
         outcome = "identity_mismatch";
       } else {
         const entry = fs.lstatSync(artifact.directory);
