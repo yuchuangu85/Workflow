@@ -12,7 +12,7 @@ import { RepositoryWriteLocks } from "../src/repository-write-lock";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 const until = async (condition: () => boolean) => vi.waitFor(() => expect(condition()).toBe(true), { timeout: 5000, interval: 5 });
-function harness(maxConcurrentTasks = 2) {
+function harness(maxConcurrentTasks = 2, failRead = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "jira-scheduling-"));
   const db = openDatabase(path.join(root, "db.sqlite"));
   const tasks = new TaskDao(db);
@@ -26,7 +26,8 @@ function harness(maxConcurrentTasks = 2) {
     ticketSource: { getIssue: vi.fn(async (key: string) => {
       started.push(key);
       await new Promise<void>((resolve) => releases.set(key, resolve));
-      throw new Error("test read completed");
+      if (failRead) throw new Error("test read completed");
+      return { key, title: key, type: "Bug", status: "Open", priority: "Medium", assignee: null, reporter: null, project: "TEST", components: [], labels: [], fixVersions: [], affectsVersions: [], descriptionMd: "", environment: null, url: "", createdAt: "2026-09-14T00:00:00.000Z", updatedAt: "2026-09-14T00:00:00.000Z" };
     }) },
   };
   const registry = new TaskRegistry(deps, { maxConcurrentTasks });
@@ -58,6 +59,20 @@ describe("durable task scheduler", () => {
     expect(next.queueSnapshot().queued.slice(0, 3)).toEqual(["T-204", "T-000", "T-003"]);
     expect(h.started).toEqual([]);
     expect(() => next.moveToFront("T-002")).toThrow();
+  });
+
+  it("requests resource-pressure pause for active tasks and persists pause only at node boundaries", async () => {
+    const h = harness(2, false);
+    h.seed("MEM-1"); h.seed("MEM-2");
+    h.registry.restorePersisted();
+    await until(() => h.started.length === 2);
+    expect(h.registry.pauseForResourcePressure("main_process_memory_hard").sort()).toEqual(["MEM-1", "MEM-2"]);
+    expect(h.registry.get("MEM-1")?.state.status).toBe("RUNNING");
+    expect(h.tasks.get("MEM-1")?.output_json).toContain('"controlRequest":"pause"');
+    h.releases.get("MEM-1")!(); h.releases.get("MEM-2")!();
+    await until(() => ["MEM-1", "MEM-2"].every((id) => h.registry.get(id)?.state.status === "PAUSED" && !h.registry.get(id)?.isRunning));
+    expect(h.tasks.get("MEM-1")?.queue_state).toBe("PAUSED_BY_USER");
+    expect(h.tasks.get("MEM-2")?.queue_state).toBe("PAUSED_BY_USER");
   });
 
   it("stress: never exceeds slots and runs FIFO while failures automatically refill", async () => {

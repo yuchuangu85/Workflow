@@ -2777,6 +2777,10 @@ export class TaskRunner {
     if (this.isTerminal) throw new TypedError("E_TASK_STATE", "已结束任务不能暂停、恢复或中止");
   }
 
+  get isTerminalState(): boolean {
+    return this.isTerminal;
+  }
+
   get isRunning(): boolean {
     return this.activeFlight !== null;
   }
@@ -3881,6 +3885,21 @@ export class TaskRegistry {
   /** Periodic Scheduler hook; queue ownership and admission remain in TaskRegistry. */
   tick(): void {
     this.schedule();
+  }
+
+  pauseForResourcePressure(reason: string): string[] {
+    const paused: string[] = [];
+    for (const runner of this.runners.values()) {
+      if (runner.isTerminalState || runner.state.status === "PAUSED") continue;
+      try {
+        runner.pause();
+        paused.push(runner.state.id);
+        this.auditQueue("queue.resource_pause", runner.state.id, { reason });
+      } catch (error) {
+        log.warn({ taskId: runner.state.id, reason, error }, "资源压力暂停任务失败");
+      }
+    }
+    return paused;
   }
 
   pauseQueue(): void {

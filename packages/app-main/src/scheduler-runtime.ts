@@ -81,7 +81,8 @@ export interface SchedulerRuntimeDeps {
   }) => void;
   cases: CaseGovernancePort;
   audit?: Pick<AuditWriter, "append">;
-  registry: Pick<TaskRegistry, "queueCounts" | "queueSnapshot" | "tick">;
+  registry: Pick<TaskRegistry, "queueCounts" | "queueSnapshot" | "tick"> &
+    Partial<Pick<TaskRegistry, "pauseForResourcePressure">>;
   broadcast(topic: string, payload: unknown): void;
 }
 
@@ -353,7 +354,24 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
             ? null
             : deps.dataLifecycle.evaluateBudget("rendererRssBytes", snapshot.rendererRssBytes);
         memoryHard = main.level === "hard";
+        const pausedTaskIds =
+          main.level === "hard" && lastMainMemoryLevel !== "hard"
+            ? (deps.registry.pauseForResourcePressure?.("main_process_memory_hard") ?? [])
+            : [];
         if (main.level !== "ok" || (renderer && renderer.level !== "ok")) {
+          deps.audit?.append({
+            actor: "system",
+            action: "resource.memory.watermark",
+            payload: {
+              mainRssBytes: snapshot.mainRssBytes,
+              mainLevel: main.level,
+              mainAction: main.action,
+              rendererRssBytes: snapshot.rendererRssBytes,
+              rendererLevel: renderer?.level ?? "unknown",
+              rendererAction: renderer?.action,
+              pausedTaskCount: pausedTaskIds.length,
+            },
+          });
           scheduler.reportAlert({
             type: "watermark",
             jobId: "memory.watermark",
