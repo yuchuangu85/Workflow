@@ -8,6 +8,7 @@ export type GateKind =
   | "LOG_DOWNLOAD_CONFIRMATION"
   | "LOG_DOWNLOAD"
   | "LOG_ANALYSIS"
+  | "ROUTE_CONFIRM"
   | "SOURCE_CONFIG"
   | "SOURCE_SELECT"
   | "SOURCE_LOCATE_CONFIRM"
@@ -84,7 +85,9 @@ export function approvalPayloadHash(payload: unknown): string {
     }
     return value;
   };
-  return createHash("sha256").update(JSON.stringify(normalize(payload))).digest("hex");
+  return createHash("sha256")
+    .update(JSON.stringify(normalize(payload)))
+    .digest("hex");
 }
 
 function sameBinding(a: ApprovalBinding, b: ApprovalBinding): boolean {
@@ -111,7 +114,11 @@ export class GateManager {
     this.audit = opts.audit;
   }
 
-  private emit(action: GateAuditRecord["action"], record?: ApprovalRecord, detail?: Record<string, unknown>): void {
+  private emit(
+    action: GateAuditRecord["action"],
+    record?: ApprovalRecord,
+    detail?: Record<string, unknown>,
+  ): void {
     try {
       this.audit?.({ action, record, detail });
     } catch {
@@ -120,16 +127,24 @@ export class GateManager {
   }
 
   private save(rec: ApprovalRecord): void {
-    this.records.set(rec.approvalId, rec);
     try {
       this.store?.upsert(rec);
     } catch (err) {
-      this.emit("approval.failed", rec, { operation: "persist", error: err instanceof Error ? err.message : String(err) });
+      this.emit("approval.failed", rec, {
+        operation: "persist",
+        error: err instanceof Error ? err.message : String(err),
+      });
       throw err;
     }
+    this.records.set(rec.approvalId, rec);
   }
 
-  request(taskId: string, kind: GateKind, payload: unknown, binding?: Partial<ApprovalBinding> & { payload?: unknown }): ApprovalRecord {
+  request(
+    taskId: string,
+    kind: GateKind,
+    payload: unknown,
+    binding?: Partial<ApprovalBinding> & { payload?: unknown },
+  ): ApprovalRecord {
     const now = this.now();
     const rec: ApprovalRecord = {
       approvalId: "ap_" + kind + "_" + randomUUID(),
@@ -139,7 +154,9 @@ export class GateManager {
       transitionId: binding?.transitionId,
       payloadHash:
         binding?.payloadHash ??
-        (binding?.payload !== undefined ? approvalPayloadHash(binding.payload) : approvalPayloadHash(payload)),
+        (binding?.payload !== undefined
+          ? approvalPayloadHash(binding.payload)
+          : approvalPayloadHash(payload)),
       payload,
       status: "pending",
       createdAt: now,
@@ -161,13 +178,50 @@ export class GateManager {
     ticketKey?: string;
     transitionId?: string;
     payloadHash?: string;
+    /** Missing records may only be reconstructed from a complete durable checkpoint. */
+    requireAuthoritativeMetadata?: boolean;
   }): ApprovalRecord {
     const existing = this.records.get(input.approvalId) ?? this.store?.get(input.approvalId);
     if (existing) {
+      const checkpointPayloadHash = input.payloadHash;
+      const expectedPayloadHash = checkpointPayloadHash ?? approvalPayloadHash(input.payload);
+      if (
+        existing.taskId !== input.taskId ||
+        existing.kind !== input.kind ||
+        (input.ticketKey !== undefined && existing.ticketKey !== input.ticketKey) ||
+        (input.transitionId !== undefined && existing.transitionId !== input.transitionId) ||
+        (checkpointPayloadHash !== undefined && existing.payloadHash !== checkpointPayloadHash) ||
+        (existing.status === "pending" && existing.payloadHash !== expectedPayloadHash)
+      ) {
+        this.emit("approval.failed", existing, {
+          reason: "restore_binding_mismatch",
+          expected: { taskId: input.taskId, kind: input.kind, payloadHash: expectedPayloadHash },
+        });
+        throw new TypedError("E_GATE_REQUIRED", "恢复的审批绑定与持久化记录不匹配");
+      }
+      if (this.expireIfNeeded(existing)) return this.records.get(existing.approvalId)!;
       this.records.set(existing.approvalId, existing);
       return existing;
     }
     const now = this.now();
+    if (input.requireAuthoritativeMetadata) {
+      const hasAuthoritativeTiming =
+        Number.isFinite(input.createdAt) &&
+        Number.isFinite(input.expiresAt) &&
+        input.createdAt! >= 0 &&
+        input.expiresAt! >= input.createdAt!;
+      const hasAuthoritativeBinding =
+        typeof input.payloadHash === "string" &&
+        /^[a-f0-9]{64}$/.test(input.payloadHash) &&
+        input.payloadHash === approvalPayloadHash(input.payload);
+      if (!hasAuthoritativeTiming || !hasAuthoritativeBinding) {
+        this.emit("approval.failed", undefined, {
+          approvalId: input.approvalId,
+          reason: "restore_authoritative_metadata_required",
+        });
+        throw new TypedError("E_GATE_REQUIRED", "缺少原始审批时限或绑定，不能恢复路由确认授权");
+      }
+    }
     const rec: ApprovalRecord = {
       approvalId: input.approvalId,
       taskId: input.taskId,
@@ -180,6 +234,7 @@ export class GateManager {
       createdAt: input.createdAt ?? now,
       expiresAt: input.expiresAt ?? now + this.ttlSeconds * 1000,
     };
+    if (this.expireIfNeeded(rec)) return this.records.get(rec.approvalId)!;
     this.save(rec);
     return rec;
   }
@@ -193,12 +248,12 @@ export class GateManager {
   }
 
   private expireIfNeeded(rec: ApprovalRecord): boolean {
-    if ((rec.status !== "pending" && rec.status !== "approved") || this.now() < rec.expiresAt) return false;
-    rec.status = "expired";
-    rec.decidedAt = this.now();
-    this.save(rec);
-    this.emit("approval.expired", rec);
-    this.emit("approval.failed", rec, { reason: "expired" });
+    if ((rec.status !== "pending" && rec.status !== "approved") || this.now() < rec.expiresAt)
+      return false;
+    const expired: ApprovalRecord = { ...rec, status: "expired", decidedAt: this.now() };
+    this.save(expired);
+    this.emit("approval.expired", expired);
+    this.emit("approval.failed", expired, { reason: "expired" });
     return true;
   }
 
@@ -216,7 +271,11 @@ export class GateManager {
     return rec;
   }
 
-  approve(approvalId: string, note?: string, binding?: Partial<ApprovalBinding> & { payload?: unknown }): ApprovalRecord {
+  approve(
+    approvalId: string,
+    note?: string,
+    binding?: Partial<ApprovalBinding> & { payload?: unknown },
+  ): ApprovalRecord {
     const rec = this.require(approvalId);
     const nextBinding: ApprovalBinding = {
       taskId: binding?.taskId ?? rec.taskId,
@@ -224,35 +283,49 @@ export class GateManager {
       ticketKey: binding?.ticketKey ?? rec.ticketKey,
       transitionId: binding?.transitionId ?? rec.transitionId,
       payloadHash:
-        binding?.payloadHash ?? (binding?.payload !== undefined ? approvalPayloadHash(binding.payload) : rec.payloadHash),
+        binding?.payloadHash ??
+        (binding?.payload !== undefined ? approvalPayloadHash(binding.payload) : rec.payloadHash),
     };
     if (nextBinding.taskId !== rec.taskId || nextBinding.kind !== rec.kind) {
-      this.emit("approval.failed", rec, { reason: "binding_mismatch", expected: { taskId: rec.taskId, kind: rec.kind }, actual: nextBinding });
+      this.emit("approval.failed", rec, {
+        reason: "binding_mismatch",
+        expected: { taskId: rec.taskId, kind: rec.kind },
+        actual: nextBinding,
+      });
       throw new TypedError("E_GATE_REQUIRED", "审批绑定的任务或类型不匹配");
     }
-    if (rec.kind === "G4" && (!nextBinding.ticketKey || !nextBinding.transitionId || !nextBinding.payloadHash)) {
+    if (
+      rec.kind === "G4" &&
+      (!nextBinding.ticketKey || !nextBinding.transitionId || !nextBinding.payloadHash)
+    ) {
       this.emit("approval.failed", rec, { reason: "g4_binding_required" });
       throw new TypedError("E_GATE_REQUIRED", "G4 审批必须绑定工单、transition 和载荷");
     }
-    rec.ticketKey = nextBinding.ticketKey;
-    rec.transitionId = nextBinding.transitionId;
-    rec.payloadHash = nextBinding.payloadHash ?? rec.payloadHash;
-    rec.status = "approved";
-    rec.approverNote = note;
-    rec.decidedAt = this.now();
-    this.save(rec);
-    this.emit("approval.approved", rec);
-    return rec;
+    const approved: ApprovalRecord = {
+      ...rec,
+      ticketKey: nextBinding.ticketKey,
+      transitionId: nextBinding.transitionId,
+      payloadHash: nextBinding.payloadHash ?? rec.payloadHash,
+      status: "approved",
+      approverNote: note,
+      decidedAt: this.now(),
+    };
+    this.save(approved);
+    this.emit("approval.approved", approved);
+    return approved;
   }
 
   reject(approvalId: string, note?: string): ApprovalRecord {
     const rec = this.require(approvalId);
-    rec.status = "rejected";
-    rec.approverNote = note;
-    rec.decidedAt = this.now();
-    this.save(rec);
-    this.emit("approval.rejected", rec);
-    return rec;
+    const rejected: ApprovalRecord = {
+      ...rec,
+      status: "rejected",
+      approverNote: note,
+      decidedAt: this.now(),
+    };
+    this.save(rejected);
+    this.emit("approval.rejected", rejected);
+    return rejected;
   }
 
   /**
@@ -293,7 +366,7 @@ export class GateManager {
 
   get(approvalId: string): ApprovalRecord | undefined {
     const rec = this.lookup(approvalId);
-    if (rec) this.expireIfNeeded(rec);
+    if (rec && this.expireIfNeeded(rec)) return this.records.get(approvalId);
     return rec;
   }
 }

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { GateManager } from "../src/gate";
+import {
+  approvalPayloadHash,
+  GateManager,
+  type ApprovalRecord,
+  type ApprovalStore,
+} from "../src/gate";
 import { TypedError } from "@jira/shared-ipc";
 
 describe("Gate（S12）", () => {
@@ -19,12 +24,189 @@ describe("Gate（S12）", () => {
     expect(() => gate.approve(rec.approvalId)).toThrow(TypedError);
   });
 
+  it("审批持久化失败时保留 pending，可安全重试且不重复批准审计", () => {
+    const stored = new Map<string, ApprovalRecord>();
+    let failApprovalPersist = true;
+    const actions: string[] = [];
+    const store: ApprovalStore = {
+      upsert(record) {
+        if (record.status === "approved" && failApprovalPersist) {
+          failApprovalPersist = false;
+          throw new Error("approval store unavailable");
+        }
+        stored.set(record.approvalId, structuredClone(record));
+      },
+      get: (approvalId) => stored.get(approvalId),
+      consume: () => false,
+    };
+    const gate = new GateManager({ store, audit: ({ action }) => actions.push(action) });
+    const rec = gate.request("task-1", "ROUTE_CONFIRM", { route: ["agent-a"] });
+
+    expect(() => gate.approve(rec.approvalId, "confirm")).toThrow("approval store unavailable");
+    expect(gate.get(rec.approvalId)?.status).toBe("pending");
+    expect(stored.get(rec.approvalId)?.status).toBe("pending");
+    expect(actions.filter((action) => action === "approval.approved")).toHaveLength(0);
+
+    expect(gate.approve(rec.approvalId, "confirm").status).toBe("approved");
+    expect(stored.get(rec.approvalId)?.status).toBe("approved");
+    expect(actions.filter((action) => action === "approval.approved")).toHaveLength(1);
+  });
+
+  it("恢复持久化失败不留下本地幽灵记录，且拒绝错绑 pending", () => {
+    const stored = new Map<string, ApprovalRecord>();
+    let failPersist = true;
+    const store: ApprovalStore = {
+      upsert(record) {
+        if (failPersist) {
+          failPersist = false;
+          throw new Error("restore store unavailable");
+        }
+        stored.set(record.approvalId, structuredClone(record));
+      },
+      get: (approvalId) => stored.get(approvalId),
+      consume: () => false,
+    };
+    const gate = new GateManager({ store });
+    const input = {
+      approvalId: "route-restore",
+      taskId: "task-1",
+      kind: "ROUTE_CONFIRM" as const,
+      payload: { route: ["agent-a"] },
+    };
+
+    expect(() => gate.restorePending(input)).toThrow("restore store unavailable");
+    expect(gate.get(input.approvalId)).toBeUndefined();
+    expect(gate.restorePending(input).status).toBe("pending");
+    expect(() => gate.restorePending({ ...input, taskId: "task-2" })).toThrow(
+      "恢复的审批绑定与持久化记录不匹配",
+    );
+  });
+
+  it("严格恢复缺失的路由确认记录时保留原始时限和绑定", () => {
+    let now = 1_000;
+    const gate = new GateManager({ approvalTtlSeconds: 60, now: () => now });
+    const payload = { route: ["agent-a"] };
+    const payloadHash = approvalPayloadHash(payload);
+
+    now = 5_000;
+    const restored = gate.restorePending({
+      approvalId: "route-checkpoint",
+      taskId: "task-1",
+      kind: "ROUTE_CONFIRM",
+      payload,
+      createdAt: 1_000,
+      expiresAt: 11_000,
+      payloadHash,
+      requireAuthoritativeMetadata: true,
+    });
+
+    expect(restored).toMatchObject({ createdAt: 1_000, expiresAt: 11_000, payloadHash });
+  });
+
+  it("严格恢复缺失的旧路由确认记录时拒绝生成新授权", () => {
+    const gate = new GateManager({ now: () => 5_000 });
+    expect(() =>
+      gate.restorePending({
+        approvalId: "legacy-route-checkpoint",
+        taskId: "task-1",
+        kind: "ROUTE_CONFIRM",
+        payload: { route: ["agent-a"] },
+        requireAuthoritativeMetadata: true,
+      }),
+    ).toThrow("缺少原始审批时限或绑定，不能恢复路由确认授权");
+    expect(gate.get("legacy-route-checkpoint")).toBeUndefined();
+  });
+
+  it.each([
+    ["pending", false],
+    ["approved", true],
+  ] as const)("恢复时会持久化已过期的 %s 审批", (_status, approve) => {
+    let now = 1_000;
+    const stored = new Map<string, ApprovalRecord>();
+    const store: ApprovalStore = {
+      upsert(record) {
+        stored.set(record.approvalId, structuredClone(record));
+      },
+      get(approvalId) {
+        const record = stored.get(approvalId);
+        return record ? structuredClone(record) : undefined;
+      },
+      consume: () => false,
+    };
+    const first = new GateManager({ approvalTtlSeconds: 1, now: () => now, store });
+    const record = first.request("task-1", "ROUTE_CONFIRM", { route: ["agent-a"] });
+    if (approve) first.approve(record.approvalId, "confirmed");
+
+    now = 2_100;
+    const restarted = new GateManager({ approvalTtlSeconds: 1, now: () => now, store });
+    const restored = restarted.restorePending({
+      approvalId: record.approvalId,
+      taskId: "task-1",
+      kind: "ROUTE_CONFIRM",
+      payload: record.payload,
+    });
+
+    expect(restored.status).toBe("expired");
+    expect(stored.get(record.approvalId)).toMatchObject({
+      status: "expired",
+      decidedAt: now,
+    });
+  });
+
+  it("恢复过期状态持久化失败时不留下本地幽灵状态，重启可安全重试", () => {
+    let now = 1_000;
+    let failExpirationPersist = false;
+    const stored = new Map<string, ApprovalRecord>();
+    const store: ApprovalStore = {
+      upsert(record) {
+        if (record.status === "expired" && failExpirationPersist) {
+          failExpirationPersist = false;
+          throw new Error("expiration store unavailable");
+        }
+        stored.set(record.approvalId, structuredClone(record));
+      },
+      get(approvalId) {
+        const record = stored.get(approvalId);
+        return record ? structuredClone(record) : undefined;
+      },
+      consume: () => false,
+    };
+    const first = new GateManager({ approvalTtlSeconds: 1, now: () => now, store });
+    const record = first.request("task-1", "ROUTE_CONFIRM", { route: ["agent-a"] });
+    first.approve(record.approvalId, "confirmed");
+    now = 2_100;
+    failExpirationPersist = true;
+
+    const failedRestart = new GateManager({ approvalTtlSeconds: 1, now: () => now, store });
+    expect(() =>
+      failedRestart.restorePending({
+        approvalId: record.approvalId,
+        taskId: "task-1",
+        kind: "ROUTE_CONFIRM",
+        payload: record.payload,
+      }),
+    ).toThrow("expiration store unavailable");
+    expect(stored.get(record.approvalId)?.status).toBe("approved");
+
+    const successfulRestart = new GateManager({ approvalTtlSeconds: 1, now: () => now, store });
+    expect(
+      successfulRestart.restorePending({
+        approvalId: record.approvalId,
+        taskId: "task-1",
+        kind: "ROUTE_CONFIRM",
+        payload: record.payload,
+      }).status,
+    ).toBe("expired");
+    expect(stored.get(record.approvalId)?.status).toBe("expired");
+  });
+
   it("日志下载与分析确认和四道审批门禁均独立记录", () => {
     const gate = new GateManager();
     for (const k of [
       "LOG_DOWNLOAD_DECISION",
       "LOG_DOWNLOAD",
       "LOG_ANALYSIS",
+      "ROUTE_CONFIRM",
       "SOURCE_CONFIG",
       "SOURCE_SELECT",
       "SOURCE_LOCATE_CONFIRM",
@@ -127,17 +309,29 @@ describe("Gate G4 绑定与一次性消费（P0-02）", () => {
     const gate = new GateManager({ audit: ({ action }) => events.push(action) });
     const consumed = gate.request("task-1", "G2", { patch: "hash" });
     gate.approve(consumed.approvalId);
-    gate.consume(consumed.approvalId, { taskId: "task-1", kind: "G2", payloadHash: consumed.payloadHash });
+    gate.consume(consumed.approvalId, {
+      taskId: "task-1",
+      kind: "G2",
+      payloadHash: consumed.payloadHash,
+    });
     const rejected = gate.request("task-1", "G3", {});
     gate.reject(rejected.approvalId);
-    expect(() => gate.consume(rejected.approvalId, { taskId: "task-1", kind: "G3", payloadHash: rejected.payloadHash })).toThrow(TypedError);
-    expect(events).toEqual(expect.arrayContaining([
-      "approval.created",
-      "approval.approved",
-      "approval.consumed",
-      "approval.rejected",
-      "approval.failed",
-    ]));
+    expect(() =>
+      gate.consume(rejected.approvalId, {
+        taskId: "task-1",
+        kind: "G3",
+        payloadHash: rejected.payloadHash,
+      }),
+    ).toThrow(TypedError);
+    expect(events).toEqual(
+      expect.arrayContaining([
+        "approval.created",
+        "approval.approved",
+        "approval.consumed",
+        "approval.rejected",
+        "approval.failed",
+      ]),
+    );
   });
 
   it("过期会标记并审计 expired/failed", () => {
@@ -152,6 +346,8 @@ describe("Gate G4 绑定与一次性消费（P0-02）", () => {
     now = 2100;
     expect(() => gate.approve(rec.approvalId)).toThrow(TypedError);
     expect(gate.get(rec.approvalId)?.status).toBe("expired");
-    expect(events).toEqual(expect.arrayContaining(["approval.created", "approval.expired", "approval.failed"]));
+    expect(events).toEqual(
+      expect.arrayContaining(["approval.created", "approval.expired", "approval.failed"]),
+    );
   });
 });

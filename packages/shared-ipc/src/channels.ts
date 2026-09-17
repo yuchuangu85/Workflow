@@ -187,6 +187,9 @@ export const CHANNELS = {
     export: "dataBackup.export",
     import: "dataBackup.import",
   },
+  caseLibrary: {
+    metrics: "case.library.metrics",
+  },
   caseCleanup: {
     preview: "case.cleanup.preview",
     pending: "case.cleanup.pending",
@@ -217,6 +220,7 @@ export type DataLifecycleStorageKind =
   | "tickets"
   | "workspaces"
   | "repository-clones"
+  | "source-index"
   | "reports"
   | "cases"
   | "backups"
@@ -243,13 +247,23 @@ export interface DataLifecycleStorageSummary {
   totals: Omit<DataLifecycleStorageCategory, "kind">;
 }
 
-export type DataLifecycleManualCleanupKind = "repository-clones" | "diagnostics";
+export type DataLifecycleManualCleanupKind =
+  | "repository-clones"
+  | "source-index"
+  | "reports"
+  | "diagnostics";
 
 /** Opaque handles identify a current exact-inventory entry without disclosing its filesystem name. */
+export type DataLifecycleByteEstimateBasis = "filesystem-bytes" | "unknown";
+export type DataLifecycleRecoveryMode = "backup" | "rebuildable";
+
 export interface DataLifecycleManualCleanupCandidate {
   handle: string;
   kind: DataLifecycleManualCleanupKind;
+  /** Known managed-file bytes only; zero with unknown basis must not be presented as freed space. */
   bytes: number;
+  byteEstimateBasis: DataLifecycleByteEstimateBasis;
+  recovery: DataLifecycleRecoveryMode;
   createdAt: string;
   lastAccessedAt?: string;
 }
@@ -272,6 +286,36 @@ export interface DataLifecycleManualCleanupConfirmation {
   status: "completed";
   erasedCount: number;
   totalBytes: number;
+}
+
+/**
+ * Aggregate-only operational view of the local case library. No case text, identifiers,
+ * evidence, tags, route decisions, embeddings, or filesystem paths cross this boundary.
+ * `recentlyHitCount` counts distinct cases with `recentHitSince <= last_hit_at <= generatedAt`.
+ * Quality buckets are negative (< 0), neutral (= 0), and positive (> 0).
+ */
+export interface CaseLibraryMetrics {
+  generatedAt: string;
+  recentHitWindowDays: number;
+  recentHitSince: string;
+  totalCount: number;
+  builtinCount: number;
+  nonBuiltinCount: number;
+  bySource: { builtin: number; auto: number; manual: number };
+  byStatus: { active: number; needsReview: number; excluded: number };
+  byOutcome: { verified: number; rejected: number; aborted: number; other: number };
+  quality: { negative: number; neutral: number; positive: number };
+  reviewRequiredCount: number;
+  totalHitCount: number;
+  recentlyHitCount: number;
+  timestamps: {
+    oldestCreatedAt: string | null;
+    newestCreatedAt: string | null;
+    oldestUpdatedAt: string | null;
+    newestUpdatedAt: string | null;
+    oldestHitAt: string | null;
+    newestHitAt: string | null;
+  };
 }
 
 export interface CaseCleanupInventoryItemView {

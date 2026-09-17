@@ -151,6 +151,9 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     expect(runner.output.evidence).toBeUndefined();
 
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(runner.pending?.gate).toBe("ROUTE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(
       () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
     );
@@ -190,6 +193,9 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
     expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(runner.pending?.gate).toBe("ROUTE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(
       () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
     );

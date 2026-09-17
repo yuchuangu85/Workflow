@@ -19,7 +19,7 @@ import type {
   TicketRow,
 } from "./entities";
 import { compileFilterSql } from "./filter";
-import type { FilterCondition, FilterLogic } from "@jira/shared-ipc";
+import type { CaseLibraryMetrics, FilterCondition, FilterLogic } from "@jira/shared-ipc";
 import type { Db } from "./db";
 
 export class TicketDao {
@@ -1112,6 +1112,96 @@ export class CaseDao {
         "UPDATE case_summary SET hit_count = hit_count + 1, last_hit_at = ?, updated_at = ? WHERE id = ? AND status = 'active'",
       )
       .run(now, now, id);
+  }
+
+  /**
+   * Returns aggregate-only case-library operations metrics. The recent-hit window is inclusive:
+   * a case is recent when its last_hit_at is greater than or equal to the generated cutoff.
+   */
+  metrics(
+    now = new Date().toISOString(),
+    recentHitWindowDays = 30,
+  ): CaseLibraryMetrics {
+    const generatedAt = requireTimestamp(now, "now");
+    requireInteger(recentHitWindowDays, "recentHitWindowDays", 1, 3650);
+    const recentHitSince = new Date(
+      Date.parse(generatedAt) - recentHitWindowDays * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_count,
+           SUM(CASE WHEN source = 'builtin' THEN 1 ELSE 0 END) AS builtin_count,
+           SUM(CASE WHEN source != 'builtin' THEN 1 ELSE 0 END) AS non_builtin_count,
+           SUM(CASE WHEN source = 'auto' THEN 1 ELSE 0 END) AS source_auto_count,
+           SUM(CASE WHEN source = 'manual' THEN 1 ELSE 0 END) AS source_manual_count,
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS status_active_count,
+           SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS status_needs_review_count,
+           SUM(CASE WHEN status = 'excluded' THEN 1 ELSE 0 END) AS status_excluded_count,
+           SUM(CASE WHEN outcome = 'verified' THEN 1 ELSE 0 END) AS outcome_verified_count,
+           SUM(CASE WHEN outcome = 'rejected' THEN 1 ELSE 0 END) AS outcome_rejected_count,
+           SUM(CASE WHEN outcome = 'aborted' THEN 1 ELSE 0 END) AS outcome_aborted_count,
+           SUM(CASE WHEN outcome NOT IN ('verified', 'rejected', 'aborted') THEN 1 ELSE 0 END) AS outcome_other_count,
+           SUM(CASE WHEN quality < 0 THEN 1 ELSE 0 END) AS quality_negative_count,
+           SUM(CASE WHEN quality = 0 THEN 1 ELSE 0 END) AS quality_neutral_count,
+           SUM(CASE WHEN quality > 0 THEN 1 ELSE 0 END) AS quality_positive_count,
+           SUM(CASE WHEN review_required = 1 THEN 1 ELSE 0 END) AS review_required_count,
+           COALESCE(SUM(hit_count), 0) AS total_hit_count,
+           SUM(CASE WHEN last_hit_at >= ? AND last_hit_at <= ? THEN 1 ELSE 0 END) AS recently_hit_count,
+           MIN(created_at) AS oldest_created_at,
+           MAX(created_at) AS newest_created_at,
+           MIN(updated_at) AS oldest_updated_at,
+           MAX(updated_at) AS newest_updated_at,
+           MIN(last_hit_at) AS oldest_hit_at,
+           MAX(last_hit_at) AS newest_hit_at
+         FROM case_summary`,
+      )
+      .get(recentHitSince, generatedAt) as Record<string, number | string | null>;
+    const count = (key: string): number => Number(row[key] ?? 0);
+    const timestamp = (key: string): string | null => {
+      const value = row[key];
+      return typeof value === "string" ? value : null;
+    };
+    return {
+      generatedAt,
+      recentHitWindowDays,
+      recentHitSince,
+      totalCount: count("total_count"),
+      builtinCount: count("builtin_count"),
+      nonBuiltinCount: count("non_builtin_count"),
+      bySource: {
+        builtin: count("builtin_count"),
+        auto: count("source_auto_count"),
+        manual: count("source_manual_count"),
+      },
+      byStatus: {
+        active: count("status_active_count"),
+        needsReview: count("status_needs_review_count"),
+        excluded: count("status_excluded_count"),
+      },
+      byOutcome: {
+        verified: count("outcome_verified_count"),
+        rejected: count("outcome_rejected_count"),
+        aborted: count("outcome_aborted_count"),
+        other: count("outcome_other_count"),
+      },
+      quality: {
+        negative: count("quality_negative_count"),
+        neutral: count("quality_neutral_count"),
+        positive: count("quality_positive_count"),
+      },
+      reviewRequiredCount: count("review_required_count"),
+      totalHitCount: count("total_hit_count"),
+      recentlyHitCount: count("recently_hit_count"),
+      timestamps: {
+        oldestCreatedAt: timestamp("oldest_created_at"),
+        newestCreatedAt: timestamp("newest_created_at"),
+        oldestUpdatedAt: timestamp("oldest_updated_at"),
+        newestUpdatedAt: timestamp("newest_updated_at"),
+        oldestHitAt: timestamp("oldest_hit_at"),
+        newestHitAt: timestamp("newest_hit_at"),
+      },
+    };
   }
 
   get(id: string): CaseSummary | undefined {

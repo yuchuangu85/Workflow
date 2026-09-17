@@ -57,7 +57,7 @@ jobs:
       - name: Validate real trusted-local Tool Call and Windows fail-closed policy
         shell: bash
         run: >-
-          corepack pnpm --filter @mx/app-main exec vitest run
+          corepack pnpm --filter @jira/app-main --fail-if-no-match exec vitest run
           test/application-skill-runtime-e2e.test.ts
           test/application-skill-runtime.test.ts
           test/application-skill-tool-runner.test.ts
@@ -89,5 +89,5 @@ jobs:
       - name: Validate real immutable Docker Tool Call
         shell: bash
         run: >-
-          corepack pnpm --filter @mx/app-main exec vitest run
+          corepack pnpm --filter @jira/app-main --fail-if-no-match exec vitest run
           test/application-skill-runtime-e2e.test.ts

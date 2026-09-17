@@ -631,6 +631,116 @@ describe("FlowPage（S17）", () => {
     });
   });
 
+  it("ROUTE_CONFIRM 展示自动路由并可确认当前路由", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "ROUTING",
+      nodeIndex: 3,
+      pending: {
+        approvalId: "ap-route-confirm",
+        gate: "ROUTE_CONFIRM",
+        payload: {
+          title: "确认 Agent 路由",
+          reason: "自动路由已完成。可确认当前 Agent，或在此检查点人工改派后继续源码定位。",
+          route: {
+            agents: ["crash-agent", "android-agent"],
+            basis: "日志与工单描述命中 Android 启动崩溃能力。",
+          },
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "确认 Agent 路由（ROUTE_CONFIRM）" })).toBeTruthy();
+    expect(screen.getByText("crash-agent, android-agent")).toBeTruthy();
+    expect(screen.getByText("日志与工单描述命中 Android 启动崩溃能力。")).toBeTruthy();
+    expect((screen.getByLabelText("改派 Agent ID") as HTMLInputElement).value).toBe(
+      "crash-agent, android-agent",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "确认当前路由" }));
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.approve",
+        payload: {
+          taskId: "t1",
+          approvalId: "ap-route-confirm",
+          decision: "approve",
+          payload: undefined,
+        },
+      });
+    });
+  });
+
+  it("ROUTE_CONFIRM 校验逗号分隔 Agent ID，并在改派后刷新任务", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "ROUTING",
+      nodeIndex: 3,
+      pending: {
+        approvalId: "ap-route-override",
+        gate: "ROUTE_CONFIRM",
+        payload: {
+          title: "确认 Agent 路由",
+          reason: "自动路由已完成。",
+          route: { agents: ["automatic-agent"], basis: "自动路由理由" },
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(view);
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const input = await screen.findByLabelText("改派 Agent ID");
+    const initialGetCount = calls.filter((call) => call.channel === "task.get").length;
+    fireEvent.change(input, { target: { value: "valid-agent, ,other-agent" } });
+    fireEvent.click(screen.getByRole("button", { name: "改派并继续" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("不能包含空项");
+    expect(calls.some((call) => call.channel === "task.overrideRoute")).toBe(false);
+
+    fireEvent.change(input, { target: { value: "manual-agent, android.agent, manual-agent" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "改派并继续" }));
+    });
+    await vi.waitFor(() => {
+      expect(calls).toContainEqual({
+        channel: "task.overrideRoute",
+        payload: { taskId: "t1", agentIds: ["manual-agent", "android.agent"] },
+      });
+      expect(calls.filter((call) => call.channel === "task.get").length).toBeGreaterThan(
+        initialGetCount,
+      );
+    });
+    expect((await screen.findByRole("status")).textContent).toContain("路由已改派，正在继续流程");
+  });
+
+  it("ROUTE_CONFIRM 显示主进程改派错误并保留可重试操作", async () => {
+    const view: TaskView = {
+      ...baseView,
+      phase: "ROUTING",
+      nodeIndex: 3,
+      pending: {
+        approvalId: "ap-route-error",
+        gate: "ROUTE_CONFIRM",
+        payload: {
+          title: "确认 Agent 路由",
+          reason: "自动路由已完成。",
+          route: { agents: ["automatic-agent"], basis: "自动路由理由" },
+        },
+      },
+    };
+    const { bridge } = makeBridge(view, (channel) =>
+      channel === "task.overrideRoute"
+        ? { ok: false, error: { code: "E_TASK_STATE", message: "当前路由检查点已过期" } }
+        : undefined,
+    );
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "改派并继续" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("当前路由检查点已过期");
+    expect((screen.getByRole("button", { name: "改派并继续" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("N5 未配置源码时提示配置，并允许重新检测", async () => {
     const view: TaskView = {
       ...baseView,

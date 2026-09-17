@@ -28,19 +28,19 @@ function median(values: number[]): number {
   return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
 }
 
-function measure(
+export async function measure(
   id: string,
   description: string,
   operationsPerSample: number,
   workload: Record<string, number | string>,
-  execute: () => number,
-): Measurement {
-  for (let i = 0; i < 2; i += 1) execute();
+  execute: () => number | Promise<number>,
+): Promise<Measurement> {
+  for (let i = 0; i < 2; i += 1) await execute();
   const samplesMs: number[] = [];
   let checksum = 0;
   for (let sample = 0; sample < 7; sample += 1) {
     const started = performance.now();
-    checksum ^= execute();
+    checksum ^= await execute();
     samplesMs.push(round(performance.now() - started));
   }
   return {
@@ -55,7 +55,7 @@ function measure(
   };
 }
 
-function storageFiltering(root: string): Measurement {
+async function storageFiltering(root: string): Promise<Measurement> {
   const databaseFile = path.join(root, "storage.sqlite");
   const db = openDatabase(databaseFile);
   const dao = new TicketDao(db);
@@ -97,7 +97,7 @@ function storageFiltering(root: string): Measurement {
   ];
   const operations = 100;
   try {
-    return measure(
+    return await measure(
       "storage-filter-5000x100",
       "TicketDao three-condition AND filtering over 5,000 persisted tickets",
       operations,
@@ -117,7 +117,7 @@ function storageFiltering(root: string): Measurement {
   }
 }
 
-function logParsing(root: string): Measurement {
+async function logParsing(root: string): Promise<Measurement> {
   const logRoot = path.join(root, "logs");
   fs.mkdirSync(logRoot);
   const line =
@@ -132,8 +132,8 @@ function logParsing(root: string): Measurement {
     "Task-core log analyzer parses a deterministic 5 MiB task log",
     1,
     { bytes: targetBytes, files: 1 },
-    () => {
-      const result = analyzeLogs(logRoot);
+    async () => {
+      const result = await analyzeLogs(logRoot);
       const exceptions = result.evidence.exceptionType.length;
       const frames = result.evidence.stackFrames.length;
       if (exceptions === 0 || frames === 0)
@@ -143,7 +143,7 @@ function logParsing(root: string): Measurement {
   );
 }
 
-function sourceIndexing(root: string): Measurement {
+async function sourceIndexing(root: string): Promise<Measurement> {
   const sourceRoot = path.join(root, "source");
   fs.mkdirSync(sourceRoot);
   const fileCount = 400;
@@ -177,14 +177,23 @@ function sourceIndexing(root: string): Measurement {
   );
 }
 
-const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-performance-"));
-try {
-  const measurements = [
-    storageFiltering(temporaryRoot),
-    logParsing(temporaryRoot),
-    sourceIndexing(temporaryRoot),
-  ];
-  process.stdout.write(`${JSON.stringify({ schemaVersion: 1, measurements })}\n`);
-} finally {
-  fs.rmSync(temporaryRoot, { recursive: true, force: true });
+async function main(): Promise<void> {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-performance-"));
+  try {
+    const measurements = [
+      await storageFiltering(temporaryRoot),
+      await logParsing(temporaryRoot),
+      await sourceIndexing(temporaryRoot),
+    ];
+    process.stdout.write(`${JSON.stringify({ schemaVersion: 1, measurements })}\n`);
+  } finally {
+    fs.rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
+if (require.main === module) {
+  void main().catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

@@ -88,6 +88,10 @@ function setup(options: { validationPassed?: boolean; patchFails?: boolean; lost
 }
 
 async function approve(runner: Awaited<ReturnType<ReturnType<typeof setup>["registry"]["create"]>>, gate: string, payload?: unknown) {
+  if (gate === "SOURCE_LOCATE_CONFIRM") {
+    await until(() => runner.pending?.gate === "ROUTE_CONFIRM" || runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    if (runner.pending?.gate === "ROUTE_CONFIRM") await runner.decide(runner.pending.approvalId, "approve");
+  }
   await until(() => runner.pending?.gate === gate);
   await runner.decide(runner.pending!.approvalId, "approve", payload);
 }
@@ -205,10 +209,11 @@ describe("P0-05 side-effect concurrency and recovery", () => {
       const original = await throughG2(env); await approve(original, "G3");
       await until(() => original.pending?.gate === "VERIFY");
       await original.decide(original.pending!.approvalId, "reject", undefined, "new analysis required");
+      await approve(original, "ROUTE_CONFIRM");
       await until(() => original.state.phase === "FAILED" && !original.isRunning);
       expect(original.output.effectAttempt).toBe(1);
       const restored = new TaskRegistry(env.deps); restored.restorePersisted(); const runner = restored.get(original.state.id)!;
-      runner.retry(); await until(() => runner.state.phase === "FAILED" && !runner.isRunning);
+      runner.retry(); await approve(runner, "ROUTE_CONFIRM"); await until(() => runner.state.phase === "FAILED" && !runner.isRunning);
       expect(runner.state.lastError).toBe("reanalysis unavailable"); expect(runner.output.effectAttempt).toBe(1);
       expect(env.calls.push).toBe(1); expect(env.calls.commit).toBe(1);
       expect(env.tasks.effects(runner.state.id, 1)).toHaveLength(0);

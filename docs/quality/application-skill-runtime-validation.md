@@ -2,7 +2,7 @@
 
 > 状态：**部分实现，持续验收**。本页只陈述仓库代码和可重复测试能够证明的事实；“代码存在”与“每个目标平台已完成真实 Provider 验收”分开记录。
 >
-> 对应：Application Skill Runtime v1；最后同步：2026-09-03。
+> 对应：Application Skill Runtime v1；最后同步：2026-09-17。
 
 ## 1. 已实现的产品边界
 
@@ -27,11 +27,13 @@
 
 ## 3. 本地或自托管验证命令
 
+以下定向命令固定使用 `--fail-if-no-match`：如果 workspace package 被重命名或过滤器拼写错误，pnpm 必须以非零状态退出，不能把零匹配误报为验收通过。仓库静态校验同时确认过滤器引用现存 package。
+
 先构建 workspace（main-process Vitest 需要各 workspace package 的最新 `dist`）：
 
 ```sh
 corepack pnpm -r --workspace-concurrency=1 build
-corepack pnpm --filter @mx/app-main exec vitest run \
+corepack pnpm --filter @jira/app-main --fail-if-no-match exec vitest run \
   test/application-skill-runtime-e2e.test.ts \
   test/application-skill-runtime.test.ts \
   test/application-skill-tool-runner.test.ts \
@@ -46,7 +48,7 @@ $engine pull python:3.12-alpine
 image="$($engine image inspect --format '{{index .RepoDigests 0}}' python:3.12-alpine)"
 APPLICATION_SKILL_CONTAINER_ENGINE="$engine" \
 APPLICATION_SKILL_CONTAINER_IMAGE="$image" \
-  corepack pnpm --filter @mx/app-main exec vitest run \
+  corepack pnpm --filter @jira/app-main --fail-if-no-match exec vitest run \
   test/application-skill-runtime-e2e.test.ts
 ```
 

@@ -12,7 +12,7 @@ import {
   TicketDao,
 } from "@jira/core-storage";
 import type { JiraRestClient } from "@jira/jira-client";
-import { GateManager } from "@jira/task-core";
+import { approvalPayloadHash, GateManager } from "@jira/task-core";
 import type { JiraWorkflowService } from "@jira/task-core";
 import type { JiraTicket } from "@jira/jira-client";
 import { findLogDownloadSources, TaskRegistry, type TaskRunner } from "../src/task-runner";
@@ -90,6 +90,8 @@ const workflow = {
   },
 } as unknown as JiraWorkflowService;
 
+const routePreferenceCommits = vi.fn();
+
 const testAgentExecution: AgentExecutionService = {
   async route() {
     return {
@@ -99,6 +101,23 @@ const testAgentExecution: AgentExecutionService = {
       source: "l1",
       evidenceRefs: ["summary"],
     };
+  },
+  overrideRoute(input, agentIds, note) {
+    return {
+      primary: [...new Set(agentIds)],
+      confidence: 1,
+      reason: note ?? "人工改派",
+      source: "override",
+      evidenceRefs: input.evidence.summary ? ["summary"] : [],
+    };
+  },
+  commitRoutePreference(input, primaryAgentId) {
+    routePreferenceCommits(
+      input.taskId,
+      primaryAgentId,
+      input.evidence.keywords ?? [],
+      tasks.get(input.taskId)?.phase,
+    );
   },
   async analyze(input) {
     await input.onRuntimeEvent?.({
@@ -285,6 +304,30 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
     if (Date.now() - start > timeoutMs) throw new Error("等待超时");
     await delay(20);
   }
+}
+
+async function completeManualOverrideTask(runner: TaskRunner): Promise<void> {
+  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+  await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM");
+  await runner.overrideRoute(["test-agent"]);
+  await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.pending?.gate === "G1");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.pending?.gate === "G2");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.pending?.gate === "G3");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.pending?.gate === "VERIFY");
+  await runner.decide(runner.pending!.approvalId, "approve");
+  await waitFor(() => runner.pending?.gate === "G4");
+  await runner.decide(runner.pending!.approvalId, "approve", {
+    transitionId: "21",
+    resolution: "Fixed",
+    comment: "verified override success",
+  });
+  await waitFor(() => runner.state.phase === "DONE");
 }
 
 function createBlockingN1Registry(ticketKey: string) {
@@ -518,9 +561,24 @@ async function reachManualLogAnalysis(taskRegistry: TaskRegistry, ticketKey: str
   return runner;
 }
 
+async function confirmAutomaticRoute(runner: TaskRunner): Promise<void> {
+  await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED");
+  const pending = runner.pending!;
+  expect(pending.gate).toBe("ROUTE_CONFIRM");
+  expect(pending.createdAt).toEqual(expect.any(Number));
+  expect(pending.expiresAt).toBeGreaterThan(pending.createdAt!);
+  expect(pending.binding).toEqual({
+    taskId: runner.state.id,
+    kind: "ROUTE_CONFIRM",
+    payloadHash: approvalPayloadHash(pending.payload),
+  });
+  await runner.decide(pending.approvalId, "approve");
+}
+
 async function skipLogsForSourceLocation(runner: TaskRunner, confirmSource = true): Promise<void> {
   await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+  await confirmAutomaticRoute(runner);
   if (confirmSource) {
     await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
     await runner.decide(runner.pending!.approvalId, "approve");
@@ -860,6 +918,7 @@ describe("TaskRunner（S17 全流程）", () => {
 
     expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await confirmAutomaticRoute(runner);
     await waitFor(
       () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
     );
@@ -1241,7 +1300,7 @@ describe("TaskRunner（S17 全流程）", () => {
       "案例建议导致验证失败",
     );
     await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+      () => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED",
     );
     expect(runner.state.phase).not.toBe("FAILED");
     expect(cases.get("case-verify-rejection")).toMatchObject({ quality: -1, status: "excluded" });
@@ -1272,6 +1331,8 @@ describe("TaskRunner（S17 全流程）", () => {
     });
     expect(rejectionAudit.some((row) => row.action === "case.saved")).toBe(false);
     await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
     expect(runner.state.phase).toBe("PLAN_READY");
     expect(runner.output.caseMemory).not.toEqual(
@@ -1300,7 +1361,7 @@ describe("TaskRunner（S17 全流程）", () => {
     await advanceToVerification(runner);
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "测试未通过");
     await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+      () => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED",
     );
 
     expect(cases.get("case-no-recall-attribution")).toMatchObject({
@@ -1350,7 +1411,7 @@ describe("TaskRunner（S17 全流程）", () => {
       },
     });
     await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
+      () => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED",
     );
 
     expect(cases.get("case-uncertain-attribution")).toMatchObject({
@@ -1400,6 +1461,7 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "reject", undefined, "方案不可行");
     expect(runner.state.phase).toBe("FAILED");
     runner.retry();
+    await confirmAutomaticRoute(runner);
     await waitFor(
       () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
     );
@@ -1407,6 +1469,215 @@ describe("TaskRunner（S17 全流程）", () => {
     await runner.decide(runner.pending!.approvalId, "approve");
     await waitFor(() => runner.state.phase === "PLAN_READY");
     expect(runner.state.status).toBe("RUNNING");
+  });
+
+  it("重试新 generation 清除旧路由、人工改派和路由派生分析", async () => {
+    const runner = await registry.create("MX-ROUTE-RETRY");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM");
+    await runner.overrideRoute(["test-agent"]);
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.pending?.gate === "G1");
+    await runner.decide(runner.pending!.approvalId, "reject", undefined, "retry route generation");
+    expect(runner.state.phase).toBe("FAILED");
+
+    registry.pauseQueue();
+    try {
+      runner.retry();
+      expect(runner.output).toMatchObject({ runGeneration: 1 });
+      for (const key of [
+        "route",
+        "routeOverride",
+        "agentResults",
+        "agentResult",
+        "arbitration",
+        "suspects",
+        "caseMemory",
+      ]) {
+        expect(runner.output).not.toHaveProperty(key);
+      }
+      const persisted = JSON.parse(tasks.get(runner.state.id)!.output_json) as Record<
+        string,
+        unknown
+      >;
+      expect(persisted.runGeneration).toBe(1);
+      expect(persisted).not.toHaveProperty("routeOverride");
+      expect(persisted).not.toHaveProperty("agentResult");
+    } finally {
+      registry.resumeQueue();
+    }
+
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM");
+    expect(runner.output.route).toMatchObject({
+      agents: ["test-agent"],
+      source: "l1",
+      generation: 1,
+    });
+    expect(runner.output.routeOverride).toBeUndefined();
+  });
+
+  it("同 generation 副作用对账重试保留人工路由和路由派生状态", async () => {
+    const runner = await registry.create("MX-ROUTE-RECONCILE");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM");
+    await runner.overrideRoute(["test-agent"]);
+    await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.pending?.gate === "G1");
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.pending?.gate === "G2");
+    expect(tasks.effects(runner.state.id, 0).length).toBeGreaterThan(0);
+    await runner.decide(
+      runner.pending!.approvalId,
+      "reject",
+      undefined,
+      "reconcile current effect",
+    );
+    expect(runner.state.phase).toBe("FAILED");
+
+    const route = structuredClone(runner.output.route);
+    const routeOverride = structuredClone(runner.output.routeOverride);
+    const agentResult = structuredClone(runner.output.agentResult);
+    registry.pauseQueue();
+    try {
+      runner.retry();
+      expect(runner.output.runGeneration).toBe(0);
+      expect(runner.output.route).toEqual(route);
+      expect(runner.output.routeOverride).toEqual(routeOverride);
+      expect(runner.output.agentResult).toEqual(agentResult);
+      expect(JSON.parse(tasks.get(runner.state.id)!.output_json)).toMatchObject({
+        runGeneration: 0,
+        route,
+        routeOverride,
+        agentResult,
+      });
+    } finally {
+      registry.resumeQueue();
+      await waitFor(() => !runner.isRunning);
+      runner.abort("test cleanup after same-generation reconciliation");
+      await waitFor(() => runner.state.status === "ABORTED");
+    }
+  });
+
+  it("TaskRunner 独占持久 route audit，且 actor 精确", async () => {
+    const runner = await registry.create("MX-ROUTE-AUDIT");
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM");
+
+    expect(audit.query({ taskId: runner.state.id, action: "route.decision" })).toEqual([
+      expect.objectContaining({ actor: "system" }),
+    ]);
+
+    await runner.overrideRoute(["test-agent"]);
+    expect(audit.query({ taskId: runner.state.id, action: "route.decision" })).toHaveLength(1);
+    expect(audit.query({ taskId: runner.state.id, action: "route.overridden" })).toEqual([
+      expect.objectContaining({ actor: "human" }),
+    ]);
+  });
+
+  it("仅在人工改派任务验证并成功完成后提交跨任务路由偏好", async () => {
+    routePreferenceCommits.mockClear();
+
+    const failed = await registry.create("MX-ROUTE-PREF-FAILED");
+    await waitFor(() => failed.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await failed.decide(failed.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(() => failed.pending?.gate === "ROUTE_CONFIRM");
+    await failed.overrideRoute(["test-agent"]);
+    await waitFor(() => failed.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await failed.decide(failed.pending!.approvalId, "approve");
+    await waitFor(() => failed.pending?.gate === "G1");
+    await failed.decide(failed.pending!.approvalId, "reject", undefined, "override task failed");
+    expect(failed.state.phase).toBe("FAILED");
+    expect(routePreferenceCommits).not.toHaveBeenCalled();
+
+    const successful = await registry.create("MX-ROUTE-PREF-SUCCESS");
+    await waitFor(() => successful.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await successful.decide(successful.pending!.approvalId, "approve", { mode: "skip" });
+    await waitFor(() => successful.pending?.gate === "ROUTE_CONFIRM");
+    await successful.overrideRoute(["test-agent"]);
+    await waitFor(() => successful.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await successful.decide(successful.pending!.approvalId, "approve");
+    await waitFor(() => successful.pending?.gate === "G1");
+    await successful.decide(successful.pending!.approvalId, "approve");
+    await waitFor(() => successful.pending?.gate === "G2");
+    await successful.decide(successful.pending!.approvalId, "approve");
+    await waitFor(() => successful.pending?.gate === "G3");
+    await successful.decide(successful.pending!.approvalId, "approve");
+    await waitFor(() => successful.pending?.gate === "VERIFY");
+    expect(routePreferenceCommits).not.toHaveBeenCalled();
+
+    await successful.decide(successful.pending!.approvalId, "approve");
+    await waitFor(() => successful.pending?.gate === "G4");
+    expect(routePreferenceCommits).not.toHaveBeenCalled();
+    await successful.decide(successful.pending!.approvalId, "approve", {
+      transitionId: "21",
+      resolution: "Fixed",
+      comment: "verified override success",
+    });
+    await waitFor(() => successful.state.phase === "DONE");
+    expect(routePreferenceCommits).toHaveBeenCalledTimes(1);
+    expect(routePreferenceCommits).toHaveBeenCalledWith(
+      successful.state.id,
+      "test-agent",
+      expect.any(Array),
+      "DONE",
+    );
+  });
+
+  it("完成后偏好提交失败不改变已持久化的 DONE 状态", async () => {
+    routePreferenceCommits.mockReset();
+    routePreferenceCommits.mockImplementationOnce(() => {
+      throw new Error("route preference store unavailable");
+    });
+    const runner = await registry.create("MX-ROUTE-PREF-COMMIT-FAIL");
+
+    await completeManualOverrideTask(runner);
+
+    expect(runner.state.phase).toBe("DONE");
+    expect(tasks.get(runner.state.id)?.phase).toBe("DONE");
+    expect(
+      audit.query({ taskId: runner.state.id, action: "route.preference_commit_failed" }),
+    ).toEqual([expect.objectContaining({ actor: "system" })]);
+  });
+
+  it("完成后案例蒸馏失败不提交偏好或改变已持久化的 DONE 状态", async () => {
+    routePreferenceCommits.mockReset();
+    const distill = vi.spyOn(cases, "distill").mockImplementationOnce(() => {
+      throw new Error("case store unavailable");
+    });
+    try {
+      const runner = await registry.create("MX-ROUTE-CASE-DISTILL-FAIL");
+
+      await completeManualOverrideTask(runner);
+
+      expect(runner.state.phase).toBe("DONE");
+      expect(tasks.get(runner.state.id)?.phase).toBe("DONE");
+      expect(routePreferenceCommits).not.toHaveBeenCalled();
+      expect(audit.query({ taskId: runner.state.id, action: "case.distillation_failed" })).toEqual([
+        expect.objectContaining({ actor: "system" }),
+      ]);
+    } finally {
+      distill.mockRestore();
+    }
+  });
+
+  it("节点执行中拒绝人工改派，且不写入持久化路由", async () => {
+    const race = createBlockingN1Registry("MX-ROUTE-RACE");
+    const runner = await race.registry.create("MX-ROUTE-RACE");
+    await waitFor(() => race.calls() === 1);
+
+    await expect(runner.overrideRoute(["test-agent"])).rejects.toThrow(
+      "节点仍在执行，不能人工改派",
+    );
+    expect(runner.output.routeOverride).toBeUndefined();
+    expect(JSON.parse(tasks.get(runner.state.id)!.output_json)).not.toHaveProperty("routeOverride");
+
+    race.resolveFirst(fakeTicket("MX-ROUTE-RACE"));
+    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
   });
 
   it("并发暂停/恢复保留 N1 single-flight，不重发未结束请求", async () => {

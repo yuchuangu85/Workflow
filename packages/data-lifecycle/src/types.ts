@@ -4,6 +4,7 @@ export const DATA_KINDS = [
   "tickets",
   "workspaces",
   "repository-clones",
+  "source-index",
   "reports",
   "cases",
   "backups",
@@ -13,6 +14,7 @@ export const DATA_KINDS = [
 
 export type DataKind = (typeof DATA_KINDS)[number];
 export type RetentionMode = "automatic" | "manual" | "permanent";
+export type LifecycleRecoveryMode = "backup" | "rebuildable";
 
 export interface RetentionRule {
   mode: RetentionMode;
@@ -21,6 +23,8 @@ export interface RetentionRule {
   keepLatest?: number;
   requiresArchive?: boolean;
   softDelete?: boolean;
+  /** Rebuildable resources are intentionally excluded from recovery backups. */
+  recovery?: LifecycleRecoveryMode;
 }
 
 export interface DataLifecyclePolicy {
@@ -43,6 +47,8 @@ export interface LifecycleResource {
   versionRank?: number;
   /** False for user source trees, remote data, or any object not owned by this application. */
   managed?: boolean;
+  /** Defaults to backup; rebuildable resources are erased without creating recovery artifacts. */
+  recovery?: LifecycleRecoveryMode;
   metadata?: Readonly<Record<string, string>>;
 }
 
@@ -100,6 +106,7 @@ export interface ErasureTarget {
   id: string;
   kind: DataKind;
   bytes: number;
+  recovery?: LifecycleRecoveryMode;
   metadata?: Readonly<Record<string, string>>;
 }
 
@@ -141,6 +148,8 @@ export interface ErasurePlan {
   mode: "selected" | "all";
   totalBytes: number;
   targets: ErasureTarget[];
+  /** Exact subset included in the recovery backup; empty for rebuildable-only cleanup. */
+  backupTargets: ErasureTarget[];
   steps: ErasurePlanStep[];
 }
 

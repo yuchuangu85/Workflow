@@ -29,7 +29,13 @@ function addCase(
   input: {
     source?: "auto" | "manual" | "builtin";
     status?: "active" | "needs_review" | "excluded";
+    createdAt?: string;
     updatedAt?: string;
+    outcome?: string;
+    quality?: number;
+    hitCount?: number;
+    lastHitAt?: string | null;
+    reviewRequired?: boolean;
   } = {},
 ): void {
   cases.upsert({
@@ -37,14 +43,125 @@ function addCase(
     summary: id,
     rootCause: "root cause",
     solution: "solution",
-    outcome: "verified",
+    outcome: input.outcome ?? "verified",
     tags: ["lifecycle"],
     source: input.source ?? "auto",
     status: input.status ?? "active",
-    createdAt: OLD,
+    quality: input.quality,
+    hitCount: input.hitCount,
+    lastHitAt: input.lastHitAt,
+    reviewRequired: input.reviewRequired,
+    createdAt: input.createdAt ?? OLD,
     updatedAt: input.updatedAt ?? OLD,
   });
 }
+
+describe("CaseDao case-library metrics", () => {
+  it("returns aggregate-only governance and usage metrics with an inclusive 30-day hit window", () => {
+    const cases = createCases();
+    addCase(cases, "builtin-positive", {
+      source: "builtin",
+      quality: 3,
+      hitCount: 4,
+      lastHitAt: "2026-09-01T00:00:00.000Z",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-09-01T00:00:00.000Z",
+    });
+    addCase(cases, "auto-neutral", {
+      outcome: "rejected",
+      hitCount: 2,
+      lastHitAt: "2026-07-01T00:00:00.000Z",
+      createdAt: "2026-02-01T00:00:00.000Z",
+      updatedAt: "2026-07-01T00:00:00.000Z",
+    });
+    addCase(cases, "manual-negative", {
+      source: "manual",
+      outcome: "aborted",
+      quality: -1,
+      reviewRequired: true,
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+    });
+    addCase(cases, "auto-positive-review", {
+      status: "needs_review",
+      outcome: "custom-outcome",
+      quality: 1,
+      hitCount: 3,
+      lastHitAt: "2026-08-17T12:00:00.000Z",
+      reviewRequired: true,
+      createdAt: "2026-04-01T00:00:00.000Z",
+      updatedAt: "2026-09-10T00:00:00.000Z",
+    });
+    addCase(cases, "manual-boundary-hit", {
+      source: "manual",
+      hitCount: 0,
+      lastHitAt: "2026-08-17T12:00:00.000Z",
+      createdAt: "2026-05-01T00:00:00.000Z",
+      updatedAt: "2026-06-01T00:00:00.000Z",
+    });
+
+    expect(cases.metrics(NOW)).toEqual({
+      generatedAt: NOW,
+      recentHitWindowDays: 30,
+      recentHitSince: "2026-08-17T12:00:00.000Z",
+      totalCount: 5,
+      builtinCount: 1,
+      nonBuiltinCount: 4,
+      bySource: { builtin: 1, auto: 2, manual: 2 },
+      byStatus: { active: 3, needsReview: 1, excluded: 1 },
+      byOutcome: { verified: 2, rejected: 1, aborted: 1, other: 1 },
+      quality: { negative: 1, neutral: 2, positive: 2 },
+      reviewRequiredCount: 2,
+      totalHitCount: 9,
+      recentlyHitCount: 3,
+      timestamps: {
+        oldestCreatedAt: "2026-01-01T00:00:00.000Z",
+        newestCreatedAt: "2026-05-01T00:00:00.000Z",
+        oldestUpdatedAt: "2026-04-01T00:00:00.000Z",
+        newestUpdatedAt: "2026-09-10T00:00:00.000Z",
+        oldestHitAt: "2026-07-01T00:00:00.000Z",
+        newestHitAt: "2026-09-01T00:00:00.000Z",
+      },
+    });
+  });
+
+  it("counts recent hits only inside the inclusive cutoff-to-generatedAt window", () => {
+    const cases = createCases();
+    addCase(cases, "lower-bound", {
+      lastHitAt: "2026-08-17T12:00:00.000Z",
+      hitCount: 1,
+    });
+    addCase(cases, "upper-bound", {
+      lastHitAt: NOW,
+      hitCount: 1,
+    });
+    addCase(cases, "future-hit", {
+      lastHitAt: "2026-09-17T12:00:00.001Z",
+      hitCount: 1,
+    });
+
+    expect(cases.metrics(NOW).recentlyHitCount).toBe(2);
+  });
+
+  it("returns zero counts and null timestamp bounds for an empty library", () => {
+    expect(createCases().metrics(NOW, 7)).toMatchObject({
+      generatedAt: NOW,
+      recentHitWindowDays: 7,
+      recentHitSince: "2026-09-09T12:00:00.000Z",
+      totalCount: 0,
+      totalHitCount: 0,
+      recentlyHitCount: 0,
+      timestamps: {
+        oldestCreatedAt: null,
+        newestCreatedAt: null,
+        oldestUpdatedAt: null,
+        newestUpdatedAt: null,
+        oldestHitAt: null,
+        newestHitAt: null,
+      },
+    });
+  });
+});
 
 describe("CaseDao cleanup lifecycle", () => {
   it("previews only stale non-builtin needs_review and excluded cases", () => {

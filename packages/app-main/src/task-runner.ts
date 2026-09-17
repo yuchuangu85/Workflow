@@ -33,6 +33,7 @@ import {
   TaskFSM,
 } from "@jira/task-core";
 import type {
+  ApprovalBinding,
   GateKind,
   GateManager,
   JiraWorkflowService,
@@ -599,9 +600,14 @@ function assertLocalAgentSourcesCurrent(
 
 export interface PendingApproval {
   approvalId: string;
-  /** G1~G4 走 GateManager 审批；VERIFY 为人工验证决定（无 TTL 门禁记录）。 */
+  /** Workflow gates use GateManager; VERIFY is a human verification decision without a TTL record. */
   gate: GateKind | "VERIFY";
   payload: unknown;
+  /** Original GateManager authorization window, persisted so recovery never extends its TTL. */
+  createdAt?: number;
+  expiresAt?: number;
+  /** Original approval binding, including the authoritative payload hash. */
+  binding?: ApprovalBinding;
 }
 
 interface RestoredCheckpoint {
@@ -611,11 +617,24 @@ interface RestoredCheckpoint {
   queueState?: QueueState;
 }
 
+interface RouteConfirmationCheckpoint {
+  approvalId: string;
+  generation: number;
+  payloadHash: string;
+  note?: string;
+  auditAction: "route.confirmed" | "route.overridden";
+  auditPending: boolean;
+}
+
+const ROUTE_CONFIRM_NODE_INDEX = 3;
+const SOURCE_LOCATE_NODE_INDEX = ROUTE_CONFIRM_NODE_INDEX + 1;
+
 const RESTORABLE_GATES = new Set<GateKind | "VERIFY">([
   "LOG_DOWNLOAD_DECISION",
   "LOG_DOWNLOAD_CONFIRMATION",
   "LOG_DOWNLOAD",
   "LOG_ANALYSIS",
+  "ROUTE_CONFIRM",
   "SOURCE_CONFIG",
   "SOURCE_SELECT",
   "SOURCE_LOCATE_CONFIRM",
@@ -720,10 +739,33 @@ function parsePending(json: string | null | undefined): PendingApproval | null {
     const gate = record.gate;
     if (typeof record.approvalId !== "string" || typeof gate !== "string") return null;
     if (!RESTORABLE_GATES.has(gate as GateKind | "VERIFY")) return null;
+    const bindingValue = record.binding;
+    const binding =
+      bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)
+        ? (bindingValue as Record<string, unknown>)
+        : undefined;
+    const parsedBinding =
+      binding &&
+      typeof binding.taskId === "string" &&
+      typeof binding.kind === "string" &&
+      typeof binding.payloadHash === "string"
+        ? ({
+            taskId: binding.taskId,
+            kind: binding.kind as GateKind,
+            ...(typeof binding.ticketKey === "string" ? { ticketKey: binding.ticketKey } : {}),
+            ...(typeof binding.transitionId === "string"
+              ? { transitionId: binding.transitionId }
+              : {}),
+            payloadHash: binding.payloadHash,
+          } satisfies ApprovalBinding)
+        : undefined;
     return {
       approvalId: record.approvalId,
       gate: gate as GateKind | "VERIFY",
       payload: record.payload,
+      ...(typeof record.createdAt === "number" ? { createdAt: record.createdAt } : {}),
+      ...(typeof record.expiresAt === "number" ? { expiresAt: record.expiresAt } : {}),
+      ...(parsedBinding ? { binding: parsedBinding } : {}),
     };
   } catch {
     return null;
@@ -1545,7 +1587,16 @@ export class TaskRunner {
     if (!checkpoint.restored) {
       this.output.effectProtocolVersion = 1;
       this.output.effectAttempt = 0;
+      this.output.runGeneration = 0;
     }
+    const restoredGeneration = this.output.runGeneration;
+    this.runGeneration =
+      typeof restoredGeneration === "number" &&
+      Number.isSafeInteger(restoredGeneration) &&
+      restoredGeneration >= 0
+        ? restoredGeneration
+        : 0;
+    this.output.runGeneration = this.runGeneration;
     if (
       this.output.controlRequest === "abort" &&
       state.phase !== "DONE" &&
@@ -1574,12 +1625,25 @@ export class TaskRunner {
     }
     this.pending = checkpoint.pending ?? null;
     if (this.pending && this.pending.gate !== "VERIFY") {
-      this.deps.gate.restorePending({
+      const binding = this.pending.binding;
+      if (binding && (binding.taskId !== state.id || binding.kind !== this.pending.gate)) {
+        throw new TypedError("E_GATE_REQUIRED", "恢复的审批检查点绑定与任务不匹配");
+      }
+      const restoredApproval = this.deps.gate.restorePending({
         approvalId: this.pending.approvalId,
         taskId: state.id,
         kind: this.pending.gate,
         payload: this.pending.payload,
+        createdAt: this.pending.createdAt,
+        expiresAt: this.pending.expiresAt,
+        ticketKey: binding?.ticketKey,
+        transitionId: binding?.transitionId,
+        payloadHash: binding?.payloadHash,
+        requireAuthoritativeMetadata: this.pending.gate === "ROUTE_CONFIRM",
       });
+      if (this.pending.gate === "ROUTE_CONFIRM" && restoredApproval.status === "approved") {
+        this.reconcileApprovedRouteConfirmation(restoredApproval);
+      }
     }
     this.fsm = new TaskFSM(state);
     this.pipeline = new Pipeline(this.fsm, {
@@ -1743,9 +1807,22 @@ export class TaskRunner {
       payload,
       bindingPayload === undefined
         ? undefined
-        : { taskId: this.state.id, kind, payload: bindingPayload },
+        : { taskId: this.state.id, kind: kind, payload: bindingPayload },
     );
-    const pending = { approvalId: rec.approvalId, gate: kind, payload } satisfies PendingApproval;
+    const pending = {
+      approvalId: rec.approvalId,
+      gate: kind,
+      payload,
+      createdAt: rec.createdAt,
+      expiresAt: rec.expiresAt,
+      binding: {
+        taskId: rec.taskId,
+        kind: rec.kind,
+        ...(rec.ticketKey === undefined ? {} : { ticketKey: rec.ticketKey }),
+        ...(rec.transitionId === undefined ? {} : { transitionId: rec.transitionId }),
+        payloadHash: rec.payloadHash,
+      },
+    } satisfies PendingApproval;
     this.pending = pending;
     return pending;
   }
@@ -1844,7 +1921,7 @@ export class TaskRunner {
         passed: Boolean((this.output.validation as { passed?: unknown } | undefined)?.passed),
       },
       commit: commit ?? {},
-      runtime: { now: new Date().toISOString(), user: "dev", clientVersion: "0.1.0" },
+      runtime: { now: new Date().toISOString(), user: "system", clientVersion: "0.1.0" },
       // 提交规则字段（commit skill rules 引用 subject）
       subject: "fix(" + key + "): " + summary,
     };
@@ -2050,7 +2127,7 @@ export class TaskRunner {
             throw new TypedError("E_AUTH", "未配置 Agent Router，不能进入自动修复链");
           }
           const decision = await this.deps.agentExecution.route(this.agentInput());
-          if (!decision.primary.length || !decision.evidenceRefs.length) {
+          if (!decision || !decision.primary.length || !decision.evidenceRefs.length) {
             throw new TypedError("E_VALIDATION", "Agent Router 未返回有效目标或证据引用");
           }
           this.output.route = {
@@ -2060,14 +2137,25 @@ export class TaskRunner {
             confidence: decision.confidence,
             source: decision.source,
             evidenceRefs: decision.evidenceRefs,
+            generation: this.runGeneration,
           };
+          delete this.output.routeOverride;
+          // The automatic decision must be durable before either audit or human confirmation exists.
+          this.persist();
           this.deps.audit.append({
             actor: "system",
             action: "route.decision",
             taskId: this.state.id,
             payload: decision,
           });
-          return { nextPhase: "ROUTING" };
+          this.gateRequest("ROUTE_CONFIRM", {
+            title: "确认 Agent 路由",
+            reason: "自动路由已完成。可确认当前 Agent，或在此检查点人工改派后继续源码定位。",
+            route: this.output.route,
+          });
+          // Persist the pending gate in the task row before yielding the N4 checkpoint.
+          this.persist();
+          return { nextPhase: "ROUTING", waitingHuman: true };
         },
       },
       // N5 源码定位（ROUTING → LOCATING）：先明确当前任务应使用哪一个本地源码目录。
@@ -2565,7 +2653,6 @@ export class TaskRunner {
             () => this.deps.workflow!.reconcileTransition({ ...order, signal }),
           );
           this.output.walkOrder = result;
-          this.distillCompletedCase();
           return { nextPhase: "DONE" };
         },
         retries: 0,
@@ -2589,6 +2676,12 @@ export class TaskRunner {
       .then(async () => {
         try {
           await this.pipeline.run();
+          if (this.state.phase === "DONE") {
+            // Persist the terminal task state before any best-effort secondary side effect can
+            // influence future routing or case recall.
+            this.persist();
+            this.finalizeCompletedRouteState();
+          }
           return this.state;
         } finally {
           if (!this.isTerminal) {
@@ -2613,6 +2706,58 @@ export class TaskRunner {
       });
     this.activeFlight = flight;
     return flight;
+  }
+
+  /**
+   * Completion-derived learning is intentionally best-effort and runs only after DONE has been
+   * durably checkpointed. It must never turn a completed Jira transition into a failed task.
+   */
+  private finalizeCompletedRouteState(): void {
+    try {
+      this.distillCompletedCase();
+    } catch (error) {
+      log.warn({ taskId: this.state.id, error }, "完成后案例蒸馏失败，保留任务完成状态");
+      try {
+        this.deps.audit.append({
+          actor: "system",
+          action: "case.distillation_failed",
+          taskId: this.state.id,
+          payload: { reason: error instanceof Error ? error.message : String(error) },
+        });
+      } catch (auditError) {
+        log.warn({ taskId: this.state.id, auditError }, "案例蒸馏失败审计未写入");
+      }
+      return;
+    }
+    const routeOverride = this.output.routeOverride as
+      { agentIds?: unknown; generation?: unknown } | undefined;
+    if (
+      routeOverride?.generation !== this.runGeneration ||
+      !Array.isArray(routeOverride.agentIds) ||
+      typeof routeOverride.agentIds[0] !== "string"
+    ) {
+      return;
+    }
+    try {
+      this.deps.agentExecution?.commitRoutePreference?.(
+        this.agentInput(),
+        routeOverride.agentIds[0],
+      );
+    } catch (error) {
+      // The current task is already durably complete; retain that truth and expose a redacted
+      // recovery signal instead of failing or learning a partial preference.
+      log.warn({ taskId: this.state.id, error }, "完成后路由偏好提交失败");
+      try {
+        this.deps.audit.append({
+          actor: "system",
+          action: "route.preference_commit_failed",
+          taskId: this.state.id,
+          payload: { reason: error instanceof Error ? error.message : String(error) },
+        });
+      } catch (auditError) {
+        log.warn({ taskId: this.state.id, auditError }, "路由偏好提交失败审计未写入");
+      }
+    }
   }
 
   private get isTerminal(): boolean {
@@ -2653,6 +2798,67 @@ export class TaskRunner {
     if (this.isRecoveryBlocked) {
       throw new TypedError("E_TASK_STATE", `恢复已转人工处理，不能${action}；请人工核对后新建任务`);
     }
+  }
+
+  async overrideRoute(agentIds: string[]): Promise<void> {
+    this.requireRecoveryActionable("人工改派");
+    if (this.isTerminal) throw new TypedError("E_TASK_STATE", "已结束任务不能人工改派");
+    if (this.activeFlight) throw new TypedError("E_TASK_STATE", "节点仍在执行，不能人工改派");
+    const pending = this.pending;
+    if (!pending || pending.gate !== "ROUTE_CONFIRM") {
+      throw new TypedError("E_TASK_STATE", "仅可在路由确认检查点人工改派");
+    }
+    if (!Array.isArray(agentIds) || agentIds.length === 0 || agentIds.length > 16) {
+      throw new TypedError("E_VALIDATION", "请选择 1 到 16 个 Agent");
+    }
+    const selected = [...new Set(agentIds.map((id) => id.trim()))];
+    if (selected.some((id) => !CASE_SAFE_AGENT_ID.test(id))) {
+      throw new TypedError("E_VALIDATION", "Agent id 格式无效");
+    }
+    if (!this.deps.agentExecution?.overrideRoute) {
+      throw new TypedError("E_AUTH", "Agent Router 不支持人工改派");
+    }
+    const currentRoute = this.output.route as { generation?: unknown } | undefined;
+    if (currentRoute?.generation !== this.runGeneration) {
+      throw new TypedError("E_TASK_STATE", "当前路由不属于本轮任务，不能人工改派");
+    }
+    const requestedAt = new Date().toISOString();
+    const reason = "用户人工改派";
+    // AgentService performs only validation and decision calculation here; TaskRunner owns effects.
+    const decision = this.deps.agentExecution.overrideRoute(this.agentInput(), selected, reason);
+    if (
+      !decision.primary.length ||
+      !decision.evidenceRefs.length ||
+      decision.source !== "override"
+    ) {
+      throw new TypedError("E_VALIDATION", "Agent Router 未返回有效人工改派决定");
+    }
+    this.output.routeOverride = {
+      agentIds: decision.primary,
+      requestedAt,
+      source: "human",
+      reason: decision.reason,
+      evidenceRefs: decision.evidenceRefs,
+      generation: this.runGeneration,
+    };
+    this.output.route = {
+      agents: decision.primary,
+      parallel: decision.parallel ?? [],
+      basis: decision.reason,
+      confidence: decision.confidence,
+      source: decision.source,
+      evidenceRefs: decision.evidenceRefs,
+      overriddenAt: requestedAt,
+      overrideSource: "human",
+      generation: this.runGeneration,
+    };
+    // The generation-bound override must be durable before its canonical human audit row.
+    this.persist();
+    const approved = this.deps.gate.approve(pending.approvalId, reason);
+    this.reconcileApprovedRouteConfirmation(approved);
+    this.persist();
+    this.completeRouteConfirmationReconciliation();
+    await this.continuePipeline();
   }
 
   recoveryCheckpoint(): RecoveryCheckpoint {
@@ -2802,6 +3008,21 @@ export class TaskRunner {
         payload: { approvalId, reason: "not_pending" },
       });
       throw new TypedError("E_GATE_REQUIRED", "审批凭证不存在或已处理");
+    }
+    if (pending.gate === "ROUTE_CONFIRM") {
+      if (decision !== "approve") {
+        throw new TypedError("E_VALIDATION", "请确认当前 Agent 路由，或使用人工改派后继续");
+      }
+      const route = this.output.route as { generation?: unknown } | undefined;
+      if (route?.generation !== this.runGeneration) {
+        throw new TypedError("E_TASK_STATE", "当前路由不属于本轮任务，不能确认");
+      }
+      const approved = this.deps.gate.approve(approvalId, note);
+      this.reconcileApprovedRouteConfirmation(approved);
+      this.persist();
+      this.completeRouteConfirmationReconciliation();
+      await this.continuePipeline();
+      return;
     }
     if (pending.gate === "SOURCE_LOCATE_CONFIRM") {
       if (decision !== "approve") {
@@ -3238,6 +3459,131 @@ export class TaskRunner {
     await this.continuePipeline();
   }
 
+  private routeConfirmationCheckpoint(): RouteConfirmationCheckpoint | null {
+    const value = this.output.routeConfirmationCheckpoint;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const checkpoint = value as Partial<RouteConfirmationCheckpoint>;
+    return typeof checkpoint.approvalId === "string" &&
+      typeof checkpoint.generation === "number" &&
+      Number.isSafeInteger(checkpoint.generation) &&
+      typeof checkpoint.payloadHash === "string" &&
+      (checkpoint.auditAction === "route.confirmed" ||
+        checkpoint.auditAction === "route.overridden") &&
+      typeof checkpoint.auditPending === "boolean"
+      ? (checkpoint as RouteConfirmationCheckpoint)
+      : null;
+  }
+
+  private reconcileApprovedRouteConfirmation(approval: {
+    approvalId: string;
+    taskId: string;
+    kind: GateKind;
+    payloadHash: string;
+    approverNote?: string;
+  }): void {
+    const currentApproval = this.deps.gate.get(approval.approvalId);
+    if (!currentApproval || currentApproval.status !== "approved") {
+      throw new TypedError("E_GATE_REQUIRED", "路由确认审批未通过或已过期");
+    }
+    const pending = this.pending;
+    const route = this.output.route as { generation?: unknown } | undefined;
+    if (
+      !pending ||
+      pending.gate !== "ROUTE_CONFIRM" ||
+      currentApproval.taskId !== this.state.id ||
+      currentApproval.kind !== "ROUTE_CONFIRM" ||
+      currentApproval.payloadHash !== approvalPayloadHash(pending.payload) ||
+      route?.generation !== this.runGeneration ||
+      this.state.phase !== "ROUTING" ||
+      this.state.nodeIndex !== ROUTE_CONFIRM_NODE_INDEX
+    ) {
+      throw new TypedError("E_TASK_STATE", "已批准的路由确认与任务检查点不匹配");
+    }
+    const routeOverride = this.output.routeOverride as { generation?: unknown } | undefined;
+    this.rememberApprovedGate(
+      "ROUTE_CONFIRM",
+      currentApproval.approvalId,
+      currentApproval.payloadHash,
+    );
+    this.output.routeConfirmationCheckpoint = {
+      approvalId: currentApproval.approvalId,
+      generation: this.runGeneration,
+      payloadHash: currentApproval.payloadHash,
+      note: currentApproval.approverNote,
+      auditAction:
+        routeOverride?.generation === this.runGeneration ? "route.overridden" : "route.confirmed",
+      auditPending: true,
+    } satisfies RouteConfirmationCheckpoint;
+    this.pending = null;
+    this.state.nodeIndex = SOURCE_LOCATE_NODE_INDEX;
+  }
+
+  completeRouteConfirmationReconciliation(): void {
+    const checkpoint = this.routeConfirmationCheckpoint();
+    if (!checkpoint?.auditPending) return;
+    const alreadyAudited = this.deps.audit
+      .query({ taskId: this.state.id, action: checkpoint.auditAction })
+      .some((row) => {
+        try {
+          return (
+            (JSON.parse(row.payload) as { approvalId?: unknown }).approvalId ===
+            checkpoint.approvalId
+          );
+        } catch {
+          return false;
+        }
+      });
+    if (!alreadyAudited) {
+      const routeOverride = this.output.routeOverride as
+        | {
+            agentIds?: unknown;
+            source?: unknown;
+            reason?: unknown;
+            evidenceRefs?: unknown;
+            requestedAt?: unknown;
+          }
+        | undefined;
+      this.deps.audit.append({
+        actor: "human",
+        action: checkpoint.auditAction,
+        taskId: this.state.id,
+        payload:
+          checkpoint.auditAction === "route.overridden"
+            ? {
+                approvalId: checkpoint.approvalId,
+                agentIds: routeOverride?.agentIds,
+                source: "override",
+                reason: routeOverride?.reason,
+                evidenceRefs: routeOverride?.evidenceRefs,
+                requestedAt: routeOverride?.requestedAt,
+                generation: checkpoint.generation,
+              }
+            : {
+                approvalId: checkpoint.approvalId,
+                note: checkpoint.note,
+                generation: checkpoint.generation,
+              },
+      });
+    }
+    this.output.routeConfirmationCheckpoint = { ...checkpoint, auditPending: false };
+    this.persist();
+  }
+
+  private clearRouteGenerationState(): void {
+    for (const key of [
+      "route",
+      "routeOverride",
+      "routeConfirmationCheckpoint",
+      "agentResults",
+      "agentResult",
+      "arbitration",
+      "suspects",
+      "caseMemory",
+    ]) {
+      delete this.output[key];
+    }
+  }
+
   retry(): void {
     this.requireRecoveryActionable("重试");
     assertLocalAgentSourcesCurrent(this.deps, {
@@ -3315,6 +3661,7 @@ export class TaskRunner {
       this.deps.onQueueStateChanged?.(this.state.id);
       return;
     }
+    this.clearRouteGenerationState();
     delete this.output.walkOrder;
     this.pending = null;
     this.walkOrder = null;
@@ -3322,6 +3669,7 @@ export class TaskRunner {
     delete this.output.agentRuntime;
     if (providerProfileSnapshot) this.output.providerProfileSnapshot = providerProfileSnapshot;
     this.runGeneration += 1;
+    this.output.runGeneration = this.runGeneration;
     // 写入新一轮分析分界；审计和流程记录流均保留此前轮次，方便完整追溯。
     this.deps.audit.append({
       actor: "human",
@@ -3777,7 +4125,11 @@ export class TaskRegistry {
         queueState: restoredQueueState,
       });
       this.runners.set(state.id, runner);
+      if (pending?.gate === "ROUTE_CONFIRM" && runner.pending === null) {
+        runner.queueState = "QUEUED";
+      }
       runner.persist();
+      runner.completeRouteConfirmationReconciliation();
       runner.validateRestoredPendingPrivateLogArtifact();
       const requiresPreflight =
         Boolean(this.runnerDeps.recoveryValidator) &&

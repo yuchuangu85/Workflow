@@ -183,6 +183,36 @@ async function startApplication(): Promise<void> {
       });
       return result.response === 1;
     },
+    confirmManualCleanup: async (summary) => {
+      const parent = BrowserWindow.getAllWindows()[0];
+      const messageBoxOptions = {
+        type: "warning" as const,
+        title: "确认永久清理数据",
+        message: `确认永久清理 ${summary.selectedCount} 项数据吗？`,
+        detail: [
+          `已知文件体积估计：${summary.estimatedBytes} 字节`,
+          ...(summary.unknownSizeCount > 0
+            ? [`大小未知：${summary.unknownSizeCount} 项（不计入体积估计）`]
+            : []),
+          `将创建恢复备份：${summary.backupRequiredCount} 项`,
+          `可重建且免备份：${summary.backupExemptCount} 项`,
+          ...summary.byKind.map(
+            (aggregate) =>
+              `${aggregate.kind}：${aggregate.count} 项，已知体积 ${aggregate.estimatedBytes} 字节${aggregate.unknownSizeCount > 0 ? `，${aggregate.unknownSizeCount} 项大小未知` : ""}，${aggregate.recovery === "backup" ? "创建恢复备份" : "可重建且免备份"}`,
+          ),
+          "体积仅为清单估计，不承诺释放等量磁盘空间。",
+          `清单 SHA-256：${summary.inventoryDigest}`,
+        ].join("\n"),
+        buttons: ["取消", "永久清理"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      };
+      const result = parent
+        ? await dialog.showMessageBox(parent, messageBoxOptions)
+        : await dialog.showMessageBox(messageBoxOptions);
+      return result.response === 1;
+    },
     selectMcpExportPath: async (suggestedFileName) => {
       const result = await dialog.showSaveDialog({
         title: "导出 MCP 配置",

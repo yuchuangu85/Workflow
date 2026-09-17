@@ -39,7 +39,10 @@ describe("安全清单核对（S21）", () => {
       listAttachments: async () => [
         { id: "a1", filename: "../../evil.txt", size: 1, mimeType: "text", created: "" },
       ],
-      downloadAttachment: async () => Buffer.from("x"),
+      downloadAttachmentStream: async () => new Response("x"),
+      downloadAttachment: async () => {
+        throw new Error("buffer attachment fallback must not run");
+      },
     } as unknown as JiraRestClient;
     const events: Array<{ topic: string; payload: { phase?: string; message?: string } }> = [];
     const h = createTicketHandlers({

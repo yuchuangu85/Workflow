@@ -3,7 +3,7 @@
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-08-24
+- Last refreshed: 2026-09-17
 - Primary product surfaces: Electron desktop application; shared React Web renderer
 - Evidence reviewed: `docs/design/ui-design.md`, `packages/app-ui/src/App.tsx`, all files under `packages/app-ui/src/components` and `packages/app-ui/src/pages`
 
@@ -28,7 +28,7 @@
 ## Information architecture
 
 - Primary navigation: persistent translucent sidebar
-- Core routes/screens: ticket list, ticket detail, task flow, MCP management, Skill management, task/history/settings placeholders
+- Core routes/screens: ticket list, ticket detail, task flow, Task Center, archive/history, MCP management, Skill management and Settings; system-notification preferences remain intentionally unavailable rather than rendered as an active control
 - Content hierarchy: window toolbar → sidebar section → page toolbar → grouped cards/tables → secondary metadata
 
 ## Design principles

@@ -1,13 +1,13 @@
 # 代码实现 TODO 清单
 
-> 状态：持续维护　基线日期：2026-09-15
+> 状态：持续维护　基线日期：2026-09-17
 >
 > 本清单根据当前文档、生产代码调用关系和仓库内验证结果整理，只跟踪“代码实现与验收是否完成”。`[x]` 必须同时满足实现、自动化测试和对应验收证据，不得仅因设计文档已经产出而勾选。
 
-## 当前剩余（2026-09-16）
+## 当前剩余（2026-09-17）
 
-- 原始审计识别出 56 条未完成需求；经过本轮实现与验收，当前仍有 18 条未完成。
-- 18 条未完成项中，6 条属于 P3-06 明确延期能力，不纳入 v1 验收；因此 **v1 范围内剩余 12 条**。
+- 原始审计识别出 56 条未完成需求；经过本轮实现与验收，当前仍有 17 条未完成。
+- 17 条未完成项中，6 条属于 P3-06 明确延期能力，不纳入 v1 验收；因此 **v1 范围内剩余 11 条**。
 - “完成判定规则”的 6 个总体验收复选框用于最终收口，不重复计入上述功能需求数量。
 
 ## 最近完成
@@ -350,10 +350,10 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 - [x] 建立种子案例、任务完成蒸馏、质量评分和向量检索。验证（2026-09-16）：21 个内置脱敏种子案例在启动时幂等写入；TaskRunner 仅持久化经 fail-closed 脱敏的验证完成摘要；召回固定 Top-K 3 / 相似度阈值 0.6；质量、仲裁影响、拒绝归因与向量检索回归均覆盖于 `task-runner.test.ts`、`case-library.test.ts` 与 `toolbox-storage.test.ts`。
 - [x] 实现过期命中、污染/矛盾、降权和待复核治理；完整数据备份已包含 `case_summary`。案例清理先创建持久化 exact inventory 计划，完成备份后才允许显式确认或取消；确认时复算 digest，`builtin` 和 active 案例不会删除。
-- [ ] 完成通用 `cases` lifecycle adapter、案例库运营指标/管理视图，以及真实生产备份恢复演练。
+- [ ] Settings 已完成只读 aggregate-only 案例库运营指标/管理视图；`pnpm case:backup-drill` 已通过隔离本地 export/import、manifest/SHA、SQLite integrity/foreign-key、19 字段 canonical hash、metrics、重复导入幂等与负向篡改/隐私检查，并明确 `productionQualification: not_run`。仍需完成通用 `cases` lifecycle adapter，以及真实生产备份恢复演练。
 - [x] 案例召回进入 Router/Arbitrator，并记录命中和影响证据。
 
-**本地验证（2026-09-16）：** `pnpm --filter @jira/core-storage test`（7 files / 34 tests）、`pnpm --filter @jira/app-main exec vitest run test/case-cleanup-handlers.test.ts test/data-lifecycle-runtime.test.ts`（19 tests）和 `pnpm --filter @jira/app-ui test -- SettingsPage-case-cleanup.test.tsx`（30 files / 185 tests）通过。以上为本地实现证据，不替代生产恢复演练。
+**本地验证（2026-09-17）：** CaseDao 指标覆盖空库、来源/状态/结果/质量聚合、命中总量和 `recentHitSince <= last_hit_at <= generatedAt` 闭区间；`case.library.metrics` handler/preload 与 Settings 案例库模块覆盖只读字段投影、隐私字段丢弃、刷新/错误/重试和迟到响应隔离。既有 cleanup/lifecycle/backup 回归保持通过。`pnpm case:backup-drill` 输出 `mx.case-library-backup-drill.v1` JSON，当前结果为 `status: passed`、`scope: local-isolated`、`productionQualification: not_run`；覆盖 13 张受支持导入表、19 个案例字段、全 manifest 文件、目标额外数据、重复导入、凭据清洗/排除，以及篡改/缺失/越界和 CLI 非零失败；证据明确命名为 `supported-import-surface`。生产 export/import 同时拒绝 raw JSON fallback、symlink/特殊文件和未检查秘密，将原始 `storage.db` 标记为敏感应用数据；导入只使用 no-follow 私有 source staging 的已验证快照，并通过 immutable rollback copy、逐项恢复 journal、fsync 和 DB commit marker 协调 filesystem/SQLite rollback 与中断恢复。以上为本地实现证据，不替代通用 lifecycle adapter 或真实生产恢复演练。
 
 **关联：** `case-library-governance.md`
 
@@ -387,14 +387,14 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 将 `dataLifecycle` 和 `budgets` 加入 Schema、类型、迁移和运行时逻辑。
 - [x] 将 `logging.retentionDays` / `logging.maxDirMb` 接入 logs lifecycle policy；只清理日志目录直属的托管 `.log` 普通文件，拒绝目录、符号链接和非日志文件。
 - [x] 实现 workspace 的 durable pending-cleanup plan，以及备份前置、exact-inventory 的案例手动清理。
-- [ ] 已提供 aggregate-only 存储容量视图；应用托管 repository-clones / diagnostics 已有 opaque-handle、备份、exact-inventory 与 generation-guard 的手动清理。source-index 已支持按已启用 `repoId` 原子清理可重建的单仓 snapshot，不接收路径/文件列表且不会删除源码、配置或 clone；仍需将它纳入通用 lifecycle adapter，并实现 attachments、reports、audit、tickets、preferences 等对象的统一保留/删除 adapter 与逐类 exact-inventory 清理入口。
+- [ ] 已提供 aggregate-only 存储容量视图；repository-clones / diagnostics / 默认 reports root 已有 opaque-handle、备份、exact-inventory 与 generation-guard 的手动清理，外部 reports root 不进入 inventory。source-index 已作为可重建、免备份、大小未知资源接入通用 adapter，使用 expected generation CAS、与 generation 删除同 snapshot 的 durable tombstone、receipt/claim 并复用共享 `SourceIndexService.clear()`；不会删除源码、配置或 clone，直接 `index.clear` 兼容入口保留。仍需实现 attachments、audit、tickets、preferences 的统一 adapter 与逐类 exact-inventory 清理入口。
 - [x] 对低磁盘水位、源码索引 RSS 和 LLM context 建立已接入的预算行为。
 - [ ] N2 附件 admission 和 N5 `logBytes` / `logLines` 已接入 TaskRunner：自动/手动日志都从 host runtime 取得 aggregate soft/hard limits；soft breach 继续逐块扫描并写入有界首尾表示，Agent-visible/persisted evidence 仅从该可再核验表示中生成，UTF-8、marker 与逻辑行都计入默认 256 KiB / 20,000 行的严格最终 cap，配置 hard breach 在流读取时拒绝。自动/手动均仅在 N3 明确批准后分析一次；手动根、目录和文件在 discovery/读取前执行 canonical containment 复验，符号链接或根替换 fail closed。持久化不会重读原始日志，且使用分析器产出的精确 retained 文件/行位置而非子串猜测。N2 自动日志下载从重新验证的 canonical filename 取 direct-log 扩展名，网络/解压均先进入私有 staging；成功后立即记录 canonical directory 与每个 artifact 的 `dev`/`ino`/size/SHA-256，N3/恢复通过分析器的可信 FD 路径重验 root、完整文件清单、identity 与 hash。自动 N3 读取一次并持久化有界表示后清理，skip、abort、retry、终态失败和恢复阻断均只按精确 identity 清理；identity 漂移时不递归删除替换目录。不再向可手动替换的 ticket 目录作最终 path-based 提交；canonical `.log/.txt` 内容为 gzip 时也只在解压成功后作为私有 artifact 交给分析，并且 output/gate/lastError/report 不暴露主机绝对路径。仍需完成主/渲染进程内存 watchdog、统一网络速率、所有对象的软限/硬限执行，以及真实端到端资源验证。
 - [x] 实现“抹除全部数据”、预览、审计和失败恢复。
 
-**验证边界（2026-09-16）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。Settings 已通过 aggregate-only IPC 展示各类受管资源容量，且不返回资源 ID 或路径；应用托管 repository-clones / diagnostics 的手动清理使用 opaque handle、绑定 generation fingerprint / root identity 的 exact inventory、备份、canonical path containment 与符号链接根/树拒绝。source-index 支持按已启用仓库 ID 原子移除对应 symbols/vectors/fingerprints，重启后不复活，且清理与后续构建串行；它不删除源码、配置或 clone，并非通用 lifecycle host adapter。logs、workspace、cases 和 source-index reset 有定向自动化覆盖。`task-core` 的 N5 日志分析已改为有界流式解析：普通与 gzip 输入不再整文件读入；aggregate `logBytes` / `logLines` soft limit 继续扫描并只保留首尾片段，Agent-visible/persisted evidence 仅来自该可核验 retained 表示，配置 hard limit 以 `E_PAYLOAD_TOO_LARGE` 拒绝；持久化默认总持久化表示上限 256 KiB / 20,000 行（分段/采样标记计入上限）且不会重新读取原始/gzip 路径。自动 artifact 在 N2 后持久化 `dev`/`ino`/size/SHA-256 描述符，N3/恢复 fail closed；skip、abort、retry、终态/恢复阻断用 identity-checked tombstone cleanup，目录替换不会删除新 occupant。Task view/report 的 lastError 统一脱敏 POSIX、Windows drive、UNC 路径。自动和手动下载路径使用同一个 host-owned budget resolver，200 MiB、跨块超长单行、多文件 aggregate、普通/gzip 分段、行采样、hard limit 及自动/手动 parity 均有回归。N2 自动 Jira 流式附件下载已按 `attachmentBytesPerSecond` 软阈值节流，并拒绝无效速率配置；网络和解压输出使用私有 staging，自动 N3 使用 attachment-ID 名称发现并分析后清理；重新验证的 canonical filename 会提供 direct-log 扩展名，确保 N3 能发现自动下载内容。N2 对 `.log` / `.txt` / 非归档 `.gz` 已使用主进程构造的 canonical Jira attachment inventory（`.tar.gz` / `.tgz` 仍走人工解压）：单附件超过 100 MiB 显示警告，超过 500 MiB 需要二次确认；重新拉取后 inventory 的 ID、文件名、大小、MIME 或创建时间漂移会重新请求首次确认，确认预算的 hard limit 直接拒绝。整缓冲 `downloadAttachment()` 回退与独立 `JiraLogDownloader` 尚未统一。attachments、reports、audit、tickets、preferences lifecycle adapter、内存/网络统一预算和生产环境恢复仍未完成。
+**验证边界（2026-09-17）：** `dataLifecycle`/`budgets` 已进入 Schema、类型、安全默认值和 app-main 调度运行时；兼容现有 v1 配置，无破坏性字段迁移。全量抹除支持预览、主进程授权、审计、持久化 journal 与失败恢复。Settings 已通过 aggregate-only IPC 展示各类受管资源容量，且不返回资源 ID 或路径；应用托管 repository-clones / diagnostics / 默认 reports root 的手动清理使用 opaque handle、绑定 generation fingerprint / root identity 的 exact inventory、备份、canonical path containment 与符号链接根/树拒绝；用户配置的外部 reports root 不会进入 inventory，默认报告候选在 Settings 仅显示受管目录树的最近更新日期和体积，并在确认时提示报告输出不是可重建缓存；Renderer 的确认请求必须由主进程基于 fresh preview 的无路径 aggregate 取得主机原生授权。source-index 通用 adapter 以 opaque handle 绑定 source identity/generation，在 `SourceIndexService` 串行临界区执行 CAS；receipt/claim 支持 clear 成功后 journal 写失败的幂等恢复。它不备份、不承诺精确释放字节，也不删除源码、配置或 clone；直接 `index.clear` 继续可用。logs、workspace、cases 和 source-index reset 有定向自动化覆盖。`task-core` 的 N5 日志分析已改为有界流式解析：普通与 gzip 输入不再整文件读入；aggregate `logBytes` / `logLines` soft limit 继续扫描并只保留首尾片段，Agent-visible/persisted evidence 仅来自该可核验 retained 表示，配置 hard limit 以 `E_PAYLOAD_TOO_LARGE` 拒绝；持久化默认总持久化表示上限 256 KiB / 20,000 行（分段/采样标记计入上限）且不会重新读取原始/gzip 路径。自动 artifact 在 N2 后持久化 `dev`/`ino`/size/SHA-256 描述符，N3/恢复 fail closed；skip、abort、retry、终态/恢复阻断用 identity-checked tombstone cleanup，目录替换不会删除新 occupant。Task view/report 的 lastError 统一脱敏 POSIX、Windows drive、UNC 路径。自动和手动下载路径使用同一个 host-owned budget resolver，200 MiB、跨块超长单行、多文件 aggregate、普通/gzip 分段、行采样、hard limit 及自动/手动 parity 均有回归。N2 自动 Jira 流式附件下载已按 `attachmentBytesPerSecond` 软阈值节流，并拒绝无效速率配置；网络和解压输出使用私有 staging，自动 N3 使用 attachment-ID 名称发现并分析后清理；重新验证的 canonical filename 会提供 direct-log 扩展名，确保 N3 能发现自动下载内容。N2 对 `.log` / `.txt` / 非归档 `.gz` 已使用主进程构造的 canonical Jira attachment inventory（`.tar.gz` / `.tgz` 仍走人工解压）：单附件超过 100 MiB 显示警告，超过 500 MiB 需要二次确认；重新拉取后 inventory 的 ID、文件名、大小、MIME 或创建时间漂移会重新请求首次确认，确认预算的 hard limit 直接拒绝。直接 `ticket.attachment.download` 的 aria2 不可用分支已改为 2 GiB 有界流式临时文件下载并原子发布，不再调用 `downloadAttachment()` Buffer API；独立 `JiraLogDownloader` 与 task-core 兼容 Buffer API 仍未统一到同一网络策略。attachments、audit、tickets、preferences lifecycle adapter、内存/网络统一预算和生产环境恢复仍未完成。
 
-**本地验证（2026-09-16）：** `pnpm --filter @jira/data-lifecycle test`（19 tests）、`pnpm --filter @jira/core-storage test`（34 tests）和 app-main lifecycle/manual-cleanup 定向测试（21 tests）通过；data-lifecycle 与 core-storage 的 lint/typecheck 也通过。另有 `pnpm --filter @jira/task-core test`：108 tests，覆盖 200 MiB 流式日志、gzip 上限、多文件 aggregate、独立 soft byte/line 降级、UTF-8 final cap、CR/LF/CRLF hard-line、root symlink 拒绝、marker-inclusive final cap、损坏 gzip fail-closed 和 canonical 下载扩展；`pnpm --filter @jira/app-main exec vitest run test/task-runner.test.ts test/task-runner-mcp-only.test.ts`：39 tests，通过自动/手动 N3 单次分析、hard-budget 错误保留、skip 不分析、root safety、有界持久化 parity 和真实 evidence provenance。真实磁盘、内存、网络和恢复环境仍需独立验收。
+**本地验证（2026-09-17）：** `pnpm --filter @jira/data-lifecycle test`（19 tests）、`pnpm --filter @jira/core-storage test`（34 tests）和 app-main lifecycle/manual-cleanup 与 production report-root wiring 定向测试（22 tests）通过；data-lifecycle 与 core-storage 的 lint/typecheck 也通过。另有 `pnpm --filter @jira/task-core test`：108 tests，覆盖 200 MiB 流式日志、gzip 上限、多文件 aggregate、独立 soft byte/line 降级、UTF-8 final cap、CR/LF/CRLF hard-line、root symlink 拒绝、marker-inclusive final cap、损坏 gzip fail-closed 和 canonical 下载扩展；`pnpm --filter @jira/app-main exec vitest run test/task-runner.test.ts test/task-runner-mcp-only.test.ts`：39 tests，通过自动/手动 N3 单次分析、hard-budget 错误保留、skip 不分析、root safety、有界持久化 parity 和真实 evidence provenance。真实磁盘、内存、网络和恢复环境仍需独立验收。
 
 **关联：** `data-lifecycle.md`、`resource-budgets.md`
 
@@ -446,7 +446,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 提供可移植的开发启动脚本，移除固定 `/tmp` Electron 包路径和无条件不安全参数。
 - [ ] Electron 安装包升级仍需在目标安装环境完成验证。npm/npx CLI 的本地分发验证已于 2026-09-16 通过：`scripts/pack-cli.sh` 将交付 tarball 移至无关临时目录，并在不可达 registry、独立空 cache、`--offline` 条件下完成全局安装和 `npx` smoke；它不替代 Electron installer 验收。
 - [ ] 完成 macOS、Windows、Linux，以及目标 Git/Jira/MCP/LLM 版本矩阵。
-- [ ] 完整发版性能门禁仍未完成。已配置 Ubuntu 24.04 / Node 22.23.2 的 Node core 性能 gate（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引），无论成功或失败都写 JSON evidence；尚无 hosted run，且未覆盖 Electron UI、安装包或三平台发布路径。
+- [ ] 完整发版性能门禁仍未完成。Node core 性能 gate 已修复异步日志分析计时并在当前工作树本地通过（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引），无论成功或失败都写 JSON evidence；尚无 hosted run，且未覆盖 Electron UI、安装包或三平台发布路径。
 
 **关联：** `performance-compatibility.md`、`development-plan.md`
 
@@ -501,6 +501,6 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - 当前测试不等于真实 Electron/Jira/MCP/LLM/Git E2E；本地 evaluation 使用 builtin fixture，不替代真实 Provider 或外部服务契约。
 - 核心包 coverage threshold 已为非零发布基线；2026-09-16 新增了本地 MCP stub、Jira WireMock-equivalent 与 Git fixture，但 CI 中的完整 clean-checkout E2E、Playwright Electron renderer 自动化及真实外部协议契约仍未完成。
 - app-ui 的 React `act(...)` 警告已从 35 次降为 0；AgentPage、SkillPage 和 FlowPage 的首次加载调用次数已有精确回归断言。
-- 尚未完成三平台安装包、真实外部服务、性能基准、真实 Provider Tool Call 及安全渗透验证；真实 Codex/Claude Provider Tool/MCP 的隔离 opt-in harness 已于 2026-09-16 建立，但未配置专用凭据时默认 skip，不能视为通过；Darwin 插件 sandbox 已于 2026-09-16 在 macOS arm64 / Node 22.23.2 的真实 `sandbox-exec` 允许/拒绝矩阵中通过。
+- 尚未完成三平台安装包、真实外部服务、发布级性能矩阵、真实 Provider Tool Call 及安全渗透验证；Node core 性能基准已在当前工作树本地通过，但 hosted、Electron UI、安装包和三平台证据仍缺失。真实 Codex/Claude Provider Tool/MCP 的隔离 opt-in harness 已于 2026-09-16 建立，但未配置专用凭据时默认 skip，不能视为通过；Darwin 插件 sandbox 已于 2026-09-16 在 macOS arm64 / Node 22.23.2 的真实 `sandbox-exec` 允许/拒绝矩阵中通过。
 
 完成本清单中的条目时，应在对应条目下追加验证命令、测试名称、环境和结果日期，再将复选框改为 `[x]`。

@@ -144,6 +144,7 @@ const CHANNELS = new Set([
   "logDownload.delete",
   "dataBackup.export",
   "dataBackup.import",
+  "case.library.metrics",
   "case.cleanup.preview",
   "case.cleanup.pending",
   "case.cleanup.create",

@@ -45,7 +45,8 @@ const baseView: TaskView = {
   output: {
     commit: { hash: "a1b2c3d", branch: "fix/MX-1" },
     walkOrder: { status: "Resolved" },
-    route: { agent: "crash-agent" },
+    route: { agents: ["crash-agent"] },
+    validation: { passed: true },
   },
   pending: null,
   group: "done",
@@ -99,7 +100,15 @@ describe("FlowPage 导出（S19）", () => {
     expect(await screen.findByText("任务完成总结")).toBeTruthy();
     await actEvent(() => fireEvent.click(screen.getByText("一键复制复盘报告")));
     await vi.waitFor(() => {
-      expect(navigator.clipboard.writeText).toHaveBeenCalled();
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        [
+          "【复盘报告】MX-1",
+          "Agent: crash-agent",
+          "最终 commit: a1b2c3d（fix/MX-1）",
+          "Jira 新状态: Resolved",
+          "验证结论: 通过",
+        ].join("\n"),
+      );
     });
   });
 });

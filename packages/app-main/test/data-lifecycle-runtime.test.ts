@@ -23,7 +23,6 @@ function config(value: unknown = { version: 1 }): string {
   return file;
 }
 
-
 function automaticCleanupConfig(): string {
   return config({
     version: 1,
@@ -55,6 +54,7 @@ function memoryPorts(resources: HostLifecycleResource[]): LifecycleExecutionPort
   erased: string[];
   backups: string[];
   audits: string[];
+  journals: Map<string, Record<string, unknown>>;
 } {
   const journals = new Map<string, Record<string, unknown>>();
   const erased: string[] = [];
@@ -64,11 +64,15 @@ function memoryPorts(resources: HostLifecycleResource[]): LifecycleExecutionPort
     erased,
     backups,
     audits,
+    journals,
     inventory: { listResources: async () => resources },
     journal: {
       load: async (planId) => journals.get(planId) as never,
       save: async (journal) => {
         journals.set(journal.planId, structuredClone(journal));
+      },
+      remove: async (planId) => {
+        journals.delete(planId);
       },
     },
     backup: {
@@ -219,7 +223,9 @@ describe("data lifecycle storage summary", () => {
     });
 
     const summary = await runtime.storageSummary(NOW);
-    const byKind = Object.fromEntries(summary.categories.map((category) => [category.kind, category]));
+    const byKind = Object.fromEntries(
+      summary.categories.map((category) => [category.kind, category]),
+    );
 
     expect(summary.generatedAt).toBe(NOW.toISOString());
     expect(summary.totals).toEqual({
@@ -229,10 +235,14 @@ describe("data lifecycle storage summary", () => {
       protectedBytes: 17,
       automaticDeletableBytes: 11,
     });
-    expect(byKind.logs).toMatchObject({ itemCount: 1, totalBytes: 11, automaticDeletableBytes: 11 });
+    expect(byKind.logs).toMatchObject({
+      itemCount: 1,
+      totalBytes: 11,
+      automaticDeletableBytes: 11,
+    });
     expect(byKind.reports).toMatchObject({ itemCount: 1, totalBytes: 13, retainedBytes: 13 });
     expect(byKind.workspaces).toMatchObject({ itemCount: 1, totalBytes: 17, protectedBytes: 17 });
-    expect(summary.categories).toHaveLength(10);
+    expect(summary.categories).toHaveLength(11);
 
     const serialized = JSON.stringify(summary);
     expect(serialized).not.toContain("secret-log-file");
@@ -244,7 +254,7 @@ describe("data lifecycle storage summary", () => {
 });
 
 describe("manual application-owned cleanup", () => {
-  it("returns opaque exact candidates only for application cache kinds and requires the preview digest", async () => {
+  it("returns opaque exact candidates only for managed cleanup kinds and requires the preview digest", async () => {
     const ports = memoryPorts([
       resource("clone-cache-private", "repository-clones", {
         bytes: 11,
@@ -254,9 +264,9 @@ describe("manual application-owned cleanup", () => {
         bytes: 13,
         metadata: { path: "/private/diagnostics/diagnostic-private" },
       }),
-      resource("report-user-owned", "reports", {
+      resource("report-application-owned", "reports", {
         bytes: 17,
-        metadata: { path: "/private/reports/report-user-owned" },
+        metadata: { path: "/private/reports/report-application-owned" },
       }),
       resource("unmanaged-diagnostic", "diagnostics", {
         bytes: 19,
@@ -271,16 +281,19 @@ describe("manual application-owned cleanup", () => {
     });
 
     const preview = await runtime.manualCleanupPreview();
-    expect(preview).toMatchObject({ candidateCount: 2, totalBytes: 24 });
+    expect(preview).toMatchObject({ candidateCount: 3, totalBytes: 41 });
     expect(preview.inventory.map((candidate) => candidate.kind).sort()).toEqual([
       "diagnostics",
+      "reports",
       "repository-clones",
     ]);
-    expect(preview.inventory.every((candidate) => /^[a-f0-9]{64}$/.test(candidate.handle))).toBe(true);
+    expect(preview.inventory.every((candidate) => /^[a-f0-9]{64}$/.test(candidate.handle))).toBe(
+      true,
+    );
     const serialized = JSON.stringify(preview);
     expect(serialized).not.toContain("clone-cache-private");
     expect(serialized).not.toContain("diagnostic-private");
-    expect(serialized).not.toContain("report-user-owned");
+    expect(serialized).not.toContain("report-application-owned");
     expect(serialized).not.toContain("/private/");
 
     await expect(
@@ -293,7 +306,7 @@ describe("manual application-owned cleanup", () => {
     ).rejects.toThrow("inventory changed");
     expect(ports.erased).toEqual([]);
 
-    const selected = preview.inventory.find((candidate) => candidate.kind === "repository-clones")!;
+    const selected = preview.inventory.find((candidate) => candidate.kind === "reports")!;
     await expect(
       runtime.confirmManualCleanup({
         inventoryDigest: preview.inventoryDigest,
@@ -301,10 +314,432 @@ describe("manual application-owned cleanup", () => {
         confirmed: true,
         requestedAt: NOW.toISOString(),
       }),
-    ).resolves.toEqual({ status: "completed", erasedCount: 1, totalBytes: 11 });
+    ).resolves.toEqual({ status: "completed", erasedCount: 1, totalBytes: 17 });
     expect(ports.backups).toHaveLength(1);
-    expect(ports.erased).toEqual(["clone-cache-private"]);
+    expect(ports.erased).toEqual(["report-application-owned"]);
     expect(ports.audits).toEqual(["backup-created", "resource-erased", "erasure-completed"]);
+  });
+
+  it("claims identical concurrent confirmations so only one backup and audit sequence succeeds", async () => {
+    const ports = memoryPorts([resource("diagnostic", "diagnostics")]);
+    let releaseBackup!: () => void;
+    const backupReleased = new Promise<void>((resolve) => {
+      releaseBackup = resolve;
+    });
+    let backupStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      backupStarted = resolve;
+    });
+    ports.backup.createBackup = async (_plan, key) => {
+      ports.backups.push(key);
+      backupStarted();
+      await backupReleased;
+    };
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const preview = await runtime.manualCleanupPreview();
+    const request = {
+      inventoryDigest: preview.inventoryDigest,
+      handles: [preview.inventory[0]!.handle],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    };
+
+    const first = runtime.confirmManualCleanup(request);
+    await started;
+    await expect(runtime.confirmManualCleanup(request)).rejects.toThrow(
+      "manual cleanup conflict: confirmation is already claimed",
+    );
+    releaseBackup();
+    await expect(first).resolves.toEqual({ status: "completed", erasedCount: 1, totalBytes: 10 });
+
+    expect(ports.backups).toHaveLength(1);
+    expect(ports.erased).toEqual(["diagnostic"]);
+    expect(ports.audits).toEqual(["backup-created", "resource-erased", "erasure-completed"]);
+    await expect(runtime.confirmManualCleanup(request)).rejects.toThrow(
+      "manual cleanup conflict: confirmation is already claimed",
+    );
+  });
+
+  it("persists the exact manual cleanup plan and resumes it after a partial failure and restart", async () => {
+    const ports = memoryPorts([
+      resource("diagnostic-a", "diagnostics"),
+      resource("diagnostic-b", "diagnostics"),
+    ]);
+    const erase = ports.erasure.erase;
+    let failSecondTarget = true;
+    ports.erasure.erase = vi.fn(async (target, key) => {
+      if (target.id === "diagnostic-b" && failSecondTarget) {
+        failSecondTarget = false;
+        throw new Error("simulated process interruption");
+      }
+      await erase(target, key);
+    });
+    const firstRuntime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const preview = await firstRuntime.manualCleanupPreview();
+    const request = {
+      inventoryDigest: preview.inventoryDigest,
+      handles: preview.inventory.map((candidate) => candidate.handle),
+      confirmed: true,
+      requestedAt: "2026-09-15T01:02:03.000Z",
+    };
+
+    await expect(firstRuntime.confirmManualCleanup(request)).rejects.toThrow("erasure step");
+    const durableClaim = ports.journals.get("manual-cleanup-current-claim-v1") as {
+      status: string;
+      inventoryDigest: string;
+      selectedHandles: string[];
+      requestedAt: string;
+      erasurePlanId: string;
+      erasurePlan: { id: string };
+    };
+    expect(durableClaim).toMatchObject({
+      status: "failed",
+      inventoryDigest: preview.inventoryDigest,
+      selectedHandles: [...request.handles].sort(),
+      requestedAt: request.requestedAt,
+    });
+    expect(durableClaim.erasurePlan.id).toBe(durableClaim.erasurePlanId);
+    expect(ports.backups).toHaveLength(1);
+    expect(ports.audits).toEqual(["backup-created", "resource-erased"]);
+
+    const restartedRuntime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    await expect(
+      restartedRuntime.confirmManualCleanup({
+        ...request,
+        inventoryDigest: "f".repeat(64),
+      }),
+    ).rejects.toThrow("manual cleanup conflict: confirmation differs from durable claim");
+    await expect(
+      restartedRuntime.confirmManualCleanup({
+        ...request,
+        handles: [request.handles[0]!],
+      }),
+    ).rejects.toThrow("manual cleanup conflict: confirmation differs from durable claim");
+
+    await expect(
+      restartedRuntime.confirmManualCleanup({
+        ...request,
+        requestedAt: "2026-09-16T09:09:09.000Z",
+      }),
+    ).resolves.toEqual({ status: "completed", erasedCount: 2, totalBytes: 20 });
+
+    expect(ports.backups).toHaveLength(1);
+    expect(ports.erased).toEqual(["diagnostic-a", "diagnostic-b"]);
+    expect(ports.audits).toEqual([
+      "backup-created",
+      "resource-erased",
+      "resource-erased",
+      "erasure-completed",
+    ]);
+    expect(ports.journals.has("manual-cleanup-current-claim-v1")).toBe(false);
+    expect(ports.journals.get(durableClaim.erasurePlanId)).toMatchObject({
+      planId: durableClaim.erasurePlanId,
+      status: "completed",
+    });
+  });
+
+  it("resumes a file-backed manual cleanup claim from the lifecycle journal after restart", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-manual-cleanup-restart-"));
+    roots.push(root);
+    const diagnostics = path.join(root, "diagnostics");
+    const backups = path.join(root, "backups");
+    const firstDiagnostic = path.join(diagnostics, "a.zip");
+    const secondDiagnostic = path.join(diagnostics, "b.zip");
+    fs.mkdirSync(diagnostics, { recursive: true });
+    fs.writeFileSync(firstDiagnostic, "first");
+    fs.writeFileSync(secondDiagnostic, "second");
+    const append = vi.fn();
+    const hostOptions = {
+      root,
+      roots: { diagnostics, backups },
+      audit: { append },
+      clock: { now: () => NOW },
+    };
+    const firstHost = createFileLifecycleHost(hostOptions);
+    const erase = firstHost.erasure.erase;
+    let failSecondTarget = true;
+    firstHost.erasure.erase = vi.fn(async (target, key) => {
+      if (target.id === "diagnostics:b.zip" && failSecondTarget) {
+        failSecondTarget = false;
+        throw new Error("simulated crash after partial erasure");
+      }
+      await erase(target, key);
+    });
+    const configFile = automaticCleanupConfig();
+    const firstRuntime = createDataLifecycleRuntime({
+      configFile,
+      ...firstHost,
+      core: lifecycleCore as never,
+    });
+    const preview = await firstRuntime.manualCleanupPreview();
+    const request = {
+      inventoryDigest: preview.inventoryDigest,
+      handles: preview.inventory.map((candidate) => candidate.handle),
+      confirmed: true,
+      requestedAt: "2026-09-15T02:03:04.000Z",
+    };
+
+    await expect(firstRuntime.confirmManualCleanup(request)).rejects.toThrow("erasure step");
+    expect(fs.existsSync(firstDiagnostic)).toBe(false);
+    expect(fs.existsSync(secondDiagnostic)).toBe(true);
+    const journalRoot = path.join(root, "lifecycle-journal");
+    const journalsAfterFailure = fs.readdirSync(journalRoot).map(
+      (name) =>
+        JSON.parse(fs.readFileSync(path.join(journalRoot, name), "utf8")) as {
+          kind?: string;
+          status: string;
+          erasurePlanId?: string;
+        },
+    );
+    const durableClaim = journalsAfterFailure.find(
+      (journal) => journal.kind === "manual-cleanup-claim",
+    );
+    expect(durableClaim).toMatchObject({ status: "failed" });
+    expect(journalsAfterFailure).toContainEqual(
+      expect.objectContaining({ planId: durableClaim!.erasurePlanId, status: "failed" }),
+    );
+
+    const restartedRuntime = createDataLifecycleRuntime({
+      configFile,
+      ...createFileLifecycleHost(hostOptions),
+      core: lifecycleCore as never,
+    });
+    await expect(
+      restartedRuntime.confirmManualCleanup({
+        ...request,
+        requestedAt: "2026-09-17T00:00:00.000Z",
+      }),
+    ).resolves.toEqual({ status: "completed", erasedCount: 2, totalBytes: 11 });
+
+    expect(fs.existsSync(secondDiagnostic)).toBe(false);
+    expect(fs.readdirSync(path.join(backups, "lifecycle-erasure"))).toHaveLength(1);
+    const actions = append.mock.calls.map(([entry]) => entry.action);
+    expect(actions.filter((action) => action === "data.lifecycle.backup-created")).toHaveLength(1);
+    expect(actions.filter((action) => action === "data.lifecycle.resource-erased")).toHaveLength(2);
+    expect(actions.filter((action) => action === "data.lifecycle.erasure-completed")).toHaveLength(
+      1,
+    );
+    const journalsAfterCompletion = fs.readdirSync(journalRoot).map(
+      (name) =>
+        JSON.parse(fs.readFileSync(path.join(journalRoot, name), "utf8")) as {
+          kind?: string;
+          status: string;
+        },
+    );
+    expect(journalsAfterCompletion.some((journal) => journal.kind === "manual-cleanup-claim")).toBe(
+      false,
+    );
+    expect(journalsAfterCompletion).toContainEqual(
+      expect.objectContaining({ status: "completed" }),
+    );
+  });
+
+  it("recovers a terminal manual cleanup claim after a crash before claim removal without replaying side effects", async () => {
+    const ports = memoryPorts([resource("diagnostic", "diagnostics")]);
+    const remove = ports.journal.remove;
+    let failClaimRemoval = true;
+    ports.journal.remove = vi.fn(async (planId) => {
+      if (planId === "manual-cleanup-current-claim-v1" && failClaimRemoval) {
+        failClaimRemoval = false;
+        throw new Error("simulated crash before claim removal");
+      }
+      await remove(planId);
+    });
+    const firstRuntime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    const preview = await firstRuntime.manualCleanupPreview();
+    const request = {
+      inventoryDigest: preview.inventoryDigest,
+      handles: [preview.inventory[0]!.handle],
+      confirmed: true,
+      requestedAt: NOW.toISOString(),
+    };
+
+    await expect(firstRuntime.confirmManualCleanup(request)).rejects.toThrow(
+      "simulated crash before claim removal",
+    );
+    expect(ports.journals.get("manual-cleanup-current-claim-v1")).toMatchObject({
+      status: "completed",
+    });
+    expect(ports.backups).toHaveLength(1);
+    expect(ports.audits).toEqual(["backup-created", "resource-erased", "erasure-completed"]);
+
+    const restartedRuntime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...ports,
+      core: lifecycleCore as never,
+    });
+    await expect(restartedRuntime.confirmManualCleanup(request)).resolves.toEqual({
+      status: "completed",
+      erasedCount: 1,
+      totalBytes: 10,
+    });
+
+    expect(ports.backups).toHaveLength(1);
+    expect(ports.erased).toEqual(["diagnostic"]);
+    expect(ports.audits).toEqual(["backup-created", "resource-erased", "erasure-completed"]);
+    expect(ports.journals.has("manual-cleanup-current-claim-v1")).toBe(false);
+  });
+
+  it("treats a selected target disappearing during a new plan as a conflict and removes partial backup staging", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-backup-failure-"));
+    roots.push(root);
+    const diagnostics = path.join(root, "diagnostics");
+    const backups = path.join(root, "backups");
+    const firstDiagnostic = path.join(diagnostics, "a-first.zip");
+    const missingDiagnostic = path.join(diagnostics, "z-missing.zip");
+    fs.mkdirSync(diagnostics, { recursive: true });
+    fs.writeFileSync(firstDiagnostic, "first");
+    fs.writeFileSync(missingDiagnostic, "missing");
+    const append = vi.fn();
+    const host = createFileLifecycleHost({
+      root,
+      roots: { diagnostics, backups },
+      audit: { append },
+      clock: { now: () => NOW },
+    });
+    const cachedResources = [...(await host.inventory.listResources())];
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...host,
+      inventory: { listResources: async () => cachedResources },
+      core: lifecycleCore as never,
+    });
+    const preview = await runtime.manualCleanupPreview();
+    fs.rmSync(missingDiagnostic);
+
+    await expect(
+      runtime.confirmManualCleanup({
+        inventoryDigest: preview.inventoryDigest,
+        handles: preview.inventory.map((candidate) => candidate.handle),
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).rejects.toThrow("manual cleanup conflict: selected target is missing");
+
+    const backupRoot = path.join(backups, "lifecycle-erasure");
+    expect(fs.existsSync(firstDiagnostic)).toBe(true);
+    expect(fs.existsSync(backupRoot) ? fs.readdirSync(backupRoot) : []).toEqual([]);
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it("removes only a bounded batch of stale lifecycle staging directories", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-stale-staging-"));
+    roots.push(root);
+    const diagnostics = path.join(root, "diagnostics");
+    const backups = path.join(root, "backups");
+    const diagnostic = path.join(diagnostics, "diagnostic.zip");
+    fs.mkdirSync(diagnostics, { recursive: true });
+    fs.writeFileSync(diagnostic, "data");
+    const host = createFileLifecycleHost({
+      root,
+      roots: { diagnostics, backups },
+      audit: { append: vi.fn() },
+      clock: { now: () => NOW },
+    });
+    const target = (await host.inventory.listResources())[0]!;
+    const backupRoot = path.join(backups, "lifecycle-erasure");
+    fs.mkdirSync(backupRoot, { recursive: true });
+    const staleAt = new Date(NOW.getTime() - 2 * 24 * 60 * 60 * 1000);
+    for (let index = 0; index < 20; index += 1) {
+      const staging = path.join(
+        backupRoot,
+        `${index.toString(16).padStart(64, "0")}.staging-old-${index}`,
+      );
+      fs.mkdirSync(staging);
+      fs.writeFileSync(path.join(staging, "partial"), "partial");
+      fs.utimesSync(staging, staleAt, staleAt);
+    }
+    const recent = path.join(backupRoot, `${"f".repeat(64)}.staging-recent`);
+    fs.mkdirSync(recent);
+    fs.utimesSync(recent, NOW, NOW);
+
+    await host.backup.createBackup(
+      {
+        id: "stale-staging-plan",
+        createdAt: NOW.toISOString(),
+        mode: "selected",
+        totalBytes: target.bytes,
+        targets: [target],
+        steps: [],
+      },
+      "stale-staging-backup",
+    );
+
+    const remainingStale = fs
+      .readdirSync(backupRoot)
+      .filter((name) => name.includes(".staging-old-"));
+    expect(remainingStale).toHaveLength(4);
+    expect(fs.existsSync(recent)).toBe(true);
+  });
+
+  it("cleans only reports under the application-owned reports root", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-data-lifecycle-managed-reports-"));
+    roots.push(root);
+    const reports = path.join(root, "reports");
+    const externalReports = path.join(root, "external-reports");
+    const backups = path.join(root, "backups");
+    const ownedReportDirectory = path.join(reports, "MX-100");
+    const ownedReport = path.join(ownedReportDirectory, "report.md");
+    const externalReport = path.join(externalReports, "customer-report.md");
+    const directoryCreatedAt = new Date("2026-01-01T00:00:00.000Z");
+    const reportUpdatedAt = new Date("2026-09-16T12:34:56.000Z");
+    fs.mkdirSync(ownedReportDirectory, { recursive: true });
+    fs.mkdirSync(externalReports, { recursive: true });
+    fs.writeFileSync(ownedReport, "owned");
+    fs.utimesSync(ownedReport, reportUpdatedAt, reportUpdatedAt);
+    fs.utimesSync(ownedReportDirectory, directoryCreatedAt, directoryCreatedAt);
+    fs.writeFileSync(externalReport, "external");
+    const append = vi.fn();
+    const host = createFileLifecycleHost({
+      root,
+      roots: { reports, backups },
+      audit: { append },
+      clock: { now: () => NOW },
+    });
+    const runtime = createDataLifecycleRuntime({
+      configFile: automaticCleanupConfig(),
+      ...host,
+      core: lifecycleCore as never,
+    });
+
+    const preview = await runtime.manualCleanupPreview();
+    expect(preview).toMatchObject({ candidateCount: 1, totalBytes: 5 });
+    expect(preview.inventory).toMatchObject([
+      { kind: "reports", bytes: 5, lastAccessedAt: reportUpdatedAt.toISOString() },
+    ]);
+    expect(JSON.stringify(preview)).not.toContain("MX-100");
+    expect(JSON.stringify(preview)).not.toContain("customer-report");
+    expect(JSON.stringify(preview)).not.toContain(root);
+
+    await expect(
+      runtime.confirmManualCleanup({
+        inventoryDigest: preview.inventoryDigest,
+        handles: [preview.inventory[0]!.handle],
+        confirmed: true,
+        requestedAt: NOW.toISOString(),
+      }),
+    ).resolves.toEqual({ status: "completed", erasedCount: 1, totalBytes: 5 });
+
+    expect(fs.existsSync(ownedReportDirectory)).toBe(false);
+    expect(fs.existsSync(externalReport)).toBe(true);
+    expect(fs.readdirSync(path.join(backups, "lifecycle-erasure"))).toHaveLength(1);
+    expect(JSON.stringify(append.mock.calls)).not.toContain(root);
   });
 
   it("rejects a preview confirmation when an application-owned tree changes without changing its total bytes", async () => {
@@ -406,7 +841,12 @@ describe("manual application-owned cleanup", () => {
         type: "resource-erased",
         planId: "manual-plan",
         targetId: target.id,
-        target: { id: target.id, kind: target.kind, bytes: target.bytes, metadata: target.metadata },
+        target: {
+          id: target.id,
+          kind: target.kind,
+          bytes: target.bytes,
+          metadata: target.metadata,
+        },
         occurredAt: NOW.toISOString(),
       },
       "redacted-audit",
@@ -489,7 +929,9 @@ describe("scheduler budget enforcement", () => {
     await scheduler.runNow("disk.watermark");
     await scheduler.runNow("ticket.pullIncremental");
     expect(ticket.pull).toHaveBeenCalledTimes(1);
-    expect(scheduler.status("disk.watermark")).toMatchObject({ lastReason: "hard:reject-new-task" });
+    expect(scheduler.status("disk.watermark")).toMatchObject({
+      lastReason: "hard:reject-new-task",
+    });
     expect(scheduler.status("ticket.pullIncremental")).toMatchObject({
       lastResult: "skipped",
       lastReason: "disk_watermark",
@@ -680,7 +1122,9 @@ describe("data lifecycle runtime safety and recovery", () => {
       requestedAt: NOW.toISOString(),
     };
 
-    await expect(firstRuntime.confirmPendingWorkspaceCleanup(confirmation)).rejects.toThrow("erasure step");
+    await expect(firstRuntime.confirmPendingWorkspaceCleanup(confirmation)).rejects.toThrow(
+      "erasure step",
+    );
     expect(await firstRuntime.pendingWorkspaceCleanup()).toMatchObject({ status: "failed" });
 
     const restartedRuntime = createDataLifecycleRuntime(options);
@@ -689,7 +1133,9 @@ describe("data lifecycle runtime safety and recovery", () => {
       status: "failed",
       confirmationAttempts: 1,
     });
-    await expect(restartedRuntime.confirmPendingWorkspaceCleanup(confirmation)).resolves.toMatchObject({
+    await expect(
+      restartedRuntime.confirmPendingWorkspaceCleanup(confirmation),
+    ).resolves.toMatchObject({
       status: "completed",
     });
     expect(ports.erased).toEqual(["workspace-a", "workspace-b"]);

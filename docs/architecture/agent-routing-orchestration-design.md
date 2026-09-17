@@ -318,9 +318,9 @@ interface RouteDecision {
 
 ### 5.3 人工改派与偏好记忆
 
-- UI 在分析开始前展示 RouteDecision 与理由，用户可一键改派（如「这不是崩溃，是网络问题」→ 改派 NetworkAgent）。
-- 改派记录写入偏好记忆：{ 证据签名(关键字/错误码/堆栈模式) → 目标 agentId }，L1 引擎后续优先应用；偏好可随时清空/导出。
-- 改派即时生效：Orchestrator 中止当前 Agent 并移交（改派本质是一次人工 Handoff）。
+- N4 自动 RouteDecision 会持久化为 `ROUTE_CONFIRM` 检查点；UI 展示目标与理由，用户可确认或改派（如「这不是崩溃，是网络问题」→ 改派 NetworkAgent），随后才进入 N5 Agent 分析。
+- 改派即时作用于当前任务并以 generation 绑定；任务重试会重新路由，不复用旧一轮的人工选择。只有改派任务完成验证、commit/push 与 Jira 走单并已持久化 `DONE` 后，宿主才把证据关键字映射为目标 primary agent 的持久偏好，供后续 L1 路由优先应用。
+- 改派不能中断已开始的 Agent 分析；执行中、恢复阻断、终态或 N5 后的改派请求均 fail closed。
 
 ---
 
@@ -417,7 +417,7 @@ sequenceDiagram
 | 记忆              | 内容                                                           | 写入时机                                 | 使用                                                             |
 | ----------------- | -------------------------------------------------------------- | ---------------------------------------- | ---------------------------------------------------------------- |
 | 案例库（planned） | 已解决任务蒸馏：{证据签名, 路由决策, 最终根因, 方案摘要, 结果} | 目标：任务 DONE 时自动蒸馏入库（向量化） | 目标：路由时召回 Top-K 相似案例注入 few-shot；仲裁时做相似度维度 |
-| 路由偏好          | 人工改派记录 {证据模式 → 目标 Agent}                           | 每次改派                                 | L1 引擎优先应用                                                  |
+| 路由偏好          | 已验证人工改派 {证据关键字 → primary Agent}                    | 改派任务完成验证、commit/push、Jira 走单并持久化 `DONE` 后 | L1 引擎优先应用                                                  |
 | 项目知识          | 项目配置注入的业务规则/规范                                    | 配置导入                                 | BusinessAgent 等领域知识                                         |
 
 - 存储：SQLite（结构化）+ 本地向量索引（复用 Source Index 的 embedding 设施），全部本地、可导出、可清理。
@@ -429,15 +429,15 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> ROUTING : 证据就绪
-    ROUTING --> DISPATCHED : RouteDecision 生成（L1/L2/人工改派）
-    DISPATCHED --> ANALYZING : 主 Agent 执行（可并行）
+    ROUTING --> DISPATCHED : RouteDecision 生成（L1/L2）
+    DISPATCHED --> ANALYZING : ROUTE_CONFIRM 确认或改派后执行（可并行）
     ANALYZING --> ARBITRATING : 并行结果待仲裁
     ANALYZING --> LOCATING : 单 Agent 完成，进入定位
     ARBITRATING --> LOCATING : 仲裁选出主报告
     LOCATING --> PLAN_DRAFTING : 嫌疑点确定
     PLAN_DRAFTING --> PLAN_READY : 方案 + diff 生成
     PLAN_READY --> [*] : 交主流程 G1 门禁（N9）
-    ANALYZING --> HANDOFF : Agent 请求移交 / 人工改派
+    ANALYZING --> HANDOFF : Agent 请求移交
     HANDOFF --> ANALYZING : 新 Agent 接续（黑板保留）
     PLAN_DRAFTING --> ANALYZING : 驳回 / 预检失败（≤ N 轮）
     ROUTING --> [*] : 无法路由 → 转人工分析
@@ -572,7 +572,7 @@ src/agents/
 | 项   | 内容                                                                                                   |
 | ---- | ------------------------------------------------------------------------------------------------------ |
 | 输入 | RouteDecision 展示 + 用户选择                                                                          |
-| 处理 | 改派 → route.override 审计 → 中止当前 Agent → HandoffController 移交新 Agent（黑板保留）→ 写入偏好记忆 |
+| 处理 | N4 产出自动 RouteDecision → `ROUTE_CONFIRM` 展示与确认；改派会持久化当前 generation 的 override 并在 N5 使用。仅在最终 `DONE` 已持久化后，宿主写入偏好记忆 |
 | 输出 | 新 RouteDecision（source=override）                                                                    |
 | 异常 | 改派目标不存在 → 提示并阻止                                                                            |
 

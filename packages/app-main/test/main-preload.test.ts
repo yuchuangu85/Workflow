@@ -90,6 +90,9 @@ const origHome = process.env.MX_AGENT_HOME;
 describe("main.ts 装配（S21）", () => {
   it("whenReady 后注册 IPC handlers 并创建窗口", async () => {
     process.env.MX_AGENT_HOME = mainHome;
+    const nativeCleanupReport = path.join(mainHome, "reports", "native-confirm", "report.md");
+    fs.mkdirSync(path.dirname(nativeCleanupReport), { recursive: true });
+    fs.writeFileSync(nativeCleanupReport, "native-dialog-report");
     await import("../src/main");
     await vi.waitFor(() => {
       const app = electron.app as unknown as { whenReady: ReturnType<typeof vi.fn> };
@@ -137,21 +140,66 @@ describe("main.ts 装配（S21）", () => {
     expect(map.has("logs.ingestRenderer")).toBe(true);
     expect(map.has("diag.export")).toBe(true);
     const getState = map.get("app.getState") as (event: unknown, request: unknown) => Promise<unknown>;
+    const trustedEvent = {
+      sender: { id: 7, getURL: () => "file:///app/index.html" },
+      senderFrame: { url: "file:///app/index.html", parent: null },
+    };
     await expect(
-      getState(
-        {
-          sender: { id: 7, getURL: () => "file:///app/index.html" },
-          senderFrame: { url: "file:///app/index.html", parent: null },
-        },
-        {
-          kind: "req",
-          requestId: "renderer-request-1",
-          channel: "app.getState",
-          payload: {},
-          meta: { ts: Date.now(), traceId: "renderer-trace-1", taskId: "renderer-task-1" },
-        },
-      ),
+      getState(trustedEvent, {
+        kind: "req",
+        requestId: "renderer-request-1",
+        channel: "app.getState",
+        payload: {},
+        meta: { ts: Date.now(), traceId: "renderer-trace-1", taskId: "renderer-task-1" },
+      }),
     ).resolves.toMatchObject({ kind: "res", ok: true, meta: { traceId: "renderer-trace-1" } });
+
+    const previewHandler = map.get("dataLifecycle.manualCleanup.preview") as (
+      event: unknown,
+      request: unknown,
+    ) => Promise<{ ok: true; data: { inventoryDigest: string; inventory: Array<{ handle: string }> } }>;
+    const previewResponse = await previewHandler(trustedEvent, {
+      kind: "req",
+      requestId: "manual-cleanup-preview",
+      channel: "dataLifecycle.manualCleanup.preview",
+      payload: {},
+      meta: { ts: Date.now() },
+    });
+    expect(previewResponse.ok).toBe(true);
+    const reportCandidate = previewResponse.data.inventory[0]!;
+    const showMessageBox = (electron.dialog as unknown as {
+      showMessageBox: ReturnType<typeof vi.fn>;
+    }).showMessageBox;
+    showMessageBox.mockResolvedValueOnce({ response: 1 });
+    const confirmHandler = map.get("dataLifecycle.manualCleanup.confirm") as (
+      event: unknown,
+      request: unknown,
+    ) => Promise<{ ok: boolean; data?: unknown }>;
+    await expect(
+      confirmHandler(trustedEvent, {
+        kind: "req",
+        requestId: "manual-cleanup-confirm",
+        channel: "dataLifecycle.manualCleanup.confirm",
+        payload: {
+          inventoryDigest: previewResponse.data.inventoryDigest,
+          handles: [reportCandidate.handle],
+          confirmed: true,
+        },
+        meta: { ts: Date.now() },
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      data: { status: "completed", erasedCount: 1, totalBytes: 20 },
+    });
+    const nativeDialogOptions = showMessageBox.mock.calls.at(-1)?.[1] as
+      | { message?: string; detail?: string }
+      | undefined;
+    expect(nativeDialogOptions).toMatchObject({ message: "确认永久清理 1 项数据吗？" });
+    expect(nativeDialogOptions?.detail).toContain("reports：1 项，已知体积 20 字节，创建恢复备份");
+    expect(nativeDialogOptions?.detail).toContain(previewResponse.data.inventoryDigest);
+    expect(nativeDialogOptions?.detail).not.toContain(nativeCleanupReport);
+    expect(nativeDialogOptions?.detail).not.toContain("native-confirm");
+    expect(fs.existsSync(nativeCleanupReport)).toBe(false);
     await vi.waitFor(() => {
       expect(fs.existsSync(path.join(mainHome, "logs", "renderer.log"))).toBe(true);
     });
@@ -217,6 +265,7 @@ describe("preload.ts 桥（S21）", () => {
     for (const name of [...flatten(CHANNELS), ...flatten(TOPICS)]) {
       expect(source).toContain(JSON.stringify(name));
     }
+    expect(source).toContain(JSON.stringify(CHANNELS.caseLibrary.metrics));
   });
   it("暴露 mxBridge 且 on 过滤事件包络", async () => {
     await import("../src/preload");

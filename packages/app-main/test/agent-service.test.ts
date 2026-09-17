@@ -82,6 +82,109 @@ describe("AgentService", () => {
     });
   });
 
+  it("人工改派仅做纯校验/决策，不重复发送 host route event", async () => {
+    const events: unknown[] = [];
+    const agents = service({ onAgentEvent: (event) => events.push(event) });
+    agents.save(manifest);
+    const input = {
+      taskId: "task-override",
+      ticket: { key: "MX-OVERRIDE", title: "结算失败" },
+      evidence: { summary: "结算失败", keywords: ["结算失败"] },
+    };
+
+    await agents.route(input);
+    expect(
+      events.filter((event) => (event as { type?: unknown }).type === "route.decision"),
+    ).toHaveLength(0);
+
+    expect(agents.overrideRoute(input, [manifest.id], "用户人工改派")).toMatchObject({
+      primary: [manifest.id],
+      confidence: 1,
+      reason: "用户人工改派",
+      source: "override",
+      evidenceRefs: ["summary"],
+    });
+
+    expect(
+      events.filter((event) => (event as { type?: unknown }).type === "route.decision"),
+    ).toHaveLength(0);
+
+    agents.setEnabled(manifest.id, false);
+    expect(() => agents.overrideRoute(input, [manifest.id])).toThrow(
+      `Agent 不存在或未启用: ${manifest.id}`,
+    );
+    expect(() => agents.overrideRoute(input, ["missing-agent"])).toThrow(
+      "Agent 不存在或未启用: missing-agent",
+    );
+  });
+
+  it("仅在显式提交后持久化人工路由偏好，并在重启后的跨任务 L1 路由生效", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-agent-preference-"));
+    const agentsDir = path.join(root, "agents");
+    const stateFile = path.join(root, "agents-state.json");
+    const alternate = { ...manifest, id: "checkout-alternate", name: "备用结算 Agent" };
+    const input = {
+      taskId: "task-current",
+      ticket: { key: "MX-PREF-1", title: "结算失败" },
+      evidence: { summary: "结算失败", keywords: ["结算失败"] },
+    };
+    try {
+      const first = new AgentService(agentsDir, stateFile, { analyzer: trustedAnalyzer });
+      first.save(alternate);
+      first.save(manifest);
+
+      first.overrideRoute(input, [manifest.id], "用户人工改派");
+      expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).toMatchObject({
+        version: 3,
+        routePreferences: {},
+      });
+
+      first.commitRoutePreference(input, manifest.id);
+      expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).toMatchObject({
+        version: 3,
+        routePreferences: { 结算失败: manifest.id },
+      });
+
+      const restarted = new AgentService(agentsDir, stateFile, { analyzer: trustedAnalyzer });
+      await expect(
+        restarted.route({
+          ...input,
+          taskId: "task-future",
+          ticket: { ...input.ticket, key: "MX-PREF-2" },
+        }),
+      ).resolves.toMatchObject({ primary: [manifest.id], source: "l1" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("迁移 v2 Agent 状态时保留条目并初始化空路由偏好", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-agent-state-v2-"));
+    const agentsDir = path.join(root, "agents");
+    const stateFile = path.join(root, "agents-state.json");
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 2,
+        entries: { general: { enabled: false, deleted: false, binding: { mode: "none" } } },
+      }),
+    );
+    try {
+      const agents = new AgentService(agentsDir, stateFile, { analyzer: trustedAnalyzer });
+      expect(agents.list().find((entry) => entry.id === "general")).toMatchObject({
+        status: "disabled",
+        binding: { mode: "none" },
+      });
+      agents.setEnabled("general", true);
+      expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).toMatchObject({
+        version: 3,
+        routePreferences: {},
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("从包含 manifest.json 的 Agent 文件夹导入，并默认保持禁用", async () => {
     const agents = service();
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "mx-agent-folder-"));

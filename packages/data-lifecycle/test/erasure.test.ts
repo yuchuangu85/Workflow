@@ -117,6 +117,93 @@ describe("erasure planning", () => {
     expect(preview.totalBytes).toBe(100);
   });
 
+  it("skips backup and backup-created audit for rebuildable-only cleanup", () => {
+    const index: LifecycleResource = {
+      ...resource("index"),
+      kind: "source-index",
+      recovery: "rebuildable",
+    };
+    const plan = createErasurePlan(
+      {
+        mode: "selected",
+        resources: [index],
+        selectedIds: [index.id],
+        confirmed: true,
+        backupBeforeErase: true,
+        requestedAt: REQUESTED_AT,
+      },
+      createDataLifecyclePolicy(),
+    );
+    expect(plan.backupTargets).toEqual([]);
+    expect(plan.steps.map((step) => [step.kind, step.auditEvent])).toEqual([
+      ["erase", undefined],
+      ["audit", "resource-erased"],
+      ["audit", "erasure-completed"],
+    ]);
+  });
+
+  it("uses lifecycle policy recovery and rejects conflicting resource declarations", () => {
+    const index: LifecycleResource = {
+      ...resource("index"),
+      kind: "source-index",
+      recovery: "backup",
+    };
+    expect(() =>
+      createErasurePlan(
+        {
+          mode: "selected",
+          resources: [index],
+          selectedIds: [index.id],
+          confirmed: true,
+          backupBeforeErase: true,
+          requestedAt: REQUESTED_AT,
+        },
+        createDataLifecyclePolicy(),
+      ),
+    ).toThrow("recovery declaration conflicts with lifecycle policy");
+
+    const undeclared: LifecycleResource = { ...resource("index"), kind: "source-index" };
+    const plan = createErasurePlan(
+      {
+        mode: "selected",
+        resources: [undeclared],
+        selectedIds: [undeclared.id],
+        confirmed: true,
+        backupBeforeErase: true,
+        requestedAt: REQUESTED_AT,
+      },
+      createDataLifecyclePolicy(),
+    );
+    expect(plan.targets).toMatchObject([{ id: "index", recovery: "rebuildable" }]);
+    expect(plan.backupTargets).toEqual([]);
+  });
+
+  it("backs up only file resources in a mixed rebuildable cleanup", async () => {
+    const report = resource("report-a");
+    const index: LifecycleResource = {
+      ...resource("index"),
+      kind: "source-index",
+      recovery: "rebuildable",
+    };
+    const plan = createErasurePlan(
+      {
+        mode: "selected",
+        resources: [report, index],
+        selectedIds: [report.id, index.id],
+        confirmed: true,
+        backupBeforeErase: true,
+        requestedAt: REQUESTED_AT,
+      },
+      createDataLifecyclePolicy(),
+    );
+    expect(plan.backupTargets.map((target) => target.id)).toEqual([report.id]);
+    const fixture = ports();
+    await executeErasurePlan(plan, fixture.ports);
+    expect(fixture.backups).toHaveLength(1);
+    expect(fixture.audits.filter(([event]) => event.type === "backup-created")).toHaveLength(1);
+    expect(fixture.erasures.map(([id]) => id).sort()).toEqual(["index", "report-a"]);
+  });
+
   it("excludes unmanaged source/remote objects and puts backup before destructive steps", () => {
     const plan = createErasurePlan(
       {

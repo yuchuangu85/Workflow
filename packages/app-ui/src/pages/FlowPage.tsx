@@ -51,6 +51,8 @@ const NODE_TONES: Record<NodeState, string> = {
   aborted: "red",
 };
 
+const AGENT_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/i;
+
 const CODE_FIELD_NAMES = new Set([
   "code",
   "source",
@@ -360,12 +362,22 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     const commit = view.output.commit as Record<string, unknown> | undefined;
     const walkOrder = view.output.walkOrder as Record<string, unknown> | undefined;
     const route = view.output.route as Record<string, unknown> | undefined;
+    const validation = view.output.validation as Record<string, unknown> | undefined;
+    const agents = Array.isArray(route?.agents)
+      ? route.agents.filter((agent): agent is string => typeof agent === "string")
+      : [];
+    const validationConclusion =
+      validation?.passed === true
+        ? "通过"
+        : validation?.passed === false
+          ? "未通过"
+          : "未记录";
     const text = [
       "【复盘报告】" + view.ticketKey,
-      "Agent: " + String(route?.agent ?? "—"),
+      "Agent: " + (agents.join(", ") || "—"),
       "最终 commit: " + String(commit?.hash ?? "—") + "（" + String(commit?.branch ?? "") + "）",
       "Jira 新状态: " + String(walkOrder?.status ?? "—"),
-      "验证结论: dev 占位（M4 接入）",
+      "验证结论: " + validationConclusion,
     ].join("\n");
     try {
       await navigator.clipboard.writeText(text);
@@ -902,6 +914,7 @@ function FlowConfirmationCard(props: {
     sourceRepository?: { id?: string; name?: string; path?: string };
     suspects?: Array<{ repoId?: string; file?: string; line?: number; symbol?: string; evidence?: string }>;
     agentResult?: { hypotheses?: Array<{ statement?: string; confidence?: number }> } | null;
+    route?: { agents?: string[]; basis?: string };
     [k: string]: unknown;
   };
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
@@ -910,14 +923,20 @@ function FlowConfirmationCard(props: {
   const [transitionId, setTransitionId] = useState(prefillTransitionId);
   const [resolution, setResolution] = useState(p.prefill?.resolution ?? "Fixed");
   const [comment, setComment] = useState(p.prefill?.comment ?? "");
+  const automaticRouteAgents = Array.isArray(p.route?.agents)
+    ? p.route.agents.filter((agent): agent is string => typeof agent === "string")
+    : [];
   const [repositoryId, setRepositoryId] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [routeAgentInput, setRouteAgentInput] = useState(automaticRouteAgents.join(", "));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
 
   const decide = async (decision: "approve" | "reject", payload?: unknown): Promise<void> => {
     setBusy(true);
     setError("");
+    setSuccess("");
     try {
       await tasks.approve({
         taskId: props.taskId,
@@ -925,6 +944,36 @@ function FlowConfirmationCard(props: {
         decision,
         payload: props.pending.gate === "G4" ? { transitionId, resolution, comment } : payload,
       });
+      props.onDone();
+    } catch (err) {
+      setBusy(false);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const overrideRoute = async (): Promise<void> => {
+    setError("");
+    setSuccess("");
+    const rawAgentIds = routeAgentInput.split(",").map((agentId) => agentId.trim());
+    if (rawAgentIds.some((agentId) => !agentId)) {
+      setError("请输入以英文逗号分隔的 Agent ID，不能包含空项");
+      return;
+    }
+    const agentIds = [...new Set(rawAgentIds)];
+    if (agentIds.length < 1 || agentIds.length > 16) {
+      setError("请选择 1 到 16 个 Agent");
+      return;
+    }
+    if (agentIds.some((agentId) => !AGENT_ID_PATTERN.test(agentId))) {
+      setError("Agent ID 只能以字母开头，并包含字母、数字、点、下划线或连字符，最长 64 个字符");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await tasks.overrideRoute(props.taskId, agentIds);
+      setBusy(false);
+      setSuccess("路由已改派，正在继续流程");
       props.onDone();
     } catch (err) {
       setBusy(false);
@@ -1028,6 +1077,35 @@ function FlowConfirmationCard(props: {
             />
             <p style={{ color: "#666", fontSize: 12 }}>
               系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
+            </p>
+          </div>
+        ) : props.pending.gate === "ROUTE_CONFIRM" ? (
+          <div>
+            {p.reason && <p>{p.reason}</p>}
+            <p>
+              <strong>自动路由：</strong>
+              {automaticRouteAgents.length > 0 ? automaticRouteAgents.join(", ") : "未提供"}
+            </p>
+            <p>
+              <strong>路由理由：</strong>
+              {p.route?.basis ?? "未提供"}
+            </p>
+            <label htmlFor={`route-agent-ids-${props.pending.approvalId}`} style={{ display: "block" }}>
+              改派 Agent ID
+            </label>
+            <input
+              id={`route-agent-ids-${props.pending.approvalId}`}
+              type="text"
+              value={routeAgentInput}
+              onChange={(event) => setRouteAgentInput(event.target.value)}
+              aria-describedby={`route-agent-ids-help-${props.pending.approvalId}`}
+              aria-invalid={Boolean(error)}
+              placeholder="例如：crash-agent, android-agent"
+              autoComplete="off"
+              style={{ width: "100%", marginTop: 4 }}
+            />
+            <p id={`route-agent-ids-help-${props.pending.approvalId}`} className="muted" style={{ marginTop: 4 }}>
+              使用英文逗号分隔 1 到 16 个 Agent ID。
             </p>
           </div>
         ) : props.pending.gate === "SOURCE_CONFIG" ? (
@@ -1163,6 +1241,11 @@ function FlowConfirmationCard(props: {
             {error}
           </p>
         )}
+        {success && (
+          <p className="success-message" role="status">
+            {success}
+          </p>
+        )}
         <div className="modal-actions" style={{ marginTop: 12 }}>
           <button type="button" disabled={busy} onClick={() => void pauseForManualHandling()}>
             暂停流程，人工处理
@@ -1255,6 +1338,24 @@ function FlowConfirmationCard(props: {
                 onClick={() => void decide("approve", { mode: "skip" })}
               >
                 不分析日志，直接源码定位
+              </button>
+            </>
+          ) : props.pending.gate === "ROUTE_CONFIRM" ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("approve")}
+              >
+                确认当前路由
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void overrideRoute()}
+              >
+                改派并继续
               </button>
             </>
           ) : props.pending.gate === "SOURCE_CONFIG" ? (

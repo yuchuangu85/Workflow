@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   CaseCleanupConfirmationResponse,
   CaseCleanupCreateResponse,
+  CaseLibraryMetrics,
   CaseCleanupPlanView,
   CaseCleanupPreviewResponse,
   DataLifecycleManualCleanupConfirmation,
@@ -20,6 +21,7 @@ type SettingsModuleId =
   | "integrations"
   | "logs"
   | "reports"
+  | "case-library"
   | "data"
   | "advanced";
 
@@ -33,6 +35,7 @@ const SETTINGS_MODULES: Array<{
   { id: "source", label: "源码", description: "本地源码路径与定位", icon: "⌘" },
   { id: "logs", label: "日志下载与管理", description: "下载路径与日志文件", icon: "▤" },
   { id: "reports", label: "报告导出", description: "报告保存路径", icon: "▥" },
+  { id: "case-library", label: "案例库", description: "治理与使用指标", icon: "◫" },
   { id: "data", label: "数据与隐私", description: "本地数据、凭证与备份", icon: "▣" },
   { id: "advanced", label: "高级", description: "诊断与开发选项", icon: "⌁" },
 ];
@@ -43,12 +46,81 @@ const STORAGE_KIND_LABELS: Record<DataLifecycleStorageKind, string> = {
   tickets: "工单数据",
   workspaces: "任务工作区",
   "repository-clones": "仓库副本",
+  "source-index": "源码索引",
   reports: "报告",
   cases: "案例库",
   backups: "备份",
   diagnostics: "诊断包",
   preferences: "偏好设置",
 };
+
+function projectCaseLibraryMetrics(value: unknown): CaseLibraryMetrics {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("案例库指标响应无效");
+  }
+  const source = value as Record<string, unknown>;
+  const object = (key: string): Record<string, unknown> => {
+    const item = source[key];
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("案例库指标响应无效");
+    return item as Record<string, unknown>;
+  };
+  const integer = (record: Record<string, unknown>, key: string): number => {
+    const item = record[key];
+    if (!Number.isSafeInteger(item) || (item as number) < 0) throw new Error("案例库指标响应无效");
+    return item as number;
+  };
+  const timestamp = (record: Record<string, unknown>, key: string, nullable = false): string | null => {
+    const item = record[key];
+    if (nullable && item === null) return null;
+    if (typeof item !== "string" || !Number.isFinite(Date.parse(item))) throw new Error("案例库指标响应无效");
+    return item;
+  };
+  const bySource = object("bySource");
+  const byStatus = object("byStatus");
+  const byOutcome = object("byOutcome");
+  const quality = object("quality");
+  const timestamps = object("timestamps");
+  return {
+    generatedAt: timestamp(source, "generatedAt")!,
+    recentHitWindowDays: integer(source, "recentHitWindowDays"),
+    recentHitSince: timestamp(source, "recentHitSince")!,
+    totalCount: integer(source, "totalCount"),
+    builtinCount: integer(source, "builtinCount"),
+    nonBuiltinCount: integer(source, "nonBuiltinCount"),
+    bySource: {
+      builtin: integer(bySource, "builtin"),
+      auto: integer(bySource, "auto"),
+      manual: integer(bySource, "manual"),
+    },
+    byStatus: {
+      active: integer(byStatus, "active"),
+      needsReview: integer(byStatus, "needsReview"),
+      excluded: integer(byStatus, "excluded"),
+    },
+    byOutcome: {
+      verified: integer(byOutcome, "verified"),
+      rejected: integer(byOutcome, "rejected"),
+      aborted: integer(byOutcome, "aborted"),
+      other: integer(byOutcome, "other"),
+    },
+    quality: {
+      negative: integer(quality, "negative"),
+      neutral: integer(quality, "neutral"),
+      positive: integer(quality, "positive"),
+    },
+    reviewRequiredCount: integer(source, "reviewRequiredCount"),
+    totalHitCount: integer(source, "totalHitCount"),
+    recentlyHitCount: integer(source, "recentlyHitCount"),
+    timestamps: {
+      oldestCreatedAt: timestamp(timestamps, "oldestCreatedAt", true),
+      newestCreatedAt: timestamp(timestamps, "newestCreatedAt", true),
+      oldestUpdatedAt: timestamp(timestamps, "oldestUpdatedAt", true),
+      newestUpdatedAt: timestamp(timestamps, "newestUpdatedAt", true),
+      oldestHitAt: timestamp(timestamps, "oldestHitAt", true),
+      newestHitAt: timestamp(timestamps, "newestHitAt", true),
+    },
+  };
+}
 
 const OPTIONS: Array<{
   value: ThemePreference;
@@ -180,6 +252,10 @@ export function SettingsPage({
   } | null>(null);
   const [workspaceCleanupBusy, setWorkspaceCleanupBusy] = useState(false);
   const [workspaceCleanupMessage, setWorkspaceCleanupMessage] = useState("");
+  const [caseLibraryMetrics, setCaseLibraryMetrics] = useState<CaseLibraryMetrics | null>(null);
+  const caseLibraryRequestGeneration = useRef(0);
+  const [caseLibraryLoading, setCaseLibraryLoading] = useState(false);
+  const [caseLibraryError, setCaseLibraryError] = useState("");
   const [caseCleanupPreview, setCaseCleanupPreview] = useState<CaseCleanupPreviewResponse | null>(null);
   const [caseCleanupPlan, setCaseCleanupPlan] = useState<CaseCleanupPlanView | null>(null);
   const [caseCleanupLoaded, setCaseCleanupLoaded] = useState(false);
@@ -470,6 +546,27 @@ export function SettingsPage({
     setDataBackupBusy(false);
   };
 
+  const refreshCaseLibraryMetrics = async (): Promise<void> => {
+    if (!bridge) return;
+    const generation = ++caseLibraryRequestGeneration.current;
+    setCaseLibraryLoading(true);
+    setCaseLibraryError("");
+    const result = await bridge.invoke("case.library.metrics", {});
+    if (generation !== caseLibraryRequestGeneration.current) return;
+    if (result.ok) {
+      try {
+        setCaseLibraryMetrics(projectCaseLibraryMetrics(result.data));
+      } catch (error) {
+        setCaseLibraryMetrics(null);
+        setCaseLibraryError(error instanceof Error ? error.message : "案例库指标响应无效");
+      }
+    } else {
+      setCaseLibraryMetrics(null);
+      setCaseLibraryError(result.error?.message ?? "读取案例库指标失败");
+    }
+    setCaseLibraryLoading(false);
+  };
+
   const refreshStorageSummary = async (): Promise<void> => {
     if (!bridge) return;
     const result = await bridge.invoke("dataLifecycle.storageSummary", {});
@@ -509,7 +606,24 @@ export function SettingsPage({
   const confirmManualCleanup = async (): Promise<void> => {
     if (!bridge || !manualCleanupPreview || manualCleanupSelection.size === 0) return;
     const handles = [...manualCleanupSelection];
-    if (!window.confirm(`确认清理 ${handles.length} 个应用托管项目？清理前会创建恢复备份。`)) return;
+    const selectedReportCount = manualCleanupPreview.inventory.filter(
+      (item) => item.kind === "reports" && manualCleanupSelection.has(item.handle),
+    ).length;
+    const selectedSourceIndexCount = manualCleanupPreview.inventory.filter(
+      (item) => item.kind === "source-index" && manualCleanupSelection.has(item.handle),
+    ).length;
+    const fileResourceCount = handles.length - selectedSourceIndexCount;
+    const confirmationMessage =
+      selectedSourceIndexCount === handles.length
+        ? `确认清理 ${selectedSourceIndexCount} 个源码索引？索引可按需重建，不会创建恢复备份，也不会删除源码、仓库配置或仓库副本。`
+        : selectedReportCount === handles.length
+          ? `确认清理 ${selectedReportCount} 份默认应用报告？报告输出不是缓存，可能无法重新生成。清理前会创建恢复备份。`
+          : selectedReportCount > 0
+            ? `确认清理 ${handles.length} 个应用托管项目（其中 ${selectedReportCount} 份为默认应用报告）？报告输出不是缓存，可能无法重新生成。${fileResourceCount > 0 ? "文件资源会先创建恢复备份。" : ""}`
+            : selectedSourceIndexCount > 0
+              ? `确认清理 ${handles.length} 个应用托管项目？仅 ${fileResourceCount} 个文件资源会创建恢复备份；源码索引可按需重建。`
+              : `确认清理 ${handles.length} 个应用托管缓存项目？清理前会创建恢复备份。`;
+    if (!window.confirm(confirmationMessage)) return;
     setManualCleanupBusy(true);
     setManualCleanupMessage("");
     const result = await bridge.invoke("dataLifecycle.manualCleanup.confirm", {
@@ -519,7 +633,9 @@ export function SettingsPage({
     });
     if (result.ok) {
       const confirmation = result.data as DataLifecycleManualCleanupConfirmation;
-      setManualCleanupMessage(`已清理 ${confirmation.erasedCount} 项，释放 ${formatLogSize(confirmation.totalBytes)}。`);
+      setManualCleanupMessage(
+        `已清理 ${confirmation.erasedCount} 项；已知文件体积估计为 ${formatLogSize(confirmation.totalBytes)}，不代表实际释放的磁盘空间。`,
+      );
       setManualCleanupSelection(new Set());
       await Promise.all([refreshManualCleanup(), refreshStorageSummary()]);
     } else {
@@ -650,6 +766,14 @@ export function SettingsPage({
     }
     setCaseCleanupBusy(false);
   };
+
+  useEffect(() => {
+    if (activeModule !== "case-library") return;
+    void refreshCaseLibraryMetrics();
+    return () => {
+      caseLibraryRequestGeneration.current += 1;
+    };
+  }, [activeModule, bridge]);
 
   useEffect(() => {
     if (activeModule !== "data") return;
@@ -1060,6 +1184,92 @@ export function SettingsPage({
       );
     }
 
+    if (activeModule === "case-library") {
+      return (
+        <section className="settings-view-card" aria-labelledby="case-library-heading">
+          <div className="settings-view-heading">
+            <h3 id="case-library-heading">案例库</h3>
+            <p>只读展示案例库治理与使用聚合指标，不读取或展示案例文本、标识、证据、标签或本机路径。</p>
+          </div>
+          <div className="settings-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={caseLibraryLoading || !bridge}
+              onClick={() => void refreshCaseLibraryMetrics()}
+            >
+              {caseLibraryLoading ? "刷新中…" : "刷新指标"}
+            </button>
+          </div>
+          {caseLibraryError && <p className="error-message" role="alert">{caseLibraryError}</p>}
+          {!caseLibraryError && !caseLibraryMetrics && (
+            <p className="muted" role="status">{caseLibraryLoading ? "正在读取案例库聚合指标…" : "尚未读取案例库指标。"}</p>
+          )}
+          {caseLibraryMetrics && (
+            <>
+              <div className="settings-row-list" role="list" aria-label="案例库运营指标">
+                <div className="settings-row">
+                  <div>
+                    <strong>规模与来源</strong>
+                    <p>内置 {caseLibraryMetrics.builtinCount} · 非内置 {caseLibraryMetrics.nonBuiltinCount}</p>
+                  </div>
+                  <span className="settings-status">共 {caseLibraryMetrics.totalCount}</span>
+                </div>
+                <div className="settings-row">
+                  <div>
+                    <strong>来源分布</strong>
+                    <p>内置 {caseLibraryMetrics.bySource.builtin} · 自动 {caseLibraryMetrics.bySource.auto} · 手动 {caseLibraryMetrics.bySource.manual}</p>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div>
+                    <strong>治理状态</strong>
+                    <p>活跃 {caseLibraryMetrics.byStatus.active} · 待复核 {caseLibraryMetrics.byStatus.needsReview} · 已排除 {caseLibraryMetrics.byStatus.excluded}</p>
+                    <p>明确要求复核 {caseLibraryMetrics.reviewRequiredCount}</p>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div>
+                    <strong>结果分布</strong>
+                    <p>已验证 {caseLibraryMetrics.byOutcome.verified} · 已拒绝 {caseLibraryMetrics.byOutcome.rejected} · 已中止 {caseLibraryMetrics.byOutcome.aborted} · 其他 {caseLibraryMetrics.byOutcome.other}</p>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div>
+                    <strong>质量分布</strong>
+                    <p>负向（&lt; 0）{caseLibraryMetrics.quality.negative} · 中性（= 0）{caseLibraryMetrics.quality.neutral} · 正向（&gt; 0）{caseLibraryMetrics.quality.positive}</p>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div>
+                    <strong>使用情况</strong>
+                    <p>累计命中 {caseLibraryMetrics.totalHitCount} 次 · 最近 {caseLibraryMetrics.recentHitWindowDays} 天命中过 {caseLibraryMetrics.recentlyHitCount} 个案例</p>
+                    <p>最近命中窗口自 {displayTimestamp(caseLibraryMetrics.recentHitSince)} 起（含边界）。</p>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div>
+                    <strong>时间范围</strong>
+                    <p>创建：{displayTimestamp(caseLibraryMetrics.timestamps.oldestCreatedAt)} — {displayTimestamp(caseLibraryMetrics.timestamps.newestCreatedAt)}</p>
+                    <p>更新：{displayTimestamp(caseLibraryMetrics.timestamps.oldestUpdatedAt)} — {displayTimestamp(caseLibraryMetrics.timestamps.newestUpdatedAt)}</p>
+                    <p>命中：{displayTimestamp(caseLibraryMetrics.timestamps.oldestHitAt)} — {displayTimestamp(caseLibraryMetrics.timestamps.newestHitAt)}</p>
+                  </div>
+                </div>
+              </div>
+              <p className="settings-feedback" role="status">指标生成于 {displayTimestamp(caseLibraryMetrics.generatedAt)}</p>
+            </>
+          )}
+          <div className="settings-view-heading">
+            <h4>清理边界</h4>
+            <p>本模块始终只读。案例删除仍只在“数据与隐私”的案例清理流程中执行，并继续要求完整备份、精确候选清单和显式确认。</p>
+          </div>
+          <div className="settings-actions">
+            <button type="button" onClick={() => setActiveModule("data")}>前往数据与隐私中的案例清理</button>
+          </div>
+        </section>
+      );
+    }
+
     if (activeModule === "data") {
       return (
         <section className="settings-view-card" aria-labelledby="data-heading">
@@ -1104,15 +1314,19 @@ export function SettingsPage({
           ) : <p className="muted">{storageSummaryMessage || "正在读取本地存储用量…"}</p>}
 
           <div className="settings-view-heading">
-            <h4>应用托管缓存清理</h4>
-            <p>仅列出应用根目录内的诊断包与仓库缓存。用户配置的本地源码目录和外部报告目录不会出现在此处。</p>
+            <h4>应用托管数据清理</h4>
+            <p>仅列出应用托管的诊断包、仓库缓存、源码索引和默认报告目录。用户配置的本地源码目录和外部报告目录不会出现在此处。</p>
           </div>
           {manualCleanupPreview ? (
             <div className="settings-card-footer">
-              {manualCleanupPreview.inventory.length === 0 ? <p className="muted">当前没有可手动清理的应用托管缓存。</p> : <>
-                <p className="settings-feedback" role="status">可选 {manualCleanupPreview.candidateCount} 项，{formatLogSize(manualCleanupPreview.totalBytes)}。</p>
-                <ul aria-label="应用托管缓存清理候选项">{manualCleanupPreview.inventory.map((item) => (
-                  <li key={item.handle}><label><input type="checkbox" checked={manualCleanupSelection.has(item.handle)} onChange={() => toggleManualCleanupSelection(item.handle)} />{STORAGE_KIND_LABELS[item.kind]} — {formatLogSize(item.bytes)}</label></li>
+              {manualCleanupPreview.inventory.length === 0 ? <p className="muted">当前没有可手动清理的应用托管数据。</p> : <>
+                <p className="settings-feedback" role="status">
+                  可选 {manualCleanupPreview.candidateCount} 项；已知文件体积估计 {formatLogSize(manualCleanupPreview.totalBytes)}；
+                  {manualCleanupPreview.inventory.filter((item) => item.byteEstimateBasis === "unknown").length} 项大小未知。
+                </p>
+                <p className="muted">报告等文件资源清理前会创建恢复备份；源码索引可重建且免备份。体积仅为清单估计，不承诺释放等量磁盘空间。</p>
+                <ul aria-label="应用托管数据清理候选项">{manualCleanupPreview.inventory.map((item) => (
+                  <li key={item.handle}><label><input type="checkbox" checked={manualCleanupSelection.has(item.handle)} onChange={() => toggleManualCleanupSelection(item.handle)} />{STORAGE_KIND_LABELS[item.kind]} — {item.byteEstimateBasis === "unknown" ? "大小未知" : formatLogSize(item.bytes)}（{item.recovery === "backup" ? "创建恢复备份" : "可重建，免备份"}）{item.kind === "reports" ? `（最近更新 ${(item.lastAccessedAt ?? item.createdAt).slice(0, 10)}）` : ""}</label></li>
                 ))}</ul>
                 <div className="settings-actions">
                   <button type="button" className="primary" disabled={manualCleanupBusy || manualCleanupSelection.size === 0} onClick={() => void confirmManualCleanup()}>{manualCleanupBusy ? "正在清理…" : `确认清理已选 ${manualCleanupSelection.size} 项`}</button>
@@ -1121,7 +1335,7 @@ export function SettingsPage({
               </>}
               {manualCleanupMessage && <p className="settings-feedback" role="status">{manualCleanupMessage}</p>}
             </div>
-          ) : <p className="muted">{manualCleanupMessage || "正在读取应用托管缓存…"}</p>}
+          ) : <p className="muted">{manualCleanupMessage || "正在读取应用托管数据…"}</p>}
 
           <div className="settings-view-heading">
             <h4>待确认工作区清理</h4>

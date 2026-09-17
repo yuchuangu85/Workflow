@@ -45,7 +45,7 @@ N2 以重新验证的 canonical Jira 附件 filename 只保留 `.log`、`.txt` �
 
 自动准入只处理直接日志附件 `.log`、`.txt` 和非归档 `.gz`；`.tar.gz`、`.tgz` 和其他归档保持人工下载/解压路径。主进程拒绝空/重复/非法 attachment ID，以及缺失、负数、非整数或不安全的 Jira size；它按单附件执行 `attachmentBytes` 软/硬限，软限会显示精确 inventory 和总量，`attachmentConfirmationBytes` 的软限会创建 `LOG_DOWNLOAD_CONFIRMATION`，hard limit 则直接拒绝。Renderer 只能选择下载或跳过，不能提交或修改 inventory；二次确认前会重新拉取并比较 canonical inventory，任何漂移都会回到首次确认而不下载。
 
-该实现只证明 N2 的直接日志附件流式传输受到限速和大小准入保护。N5 的 `logBytes` / `logLines` 已在**分析时**执行 soft/hard 限制；尚未实现的是独立的下载前 UI admission，而不是已接入的流式分析限制。旧的 `downloadAttachment()` 整体缓冲回退以及独立的 `JiraLogDownloader` 尚未接入同一策略；压缩包仍要求人工下载/解压；RSS watchdog 和端到端网络预算验收仍待完成。
+该实现只证明 N2 的直接日志附件流式传输受到限速和大小准入保护。N5 的 `logBytes` / `logLines` 已在**分析时**执行 soft/hard 限制；尚未实现的是独立的下载前 UI admission，而不是已接入的流式分析限制。`ticket.attachment.download` 的 aria2 不可用分支现已要求 `downloadAttachmentStream()`，以 0600 job staging、2 GiB 独立上限、符号链接/根身份复验和原子发布完成下载，绝不回退 `downloadAttachment()` Buffer API；独立的 `JiraLogDownloader` 与 task-core 兼容 Buffer API 仍未接入同一策略。压缩包仍要求人工下载/解压；RSS watchdog 和端到端网络预算验收仍待完成。
 
 ---
 

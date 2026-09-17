@@ -17,8 +17,9 @@
     "docs:check": "node scripts/validate-docs.mjs",
     "dist:desktop": "scripts/dist-desktop.sh",
     "format": "prettier --write \"packages/**/*.{ts,tsx,json,md}\"",
-    "bootstrap:pnpm": "node -e \"console.log(require(\"pnpm/package.json\").version)\"",
-    "scripts:check": "scripts/verify-scripts.sh"
+    "bootstrap:pnpm": "node -e \"const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync(require.resolve('pnpm'), 'utf8')).version)\"",
+    "scripts:check": "scripts/verify-scripts.sh",
+    "case:backup-drill": "pnpm --filter @jira/app-main exec tsx ../../scripts/case-library-backup-drill.ts"
   },
   "devDependencies": {
     "@eslint/js": "^9.15.0",

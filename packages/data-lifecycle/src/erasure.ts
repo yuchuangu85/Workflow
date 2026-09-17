@@ -32,11 +32,20 @@ export function createErasurePlan(
     throw new Error("erase-all confirmation phrase does not match");
   }
   const preview = createErasurePreview(request);
-  const targets = preview.targets;
+  const targets = preview.targets.map((target) => {
+    const policyRecovery = policy.rules[target.kind].recovery ?? "backup";
+    if (target.recovery !== undefined && target.recovery !== policyRecovery) {
+      throw new Error(
+        `${target.kind} recovery declaration conflicts with lifecycle policy`,
+      );
+    }
+    return { ...target, recovery: policyRecovery };
+  });
   const planSeed = `${request.mode}|${request.requestedAt}|${targets.map((target) => `${target.kind}:${target.id}`).join("|")}`;
   const planId = `erase-${stableHash(planSeed)}`;
+  const backupTargets = targets.filter((target) => target.recovery !== "rebuildable");
   const steps: ErasurePlanStep[] = [];
-  if (request.mode === "all" || request.backupBeforeErase === true) {
+  if (backupTargets.length > 0 && (request.mode === "all" || request.backupBeforeErase === true)) {
     steps.push(step(planId, 0, "backup"));
     steps.push(auditStep(planId, 1, "backup-created"));
   }
@@ -51,6 +60,7 @@ export function createErasurePlan(
     mode: request.mode,
     totalBytes: targets.reduce((total, target) => total + target.bytes, 0),
     targets,
+    backupTargets,
     steps,
   };
 }
@@ -152,6 +162,7 @@ function toTarget(resource: LifecycleResource): ErasureTarget {
     id: resource.id,
     kind: resource.kind,
     bytes: resource.bytes,
+    ...(resource.recovery === undefined ? {} : { recovery: resource.recovery }),
     ...(resource.metadata === undefined ? {} : { metadata: resource.metadata }),
   };
 }

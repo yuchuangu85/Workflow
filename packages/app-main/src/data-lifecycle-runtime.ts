@@ -9,6 +9,7 @@ import type {
   LoggingConfig,
 } from "@jira/core-config";
 import type {
+  DataLifecycleManualCleanupCandidate,
   DataLifecycleManualCleanupConfirmation,
   DataLifecycleManualCleanupKind,
   DataLifecycleManualCleanupPreview,
@@ -22,6 +23,7 @@ export type LifecycleKind =
   | "tickets"
   | "workspaces"
   | "repository-clones"
+  | "source-index"
   | "reports"
   | "cases"
   | "backups"
@@ -34,6 +36,7 @@ const LIFECYCLE_KINDS: readonly LifecycleKind[] = [
   "tickets",
   "workspaces",
   "repository-clones",
+  "source-index",
   "reports",
   "cases",
   "backups",
@@ -43,6 +46,8 @@ const LIFECYCLE_KINDS: readonly LifecycleKind[] = [
 
 const MANUAL_CLEANUP_KINDS: readonly DataLifecycleManualCleanupKind[] = [
   "repository-clones",
+  "source-index",
+  "reports",
   "diagnostics",
 ];
 
@@ -56,6 +61,7 @@ export interface HostLifecycleResource {
   taskState?: "RUNNING" | "WAITING_LOCK" | "TERMINAL";
   versionRank?: number;
   managed?: boolean;
+  recovery?: "backup" | "rebuildable";
   metadata?: Readonly<Record<string, string>>;
 }
 
@@ -86,6 +92,7 @@ interface ErasurePreview {
     id: string;
     kind: LifecycleKind;
     bytes: number;
+    recovery?: "backup" | "rebuildable";
     metadata?: Readonly<Record<string, string>>;
   }>;
   excluded: HostLifecycleResource[];
@@ -108,6 +115,7 @@ interface ErasurePlan {
   mode: "selected" | "all";
   totalBytes: number;
   targets: ErasurePreview["targets"];
+  backupTargets: ErasurePreview["targets"];
   steps: unknown[];
 }
 
@@ -115,6 +123,26 @@ interface ErasureJournal {
   planId: string;
   status: "pending" | "running" | "failed" | "completed" | "cancelled";
   [key: string]: unknown;
+}
+
+type ManualCleanupClaimStatus = "pending" | "running" | "failed" | "completed" | "cancelled";
+
+interface ManualCleanupClaim extends ErasureJournal {
+  planId: typeof MANUAL_CLEANUP_CLAIM_RECORD_ID;
+  kind: "manual-cleanup-claim";
+  schemaVersion: 1;
+  status: ManualCleanupClaimStatus;
+  claimId: string;
+  inventoryDigest: string;
+  selectedHandles: string[];
+  requestedAt: string;
+  erasurePlanId: string;
+  erasurePlan: ErasurePlan;
+  erasedCount: number;
+  totalBytes: number;
+  createdAt: string;
+  updatedAt: string;
+  lastError?: string;
 }
 
 export type WorkspaceCleanupStatus =
@@ -219,6 +247,11 @@ interface ManualCleanupInventory {
   resourcesByHandle: Map<string, HostLifecycleResource>;
 }
 
+export interface ManualCleanupAuthorizationSelection {
+  inventoryDigest: string;
+  candidates: readonly DataLifecycleManualCleanupCandidate[];
+}
+
 function manualCleanupHandle(resource: HostLifecycleResource): string {
   return hash(`manual-cleanup-v1\0${resource.kind}\0${resource.id}`);
 }
@@ -240,6 +273,11 @@ function manualCleanupInventory(
       handle: manualCleanupHandle(resource),
       kind: resource.kind,
       bytes: resource.bytes,
+      byteEstimateBasis:
+        resource.metadata?.byteEstimateBasis === "unknown"
+          ? ("unknown" as const)
+          : ("filesystem-bytes" as const),
+      recovery: resource.recovery ?? "backup",
       createdAt: resource.createdAt,
       ...(resource.lastAccessedAt === undefined ? {} : { lastAccessedAt: resource.lastAccessedAt }),
     }))
@@ -252,10 +290,14 @@ function manualCleanupInventory(
           candidate.handle,
           candidate.kind,
           candidate.bytes,
+          candidate.byteEstimateBasis,
+          candidate.recovery,
           candidate.createdAt,
           candidate.lastAccessedAt ?? "",
           resource.metadata?.lifecycleFingerprint ?? "",
           resource.metadata?.lifecycleRootIdentity ?? "",
+          resource.metadata?.lifecycleIdentity ?? "",
+          resource.metadata?.lifecycleGeneration ?? "",
         ].join("\0");
       })
       .join("\n"),
@@ -296,6 +338,7 @@ export interface LifecycleExecutionPorts {
   journal: {
     load(planId: string): Promise<ErasureJournal | undefined>;
     save(journal: ErasureJournal): Promise<void>;
+    remove(planId: string): Promise<void>;
   };
   backup: { createBackup(plan: ErasurePlan, idempotencyKey: string): Promise<void> };
   erasure: {
@@ -321,6 +364,194 @@ export interface DataLifecycleRuntimeOptions extends LifecycleExecutionPorts {
   core?: LifecycleCore;
 }
 
+/** One non-filesystem lifecycle owner. Composition dispatches erase by stable lifecycle kind. */
+export interface LifecycleAdapter {
+  kinds: readonly LifecycleKind[];
+  inventory: { listResources(): Promise<readonly HostLifecycleResource[]> };
+  erasure: LifecycleExecutionPorts["erasure"];
+}
+
+export function composeLifecycleHosts(
+  host: LifecycleExecutionPorts,
+  adapters: readonly LifecycleAdapter[],
+): LifecycleExecutionPorts {
+  const owners = new Map<LifecycleKind, LifecycleAdapter>();
+  for (const adapter of adapters) {
+    for (const kind of adapter.kinds) {
+      if (owners.has(kind)) throw new Error(`duplicate lifecycle adapter for ${kind}`);
+      owners.set(kind, adapter);
+    }
+  }
+  return {
+    ...host,
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        const inventories = await Promise.all([
+          host.inventory.listResources(),
+          ...adapters.map((adapter) => adapter.inventory.listResources()),
+        ]);
+        return inventories.flat();
+      },
+    },
+    erasure: {
+      async erase(target, idempotencyKey): Promise<void> {
+        const owner = owners.get(target.kind);
+        if (owner) {
+          await owner.erasure.erase(target, idempotencyKey);
+          return;
+        }
+        await host.erasure.erase(target, idempotencyKey);
+      },
+    },
+  };
+}
+
+export interface SourceIndexLifecycleStatus {
+  repoId: string;
+  sourceIdentity: string;
+  mode: "local" | "cache" | "shallow";
+  head: string | null;
+  builtAt: string;
+  symbols: number;
+  vectors: number;
+  files: number;
+  sourceBytes: number;
+  changedFiles: number;
+  removedFiles: number;
+  symbolOnly: boolean;
+  warnings: string[];
+}
+
+export interface SourceIndexLifecycleState {
+  repoId: string;
+  sourceIdentity: string;
+  generationToken: string | null;
+  status: SourceIndexLifecycleStatus | null;
+}
+
+interface SourceIndexErasureReceipt {
+  schemaVersion: 1;
+  idempotencyKey: string;
+  targetId: string;
+  sourceIdentity: string;
+  generationToken: string;
+  completedAt: string;
+}
+
+function sourceIndexResourceId(repoId: string, sourceIdentity: string): string {
+  return `source-index:${hash(`${repoId}\0${sourceIdentity}`)}`;
+}
+
+/** Rebuildable source-index resources never expose repository identity to renderer DTOs. */
+export function createSourceIndexLifecycleAdapter(options: {
+  listCurrent(): readonly SourceIndexLifecycleState[];
+  clear(
+    repoId: string,
+    expected: { sourceIdentity: string; generationToken: string; idempotencyKey: string },
+  ): Promise<{ cleared: boolean }>;
+  receiptRoot: string;
+  now?: () => Date;
+}): LifecycleAdapter {
+  const currentById = (): Map<string, SourceIndexLifecycleState> =>
+    new Map(options.listCurrent().map((state) => [state.repoId, state]));
+  const receiptFile = (idempotencyKey: string): string =>
+    path.join(options.receiptRoot, `${hash(idempotencyKey)}.json`);
+  const loadReceipt = (idempotencyKey: string): SourceIndexErasureReceipt | undefined => {
+    const file = receiptFile(idempotencyKey);
+    if (!fs.existsSync(file)) return undefined;
+    const value = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<SourceIndexErasureReceipt>;
+    if (
+      value.schemaVersion !== 1 ||
+      value.idempotencyKey !== idempotencyKey ||
+      typeof value.targetId !== "string" ||
+      typeof value.sourceIdentity !== "string" ||
+      typeof value.generationToken !== "string" ||
+      typeof value.completedAt !== "string"
+    ) {
+      throw new Error("source-index erasure receipt is invalid");
+    }
+    return value as SourceIndexErasureReceipt;
+  };
+  return {
+    kinds: ["source-index"],
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        return [...currentById().values()].flatMap((state) => {
+          const status = state.status;
+          if (!status || status.sourceIdentity !== state.sourceIdentity || !state.generationToken)
+            return [];
+          return [
+            {
+              id: sourceIndexResourceId(state.repoId, state.sourceIdentity),
+              kind: "source-index" as const,
+              bytes: 0,
+              createdAt: status.builtAt,
+              lastAccessedAt: status.builtAt,
+              managed: true,
+              recovery: "rebuildable" as const,
+              metadata: {
+                repoId: state.repoId,
+                sourceIdentity: state.sourceIdentity,
+                generationToken: state.generationToken,
+                lifecycleIdentity: state.sourceIdentity,
+                lifecycleGeneration: state.generationToken,
+                byteEstimateBasis: "unknown",
+                sourceBytes: String(status.sourceBytes),
+              },
+            },
+          ];
+        });
+      },
+    },
+    erasure: {
+      async erase(target, idempotencyKey): Promise<void> {
+        if (target.kind !== "source-index" || target.recovery !== "rebuildable") {
+          throw new Error("invalid source-index lifecycle target");
+        }
+        const repoId = target.metadata?.repoId;
+        const sourceIdentity = target.metadata?.sourceIdentity;
+        const generationToken = target.metadata?.generationToken;
+        if (!repoId || !sourceIdentity || !generationToken) {
+          throw new Error("source-index lifecycle target metadata is incomplete");
+        }
+        if (target.id !== sourceIndexResourceId(repoId, sourceIdentity)) {
+          throw new Error("source-index lifecycle target identity changed");
+        }
+        const receipt = loadReceipt(idempotencyKey);
+        if (
+          receipt &&
+          (receipt.targetId !== target.id ||
+            receipt.sourceIdentity !== sourceIdentity ||
+            receipt.generationToken !== generationToken)
+        ) {
+          throw new Error("source-index erasure receipt belongs to a different generation");
+        }
+        const current = currentById().get(repoId);
+        if (current && current.sourceIdentity !== sourceIdentity) {
+          throw new Error("source-index configuration identity changed");
+        }
+        if (current?.status && current.generationToken !== generationToken) {
+          throw new Error("source-index generation changed");
+        }
+        const result = await options.clear(repoId, {
+          sourceIdentity,
+          generationToken,
+          idempotencyKey,
+        });
+        if (!result.cleared) throw new Error("source-index expected generation was not cleared");
+        atomicJson(receiptFile(idempotencyKey), {
+          schemaVersion: 1,
+          idempotencyKey,
+          targetId: target.id,
+          sourceIdentity,
+          generationToken,
+          completedAt: (options.now?.() ?? new Date()).toISOString(),
+        } satisfies SourceIndexErasureReceipt);
+      },
+    },
+  };
+}
+
 export interface ScheduledRetentionResult {
   preview: RetentionPreview;
   journal?: ErasureJournal;
@@ -329,6 +560,7 @@ export interface ScheduledRetentionResult {
 }
 
 const WORKSPACE_CLEANUP_POINTER_ID = "workspace-cleanup-current-v1";
+const MANUAL_CLEANUP_CLAIM_RECORD_ID = "manual-cleanup-current-claim-v1";
 
 const requireFromHere = createRequire(__filename);
 
@@ -416,6 +648,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function errorChainContains(error: unknown, text: string): boolean {
+  let current: unknown = error;
+  const visited = new Set<unknown>();
+  while (current instanceof Error && !visited.has(current)) {
+    if (current.message.includes(text)) return true;
+    visited.add(current);
+    current = current.cause;
+  }
+  return false;
+}
+
 function sameIds(actual: readonly string[], expected: readonly string[]): boolean {
   const left = [...actual].sort();
   const right = [...expected].sort();
@@ -443,7 +686,19 @@ function isPendingWorkspaceCleanup(
   return value?.kind === "workspace-cleanup" && value.schemaVersion === 1;
 }
 
+function isManualCleanupClaim(value: ErasureJournal | undefined): value is ManualCleanupClaim {
+  return value?.kind === "manual-cleanup-claim" && value.schemaVersion === 1;
+}
+
+function manualCleanupClaimId(inventoryDigest: string, selectedHandles: readonly string[]): string {
+  return hash(
+    `manual-cleanup-confirmation-v1\0${inventoryDigest}\0${[...selectedHandles].sort().join("\0")}`,
+  );
+}
+
 export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions) {
+  const activeManualCleanupClaims = new Set<string>();
+  const completedManualCleanupClaims = new Set<string>();
   let loadedCore = options.core;
   const lifecycleCore = (): LifecycleCore => {
     loadedCore ??= loadCore();
@@ -604,6 +859,56 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
     async manualCleanupPreview(): Promise<DataLifecycleManualCleanupPreview> {
       return manualCleanupInventory(await protectedInventory(), timestamp(options)).preview;
     },
+    async manualCleanupAuthorizationSelection(request: {
+      inventoryDigest: string;
+      handles: readonly string[];
+    }): Promise<ManualCleanupAuthorizationSelection> {
+      const selectedHandles = [...new Set(request.handles)].sort();
+      if (selectedHandles.length === 0 || selectedHandles.length !== request.handles.length) {
+        throw new Error("manual cleanup requires unique selected handles");
+      }
+      const stored = await options.journal.load(MANUAL_CLEANUP_CLAIM_RECORD_ID);
+      if (stored !== undefined && !isManualCleanupClaim(stored)) {
+        throw new Error("manual cleanup conflict: durable claim is invalid");
+      }
+      if (stored) {
+        if (
+          stored.inventoryDigest !== request.inventoryDigest ||
+          !sameIds(stored.selectedHandles, selectedHandles) ||
+          stored.claimId !== manualCleanupClaimId(request.inventoryDigest, selectedHandles) ||
+          stored.erasurePlan.id !== stored.erasurePlanId
+        ) {
+          throw new Error("manual cleanup conflict: confirmation differs from durable claim");
+        }
+        return {
+          inventoryDigest: stored.inventoryDigest,
+          candidates: stored.erasurePlan.targets.map((target) => ({
+            handle: manualCleanupHandle(target as HostLifecycleResource),
+            kind: target.kind as DataLifecycleManualCleanupKind,
+            bytes: target.bytes,
+            byteEstimateBasis:
+              target.metadata?.byteEstimateBasis === "unknown" ? "unknown" : "filesystem-bytes",
+            recovery: target.recovery ?? "backup",
+            createdAt: stored.requestedAt,
+          })),
+        };
+      }
+      const current = manualCleanupInventory(await protectedInventory(), timestamp(options));
+      if (request.inventoryDigest !== current.preview.inventoryDigest) {
+        throw new Error("manual cleanup conflict: inventory changed");
+      }
+      const candidatesByHandle = new Map(
+        current.preview.inventory.map((candidate) => [candidate.handle, candidate]),
+      );
+      const candidates = selectedHandles.map((handle) => candidatesByHandle.get(handle));
+      if (candidates.some((candidate) => candidate === undefined)) {
+        throw new Error("manual cleanup conflict: contains unknown handles");
+      }
+      return {
+        inventoryDigest: current.preview.inventoryDigest,
+        candidates: candidates as DataLifecycleManualCleanupCandidate[],
+      };
+    },
     async confirmManualCleanup(request: {
       inventoryDigest: string;
       handles: readonly string[];
@@ -611,39 +916,133 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       requestedAt?: string;
     }): Promise<DataLifecycleManualCleanupConfirmation> {
       if (!request.confirmed) throw new Error("manual cleanup requires explicit confirmation");
-      const current = manualCleanupInventory(await protectedInventory(), timestamp(options));
-      if (request.inventoryDigest !== current.preview.inventoryDigest) {
-        throw new Error("manual cleanup inventory changed");
-      }
-      const selectedHandles = new Set(request.handles);
-      if (selectedHandles.size === 0 || selectedHandles.size !== request.handles.length) {
+      const selectedHandles = [...new Set(request.handles)].sort();
+      if (selectedHandles.length === 0 || selectedHandles.length !== request.handles.length) {
         throw new Error("manual cleanup requires unique selected handles");
       }
-      const resources = [...selectedHandles].map((handle) => current.resourcesByHandle.get(handle));
-      if (resources.some((resource) => resource === undefined)) {
-        throw new Error("manual cleanup contains unknown handles");
+      const claimId = manualCleanupClaimId(request.inventoryDigest, selectedHandles);
+      if (activeManualCleanupClaims.size > 0 || completedManualCleanupClaims.has(claimId)) {
+        throw new Error("manual cleanup conflict: confirmation is already claimed");
       }
-      const selectedResources = resources as HostLifecycleResource[];
-      const core = lifecycleCore();
-      const configuration = safeConfiguration();
-      if (configuration.configError) throw new Error(configuration.configError);
-      const plan = core.createErasurePlan(
-        {
-          mode: "selected",
-          resources: selectedResources,
-          selectedIds: selectedResources.map((resource) => resource.id),
-          confirmed: true,
-          backupBeforeErase: true,
-          requestedAt: request.requestedAt ?? timestamp(options),
-        },
-        configuration.policy,
-      );
-      await core.executeErasurePlan(plan, options);
-      return {
-        status: "completed",
-        erasedCount: selectedResources.length,
-        totalBytes: selectedResources.reduce((total, resource) => total + resource.bytes, 0),
-      };
+      activeManualCleanupClaims.add(claimId);
+      let claim: ManualCleanupClaim | undefined;
+      try {
+        const stored = await options.journal.load(MANUAL_CLEANUP_CLAIM_RECORD_ID);
+        if (stored && !isManualCleanupClaim(stored)) {
+          throw new Error("manual cleanup conflict: durable claim is invalid");
+        }
+        claim = stored;
+        if (claim?.status === "completed" || claim?.status === "cancelled") {
+          const matchesTerminalClaim =
+            claim.inventoryDigest === request.inventoryDigest &&
+            sameIds(claim.selectedHandles, selectedHandles);
+          await options.journal.remove(MANUAL_CLEANUP_CLAIM_RECORD_ID);
+          if (matchesTerminalClaim && claim.status === "completed") {
+            completedManualCleanupClaims.add(claimId);
+            return {
+              status: "completed",
+              erasedCount: claim.erasedCount,
+              totalBytes: claim.totalBytes,
+            };
+          }
+          claim = undefined;
+        }
+        if (claim) {
+          if (
+            claim.inventoryDigest !== request.inventoryDigest ||
+            !sameIds(claim.selectedHandles, selectedHandles)
+          ) {
+            throw new Error("manual cleanup conflict: confirmation differs from durable claim");
+          }
+          if (claim.claimId !== claimId || claim.erasurePlan.id !== claim.erasurePlanId) {
+            throw new Error("manual cleanup conflict: durable claim is invalid");
+          }
+        } else {
+          const current = manualCleanupInventory(await protectedInventory(), timestamp(options));
+          if (request.inventoryDigest !== current.preview.inventoryDigest) {
+            throw new Error("manual cleanup conflict: inventory changed");
+          }
+          const resources = selectedHandles.map((handle) => current.resourcesByHandle.get(handle));
+          if (resources.some((resource) => resource === undefined)) {
+            throw new Error("manual cleanup conflict: contains unknown handles");
+          }
+          const selectedResources = resources as HostLifecycleResource[];
+          const core = lifecycleCore();
+          const configuration = safeConfiguration();
+          if (configuration.configError) throw new Error(configuration.configError);
+          const requestedAt = timestamp(options, request.requestedAt);
+          const erasurePlan = core.createErasurePlan(
+            {
+              mode: "selected",
+              resources: selectedResources,
+              selectedIds: selectedResources.map((resource) => resource.id),
+              confirmed: true,
+              backupBeforeErase: true,
+              requestedAt,
+            },
+            configuration.policy,
+          );
+          claim = {
+            planId: MANUAL_CLEANUP_CLAIM_RECORD_ID,
+            kind: "manual-cleanup-claim",
+            schemaVersion: 1,
+            status: "pending",
+            claimId,
+            inventoryDigest: request.inventoryDigest,
+            selectedHandles,
+            requestedAt,
+            erasurePlanId: erasurePlan.id,
+            erasurePlan,
+            erasedCount: selectedResources.length,
+            totalBytes: selectedResources.reduce((total, resource) => total + resource.bytes, 0),
+            createdAt: requestedAt,
+            updatedAt: requestedAt,
+          };
+          await options.journal.save(claim);
+        }
+
+        claim = {
+          ...claim,
+          status: "running",
+          updatedAt: timestamp(options),
+          lastError: undefined,
+        };
+        await options.journal.save(claim);
+        try {
+          await lifecycleCore().executeErasurePlan(claim.erasurePlan, options);
+        } catch (error) {
+          claim = {
+            ...claim,
+            status: "failed",
+            updatedAt: timestamp(options),
+            lastError: errorMessage(error),
+          };
+          await options.journal.save(claim);
+          if (errorChainContains(error, "missing target")) {
+            throw new Error("manual cleanup conflict: selected target is missing", {
+              cause: error,
+            });
+          }
+          throw error;
+        }
+
+        claim = {
+          ...claim,
+          status: "completed",
+          updatedAt: timestamp(options),
+          lastError: undefined,
+        };
+        await options.journal.save(claim);
+        await options.journal.remove(MANUAL_CLEANUP_CLAIM_RECORD_ID);
+        completedManualCleanupClaims.add(claimId);
+        return {
+          status: "completed",
+          erasedCount: claim.erasedCount,
+          totalBytes: claim.totalBytes,
+        };
+      } finally {
+        activeManualCleanupClaims.delete(claimId);
+      }
     },
     async runScheduledRetention(now?: Date): Promise<ScheduledRetentionResult> {
       const core = lifecycleCore();
@@ -907,7 +1306,10 @@ interface TrustedLifecycleRoot {
  * A deletion-capable root must be a real directory inside the application root. We never follow a
  * symlinked root: inventory skips it and backup/erase fails closed if it appears after preview.
  */
-function trustedLifecycleRoot(applicationRoot: string, configuredRoot: string): TrustedLifecycleRoot {
+function trustedLifecycleRoot(
+  applicationRoot: string,
+  configuredRoot: string,
+): TrustedLifecycleRoot {
   const configuredPath = path.resolve(configuredRoot);
   const stat = fs.lstatSync(configuredPath);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
@@ -953,6 +1355,7 @@ function assertCurrentManagedRoot(
 interface TreeState {
   bytes: number;
   fingerprint: string;
+  newestModifiedAtMs: number;
 }
 
 function treeState(target: string): TreeState {
@@ -966,6 +1369,7 @@ function treeState(target: string): TreeState {
       fingerprint: hash(
         `file:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
       ),
+      newestModifiedAtMs: stat.mtimeMs,
     };
   }
   if (!stat.isDirectory()) {
@@ -981,6 +1385,10 @@ function treeState(target: string): TreeState {
       `directory:${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${children
         .map(([name, child]) => `${name}:${child.fingerprint}`)
         .join("|")}`,
+    ),
+    newestModifiedAtMs: Math.max(
+      stat.mtimeMs,
+      ...children.map(([, child]) => child.newestModifiedAtMs),
     ),
   };
 }
@@ -1017,6 +1425,37 @@ function redactAuditEvent(event: Parameters<LifecycleExecutionPorts["audit"]["re
         ...event,
         target: { id: event.target.id, kind: event.target.kind, bytes: event.target.bytes },
       };
+}
+
+const LIFECYCLE_STAGING_MAX_SCANNED = 64;
+const LIFECYCLE_STAGING_MAX_REMOVED = 16;
+const LIFECYCLE_STAGING_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+const LIFECYCLE_STAGING_NAME = /^[a-f0-9]{64}\.staging-/;
+
+function cleanupStaleLifecycleStaging(backupRoot: string, nowMs: number): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(backupRoot).sort();
+  } catch {
+    return;
+  }
+  let scanned = 0;
+  let removed = 0;
+  for (const name of names) {
+    if (!LIFECYCLE_STAGING_NAME.test(name)) continue;
+    if (scanned >= LIFECYCLE_STAGING_MAX_SCANNED || removed >= LIFECYCLE_STAGING_MAX_REMOVED) break;
+    scanned += 1;
+    const candidate = path.join(backupRoot, name);
+    try {
+      const stat = fs.lstatSync(candidate);
+      if (stat.isSymbolicLink() || nowMs - stat.mtimeMs < LIFECYCLE_STAGING_STALE_AFTER_MS)
+        continue;
+      fs.rmSync(candidate, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      // Stale staging cleanup is best-effort and must not widen or block the requested backup.
+    }
+  }
 }
 
 function copyTree(source: string, target: string): void {
@@ -1108,7 +1547,7 @@ export function createFileLifecycleHost(
               kind,
               bytes: state.bytes,
               createdAt: task?.created_at ?? resourceTime(stat),
-              lastAccessedAt: new Date(stat.mtimeMs).toISOString(),
+              lastAccessedAt: new Date(state.newestModifiedAtMs).toISOString(),
               ...(taskState === undefined ? {} : { taskState }),
               ...(taskState === "TERMINAL" ? { terminalAt: task!.updated_at } : {}),
               ...(kind === "backups" ? { versionRank } : {}),
@@ -1133,30 +1572,37 @@ export function createFileLifecycleHost(
       async save(journal: ErasureJournal): Promise<void> {
         atomicJson(path.join(journalRoot, `${hash(journal.planId)}.json`), journal);
       },
+      async remove(planId: string): Promise<void> {
+        fs.rmSync(path.join(journalRoot, `${hash(planId)}.json`), { force: true });
+      },
     },
     backup: {
       async createBackup(plan: ErasurePlan, idempotencyKey: string): Promise<void> {
         const completed = marker(idempotencyKey);
         if (fs.existsSync(completed)) return;
         const destination = path.join(backupRoot, hash(idempotencyKey));
-        const staging = `${destination}.staging-${process.pid}`;
-        fs.rmSync(staging, { recursive: true, force: true });
-        fs.mkdirSync(staging, { recursive: true });
-        for (const target of plan.targets) {
-          const managedRoot = options.roots[target.kind];
-          if (!managedRoot) throw new Error(`refusing to back up unmanaged target ${target.id}`);
-          const source = currentManagedTarget(options.root, managedRoot, target);
-          copyTree(source, path.join(staging, "data", target.kind, hash(target.id)));
+        fs.mkdirSync(backupRoot, { recursive: true });
+        cleanupStaleLifecycleStaging(backupRoot, (options.clock?.now() ?? new Date()).getTime());
+        const staging = `${destination}.staging-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
+        try {
+          fs.mkdirSync(staging, { recursive: true });
+          const backupTargets = plan.backupTargets ?? plan.targets;
+          for (const target of backupTargets) {
+            const managedRoot = options.roots[target.kind];
+            if (!managedRoot) throw new Error(`refusing to back up unmanaged target ${target.id}`);
+            const source = currentManagedTarget(options.root, managedRoot, target);
+            copyTree(source, path.join(staging, "data", target.kind, hash(target.id)));
+          }
+          atomicJson(path.join(staging, "manifest.json"), {
+            planId: plan.id,
+            createdAt: (options.clock?.now() ?? new Date()).toISOString(),
+            targets: backupTargets,
+          });
+          if (!fs.existsSync(destination)) fs.renameSync(staging, destination);
+          atomicJson(completed, { kind: "backup", planId: plan.id, path: destination });
+        } finally {
+          fs.rmSync(staging, { recursive: true, force: true });
         }
-        atomicJson(path.join(staging, "manifest.json"), {
-          planId: plan.id,
-          createdAt: (options.clock?.now() ?? new Date()).toISOString(),
-          targets: plan.targets,
-        });
-        fs.mkdirSync(path.dirname(destination), { recursive: true });
-        if (fs.existsSync(destination)) fs.rmSync(staging, { recursive: true, force: true });
-        else fs.renameSync(staging, destination);
-        atomicJson(completed, { kind: "backup", planId: plan.id, path: destination });
       },
     },
     erasure: {

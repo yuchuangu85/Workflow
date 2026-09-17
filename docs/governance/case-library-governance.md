@@ -2,9 +2,9 @@
 
 > 案例库（Agent 分册 §7.3 长期记忆 + toolbox `memory.caseSearch`）用于在不保存原始用户日志的前提下复用已验证的故障处理摘要。默认策略：**内置种子案例、只注入高相关案例、降权或排除而非静默删除**。
 >
-> 状态：核心存储、种子、蒸馏、检索、治理调度与备份导入/导出已实现；案例可经“完整数据备份 → 持久化 exact inventory plan → 显式 confirm/cancel”安全清理。通用 lifecycle adapter、运营指标与生产恢复演练仍属 planned / 未实现。关联：Agent 分册 §7.3、toolbox 契约 §6、P2-11 评测集、P1-8 调度器。
+> 状态：核心存储、种子、蒸馏、检索、治理调度与备份导入/导出已实现；案例可经“完整数据备份 → 持久化 exact inventory plan → 显式 confirm/cancel”安全清理。Settings 已提供 aggregate-only、只读的案例库运营指标视图；`pnpm case:backup-drill` 已提供隔离、本地、机器可读的备份/恢复演练，证据范围明确为 `supported-import-surface` 并标记 `productionQualification: not_run`；通用 lifecycle adapter 与真实生产恢复演练仍属 planned / 未实现。关联：Agent 分册 §7.3、toolbox 契约 §6、P2-11 评测集、P1-8 调度器。
 >
-> 实现依据（2026-09-16）：`CaseDao`、`bootstrapBuiltinCaseLibrary`、`TaskRegistry`、`scheduler-runtime` 与 `data-backup-handlers`。本文件只陈述本地实现和自动化测试覆盖，不把真实业务质量、生产备份恢复或远端服务验证写为已通过。
+> 实现依据（2026-09-17）：`CaseDao`、`bootstrapBuiltinCaseLibrary`、`TaskRegistry`、`scheduler-runtime` 与 `data-backup-handlers`。本文件只陈述本地实现和自动化测试覆盖，不把真实业务质量、生产备份恢复或远端服务验证写为已通过。
 
 ---
 
@@ -41,7 +41,7 @@
 | 空库降级     | 检索为空时不阻断路由或任务执行；不会伪造案例上下文。                     |
 | 内置种子     | 主进程装配时幂等写入 21 条无用户数据的 `builtin` 案例。                  |
 | 真实案例覆盖 | 同证据签名与标准化根因相同的蒸馏会更新既有案例，而非无限重复插入。       |
-| UI/指标      | 当前没有专门的案例库管理页、空库提示或质量仪表盘；这些仍是后续产品工作。 |
+| UI/指标      | Settings 的“案例库”模块提供只读 aggregate：总量、来源/状态/结果分布、质量桶、待复核、累计命中、闭区间最近 30 天命中案例数和时间边界；不返回案例 ID、正文、证据、标签、路由决策、embedding 或路径。 |
 
 ---
 
@@ -76,10 +76,10 @@
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 周期治理     | 调度器执行 `case.governance`：处理过期命中、矛盾、降权、排除和待审核状态，并写入审计。                                                                                                                                    |
 | 污染/矛盾    | 可显式标记污染；相同 signature 的冲突根因需要人工复核。                                                                                                                                                                   |
-| 导出/导入    | 应用数据备份包含 `case_summary`，经校验的导入保留本机额外数据并合并备份记录。                                                                                                                                             |
+| 导出/导入    | 应用数据备份包含 `case_summary`；根 JSON 与 included 目录 JSON 会结构化清洗，非 JSON 内容执行 1 MiB 有界凭据扫描，symlink/特殊文件/越界目标 fail closed，不能安全检查的文件显式排除；原始 `storage.db` 以敏感应用数据标记。导入执行严格 manifest allowlist/SHA/SQLite 校验；源文件先 no-follow 快照到私有 staging。immutable rollback copy、逐项恢复 journal、fsync 和 DB commit marker 支持失败/中断恢复，保留碰撞的本机 skills/agents/reports 文件和其他本机数据。                                                                                                                                             |
 | 安全清理     | 仅非 `builtin`、`needs_review` / `excluded` 且过期的案例可进入预览；创建清理计划前必须完成完整数据备份。确认请求带 plan ID、exact inventory digest 与 `confirmed: true`，漂移时拒绝删除并要求刷新；取消和已完成结果幂等。 |
 | 完整生命周期 | 当前是 CaseDao 专用、人工确认的清理流程；通用 `cases` lifecycle adapter、基于版本与源码 rename 的自动 feed、存储管理 UI 仍未完成。                                                                                        |
-| 运营度量     | case hit rate、采纳后 G1 改善、质量分布仪表盘和生产恢复演练仍未完成。                                                                                                                                                     |
+| 运营度量     | Settings 已展示来源/状态/结果/质量/待复核/累计与近期命中 aggregate；case hit rate 和采纳后 G1 改善仍需任务影响指标。隔离本地备份恢复 drill 已通过，真实生产恢复演练仍未执行。                                                                                                                                                     |
 
 ---
 
@@ -89,8 +89,8 @@
 - [x] 受限摘要蒸馏、脱敏、Top-K 3、0.6 阈值和归因保护有回归测试。
 - [x] 质量降权、排除、`needs_review`、治理调度和案例备份导入/导出有本地自动化覆盖。
 - [x] 案例清理需要完整数据备份、持久化 exact inventory、digest 确认与显式取消；`builtin` 和 active 案例不进入候选项。
-- [ ] 通用 `cases` lifecycle adapter、存储管理容量视图、运营指标和真实生产备份恢复演练。
+- [ ] 通用 `cases` lifecycle adapter 与真实生产备份恢复演练；只读运营指标视图和 `mx.case-library-backup-drill.v1` 本地隔离演练已完成。
 
 ---
 
-_实现状态在 2026-09-16 校准；外部生产验证必须另附独立证据。_
+_实现状态在 2026-09-17 校准；本地 drill 不替代外部生产验证，生产资格必须另附独立证据。_

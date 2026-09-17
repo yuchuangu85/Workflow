@@ -78,7 +78,9 @@ import type {
 } from "@jira/mcp-client";
 import { filterFingerprint, toIpcError, TOPICS, TypedError } from "@jira/shared-ipc";
 import type {
+  CaseLibraryMetrics,
   DataLifecycleManualCleanupConfirmRequest,
+  DataLifecycleManualCleanupKind,
   FilterCondition,
   FilterLogic,
   TaskQueueResponse,
@@ -111,7 +113,12 @@ import {
   createToolboxRuntime,
 } from "./toolbox-runtime";
 import { createApplicationScheduler } from "./scheduler-runtime";
-import { createDataLifecycleRuntime, createFileLifecycleHost } from "./data-lifecycle-runtime";
+import {
+  composeLifecycleHosts,
+  createDataLifecycleRuntime,
+  createFileLifecycleHost,
+  createSourceIndexLifecycleAdapter,
+} from "./data-lifecycle-runtime";
 import { readAppConfig, updateAppConfig } from "./app-config-store";
 import { writeStoredZip } from "./diagnostic-archive";
 import {
@@ -169,6 +176,20 @@ import { ensureBuiltinApplicationSkills } from "./builtin-application-skills";
 import { ExecValidationRunner, GitRepairWorkspace } from "./repair-runtime";
 import type { AgentExecutionService } from "./agent-service";
 import type { RepairWorkspace, ValidationCommand, ValidationRunner } from "./repair-runtime";
+
+export interface CaseLibraryHandlersDeps {
+  cases: Pick<CaseDao, "metrics">;
+  now?: () => string;
+}
+
+export function createCaseLibraryHandlers(deps: CaseLibraryHandlersDeps) {
+  const now = deps.now ?? (() => new Date().toISOString());
+  return {
+    metrics(): CaseLibraryMetrics {
+      return deps.cases.metrics(now());
+    },
+  };
+}
 
 export interface CaseCleanupHandlersDeps {
   cases: CaseDao;
@@ -594,7 +615,7 @@ export interface TicketHandlersDeps {
   downloadRoot?: string;
   /** 设置保存后的目录动态解析器。 */
   downloadRootResolver?: () => string;
-  /** 大文件下载器（aria2 分片/续传）；缺省或二进制不可用时回退内存下载。 */
+  /** 大文件下载器（aria2 分片/续传）；缺省或二进制不可用时回退 Jira 流式下载。 */
   aria2?: AttachmentDownloader;
   /** 事件推送（ticket.pulled / task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
@@ -749,6 +770,309 @@ function requireMutationKey(value: unknown): string {
   return value;
 }
 
+const TICKET_ATTACHMENT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+const JIRA_TICKET_KEY_PATTERN = /^[A-Z][A-Z0-9_]+-[1-9][0-9]*$/;
+const ATTACHMENT_STAGING_DIRECTORY = ".jira-attachment-staging";
+const ATTACHMENT_PART_PREFIX = "download-";
+const ATTACHMENT_PART_SUFFIX = ".part";
+const ATTACHMENT_PART_STALE_MS = 60 * 60 * 1000;
+const ATTACHMENT_PART_CLEANUP_LIMIT = 32;
+const ATTACHMENT_PART_SCAN_LIMIT = 64;
+
+type FileIdentity = Pick<fs.Stats, "dev" | "ino">;
+
+interface TrustedAttachmentDestination {
+  root: string;
+  rootIdentity: FileIdentity;
+  ticketDirectory: string;
+  ticketDirectoryIdentity: FileIdentity;
+  stagingDirectory: string;
+  stagingDirectoryIdentity: FileIdentity;
+  destination: string;
+  staging: string;
+}
+
+function sameFileIdentity(actual: fs.Stats, expected: FileIdentity): boolean {
+  return actual.dev === expected.dev && actual.ino === expected.ino;
+}
+
+function lstatIfExists(candidate: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function assertContained(root: string, candidate: string, label: string): void {
+  const relative = path.relative(root, candidate);
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new TypedError("E_VALIDATION", `${label}不在可信下载目录内`);
+  }
+}
+
+function assertStableDirectory(directory: string, identity: FileIdentity, label: string): void {
+  const stat = fs.lstatSync(directory);
+  if (stat.isSymbolicLink() || !stat.isDirectory() || !sameFileIdentity(stat, identity)) {
+    throw new TypedError("E_VALIDATION", `${label}不是可信的固定目录`);
+  }
+}
+
+function canonicalAttachmentFilename(value: unknown): string {
+  if (typeof value !== "string" || value.includes("\0")) {
+    throw new TypedError("E_VALIDATION", "Jira 附件文件名非法");
+  }
+  const filename = path.posix.basename(path.win32.basename(value));
+  if (!filename || filename === "." || filename === ".." || Buffer.byteLength(filename) > 255) {
+    throw new TypedError("E_VALIDATION", "Jira 附件文件名非法");
+  }
+  return filename;
+}
+
+function attachmentMetadataSize(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    throw new TypedError("E_SERVER", "Jira 附件大小元数据无效，无法安全执行下载预算检查");
+  }
+  const size = value as number;
+  if (size > TICKET_ATTACHMENT_MAX_BYTES) {
+    throw new TypedError("E_PAYLOAD_TOO_LARGE", "Jira 附件超过 2 GiB 下载上限");
+  }
+  return size;
+}
+
+function removeStagingFile(destination: TrustedAttachmentDestination): void {
+  try {
+    assertStableDirectory(
+      destination.stagingDirectory,
+      destination.stagingDirectoryIdentity,
+      "附件临时目录",
+    );
+    assertContained(destination.stagingDirectory, destination.staging, "附件临时路径");
+    const stat = fs.lstatSync(destination.staging);
+    if (stat.isFile() || stat.isSymbolicLink()) fs.rmSync(destination.staging, { force: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+  }
+}
+
+function cleanupStaleAttachmentParts(stagingDirectory: string, now = Date.now()): void {
+  const directory = fs.opendirSync(stagingDirectory);
+  let inspected = 0;
+  let removed = 0;
+  try {
+    for (;;) {
+      const entry = directory.readSync();
+      if (
+        !entry ||
+        inspected >= ATTACHMENT_PART_SCAN_LIMIT ||
+        removed >= ATTACHMENT_PART_CLEANUP_LIMIT
+      ) {
+        break;
+      }
+      inspected += 1;
+      if (
+        !entry.name.startsWith(ATTACHMENT_PART_PREFIX) ||
+        !entry.name.endsWith(ATTACHMENT_PART_SUFFIX)
+      ) {
+        continue;
+      }
+      const candidate = path.join(stagingDirectory, entry.name);
+      const stat = fs.lstatSync(candidate);
+      if (
+        !stat.isFile() ||
+        stat.isSymbolicLink() ||
+        now - stat.mtimeMs < ATTACHMENT_PART_STALE_MS
+      ) {
+        continue;
+      }
+      fs.rmSync(candidate, { force: true });
+      removed += 1;
+    }
+  } finally {
+    directory.closeSync();
+  }
+}
+
+function prepareAttachmentDestination(
+  configuredRoot: string,
+  ticketKey: string,
+  filename: string,
+  jobId: string,
+): TrustedAttachmentDestination {
+  const lexicalRoot = path.resolve(configuredRoot);
+  fs.mkdirSync(lexicalRoot, { recursive: true, mode: 0o700 });
+  const lexicalRootStat = fs.lstatSync(lexicalRoot);
+  if (lexicalRootStat.isSymbolicLink() || !lexicalRootStat.isDirectory()) {
+    throw new TypedError("E_VALIDATION", "附件下载根目录必须是真实目录，不能是符号链接");
+  }
+  const root = fs.realpathSync.native(lexicalRoot);
+  const rootStat = fs.lstatSync(root);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new TypedError("E_VALIDATION", "附件下载根目录必须是真实目录，不能是符号链接");
+  }
+
+  const ticketDirectory = path.resolve(root, ticketKey);
+  assertContained(root, ticketDirectory, "工单附件目录");
+  const existingTicketDirectory = lstatIfExists(ticketDirectory);
+  if (existingTicketDirectory) {
+    if (existingTicketDirectory.isSymbolicLink() || !existingTicketDirectory.isDirectory()) {
+      throw new TypedError("E_VALIDATION", "工单附件目录必须是真实目录，不能是符号链接");
+    }
+  } else {
+    fs.mkdirSync(ticketDirectory, { mode: 0o700 });
+  }
+  const canonicalTicketDirectory = fs.realpathSync.native(ticketDirectory);
+  assertContained(root, canonicalTicketDirectory, "工单附件目录");
+  const ticketDirectoryStat = fs.lstatSync(canonicalTicketDirectory);
+  if (ticketDirectoryStat.isSymbolicLink() || !ticketDirectoryStat.isDirectory()) {
+    throw new TypedError("E_VALIDATION", "工单附件目录必须是真实目录，不能是符号链接");
+  }
+
+  const destination = path.resolve(canonicalTicketDirectory, filename);
+  assertContained(canonicalTicketDirectory, destination, "附件目标路径");
+  const existingDestination = lstatIfExists(destination);
+  if (
+    existingDestination &&
+    (existingDestination.isSymbolicLink() || !existingDestination.isFile())
+  ) {
+    throw new TypedError("E_VALIDATION", "附件目标路径必须是普通文件，不能是符号链接");
+  }
+
+  const stagingDirectory = path.resolve(root, ATTACHMENT_STAGING_DIRECTORY);
+  assertContained(root, stagingDirectory, "附件临时目录");
+  const existingStagingDirectory = lstatIfExists(stagingDirectory);
+  if (
+    existingStagingDirectory &&
+    (existingStagingDirectory.isSymbolicLink() || !existingStagingDirectory.isDirectory())
+  ) {
+    throw new TypedError("E_VALIDATION", "附件临时目录必须是真实目录，不能是符号链接");
+  }
+  if (!existingStagingDirectory) fs.mkdirSync(stagingDirectory, { mode: 0o700 });
+  const canonicalStagingDirectory = fs.realpathSync.native(stagingDirectory);
+  assertContained(root, canonicalStagingDirectory, "附件临时目录");
+  const stagingDirectoryStat = fs.lstatSync(canonicalStagingDirectory);
+  if (stagingDirectoryStat.isSymbolicLink() || !stagingDirectoryStat.isDirectory()) {
+    throw new TypedError("E_VALIDATION", "附件临时目录必须是真实目录，不能是符号链接");
+  }
+  fs.chmodSync(canonicalStagingDirectory, 0o700);
+
+  cleanupStaleAttachmentParts(canonicalStagingDirectory);
+  const staging = path.join(
+    canonicalStagingDirectory,
+    `${ATTACHMENT_PART_PREFIX}${jobId}-${randomUUID()}${ATTACHMENT_PART_SUFFIX}`,
+  );
+  assertContained(canonicalStagingDirectory, staging, "附件临时路径");
+  return {
+    root,
+    rootIdentity: rootStat,
+    ticketDirectory: canonicalTicketDirectory,
+    ticketDirectoryIdentity: ticketDirectoryStat,
+    stagingDirectory: canonicalStagingDirectory,
+    stagingDirectoryIdentity: stagingDirectoryStat,
+    destination,
+    staging,
+  };
+}
+
+function publishAttachment(destination: TrustedAttachmentDestination): void {
+  assertStableDirectory(destination.root, destination.rootIdentity, "附件下载根目录");
+  assertStableDirectory(
+    destination.ticketDirectory,
+    destination.ticketDirectoryIdentity,
+    "工单附件目录",
+  );
+  assertStableDirectory(
+    destination.stagingDirectory,
+    destination.stagingDirectoryIdentity,
+    "附件临时目录",
+  );
+  const stagingStat = fs.lstatSync(destination.staging);
+  if (stagingStat.isSymbolicLink() || !stagingStat.isFile()) {
+    throw new TypedError("E_VALIDATION", "附件临时文件不是可信普通文件");
+  }
+  if (stagingStat.size > TICKET_ATTACHMENT_MAX_BYTES) {
+    throw new TypedError("E_PAYLOAD_TOO_LARGE", "Jira 附件超过 2 GiB 下载上限");
+  }
+  const canonicalStaging = fs.realpathSync.native(destination.staging);
+  assertContained(destination.stagingDirectory, canonicalStaging, "附件临时路径");
+  const existingDestination = lstatIfExists(destination.destination);
+  if (
+    existingDestination &&
+    (existingDestination.isSymbolicLink() || !existingDestination.isFile())
+  ) {
+    throw new TypedError("E_VALIDATION", "附件目标路径必须是普通文件，不能是符号链接");
+  }
+  fs.chmodSync(destination.staging, 0o600);
+  fs.renameSync(destination.staging, destination.destination);
+}
+
+async function streamTicketAttachmentToStaging(
+  jira: JiraRestClient,
+  attachmentId: string,
+  staging: string,
+): Promise<void> {
+  const downloadAttachmentStream = jira.downloadAttachmentStream;
+  if (typeof downloadAttachmentStream !== "function") {
+    throw new TypedError("E_SERVER", "Jira 客户端不支持附件流式下载");
+  }
+
+  const response = await downloadAttachmentStream.call(jira, attachmentId, {
+    maxBytes: TICKET_ATTACHMENT_MAX_BYTES,
+  });
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new TypedError("E_SERVER", `Jira 附件流响应无效（HTTP ${response.status}）`);
+  }
+  const declaredLength = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declaredLength) && declaredLength > TICKET_ATTACHMENT_MAX_BYTES) {
+    await response.body.cancel().catch(() => undefined);
+    throw new TypedError("E_PAYLOAD_TOO_LARGE", "Jira 附件超过 2 GiB 下载上限");
+  }
+
+  const reader = response.body.getReader();
+  const writer = fs.createWriteStream(staging, { flags: "wx", mode: 0o600 });
+  const writerFailed = new Promise<never>((_resolve, reject) => writer.once("error", reject));
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await Promise.race([reader.read(), writerFailed]);
+      if (chunk.done) break;
+      total += chunk.value.byteLength;
+      if (total > TICKET_ATTACHMENT_MAX_BYTES) {
+        throw new TypedError("E_PAYLOAD_TOO_LARGE", "Jira 附件超过 2 GiB 下载上限");
+      }
+      if (!writer.write(Buffer.from(chunk.value))) {
+        await Promise.race([
+          new Promise<void>((resolve) => writer.once("drain", resolve)),
+          writerFailed,
+        ]);
+      }
+    }
+    await Promise.race([new Promise<void>((resolve) => writer.end(resolve)), writerFailed]);
+    if (!writer.closed) {
+      await Promise.race([
+        new Promise<void>((resolve) => writer.once("close", resolve)),
+        writerFailed,
+      ]);
+    }
+  } catch (error) {
+    await reader.cancel(error).catch(() => undefined);
+    writer.destroy();
+    if (!writer.closed) {
+      await new Promise<void>((resolve) => writer.once("close", resolve));
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export function createTicketHandlers(deps: TicketHandlersDeps) {
   const requireWorkflow = (): JiraWorkflowService => {
     if (!deps.workflow) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
@@ -900,20 +1224,26 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
     },
     /** 附件下载长任务（IPC 契约 §5.3）：jobId + task.progress 进度事件。 */
     async attachmentDownload(payload: unknown): Promise<{ jobId: string }> {
-      const p = (payload ?? {}) as { key?: string; attachmentId?: string };
-      if (!p.key || !p.attachmentId) {
+      const p = (payload ?? {}) as { key?: unknown; attachmentId?: unknown };
+      if (typeof p.key !== "string" || typeof p.attachmentId !== "string") {
+        throw new TypedError("E_VALIDATION", "缺少工单 key 或附件 id");
+      }
+      const ticketKey = p.key;
+      const attachmentId = p.attachmentId;
+      if (!JIRA_TICKET_KEY_PATTERN.test(ticketKey)) {
+        throw new TypedError("E_VALIDATION", "工单 key 必须是 canonical Jira key");
+      }
+      if (!attachmentId.trim()) {
         throw new TypedError("E_VALIDATION", "缺少工单 key 或附件 id");
       }
       if (!deps.jira) throw new TypedError("E_AUTH", "未配置 Jira 实例或凭证");
       const jobId = "dl_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
-      const root =
+      const configuredRoot =
         deps.downloadRootResolver?.() ?? deps.downloadRoot ?? path.join(os.homedir(), "Downloads");
-      const ticketKey = p.key;
-      const attachmentId = p.attachmentId;
       const jira = deps.jira;
       const aria2 = deps.aria2;
-      const destDir = path.join(root, ticketKey);
       void (async () => {
+        let trustedDestination: TrustedAttachmentDestination | undefined;
         try {
           deps.onEvent?.("task.progress", {
             jobId,
@@ -921,21 +1251,29 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
             percent: 0,
             message: "下载附件中",
           });
-          const atts = await jira.listAttachments(ticketKey);
-          const att = atts.find((a) => a.id === attachmentId);
-          // 文件名防路径穿越（仅取 basename）。
-          const filename = path.basename(att?.filename ?? attachmentId);
-          fs.mkdirSync(destDir, { recursive: true });
-          const saved = path.join(destDir, filename);
+          const attachments = await jira.listAttachments(ticketKey);
+          const attachment = attachments.find((candidate) => candidate.id === attachmentId);
+          if (!attachment) {
+            throw new TypedError("E_VALIDATION", "附件 id 不属于所请求的 Jira 工单");
+          }
+          attachmentMetadataSize(attachment.size);
+          const filename = canonicalAttachmentFilename(attachment.filename);
+          trustedDestination = prepareAttachmentDestination(
+            configuredRoot,
+            ticketKey,
+            filename,
+            jobId,
+          );
 
-          // 优先 aria2：分片下载 + 断点续传 + 实时进度；二进制不可用时回退内存下载。
           if (aria2 && (await aria2.isAvailable())) {
+            const stagingHandle = fs.openSync(trustedDestination.staging, "wx", 0o600);
+            fs.closeSync(stagingHandle);
             const { url, headers } = await jira.attachmentDownloadDescriptor(attachmentId);
             await aria2.download({
               url,
               headers,
-              dir: destDir,
-              filename,
+              dir: trustedDestination.stagingDirectory,
+              filename: path.basename(trustedDestination.staging),
               onProgress: ({ percent }) =>
                 deps.onEvent?.("task.progress", {
                   jobId,
@@ -945,18 +1283,17 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
                 }),
             });
           } else {
-            // 回退：整包读入内存后落盘（大文件有内存压力，仅在 aria2 不可用时使用）。
-            const data = await jira.downloadAttachment(attachmentId);
-            if (!data) throw new TypedError("E_SERVER", "附件内容为空");
-            fs.writeFileSync(saved, data);
+            await streamTicketAttachmentToStaging(jira, attachmentId, trustedDestination.staging);
           }
+          publishAttachment(trustedDestination);
           deps.onEvent?.("task.progress", {
             jobId,
             phase: "done",
             percent: 100,
-            message: saved,
+            message: trustedDestination.destination,
           });
         } catch (err) {
+          if (trustedDestination) removeStagingFile(trustedDestination);
           deps.onEvent?.("task.progress", {
             jobId,
             phase: "failed",
@@ -1684,16 +2021,16 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
     queueCounts(): QueueCounts {
       return deps.registry.queueCounts();
     },
-    /** 人工改派路由（dev：记录审计，M4 接入真实改派）。 */
-    overrideRoute(payload: unknown): { ok: true } {
-      const p = (payload ?? {}) as { taskId?: string; agentIds?: string[] };
-      if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
-      deps.audit.append({
-        actor: "human",
-        action: "route.overridden",
-        taskId: p.taskId,
-        payload: { agentIds: p.agentIds ?? [] },
-      });
+    /** 在 N5 Agent 分析开始前持久化并应用人工改派。 */
+    async overrideRoute(payload: unknown): Promise<{ ok: true }> {
+      const p = (payload ?? {}) as { taskId?: unknown; agentIds?: unknown };
+      if (typeof p.taskId !== "string" || !p.taskId) {
+        throw new TypedError("E_VALIDATION", "缺少任务 id");
+      }
+      if (!Array.isArray(p.agentIds) || p.agentIds.some((id) => typeof id !== "string")) {
+        throw new TypedError("E_VALIDATION", "Agent 列表格式无效");
+      }
+      await requireRunner(p.taskId).overrideRoute(p.agentIds);
       return { ok: true };
     },
   };
@@ -3355,9 +3692,31 @@ export function createConfiguredJiraRestClient(
 }
 
 // Electron 组装：工作区 DB + 配置里的 Jira 实例（凭证经 vault 解析，S15 无凭证时返回 E_AUTH 提示）。
+export interface ManualCleanupConfirmationAggregate {
+  kind: DataLifecycleManualCleanupKind;
+  count: number;
+  estimatedBytes: number;
+  unknownSizeCount: number;
+  recovery: "backup" | "rebuildable";
+}
+
+export interface ManualCleanupConfirmationSummary {
+  inventoryDigest: string;
+  selectedCount: number;
+  estimatedBytes: number;
+  unknownSizeCount: number;
+  backupRequiredCount: number;
+  backupExemptCount: number;
+  byKind: readonly ManualCleanupConfirmationAggregate[];
+}
+
+export type ConfirmManualCleanup = (summary: ManualCleanupConfirmationSummary) => Promise<boolean>;
+
 export interface IpcRegistrationOptions {
   /** Host-native approval only; no renderer-supplied confirmation boolean. */
   confirmMcpTool?: ConfirmMcpTool;
+  /** Host-native approval for destructive manual cleanup; absent hosts fail closed. */
+  confirmManualCleanup?: ConfirmManualCleanup;
   selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
   selectDataBackupExportDirectory?: (suggestedName: string) => Promise<string | null>;
   selectDataBackupImportDirectory?: () => Promise<string | null>;
@@ -3790,9 +4149,20 @@ export function registerIpcHandlers(
     tasks: taskDao,
     audit,
   });
+  const sourceIndexLifecycle = createSourceIndexLifecycleAdapter({
+    listCurrent: () =>
+      sourceIndex.list().map((repository) => ({
+        repoId: repository.id,
+        sourceIdentity: sourceManager.sourceIdentity(repository.id),
+        generationToken: sourceService.expectedGeneration(repository.id)?.generationToken ?? null,
+        status: sourceService.status(repository.id),
+      })),
+    clear: (repoId, expected) => sourceService.clear(repoId, expected),
+    receiptRoot: path.join(paths.root, "lifecycle-idempotency", "source-index"),
+  });
   const dataLifecycle = createDataLifecycleRuntime({
     configFile,
-    ...dataLifecycleHost,
+    ...composeLifecycleHosts(dataLifecycleHost, [sourceIndexLifecycle]),
   });
   const repairWorkspace =
     options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
@@ -3959,6 +4329,7 @@ export function registerIpcHandlers(
     selectImportDirectory: options.selectDataBackupImportDirectory,
     onImported: syncMcp,
   });
+  const caseLibrary = createCaseLibraryHandlers({ cases });
   const caseCleanup = createCaseCleanupHandlers({ cases, audit, dataBackup });
 
   ipcMain.handle("ticket.searchLocal", (_e, payload: unknown) => handlers.searchLocal(payload));
@@ -4033,6 +4404,7 @@ export function registerIpcHandlers(
   ipcMain.handle("logDownload.delete", (_e, payload: unknown) => logDownload.delete(payload));
   ipcMain.handle("dataBackup.export", () => dataBackup.export());
   ipcMain.handle("dataBackup.import", () => dataBackup.import());
+  ipcMain.handle("case.library.metrics", () => caseLibrary.metrics());
   ipcMain.handle("case.cleanup.preview", (_e, payload: unknown) => caseCleanup.preview(payload));
   ipcMain.handle("case.cleanup.pending", () => caseCleanup.pending());
   ipcMain.handle("case.cleanup.create", (_e, payload: unknown) => caseCleanup.create(payload));
@@ -4040,9 +4412,59 @@ export function registerIpcHandlers(
   ipcMain.handle("case.cleanup.cancel", (_e, payload: unknown) => caseCleanup.cancel(payload));
   ipcMain.handle("dataLifecycle.storageSummary", () => dataLifecycle.storageSummary());
   ipcMain.handle("dataLifecycle.manualCleanup.preview", () => dataLifecycle.manualCleanupPreview());
-  ipcMain.handle("dataLifecycle.manualCleanup.confirm", (_e, payload: unknown) =>
-    dataLifecycle.confirmManualCleanup(validateManualCleanupConfirmPayload(payload)),
-  );
+  ipcMain.handle("dataLifecycle.manualCleanup.confirm", async (_e, payload: unknown) => {
+    const request = validateManualCleanupConfirmPayload(payload);
+    let authorization: Awaited<
+      ReturnType<typeof dataLifecycle.manualCleanupAuthorizationSelection>
+    >;
+    try {
+      authorization = await dataLifecycle.manualCleanupAuthorizationSelection(request);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("inventory changed")) {
+        throw new TypedError("E_VALIDATION", "手动清理清单已变化");
+      }
+      throw error;
+    }
+    const selected = authorization.candidates;
+    if (!options.confirmManualCleanup) {
+      throw new TypedError("E_PERMISSION", "主机未提供手动清理确认能力");
+    }
+
+    const aggregates = new Map<
+      string,
+      ManualCleanupConfirmationAggregate
+    >();
+    for (const candidate of selected) {
+      const key = `${candidate.kind}\0${candidate.recovery}`;
+      const current = aggregates.get(key) ?? {
+        kind: candidate.kind,
+        count: 0,
+        estimatedBytes: 0,
+        unknownSizeCount: 0,
+        recovery: candidate.recovery,
+      };
+      current.count += 1;
+      current.estimatedBytes += candidate.bytes;
+      if (candidate.byteEstimateBasis === "unknown") current.unknownSizeCount += 1;
+      aggregates.set(key, current);
+    }
+    const summary: ManualCleanupConfirmationSummary = {
+      inventoryDigest: authorization.inventoryDigest,
+      selectedCount: selected.length,
+      estimatedBytes: selected.reduce((total, candidate) => total + candidate.bytes, 0),
+      unknownSizeCount: selected.filter((candidate) => candidate.byteEstimateBasis === "unknown").length,
+      backupRequiredCount: selected.filter((candidate) => candidate.recovery === "backup").length,
+      backupExemptCount: selected.filter((candidate) => candidate.recovery === "rebuildable").length,
+      byKind: [...aggregates.values()].sort((left, right) =>
+        `${left.kind}:${left.recovery}`.localeCompare(`${right.kind}:${right.recovery}`),
+      ),
+    };
+    if (!(await options.confirmManualCleanup(summary))) {
+      throw new TypedError("E_PERMISSION", "手动清理未获主机确认");
+    }
+
+    return dataLifecycle.confirmManualCleanup(request);
+  });
   ipcMain.handle("dataLifecycle.workspaceCleanup.pending", () =>
     dataLifecycle.pendingWorkspaceCleanup(),
   );

@@ -40,11 +40,13 @@ const storageSummary: DataLifecycleStorageSummary = {
 const manualCleanupPreview: DataLifecycleManualCleanupPreview = {
   generatedAt: "2026-09-16T00:00:00.000Z",
   inventoryDigest: "c".repeat(64),
-  candidateCount: 2,
-  totalBytes: 2560,
+  candidateCount: 4,
+  totalBytes: 3584,
   inventory: [
-    { handle: "d".repeat(64), kind: "repository-clones", bytes: 2048, createdAt: "2026-09-01T00:00:00.000Z" },
-    { handle: "e".repeat(64), kind: "diagnostics", bytes: 512, createdAt: "2026-09-02T00:00:00.000Z" },
+    { handle: "d".repeat(64), kind: "repository-clones", bytes: 2048, byteEstimateBasis: "filesystem-bytes", recovery: "backup", createdAt: "2026-09-01T00:00:00.000Z" },
+    { handle: "e".repeat(64), kind: "diagnostics", bytes: 512, byteEstimateBasis: "filesystem-bytes", recovery: "backup", createdAt: "2026-09-02T00:00:00.000Z" },
+    { handle: "f".repeat(64), kind: "reports", bytes: 1024, byteEstimateBasis: "filesystem-bytes", recovery: "backup", createdAt: "2026-09-03T00:00:00.000Z", lastAccessedAt: "2026-09-16T12:34:56.000Z" },
+    { handle: "a".repeat(64), kind: "source-index", bytes: 0, byteEstimateBasis: "unknown", recovery: "rebuildable", createdAt: "2026-09-04T00:00:00.000Z" },
   ],
 };
 
@@ -96,7 +98,7 @@ describe("设置 > 数据与隐私 > 存储用量", () => {
   });
 });
 
-describe("设置 > 数据与隐私 > 应用托管缓存清理", () => {
+describe("设置 > 数据与隐私 > 应用托管数据清理", () => {
   it("只展示不透明候选并以精确 digest 和选择项确认", async () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
     let manual = manualCleanupPreview;
@@ -119,14 +121,78 @@ describe("设置 > 数据与隐私 > 应用托管缓存清理", () => {
     });
     renderCleanup(invoke);
 
-    const candidates = await screen.findByRole("list", { name: "应用托管缓存清理候选项" });
-    expect(within(candidates).getByLabelText("仓库副本 — 2.0 KB")).toBeTruthy();
-    expect(within(candidates).getByLabelText("诊断包 — 512 B")).toBeTruthy();
+    const candidates = await screen.findByRole("list", { name: "应用托管数据清理候选项" });
+    expect(within(candidates).getByLabelText("仓库副本 — 2.0 KB（创建恢复备份）")).toBeTruthy();
+    expect(within(candidates).getByLabelText("诊断包 — 512 B（创建恢复备份）")).toBeTruthy();
+    expect(within(candidates).getByLabelText("报告 — 1.0 KB（创建恢复备份）（最近更新 2026-09-16）")).toBeTruthy();
+    expect(within(candidates).getByLabelText("源码索引 — 大小未知（可重建，免备份）")).toBeTruthy();
     expect(screen.queryByText(/private|\/Users|clone-cache/i)).toBeNull();
-    fireEvent.click(within(candidates).getByLabelText("仓库副本 — 2.0 KB"));
+    fireEvent.click(within(candidates).getByLabelText("仓库副本 — 2.0 KB（创建恢复备份）"));
     fireEvent.click(screen.getByRole("button", { name: "确认清理已选 1 项" }));
-    expect(await screen.findByText("已清理 1 项，释放 2.0 KB。")).toBeTruthy();
+    expect(await screen.findByText("已清理 1 项；已知文件体积估计为 2.0 KB，不代表实际释放的磁盘空间。")).toBeTruthy();
     await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === "dataLifecycle.manualCleanup.preview")).toHaveLength(2));
+  });
+
+  it("选中报告时提示其不是可重建缓存", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
+      if (channel === "dataLifecycle.manualCleanup.confirm") {
+        expect(payload).toEqual({
+          inventoryDigest: manualCleanupPreview.inventoryDigest,
+          handles: [manualCleanupPreview.inventory[2]!.handle],
+          confirmed: true,
+        });
+        return { ok: true, data: { status: "completed", erasedCount: 1, totalBytes: 1024 } };
+      }
+      if (channel === "case.cleanup.pending") return { ok: true, data: null };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    expect(await screen.findByText("报告等文件资源清理前会创建恢复备份；源码索引可重建且免备份。体积仅为清单估计，不承诺释放等量磁盘空间。")).toBeTruthy();
+    const candidates = screen.getByRole("list", { name: "应用托管数据清理候选项" });
+    fireEvent.click(within(candidates).getByLabelText("报告 — 1.0 KB（创建恢复备份）（最近更新 2026-09-16）"));
+    fireEvent.click(screen.getByRole("button", { name: "确认清理已选 1 项" }));
+
+    expect(confirm).toHaveBeenCalledWith(
+      "确认清理 1 份默认应用报告？报告输出不是缓存，可能无法重新生成。清理前会创建恢复备份。",
+    );
+    expect(await screen.findByText("已清理 1 项；已知文件体积估计为 1.0 KB，不代表实际释放的磁盘空间。")).toBeTruthy();
+  });
+
+
+  it("源码索引单独清理时明确不备份且不删除源码、配置或副本", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "dataLifecycle.storageSummary") return { ok: true, data: storageSummary };
+      if (channel === "dataLifecycle.manualCleanup.preview") return { ok: true, data: manualCleanupPreview };
+      if (channel === "dataLifecycle.manualCleanup.confirm") {
+        expect(payload).toEqual({
+          inventoryDigest: manualCleanupPreview.inventoryDigest,
+          handles: [manualCleanupPreview.inventory[3]!.handle],
+          confirmed: true,
+        });
+        return { ok: true, data: { status: "completed", erasedCount: 1, totalBytes: 0 } };
+      }
+      if (channel === "case.cleanup.pending") return { ok: true, data: null };
+      if (channel === "case.cleanup.preview") return { ok: true, data: preview };
+      if (channel === "dataLifecycle.workspaceCleanup.pending") return { ok: true, data: null };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    renderCleanup(invoke);
+
+    const candidates = await screen.findByRole("list", { name: "应用托管数据清理候选项" });
+    fireEvent.click(within(candidates).getByLabelText("源码索引 — 大小未知（可重建，免备份）"));
+    fireEvent.click(screen.getByRole("button", { name: "确认清理已选 1 项" }));
+
+    expect(confirm).toHaveBeenCalledWith(
+      "确认清理 1 个源码索引？索引可按需重建，不会创建恢复备份，也不会删除源码、仓库配置或仓库副本。",
+    );
+    expect(await screen.findByText("已清理 1 项；已知文件体积估计为 0 B，不代表实际释放的磁盘空间。")).toBeTruthy();
   });
 });
 

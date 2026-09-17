@@ -222,6 +222,8 @@ async function advanceToG1(runner: TaskRunner): Promise<void> {
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
   await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS");
   await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
+  await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM");
+  await runner.decide(runner.pending!.approvalId, "approve");
   await waitFor(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
   await runner.decide(runner.pending!.approvalId, "approve");
   await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");

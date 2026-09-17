@@ -48,11 +48,20 @@ const taskCenterAgentExecution: AgentExecutionService = {
       evidenceRefs: ["summary"],
     };
   },
-  async analyze(input) {
+  overrideRoute(input, agentIds, note) {
+    return {
+      primary: [...new Set(agentIds)],
+      confidence: 1,
+      reason: note ?? "人工改派",
+      source: "override",
+      evidenceRefs: input.evidence.summary ? ["summary"] : [],
+    };
+  },
+  async analyze(input, agentIds) {
     const repoId = input.sourceRepository?.id ?? "source-main";
     return [
       {
-        agentId: "task-center-agent",
+        agentId: agentIds[0] ?? "task-center-agent",
         hypotheses: [
           {
             id: "H1",
@@ -175,6 +184,93 @@ describe("task.list 任务中心列表", () => {
     expect(row?.ticketTitle).toBe("标题MX-101");
     expect(row?.jiraStatus).toBe("Open");
     expect(row?.live).toBe(true);
+  });
+
+  it("N4 持久化自动路由并等待 ROUTE_CONFIRM，批准后才进入 N5", async () => {
+    const { registry, audit } = makeHarness();
+    const runner = await registry.create("MX-ROUTE-CONFIRM");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => runner.pending?.gate === "ROUTE_CONFIRM");
+
+    expect(runner.state).toMatchObject({ phase: "ROUTING", nodeIndex: 3 });
+    expect(runner.output.route).toMatchObject({
+      agents: ["task-center-agent"],
+      source: "l1",
+      generation: 0,
+    });
+    expect(runner.output.agentResult).toBeUndefined();
+    expect(JSON.parse(taskDao.get(runner.state.id)!.pending_json!)).toMatchObject({
+      gate: "ROUTE_CONFIRM",
+    });
+
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await until(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    expect(runner.output.agentResult).toMatchObject({ agentId: "task-center-agent" });
+    const confirmations = audit.query({ taskId: runner.state.id, action: "route.confirmed" });
+    expect(confirmations).toHaveLength(1);
+    expect(confirmations[0]?.actor).toBe("human");
+  });
+
+  it("task.overrideRoute 仅在 ROUTE_CONFIRM 持久化人工路由并直接恢复 N5", async () => {
+    const { registry, handlers, audit } = makeHarness();
+    const runner = await registry.create("MX-ROUTE-OVERRIDE");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => runner.pending?.gate === "ROUTE_CONFIRM");
+
+    await expect(
+      handlers.overrideRoute({ taskId: runner.state.id, agentIds: ["manual-agent"] }),
+    ).resolves.toEqual({ ok: true });
+    expect(runner.output.routeOverride).toMatchObject({
+      agentIds: ["manual-agent"],
+      source: "human",
+      reason: "用户人工改派",
+      evidenceRefs: ["summary"],
+      generation: 0,
+    });
+    expect(JSON.parse(taskDao.get(runner.state.id)!.output_json)).toMatchObject({
+      routeOverride: { agentIds: ["manual-agent"], source: "human", generation: 0 },
+      route: {
+        agents: ["manual-agent"],
+        source: "override",
+        overrideSource: "human",
+        generation: 0,
+      },
+    });
+
+    await until(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    expect(runner.output.agentResult).toMatchObject({ agentId: "manual-agent" });
+    const decisions = audit.query({ taskId: runner.state.id, action: "route.decision" });
+    const overrides = audit.query({ taskId: runner.state.id, action: "route.overridden" });
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]?.actor).toBe("system");
+    expect(overrides).toHaveLength(1);
+    expect(overrides[0]?.actor).toBe("human");
+  });
+
+  it("task.overrideRoute 仅允许 ROUTE_CONFIRM，并拒绝非法 payload 与后续状态", async () => {
+    const { registry, handlers } = makeHarness();
+    await expect(handlers.overrideRoute({ taskId: "missing", agentIds: [] })).rejects.toThrow(
+      "任务不存在",
+    );
+    await expect(
+      handlers.overrideRoute({ taskId: "missing", agentIds: "manual-agent" }),
+    ).rejects.toThrow("Agent 列表格式无效");
+
+    const runner = await registry.create("MX-ROUTE-LATE");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await expect(
+      handlers.overrideRoute({ taskId: runner.state.id, agentIds: ["manual-agent"] }),
+    ).rejects.toThrow("仅可在路由确认检查点人工改派");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => runner.pending?.gate === "ROUTE_CONFIRM");
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await until(() => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM");
+    await until(() => !runner.isRunning);
+    await expect(
+      handlers.overrideRoute({ taskId: runner.state.id, agentIds: ["manual-agent"] }),
+    ).rejects.toThrow("仅可在路由确认检查点人工改派");
   });
 
   it("task.records 从审计表返回可恢复的记录流", async () => {
@@ -504,37 +600,52 @@ describe("task.get 任务详情", () => {
     expect(view.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
   });
 
-  it("主进程重启后恢复 LOG_DOWNLOAD_DECISION，并可继续处理", async () => {
+  it("主进程重启后恢复 ROUTE_CONFIRM，并可改派后继续 N5", async () => {
     const first = makeHarness();
     const runner = await first.registry.create("MX-105");
-    await until(
-      () => runner.pending?.gate === "LOG_DOWNLOAD_DECISION" || runner.state.phase === "FAILED",
-    );
-    expect(runner.pending?.gate).toBe("LOG_DOWNLOAD_DECISION");
+    await until(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
+    await runner.decide(runner.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => runner.pending?.gate === "ROUTE_CONFIRM");
+    expect(runner.output.route).toMatchObject({
+      agents: ["task-center-agent"],
+      source: "l1",
+      generation: 0,
+    });
 
-    // 新 registry + 新 GateManager 模拟主进程重启；恢复不应自动执行，仍等待人工选择。
     const restarted = makeHarness();
     restarted.registry.restorePersisted();
     const restored = restarted.handlers.get({ taskId: runner.state.id });
     expect(restored).toMatchObject({
       live: true,
-      phase: "FETCHED",
-      nodeIndex: 1,
-      pending: { gate: "LOG_DOWNLOAD_DECISION", approvalId: runner.pending?.approvalId },
+      phase: "ROUTING",
+      nodeIndex: 3,
+      pending: { gate: "ROUTE_CONFIRM", approvalId: runner.pending?.approvalId },
+      output: {
+        route: { agents: ["task-center-agent"], source: "l1", generation: 0 },
+      },
     });
 
-    await restarted.handlers.approve({
+    await restarted.handlers.overrideRoute({
       taskId: runner.state.id,
-      approvalId: restored.pending?.approvalId,
-      decision: "approve",
-      payload: { mode: "skip" },
+      agentIds: ["recovered-agent"],
     });
+    await until(
+      () =>
+        restarted.handlers.get({ taskId: runner.state.id }).pending?.gate ===
+        "SOURCE_LOCATE_CONFIRM",
+    );
     const continued = restarted.handlers.get({ taskId: runner.state.id });
     expect(continued.output).toMatchObject({
-      logDownloadDecision: "skip",
-      logDownloadMode: "skip",
+      routeOverride: { agentIds: ["recovered-agent"], source: "human", generation: 0 },
+      route: {
+        agents: ["recovered-agent"],
+        source: "override",
+        overrideSource: "human",
+        generation: 0,
+      },
+      agentResult: { agentId: "recovered-agent" },
     });
-    expect(continued.pending?.gate).not.toBe("LOG_DOWNLOAD_DECISION");
+    expect(continued.pending?.gate).toBe("SOURCE_LOCATE_CONFIRM");
   });
 
   it("主进程重启后恢复 FAILED 任务，并允许从流程页重试", async () => {
@@ -732,6 +843,9 @@ describe("并发槽与 FIFO 队列", () => {
       () => first.pending?.gate === "LOG_DOWNLOAD_DECISION" || first.state.phase === "FAILED",
     );
     await first.decide(first.pending!.approvalId, "approve", { mode: "skip" });
+    await until(() => first.pending?.gate === "ROUTE_CONFIRM" || first.state.phase === "FAILED");
+    expect(first.pending?.gate).toBe("ROUTE_CONFIRM");
+    await first.decide(first.pending!.approvalId, "approve");
     await until(
       () => first.pending?.gate === "SOURCE_LOCATE_CONFIRM" || first.state.phase === "FAILED",
     );

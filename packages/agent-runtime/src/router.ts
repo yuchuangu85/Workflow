@@ -152,12 +152,8 @@ export class Router {
     };
   }
 
-  // 人工改派：override 决策 + 记录偏好（关键字 → 目标 Agent）。
+  // 人工改派只计算当前任务的决定；持久偏好由宿主在任务验证成功后提交。
   override(ctx: AgentContext, agentIds: string[], note?: string): RouteDecision {
-    const prefs = this.options.preferences;
-    if (prefs && ctx.evidence.keywords?.length) {
-      for (const k of ctx.evidence.keywords) prefs.set(k, agentIds[0] ?? "");
-    }
     return {
       primary: agentIds,
       confidence: 1,

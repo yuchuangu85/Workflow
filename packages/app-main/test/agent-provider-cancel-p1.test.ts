@@ -339,7 +339,7 @@ describe("P1-02 direct Analyzer and L2 Router cancellation", () => {
         decision: expect.objectContaining({ taskId: "route-cancel" }),
       }),
     );
-    expect(events).toContainEqual(
+    expect(events).not.toContainEqual(
       expect.objectContaining({
         type: "route.decision",
         decision: expect.objectContaining({ taskId: "route-later" }),

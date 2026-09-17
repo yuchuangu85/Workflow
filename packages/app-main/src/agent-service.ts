@@ -53,10 +53,7 @@ import {
   type SkillCatalogEntry,
   type SkillCatalogProvider,
 } from "./agent-skill-catalog";
-import type {
-  AgentWorkflowGatewayRuntime,
-  WorkflowGatewayLease,
-} from "./workflow-gateway-runtime";
+import type { AgentWorkflowGatewayRuntime, WorkflowGatewayLease } from "./workflow-gateway-runtime";
 
 const log = createLogger("app.agent-service");
 
@@ -99,9 +96,15 @@ interface AgentStateV1 {
   entries: Record<string, { enabled: boolean; deleted: boolean }>;
 }
 
-interface AgentState {
+interface AgentStateV2 {
   version: 2;
   entries: Record<string, AgentStateEntry>;
+}
+
+interface AgentState {
+  version: 3;
+  entries: Record<string, AgentStateEntry>;
+  routePreferences: Record<string, string>;
 }
 
 export interface AgentExecutionInput {
@@ -143,6 +146,10 @@ export interface AgentExecutionInput {
 
 export interface AgentExecutionService {
   route(input: AgentExecutionInput): Promise<RouteDecision>;
+  /** Purely validates and calculates an explicit human route against the enabled registry. */
+  overrideRoute?(input: AgentExecutionInput, agentIds: string[], note?: string): RouteDecision;
+  /** Commits a verified task's manual primary route as durable evidence-keyword preferences. */
+  commitRoutePreference?(input: AgentExecutionInput, primaryAgentId: string): void;
   analyze(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]>;
   /** Cancels only an in-memory executor instance registered for this task. */
   cancelTask?(taskId: string): void;
@@ -248,7 +255,7 @@ export interface AgentServiceOptions {
   onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
 }
 
-const DEFAULT_STATE: AgentState = { version: 2, entries: {} };
+const DEFAULT_STATE: AgentState = { version: 3, entries: {}, routePreferences: {} };
 const DEFAULT_BINDING: AgentSkillBinding = { mode: "automatic" };
 
 function descriptorManifest(descriptor: AgentDescriptor): DeclarativeManifest {
@@ -311,6 +318,7 @@ export class AgentService implements AgentExecutionService {
   private readonly plugins = new Map<string, Agent>();
   private readonly analyzer: Analyzer;
   private readonly router: Router;
+  private readonly routePreferences: Map<string, string>;
   private readonly bus = new AgentBus();
   private readonly handoff = new HandoffController(3);
   private readonly receipts = new Map<string, Set<string>>();
@@ -331,9 +339,10 @@ export class AgentService implements AgentExecutionService {
     private readonly options: AgentServiceOptions = {},
   ) {
     this.state = this.loadState();
+    this.routePreferences = new Map(Object.entries(this.state.routePreferences));
     const llm = options.llm ?? options.toolLoop?.llm;
     const providerId = options.providerId ?? options.toolLoop?.providerId;
-    this.router = new Router({ llm, providerId });
+    this.router = new Router({ llm, providerId, preferences: this.routePreferences });
     this.analyzer =
       options.analyzer ??
       (llm
@@ -359,30 +368,56 @@ export class AgentService implements AgentExecutionService {
   private loadState(): AgentState {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as
-        AgentState | AgentStateV1;
+        AgentState | AgentStateV2 | AgentStateV1;
+      if (parsed.version === 3 && parsed.entries && typeof parsed.entries === "object") {
+        return {
+          version: 3,
+          entries: parsed.entries,
+          routePreferences:
+            parsed.routePreferences && typeof parsed.routePreferences === "object"
+              ? Object.fromEntries(
+                  Object.entries(parsed.routePreferences).filter(
+                    ([keyword, agentId]) =>
+                      keyword.length > 0 && typeof agentId === "string" && agentId.length > 0,
+                  ),
+                )
+              : {},
+        };
+      }
       if (parsed.version === 2 && parsed.entries && typeof parsed.entries === "object") {
-        return parsed;
+        return { version: 3, entries: parsed.entries, routePreferences: {} };
       }
       if (parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
         return {
-          version: 2,
+          version: 3,
           entries: Object.fromEntries(
             Object.entries(parsed.entries).map(([id, entry]) => [
               id,
               { ...entry, binding: { ...DEFAULT_BINDING } },
             ]),
           ),
+          routePreferences: {},
         };
       }
     } catch {
       // 首次使用按默认状态创建。
     }
-    return { ...DEFAULT_STATE, entries: {} };
+    return { ...DEFAULT_STATE, entries: {}, routePreferences: {} };
   }
 
   private persist(): void {
-    fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
-    fs.writeFileSync(this.stateFile, JSON.stringify(this.state, null, 2));
+    const directory = path.dirname(this.stateFile);
+    fs.mkdirSync(directory, { recursive: true });
+    const temporary = path.join(
+      directory,
+      `.${path.basename(this.stateFile)}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(this.state, null, 2));
+      fs.renameSync(temporary, this.stateFile);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
   }
 
   private stateOf(id: string): AgentStateEntry {
@@ -624,13 +659,51 @@ export class AgentService implements AgentExecutionService {
       });
       throwIfAborted(controller.signal);
       this.registry.resolve([...decision.primary, ...(decision.parallel ?? [])]);
-      this.bus.emitEvent({
-        type: "route.decision",
-        decision: { ...decision, taskId: input.taskId },
-      });
       return decision;
     } finally {
       this.releaseTaskController(input.taskId, controller);
+    }
+  }
+
+  overrideRoute(input: AgentExecutionInput, agentIds: string[], note?: string): RouteDecision {
+    const selected = [...new Set(agentIds.map((id) => id.trim()))];
+    if (selected.length === 0 || selected.some((id) => !id)) {
+      throw new TypedError("E_VALIDATION", "Agent 选择不能为空");
+    }
+    const unavailable = selected.find((id) => !this.registry.get(id));
+    if (unavailable) {
+      throw new TypedError("E_NOT_FOUND", `Agent 不存在或未启用: ${unavailable}`);
+    }
+    this.registry.resolve(selected);
+    return this.router.override(buildContext(input).ctx, selected, note);
+  }
+
+  commitRoutePreference(input: AgentExecutionInput, primaryAgentId: string): void {
+    const agentId = primaryAgentId.trim();
+    if (!agentId || !this.registry.get(agentId)) {
+      throw new TypedError("E_NOT_FOUND", `Agent 不存在或未启用: ${agentId || primaryAgentId}`);
+    }
+    const keywords = [
+      ...new Set((input.evidence.keywords ?? []).map((keyword) => keyword.trim())),
+    ].filter(Boolean);
+    if (keywords.length === 0) return;
+
+    const nextPreferences = new Map(this.routePreferences);
+    for (const keyword of keywords) nextPreferences.set(keyword, agentId);
+    const previousState = this.state;
+    this.state = {
+      ...this.state,
+      routePreferences: Object.fromEntries(nextPreferences),
+    };
+    try {
+      this.persist();
+    } catch (error) {
+      this.state = previousState;
+      throw error;
+    }
+    this.routePreferences.clear();
+    for (const [keyword, preferredAgentId] of nextPreferences) {
+      this.routePreferences.set(keyword, preferredAgentId);
     }
   }
 
@@ -945,9 +1018,7 @@ export class AgentService implements AgentExecutionService {
           this.toolRequiresApproval(agent, name),
         ),
         approvedTools: allowedTools.filter((name) =>
-          (input.approvedReadTools ?? []).some((pattern) =>
-            this.toolPatternMatches(pattern, name),
-          ),
+          (input.approvedReadTools ?? []).some((pattern) => this.toolPatternMatches(pattern, name)),
         ),
       },
     });
@@ -1301,7 +1372,11 @@ export class AgentService implements AgentExecutionService {
     );
   }
 
-  private toolAllowed(agent: Agent, name: string, approvedReadTools: readonly string[] = []): boolean {
+  private toolAllowed(
+    agent: Agent,
+    name: string,
+    approvedReadTools: readonly string[] = [],
+  ): boolean {
     return (
       this.toolDeclared(agent, name) &&
       (!this.toolRequiresApproval(agent, name) ||

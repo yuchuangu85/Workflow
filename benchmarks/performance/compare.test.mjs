@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { runPerformanceGate } from "../../scripts/performance-gate.mjs";
 import { compareMeasurements } from "./compare.mjs";
@@ -65,6 +66,35 @@ test("rejects malformed committed budgets", () => {
       }),
     /Invalid performance budget/,
   );
+});
+
+test("workload measurement awaits asynchronous executions", () => {
+  const runner = path.resolve("node_modules/.bin/tsx");
+  const source = `
+    import { measure } from "./benchmarks/performance/run-workloads.ts";
+    void (async () => {
+      let completed = 0;
+      const measurement = await measure("async", "async fixture", 1, {}, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        completed += 1;
+        return 7;
+      });
+      process.stdout.write(JSON.stringify({ completed, measurement }));
+    })().catch((error) => {
+      console.error(error);
+      process.exitCode = 1;
+    });
+  `;
+  const result = spawnSync(runner, ["--eval", source], {
+    cwd: path.resolve("."),
+    encoding: "utf8",
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.completed, 9);
+  assert.equal(parsed.measurement.samplesMs.length, 7);
+  assert.equal(parsed.measurement.checksum, 7);
 });
 
 const provenance = {

@@ -305,6 +305,60 @@ it("clears only the requested repository durably and permits an explicit rebuild
   expect(await locate(restarted, "OnlyA")).toMatchObject([{ repoId: "a" }]);
 });
 
+it("atomically reloads a guarded clear tombstone and returns the original result on retry", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
+  await f.service.build("a");
+  const expected = { ...f.service.expectedGeneration("a")!, idempotencyKey: "claim-atomic-clear" };
+
+  const result = await f.service.clear("a", expected);
+  expect(result).toMatchObject({ repoId: "a", cleared: true, symbols: 1, files: 1 });
+  const snapshot = JSON.parse(fs.readFileSync(path.join(f.options.indexRoot, "index.json"), "utf8"));
+  expect(snapshot.repos).toEqual([]);
+  expect(snapshot.clearTombstones).toEqual([expect.objectContaining({
+    schemaVersion: 1,
+    idempotencyKey: expected.idempotencyKey,
+    repoId: "a",
+    sourceIdentity: expected.sourceIdentity,
+    generationToken: expected.generationToken,
+    result,
+  })]);
+
+  const restarted = new SourceIndexService(f.options);
+  await expect(restarted.clear("a", expected)).resolves.toEqual(result);
+  await expect(restarted.clear("a", { ...expected, idempotencyKey: "different-operation" }))
+    .rejects.toMatchObject({ code: "E_TASK_STATE" });
+  await expect(restarted.clear("a")).resolves.toMatchObject({ cleared: false });
+});
+
+it("fails closed for a tombstone mismatch or an independently rebuilt generation", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class Before {}\n");
+  await f.service.build("a");
+  const expected = { ...f.service.expectedGeneration("a")!, idempotencyKey: "claim-generation-bound" };
+  const original = await f.service.clear("a", expected);
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class After {}\n");
+  await f.service.build("a");
+  const rebuilt = f.service.expectedGeneration("a")!;
+
+  await expect(f.service.clear("a", expected)).resolves.toEqual(original);
+  await expect(f.service.clear("a", { ...rebuilt, idempotencyKey: expected.idempotencyKey }))
+    .rejects.toMatchObject({ code: "E_TASK_STATE" });
+  await expect(f.service.clear("a", { ...expected, idempotencyKey: "new-operation" }))
+    .rejects.toMatchObject({ code: "E_TASK_STATE" });
+  expect(await locate(f.service, "After")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("loads legacy format-1 snapshots that do not contain clear tombstones", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class Legacy {}\n");
+  await f.service.build("a");
+  const store = path.join(f.options.indexRoot, "index.json");
+  const snapshot = JSON.parse(fs.readFileSync(store, "utf8"));
+  delete snapshot.clearTombstones;
+  fs.writeFileSync(store, JSON.stringify(snapshot));
+
+  const restarted = new SourceIndexService(f.options);
+  expect(await locate(restarted, "Legacy")).toMatchObject([{ repoId: "a" }]);
+});
+
 it("rejects an unknown repository clear without changing the durable snapshot", async () => {
   const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
   await f.service.build("a");
@@ -347,6 +401,46 @@ it("serializes an in-flight build, clear, and subsequent rebuild in that order",
   expect(order).toEqual(["build-before", "clear", "build-after"]);
   expect(embedding.calls).toHaveLength(3);
   expect(await locate(f.service, "Initial")).toEqual([]);
+  expect(await locate(f.service, "Before")).toEqual([]);
+  expect(await locate(f.service, "After")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("rejects a lifecycle clear when a queued build publishes after its expected generation", async () => {
+  const embedding = new RecordingEmbedding(); const f = fixture(embedding);
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class Before {}\n");
+  await f.service.build("a");
+  const expected = f.service.expectedGeneration("a")!;
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class After {}\n");
+  let release!: () => void; embedding.gate = new Promise<void>((resolve) => { release = resolve; });
+  const build = f.service.build("a");
+  while (embedding.calls.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+  const clear = f.service.clear("a", expected);
+  release();
+  await expect(build).resolves.toMatchObject({ repoId: "a" });
+  await expect(clear).rejects.toMatchObject({ code: "E_TASK_STATE" });
+  expect(await locate(f.service, "After")).toMatchObject([{ repoId: "a" }]);
+});
+
+it("fails closed when a direct clear wins before a guarded lifecycle clear", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class A {}\n");
+  await f.service.build("a");
+  const expected = f.service.expectedGeneration("a")!;
+  const direct = f.service.clear("a");
+  const lifecycle = f.service.clear("a", expected);
+  await expect(direct).resolves.toMatchObject({ cleared: true });
+  await expect(lifecycle).rejects.toMatchObject({ code: "E_TASK_STATE" });
+  expect(f.service.status("a")).toBeNull();
+});
+
+it("runs a build after a guarded lifecycle clear rather than losing the rebuild", async () => {
+  const f = fixture(); fs.writeFileSync(path.join(f.repo, "a.ts"), "export class Before {}\n");
+  await f.service.build("a");
+  const expected = f.service.expectedGeneration("a")!;
+  fs.writeFileSync(path.join(f.repo, "a.ts"), "export class After {}\n");
+  const clear = f.service.clear("a", expected);
+  const build = f.service.build("a");
+  await expect(clear).resolves.toMatchObject({ cleared: true });
+  await expect(build).resolves.toMatchObject({ repoId: "a" });
   expect(await locate(f.service, "Before")).toEqual([]);
   expect(await locate(f.service, "After")).toMatchObject([{ repoId: "a" }]);
 });

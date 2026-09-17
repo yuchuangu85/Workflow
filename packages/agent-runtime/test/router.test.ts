@@ -257,7 +257,9 @@ describe("Router L2 分类", () => {
     controller.abort(reason);
 
     await expect(
-      new Router({ llm: llm as never }).route(withScores([]), opaqueCtx, { signal: controller.signal }),
+      new Router({ llm: llm as never }).route(withScores([]), opaqueCtx, {
+        signal: controller.signal,
+      }),
     ).rejects.toBe(reason);
     expect(llm.chat).not.toHaveBeenCalled();
   });
@@ -290,7 +292,9 @@ describe("Router L2 分类", () => {
     };
 
     await expect(
-      new Router({ llm: llm as never }).route(withScores([]), opaqueCtx, { signal: controller.signal }),
+      new Router({ llm: llm as never }).route(withScores([]), opaqueCtx, {
+        signal: controller.signal,
+      }),
     ).rejects.toThrow("cancelled after response");
     expect(llm.chat).toHaveBeenCalledTimes(1);
   });
@@ -306,26 +310,32 @@ describe("Router L2 分类", () => {
     };
 
     await expect(
-      new Router({ llm: llm as never }).route(withScores([]), opaqueCtx, { signal: controller.signal }),
+      new Router({ llm: llm as never }).route(withScores([]), opaqueCtx, {
+        signal: controller.signal,
+      }),
     ).rejects.toBe(reason);
     expect(llm.chat).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("Router 人工改派", () => {
-  it("记录每个关键字偏好并保留人工备注", () => {
-    const preferences = new Map<string, string>();
+  it("人工改派是纯计算，不修改路由偏好", () => {
+    const preferences = new Map<string, string>([["existing", "general"]]);
     const decision = new Router({ preferences }).override(crashCtx, ["business"], "改派业务");
 
-    expect(decision).toMatchObject({ primary: ["business"], reason: "改派业务", source: "override" });
-    expect(preferences).toEqual(new Map([["FATAL", "business"]]));
+    expect(decision).toMatchObject({
+      primary: ["business"],
+      reason: "改派业务",
+      source: "override",
+    });
+    expect(preferences).toEqual(new Map([["existing", "general"]]));
   });
 
-  it("空目标写入空偏好且缺失备注使用默认原因", () => {
+  it("空人工改派不会抛错或写入空目标偏好", () => {
     const preferences = new Map<string, string>();
     const decision = new Router({ preferences }).override(crashCtx, []);
 
-    expect(preferences.get("FATAL")).toBe("");
+    expect(preferences).toEqual(new Map());
     expect(decision.reason).toBe("人工改派");
   });
 

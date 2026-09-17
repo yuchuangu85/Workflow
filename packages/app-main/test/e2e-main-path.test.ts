@@ -238,6 +238,12 @@ describe("E2E 主路径（S21）", () => {
       decision: "approve",
       payload: { mode: "skip" },
     });
+    const routeConfirm = await waitPending("ROUTE_CONFIRM");
+    await invoke("task.approve", {
+      taskId,
+      approvalId: routeConfirm.approvalId,
+      decision: "approve",
+    });
     const sourceConfirm = await waitPending("SOURCE_LOCATE_CONFIRM");
     await invoke("task.approve", {
       taskId,
