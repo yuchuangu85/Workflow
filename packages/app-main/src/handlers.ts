@@ -118,6 +118,8 @@ import {
   createCasesLifecycleAdapter,
   createDataLifecycleRuntime,
   createFileLifecycleHost,
+  createLogicalAggregateLifecycleAdapter,
+  createPreferencesLifecycleAdapter,
   createSourceIndexLifecycleAdapter,
 } from "./data-lifecycle-runtime";
 import { readAppConfig, updateAppConfig } from "./app-config-store";
@@ -3862,13 +3864,13 @@ export function registerIpcHandlers(
   // 用户在「MCP 管理 > 内置模板」填好地址后由 mcp.add 落盘。
   const mcpVault = new FileVault(paths.vaultDir, { keyProtector: options.vaultKeyProtector });
   const allowStdio = readAllowMcpStdio(paths.userConfigFile);
-  const mcpAudit = new AuditWriter(db);
+  const audit = new AuditWriter(db);
   const mcpManager = new McpManager(mcpStore, {
     resolveSecret: (entry) => mcpVault.get(entry),
     allowStdio,
     quotaStore: new SqliteMcpQuotaStore(db),
     authorizeToolCall: createMcpToolAuthorizer(options.confirmMcpTool, ({ action, record }) => {
-      mcpAudit.append({
+      audit.append({
         actor:
           action === "approval.approved" || action === "approval.rejected" ? "human" : "system",
         action,
@@ -3883,7 +3885,7 @@ export function registerIpcHandlers(
   });
   mcpManager.on("syncFailed", () => {
     broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" });
-    mcpAudit.append({ actor: "system", action: "mcp.config_sync_failed", payload: {} });
+    audit.append({ actor: "system", action: "mcp.config_sync_failed", payload: {} });
   });
   const syncMcp = (): void => {
     void mcpManager
@@ -3969,7 +3971,6 @@ export function registerIpcHandlers(
   const aria2 = new Aria2Downloader();
 
   // S14 业务闭环：GateManager（G4）+ 审计写入（先脱敏）+ workflow 装配。
-  const audit = new AuditWriter(db);
   const taskLogs = new TaskLogDao(db);
   const cases = new CaseDao(db);
   bootstrapBuiltinCaseLibrary(cases, audit);
@@ -4153,6 +4154,18 @@ export function registerIpcHandlers(
   const casesLifecycle = createCasesLifecycleAdapter({
     inventory: (now, staleDays) => cases.lifecycleInventory(now, staleDays),
   });
+  const ticketLifecycle = createLogicalAggregateLifecycleAdapter({
+    kind: "tickets",
+    inventory: () => deps.tickets.lifecycleInventory(),
+  });
+  const auditLifecycle = createLogicalAggregateLifecycleAdapter({
+    kind: "audit",
+    inventory: () => audit.lifecycleInventory(),
+  });
+  const preferencesLifecycle = createPreferencesLifecycleAdapter({
+    root: paths.root,
+    relativeFiles: ["config.json", "mcp-servers.json", "jira-mcp.json", "skills-state.json"],
+  });
   const sourceIndexLifecycle = createSourceIndexLifecycleAdapter({
     listCurrent: () =>
       sourceIndex.list().map((repository) => ({
@@ -4166,7 +4179,13 @@ export function registerIpcHandlers(
   });
   const dataLifecycle = createDataLifecycleRuntime({
     configFile,
-    ...composeLifecycleHosts(dataLifecycleHost, [casesLifecycle, sourceIndexLifecycle]),
+    ...composeLifecycleHosts(dataLifecycleHost, [
+      casesLifecycle,
+      ticketLifecycle,
+      auditLifecycle,
+      preferencesLifecycle,
+      sourceIndexLifecycle,
+    ]),
   });
   const repairWorkspace =
     options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
@@ -4331,7 +4350,11 @@ export function registerIpcHandlers(
     db,
     selectExportDirectory: options.selectDataBackupExportDirectory,
     selectImportDirectory: options.selectDataBackupImportDirectory,
-    onImported: syncMcp,
+    onImported: () => {
+      deps.tickets.invalidateLifecycleInventory();
+      audit.invalidateLifecycleInventory();
+      syncMcp();
+    },
   });
   const caseLibrary = createCaseLibraryHandlers({ cases });
   const caseCleanup = createCaseCleanupHandlers({ cases, audit, dataBackup });
@@ -4434,10 +4457,7 @@ export function registerIpcHandlers(
       throw new TypedError("E_PERMISSION", "主机未提供手动清理确认能力");
     }
 
-    const aggregates = new Map<
-      string,
-      ManualCleanupConfirmationAggregate
-    >();
+    const aggregates = new Map<string, ManualCleanupConfirmationAggregate>();
     for (const candidate of selected) {
       const key = `${candidate.kind}\0${candidate.recovery}`;
       const current = aggregates.get(key) ?? {
@@ -4456,9 +4476,11 @@ export function registerIpcHandlers(
       inventoryDigest: authorization.inventoryDigest,
       selectedCount: selected.length,
       estimatedBytes: selected.reduce((total, candidate) => total + candidate.bytes, 0),
-      unknownSizeCount: selected.filter((candidate) => candidate.byteEstimateBasis === "unknown").length,
+      unknownSizeCount: selected.filter((candidate) => candidate.byteEstimateBasis === "unknown")
+        .length,
       backupRequiredCount: selected.filter((candidate) => candidate.recovery === "backup").length,
-      backupExemptCount: selected.filter((candidate) => candidate.recovery === "rebuildable").length,
+      backupExemptCount: selected.filter((candidate) => candidate.recovery === "rebuildable")
+        .length,
       byKind: [...aggregates.values()].sort((left, right) =>
         `${left.kind}:${left.recovery}`.localeCompare(`${right.kind}:${right.recovery}`),
       ),

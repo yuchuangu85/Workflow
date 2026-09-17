@@ -1,0 +1,139 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { AuditWriter, openDatabase, TicketDao, type Db, type TicketRow } from "../src";
+
+const roots: string[] = [];
+const databases: Db[] = [];
+
+function database(): Db {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-lifecycle-inventory-"));
+  roots.push(root);
+  const db = openDatabase(path.join(root, "storage.db"));
+  databases.push(db);
+  return db;
+}
+
+function ticket(key: string, updatedAt: string, title = `private ${key}`): TicketRow {
+  return {
+    key,
+    title,
+    type: "Bug",
+    status: "Open",
+    priority: "High",
+    assignee: "private-assignee",
+    reporter: "private-reporter",
+    project: "MX",
+    components: "[]",
+    labels: "[]",
+    fix_versions: "[]",
+    affects_versions: "[]",
+    description_md: "private-description",
+    environment: "private-environment",
+    url: `https://jira.invalid/browse/${key}`,
+    created_at: "2026-01-01T00:00:00.000Z",
+    updated_at: updatedAt,
+  };
+}
+
+afterEach(() => {
+  while (databases.length > 0) databases.pop()!.close();
+  while (roots.length > 0) fs.rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+describe("logical lifecycle inventories", () => {
+  it("summarizes tickets without returning ticket identity or content", async () => {
+    const tickets = new TicketDao(database());
+    tickets.upsert(ticket("MX-PRIVATE-1", "2026-09-01T00:00:00.000Z"));
+    tickets.upsert(ticket("MX-PRIVATE-2", "2026-09-02T00:00:00.000Z"));
+
+    const first = await tickets.lifecycleInventory();
+    const second = await tickets.lifecycleInventory();
+
+    expect(second).toBe(first);
+    expect(first).toMatchObject({
+      itemCount: 2,
+      oldestCreatedAt: "2026-01-01T00:00:00.000Z",
+      newestUpdatedAt: "2026-09-02T00:00:00.000Z",
+    });
+    expect(first!.logicalBytes).toBeGreaterThan(0);
+    expect(first!.generationDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(first)).not.toMatch(/MX-PRIVATE|private-description|private-assignee/);
+
+    tickets.upsert(ticket("MX-PRIVATE-2", "2026-09-03T00:00:00.000Z", "changed"));
+    expect((await tickets.lifecycleInventory())!.generationDigest).not.toBe(
+      first!.generationDigest,
+    );
+  });
+
+  it("summarizes append-only audit rows without returning payload or trace identity", async () => {
+    const audit = new AuditWriter(database());
+    audit.append({
+      actor: "system",
+      action: "private.action",
+      taskId: "private-task",
+      traceId: "private-trace",
+      payload: { secret: "private-payload" },
+    });
+
+    const first = await audit.lifecycleInventory();
+    expect(first).toMatchObject({ itemCount: 1 });
+    expect(first!.logicalBytes).toBeGreaterThan(0);
+    expect(first!.generationDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(first)).not.toMatch(/private-task|private-trace|private-payload/);
+
+    audit.append({ actor: "system", action: "second.action" });
+    const second = await audit.lifecycleInventory();
+    expect(second).toMatchObject({ itemCount: 2 });
+    expect(second!.generationDigest).not.toBe(first!.generationDigest);
+  });
+
+  it("supports explicit cache invalidation after an external database merge", async () => {
+    const db = database();
+    const tickets = new TicketDao(db);
+    const audit = new AuditWriter(db);
+    tickets.upsert(ticket("MX-1", "2026-09-01T00:00:00.000Z"));
+    audit.append({ actor: "system", action: "first" });
+    expect((await tickets.lifecycleInventory())!.itemCount).toBe(1);
+    expect((await audit.lifecycleInventory())!.itemCount).toBe(1);
+
+    db.prepare(
+      "INSERT INTO ticket (key, title, components, labels, fix_versions, affects_versions, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("MX-2", "external", "[]", "[]", "[]", "[]", "2026-09-02T00:00:00.000Z");
+    db.prepare(
+      "INSERT INTO audit_event (ts, actor, action, payload, result) VALUES (?, ?, ?, ?, ?)",
+    ).run("2026-09-02T00:00:00.000Z", "system", "external", "{}", "{}");
+    tickets.invalidateLifecycleInventory();
+    audit.invalidateLifecycleInventory();
+
+    expect((await tickets.lifecycleInventory())!.itemCount).toBe(2);
+    expect((await audit.lifecycleInventory())!.itemCount).toBe(2);
+  });
+
+  it("restarts an audit scan when an append lands between bounded batches", async () => {
+    const audit = new AuditWriter(database());
+    for (let index = 0; index < 512; index += 1) {
+      audit.append({ actor: "system", action: `seed.${index}` });
+    }
+    const appended = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        audit.append({ actor: "system", action: "concurrent.append" });
+        resolve();
+      });
+    });
+
+    const inventoryPromise = audit.lifecycleInventory();
+    await appended;
+    const inventory = await inventoryPromise;
+
+    expect(inventory).toMatchObject({ itemCount: 513 });
+    expect(await audit.lifecycleInventory()).toBe(inventory);
+  });
+
+  it("returns no aggregate for empty ticket and audit stores", async () => {
+    const db = database();
+    await expect(new TicketDao(db).lifecycleInventory()).resolves.toBeNull();
+    await expect(new AuditWriter(db).lifecycleInventory()).resolves.toBeNull();
+  });
+});

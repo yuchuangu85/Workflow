@@ -19,6 +19,10 @@ import type {
   TicketRow,
 } from "./entities";
 import { compileFilterSql } from "./filter";
+import {
+  summarizeLogicalLifecycleInventory,
+  type LogicalLifecycleInventory,
+} from "./lifecycle-inventory";
 import type { CaseLibraryMetrics, FilterCondition, FilterLogic } from "@jira/shared-ipc";
 import type { Db } from "./db";
 
@@ -26,6 +30,9 @@ export class TicketDao {
   private readonly upsertStmt: StatementSync;
   private readonly getStmt: StatementSync;
   private readonly listStmt: StatementSync;
+  private lifecycleRevision = 0;
+  private lifecycleCache?: { revision: number; value: LogicalLifecycleInventory | null };
+  private lifecycleScan?: { revision: number; value: Promise<LogicalLifecycleInventory | null> };
 
   constructor(private readonly db: Db) {
     this.upsertStmt = db.prepare(
@@ -65,6 +72,12 @@ export class TicketDao {
       t.created_at,
       t.updated_at,
     );
+    this.invalidateLifecycleInventory();
+  }
+
+  invalidateLifecycleInventory(): void {
+    this.lifecycleRevision += 1;
+    this.lifecycleCache = undefined;
   }
 
   get(key: string): TicketRow | undefined {
@@ -73,6 +86,42 @@ export class TicketDao {
 
   list(limit = 100): TicketRow[] {
     return this.listStmt.all(limit) as unknown as TicketRow[];
+  }
+
+  async lifecycleInventory(): Promise<LogicalLifecycleInventory | null> {
+    const revision = this.lifecycleRevision;
+    if (this.lifecycleCache?.revision === revision) return this.lifecycleCache.value;
+    if (this.lifecycleScan?.revision === revision) return this.lifecycleScan.value;
+    const statement = this.db.prepare(
+      "SELECT * FROM ticket WHERE key > ? ORDER BY key ASC LIMIT 512",
+    );
+    const scan = summarizeLogicalLifecycleInventory(
+      (async function* () {
+        let afterKey = "";
+        while (true) {
+          const rows = statement.all(afterKey) as unknown as TicketRow[];
+          if (rows.length === 0) return;
+          for (const row of rows) {
+            yield {
+              identity: row.key,
+              createdAt: row.created_at ?? row.updated_at,
+              updatedAt: row.updated_at,
+              canonical: JSON.stringify(row),
+            };
+          }
+          afterKey = rows.at(-1)!.key;
+        }
+      })(),
+    );
+    this.lifecycleScan = { revision, value: scan };
+    try {
+      const value = await scan;
+      if (this.lifecycleRevision !== revision) return this.lifecycleInventory();
+      this.lifecycleCache = { revision, value };
+      return value;
+    } finally {
+      if (this.lifecycleScan?.revision === revision) this.lifecycleScan = undefined;
+    }
   }
 
   // 多条件过滤（UI 分册 §5.1 本地域）：SQL 编译 + 位置绑定，返回分页结果与总数。
@@ -827,11 +876,7 @@ export interface CaseCleanupPreview {
   eligibleCount: number;
 }
 
-export type CaseLifecycleProtection =
-  | "cleanup-eligible"
-  | "builtin"
-  | "active"
-  | "other-protected";
+export type CaseLifecycleProtection = "cleanup-eligible" | "builtin" | "active" | "other-protected";
 
 export interface CaseLifecycleInventoryGroup {
   protection: CaseLifecycleProtection;
@@ -1138,10 +1183,7 @@ export class CaseDao {
    * Returns aggregate-only case-library operations metrics. The recent-hit window is inclusive:
    * a case is recent when its last_hit_at is greater than or equal to the generated cutoff.
    */
-  metrics(
-    now = new Date().toISOString(),
-    recentHitWindowDays = 30,
-  ): CaseLibraryMetrics {
+  metrics(now = new Date().toISOString(), recentHitWindowDays = 30): CaseLibraryMetrics {
     const generatedAt = requireTimestamp(now, "now");
     requireInteger(recentHitWindowDays, "recentHitWindowDays", 1, 3650);
     const recentHitSince = new Date(

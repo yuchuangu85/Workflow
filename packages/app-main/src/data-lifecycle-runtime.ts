@@ -8,7 +8,7 @@ import type {
   DataLifecycleConfig,
   LoggingConfig,
 } from "@jira/core-config";
-import type { CaseLifecycleInventory } from "@jira/core-storage";
+import type { CaseLifecycleInventory, LogicalLifecycleInventory } from "@jira/core-storage";
 import type {
   DataLifecycleManualCleanupCandidate,
   DataLifecycleManualCleanupConfirmation,
@@ -474,6 +474,7 @@ export function composeLifecycleHosts(
             throw new Error(`lifecycle adapter for ${target.kind} is inventory-only`);
           }
         }
+        await host.erasure.assertErasable?.(targets);
       },
       async erase(target, idempotencyKey): Promise<void> {
         const owner = owners.get(target.kind);
@@ -488,6 +489,191 @@ export function composeLifecycleHosts(
       },
     },
   };
+}
+
+export interface LifecycleAggregateSnapshot {
+  itemCount: number;
+  bytes: number;
+  oldestCreatedAt: string;
+  newestUpdatedAt: string;
+  generationDigest: string;
+}
+
+export function createAggregateLifecycleAdapter(options: {
+  kind: Extract<LifecycleKind, "audit" | "tickets" | "preferences">;
+  byteEstimateBasis: Extract<
+    DataLifecycleStorageByteEstimateBasis,
+    "filesystem-bytes" | "logical-bytes"
+  >;
+  inventory(): LifecycleAggregateSnapshot | null | Promise<LifecycleAggregateSnapshot | null>;
+}): LifecycleAdapter {
+  return {
+    kinds: [options.kind],
+    inventory: {
+      async listResources(): Promise<readonly HostLifecycleResource[]> {
+        const inventory = await options.inventory();
+        if (!inventory) return [];
+        return [
+          {
+            id: `${options.kind}:${hash(`${options.kind}-lifecycle-v1\0aggregate`)}`,
+            kind: options.kind,
+            bytes: inventory.bytes,
+            createdAt: inventory.oldestCreatedAt,
+            lastAccessedAt: inventory.newestUpdatedAt,
+            managed: false,
+            recovery: "backup",
+            metadata: {
+              aggregateItemCount: String(inventory.itemCount),
+              byteEstimateBasis: options.byteEstimateBasis,
+              lifecycleIdentity: `${options.kind}:aggregate`,
+              lifecycleGeneration: inventory.generationDigest,
+              lifecycleFingerprint: inventory.generationDigest,
+            },
+          },
+        ];
+      },
+    },
+  };
+}
+
+export function createLogicalAggregateLifecycleAdapter(options: {
+  kind: Extract<LifecycleKind, "audit" | "tickets">;
+  inventory(): LogicalLifecycleInventory | null | Promise<LogicalLifecycleInventory | null>;
+}): LifecycleAdapter {
+  return createAggregateLifecycleAdapter({
+    kind: options.kind,
+    byteEstimateBasis: "logical-bytes",
+    inventory: async () => {
+      const inventory = await options.inventory();
+      return inventory ? { ...inventory, bytes: inventory.logicalBytes } : null;
+    },
+  });
+}
+
+export function createPreferencesLifecycleAdapter(options: {
+  root: string;
+  relativeFiles: readonly string[];
+}): LifecycleAdapter {
+  const sameIdentity = (left: fs.Stats, right: fs.Stats): boolean =>
+    left.dev === right.dev && left.ino === right.ino;
+  const sameSnapshot = (left: fs.Stats, right: fs.Stats): boolean =>
+    sameIdentity(left, right) && left.size === right.size && left.mtimeMs === right.mtimeMs;
+  return createAggregateLifecycleAdapter({
+    kind: "preferences",
+    byteEstimateBasis: "filesystem-bytes",
+    inventory: async () => {
+      const configuredRoot = path.resolve(options.root);
+      const rootBefore = await fs.promises.lstat(configuredRoot);
+      if (rootBefore.isSymbolicLink() || !rootBefore.isDirectory()) {
+        throw new Error("preferences lifecycle root is not a regular directory");
+      }
+      const root = await fs.promises.realpath(configuredRoot);
+      const rootAfterResolve = await fs.promises.lstat(configuredRoot);
+      if (!sameIdentity(rootBefore, rootAfterResolve) || rootAfterResolve.isSymbolicLink()) {
+        throw new Error("preferences lifecycle root changed during inventory");
+      }
+      const entries: Array<{
+        identity: string;
+        bytes: number;
+        createdAt: string;
+        updatedAt: string;
+        fingerprint: string;
+      }> = [];
+      for (const relativeFile of [...new Set(options.relativeFiles)].sort()) {
+        if (!/^[A-Za-z0-9._-]+$/.test(relativeFile)) {
+          throw new Error(`invalid preferences lifecycle file: ${relativeFile}`);
+        }
+        const target = path.resolve(root, relativeFile);
+        const relative = path.relative(root, target);
+        if (relative.startsWith("..") || path.isAbsolute(relative)) {
+          throw new Error(`preferences lifecycle file escapes root: ${relativeFile}`);
+        }
+        let pathBefore: fs.Stats;
+        try {
+          pathBefore = await fs.promises.lstat(target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        if (pathBefore.isSymbolicLink() || !pathBefore.isFile()) {
+          throw new Error(`preferences lifecycle file is not a regular file: ${relativeFile}`);
+        }
+        const handle = await fs.promises.open(
+          target,
+          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+        );
+        try {
+          const opened = await handle.stat();
+          if (!opened.isFile() || !sameSnapshot(pathBefore, opened)) {
+            throw new Error(`preferences lifecycle file changed during open: ${relativeFile}`);
+          }
+          const contentDigest = crypto.createHash("sha256");
+          const buffer = Buffer.allocUnsafe(64 * 1024);
+          let position = 0;
+          while (position < opened.size) {
+            const { bytesRead } = await handle.read(
+              buffer,
+              0,
+              Math.min(buffer.length, opened.size - position),
+              position,
+            );
+            if (bytesRead <= 0)
+              throw new Error(`preferences lifecycle file read was truncated: ${relativeFile}`);
+            contentDigest.update(buffer.subarray(0, bytesRead));
+            position += bytesRead;
+          }
+          const afterRead = await handle.stat();
+          const pathAfter = await fs.promises.lstat(target);
+          if (
+            !sameSnapshot(opened, afterRead) ||
+            pathAfter.isSymbolicLink() ||
+            !sameSnapshot(opened, pathAfter)
+          ) {
+            throw new Error(`preferences lifecycle file changed during inventory: ${relativeFile}`);
+          }
+          const createdAt = new Date(
+            opened.birthtimeMs > 0 ? opened.birthtimeMs : opened.ctimeMs,
+          ).toISOString();
+          entries.push({
+            identity: relativeFile,
+            bytes: opened.size,
+            createdAt,
+            updatedAt: new Date(opened.mtimeMs).toISOString(),
+            fingerprint: `${opened.dev}:${opened.ino}:${opened.size}:${contentDigest.digest("hex")}`,
+          });
+        } finally {
+          await handle.close();
+        }
+      }
+      const rootAfterScan = await fs.promises.lstat(configuredRoot);
+      if (
+        rootAfterScan.isSymbolicLink() ||
+        !sameIdentity(rootBefore, rootAfterScan) ||
+        (await fs.promises.realpath(configuredRoot)) !== root
+      ) {
+        throw new Error("preferences lifecycle root changed during inventory");
+      }
+      if (entries.length === 0) return null;
+      return {
+        itemCount: entries.length,
+        bytes: entries.reduce((total, entry) => total + entry.bytes, 0),
+        oldestCreatedAt: entries.reduce(
+          (oldest, entry) => (entry.createdAt < oldest ? entry.createdAt : oldest),
+          entries[0]!.createdAt,
+        ),
+        newestUpdatedAt: entries.reduce(
+          (newest, entry) => (entry.updatedAt > newest ? entry.updatedAt : newest),
+          entries[0]!.updatedAt,
+        ),
+        generationDigest: crypto
+          .createHash("sha256")
+          .update(
+            entries.map((entry) => JSON.stringify([entry.identity, entry.fingerprint])).join("\n"),
+          )
+          .digest("hex"),
+      };
+    },
+  });
 }
 
 export function createCasesLifecycleAdapter(options: {
@@ -966,13 +1152,21 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
     async retentionPreview(now?: Date): Promise<RetentionPreview> {
       const core = lifecycleCore();
       const configuration = safeConfiguration();
-      return core.createRetentionPreview(await protectedInventory(), configuration.policy, now);
+      return core.createRetentionPreview(
+        await protectedInventory(),
+        configuration.policy,
+        now ?? options.clock?.now() ?? new Date(),
+      );
     },
     async storageSummary(now?: Date): Promise<DataLifecycleStorageSummary> {
       const core = lifecycleCore();
       const configuration = safeConfiguration();
       return summarizeLifecycleStorage(
-        core.createRetentionPreview(await protectedInventory(), configuration.policy, now),
+        core.createRetentionPreview(
+          await protectedInventory(),
+          configuration.policy,
+          now ?? options.clock?.now() ?? new Date(),
+        ),
       );
     },
     async manualCleanupPreview(): Promise<DataLifecycleManualCleanupPreview> {
@@ -1363,21 +1557,19 @@ export function createDataLifecycleRuntime(options: DataLifecycleRuntimeOptions)
       if (configuration.configError) throw new Error(configuration.configError);
       const resources = await protectedInventory();
       const selectedIds = new Set(request.selectedIds ?? []);
-      const includesCases = resources.some(
-        (resource) =>
-          resource.kind === "cases" && (request.mode === "all" || selectedIds.has(resource.id)),
+      const selectedResources =
+        request.mode === "all"
+          ? resources
+          : resources.filter((resource) => selectedIds.has(resource.id));
+      await options.erasure.assertErasable?.(
+        selectedResources.map((resource) => ({
+          id: resource.id,
+          kind: resource.kind,
+          bytes: resource.bytes,
+          ...(resource.recovery === undefined ? {} : { recovery: resource.recovery }),
+          ...(resource.metadata === undefined ? {} : { metadata: resource.metadata }),
+        })),
       );
-      if (includesCases) {
-        throw new Error(
-          "generic erasure cannot include cases until it delegates through case.cleanup",
-        );
-      }
-      const preview = core.createErasurePreview({
-        mode: request.mode,
-        resources,
-        ...(request.selectedIds === undefined ? {} : { selectedIds: request.selectedIds }),
-      });
-      await options.erasure.assertErasable?.(preview.targets);
       const plan = core.createErasurePlan(
         {
           ...request,

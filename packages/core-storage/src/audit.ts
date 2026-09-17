@@ -3,6 +3,10 @@ import { createLogger, redactObject } from "@jira/shared-telemetry";
 import type { SQLInputValue } from "node:sqlite";
 import type { AuditRow } from "./entities";
 import type { Db } from "./db";
+import {
+  summarizeLogicalLifecycleInventory,
+  type LogicalLifecycleInventory,
+} from "./lifecycle-inventory";
 
 const log = createLogger("core.storage.audit");
 
@@ -26,6 +30,9 @@ export interface AuditTimelinePage {
 
 export class AuditWriter {
   private readonly listeners = new Set<(row: AuditRow) => void>();
+  private lifecycleRevision = 0;
+  private lifecycleCache?: { revision: number; value: LogicalLifecycleInventory | null };
+  private lifecycleScan?: { revision: number; value: Promise<LogicalLifecycleInventory | null> };
 
   constructor(private readonly db: Db) {}
 
@@ -55,15 +62,60 @@ export class AuditWriter {
       )
       .run(row.ts, row.actor, row.action, row.task_id, row.trace_id, row.payload, row.result);
     const stored: AuditRow = { id: Number(result.lastInsertRowid), ...row };
+    this.invalidateLifecycleInventory();
     log.debug({ action: input.action, taskId: input.taskId }, "audit.append");
     for (const listener of this.listeners) {
       try {
         listener(stored);
       } catch (error) {
-        log.warn({ action: input.action, taskId: input.taskId, error }, "audit.append.listener_failed");
+        log.warn(
+          { action: input.action, taskId: input.taskId, error },
+          "audit.append.listener_failed",
+        );
       }
     }
     return stored;
+  }
+
+  invalidateLifecycleInventory(): void {
+    this.lifecycleRevision += 1;
+    this.lifecycleCache = undefined;
+  }
+
+  async lifecycleInventory(): Promise<LogicalLifecycleInventory | null> {
+    const revision = this.lifecycleRevision;
+    if (this.lifecycleCache?.revision === revision) return this.lifecycleCache.value;
+    if (this.lifecycleScan?.revision === revision) return this.lifecycleScan.value;
+    const statement = this.db.prepare(
+      "SELECT * FROM audit_event WHERE id > ? ORDER BY id ASC LIMIT 512",
+    );
+    const scan = summarizeLogicalLifecycleInventory(
+      (async function* () {
+        let afterId = 0;
+        while (true) {
+          const rows = statement.all(afterId) as unknown as AuditRow[];
+          if (rows.length === 0) return;
+          for (const row of rows) {
+            yield {
+              identity: String(row.id),
+              createdAt: row.ts,
+              updatedAt: row.ts,
+              canonical: JSON.stringify(row),
+            };
+          }
+          afterId = rows.at(-1)!.id;
+        }
+      })(),
+    );
+    this.lifecycleScan = { revision, value: scan };
+    try {
+      const value = await scan;
+      if (this.lifecycleRevision !== revision) return this.lifecycleInventory();
+      this.lifecycleCache = { revision, value };
+      return value;
+    } finally {
+      if (this.lifecycleScan?.revision === revision) this.lifecycleScan = undefined;
+    }
   }
 
   query(where: { taskId?: string; actor?: string; action?: string; limit?: number }): AuditRow[] {
@@ -115,7 +167,7 @@ export class AuditWriter {
             .all(taskId, options.afterId, highWatermark, limit) as unknown as AuditRow[]);
     return {
       rows,
-      nextCursor: rows.at(-1)?.id ?? (options.afterId ?? highWatermark),
+      nextCursor: rows.at(-1)?.id ?? options.afterId ?? highWatermark,
       highWatermark,
     };
   }

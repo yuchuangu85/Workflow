@@ -228,6 +228,8 @@ describe("data lifecycle storage summary", () => {
     );
 
     expect(summary.generatedAt).toBe(NOW.toISOString());
+    expect((await runtime.storageSummary()).generatedAt).toBe(NOW.toISOString());
+    expect((await runtime.retentionPreview()).generatedAt).toBe(NOW.toISOString());
     expect(summary.totals).toEqual({
       itemCount: 3,
       totalBytes: 41,

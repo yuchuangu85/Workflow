@@ -5,3 +5,4 @@ export * from "./daos";
 export * from "./audit";
 export * from "./search";
 export * from "./filter";
+export * from "./lifecycle-inventory";

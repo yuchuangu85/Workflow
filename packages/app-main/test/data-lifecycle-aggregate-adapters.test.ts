@@ -1,0 +1,269 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as lifecycleCore from "../../data-lifecycle/src";
+import {
+  composeLifecycleHosts,
+  createDataLifecycleRuntime,
+  createLogicalAggregateLifecycleAdapter,
+  createPreferencesLifecycleAdapter,
+  type HostLifecycleResource,
+  type LifecycleExecutionPorts,
+} from "../src/data-lifecycle-runtime";
+
+const NOW = new Date("2026-09-17T00:00:00.000Z");
+const OLD = "2026-01-01T00:00:00.000Z";
+const roots: string[] = [];
+
+function temporaryRoot(prefix: string): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  roots.push(root);
+  return root;
+}
+
+function configFile(): string {
+  const file = path.join(temporaryRoot("workflow-lifecycle-aggregate-config-"), "config.json");
+  fs.writeFileSync(file, JSON.stringify({ version: 1 }));
+  return file;
+}
+
+function host(resources: readonly HostLifecycleResource[] = []): LifecycleExecutionPorts & {
+  erased: string[];
+  effects: { journal: number; backup: number; audit: number; erase: number };
+} {
+  const journals = new Map<string, Record<string, unknown>>();
+  const erased: string[] = [];
+  const effects = { journal: 0, backup: 0, audit: 0, erase: 0 };
+  return {
+    erased,
+    effects,
+    inventory: { listResources: async () => resources },
+    journal: {
+      load: async (planId) => {
+        effects.journal += 1;
+        return journals.get(planId) as never;
+      },
+      save: async (journal) => {
+        effects.journal += 1;
+        journals.set(journal.planId, structuredClone(journal));
+      },
+      remove: async (planId) => {
+        effects.journal += 1;
+        journals.delete(planId);
+      },
+    },
+    backup: { createBackup: async () => void (effects.backup += 1) },
+    erasure: {
+      erase: async (target) => {
+        effects.erase += 1;
+        erased.push(target.id);
+      },
+    },
+    audit: { record: async () => void (effects.audit += 1) },
+    clock: { now: () => NOW },
+  };
+}
+
+function logical(kind: "audit" | "tickets", generationDigest: string) {
+  return createLogicalAggregateLifecycleAdapter({
+    kind,
+    inventory: () => ({
+      itemCount: kind === "tickets" ? 2 : 3,
+      logicalBytes: kind === "tickets" ? 200 : 300,
+      oldestCreatedAt: OLD,
+      newestUpdatedAt: NOW.toISOString(),
+      generationDigest,
+    }),
+  });
+}
+
+function runtime(
+  adapters: Parameters<typeof composeLifecycleHosts>[1],
+  resources: readonly HostLifecycleResource[] = [],
+) {
+  const base = host(resources);
+  const createErasurePlan = vi.fn(lifecycleCore.createErasurePlan);
+  return {
+    base,
+    createErasurePlan,
+    lifecycle: createDataLifecycleRuntime({
+      configFile: configFile(),
+      ...composeLifecycleHosts(base, adapters),
+      core: { ...lifecycleCore, createErasurePlan } as never,
+    }),
+  };
+}
+
+afterEach(() => {
+  while (roots.length > 0) fs.rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+describe("aggregate lifecycle adapters", () => {
+  it("adds opaque ticket, audit, and preferences aggregates with separate byte bases", async () => {
+    const preferencesRoot = temporaryRoot("workflow-preferences-lifecycle-");
+    fs.writeFileSync(path.join(preferencesRoot, "config.json"), '{"secret":"private-config"}');
+    fs.writeFileSync(path.join(preferencesRoot, "mcp-servers.json"), '{"url":"private-url"}');
+    const adapters = [
+      logical("tickets", "a".repeat(64)),
+      logical("audit", "b".repeat(64)),
+      createPreferencesLifecycleAdapter({
+        root: preferencesRoot,
+        relativeFiles: ["config.json", "mcp-servers.json", "missing.json"],
+      }),
+    ];
+    const { lifecycle } = runtime(adapters);
+
+    const summary = await lifecycle.storageSummary(NOW);
+    const byKind = Object.fromEntries(summary.categories.map((item) => [item.kind, item]));
+    expect(byKind.tickets).toMatchObject({
+      itemCount: 2,
+      totalBytes: 200,
+      protectedBytes: 200,
+      byteEstimateBasis: "logical-bytes",
+      retainedOrProtectedByteEstimateBasis: "logical-bytes",
+      automaticDeletableByteEstimateBasis: "filesystem-bytes",
+    });
+    expect(byKind.audit).toMatchObject({
+      itemCount: 3,
+      totalBytes: 300,
+      protectedBytes: 300,
+      byteEstimateBasis: "logical-bytes",
+    });
+    expect(byKind.preferences).toMatchObject({
+      itemCount: 2,
+      byteEstimateBasis: "filesystem-bytes",
+      protectedBytes:
+        fs.statSync(path.join(preferencesRoot, "config.json")).size +
+        fs.statSync(path.join(preferencesRoot, "mcp-servers.json")).size,
+    });
+    const serialized = JSON.stringify(summary);
+    expect(serialized).not.toMatch(/private-config|private-url|config\.json|mcp-servers/);
+  });
+
+  it.each(["tickets", "audit", "preferences"] as const)(
+    "fails mixed selected erasure closed for inventory-only %s before any side effect",
+    async (kind) => {
+      const preferencesRoot = temporaryRoot("workflow-preferences-selected-");
+      fs.writeFileSync(path.join(preferencesRoot, "config.json"), "{}");
+      const adapter =
+        kind === "preferences"
+          ? createPreferencesLifecycleAdapter({
+              root: preferencesRoot,
+              relativeFiles: ["config.json"],
+            })
+          : logical(kind, "c".repeat(64));
+      const log: HostLifecycleResource = {
+        id: "managed-log",
+        kind: "logs",
+        bytes: 12,
+        createdAt: OLD,
+        managed: true,
+      };
+      const { lifecycle, base, createErasurePlan } = runtime([adapter], [log]);
+      const aggregate = (await lifecycle.inventory()).find((item) => item.kind === kind)!;
+
+      await expect(
+        lifecycle.executeErasure({
+          mode: "selected",
+          selectedIds: [aggregate.id, log.id],
+          confirmed: true,
+          requestedAt: NOW.toISOString(),
+        }),
+      ).rejects.toThrow(`lifecycle adapter for ${kind} is inventory-only`);
+
+      expect(createErasurePlan).not.toHaveBeenCalled();
+      expect(base.effects).toEqual({ journal: 0, backup: 0, audit: 0, erase: 0 });
+      expect(base.erased).toEqual([]);
+    },
+  );
+
+  it.each(["tickets", "audit", "preferences"] as const)(
+    "fails erase-all closed for inventory-only %s before any side effect",
+    async (kind) => {
+      const preferencesRoot = temporaryRoot("workflow-preferences-erase-all-");
+      fs.writeFileSync(path.join(preferencesRoot, "config.json"), "{}");
+      const adapter =
+        kind === "preferences"
+          ? createPreferencesLifecycleAdapter({
+              root: preferencesRoot,
+              relativeFiles: ["config.json"],
+            })
+          : logical(kind, "d".repeat(64));
+      const log: HostLifecycleResource = {
+        id: "managed-log",
+        kind: "logs",
+        bytes: 12,
+        createdAt: OLD,
+        managed: true,
+      };
+      const { lifecycle, base, createErasurePlan } = runtime([adapter], [log]);
+
+      await expect(
+        lifecycle.executeErasure({
+          mode: "all",
+          confirmed: true,
+          confirmationPhrase: "ERASE ALL DATA",
+          requestedAt: NOW.toISOString(),
+        }),
+      ).rejects.toThrow("inventory-only");
+
+      expect(createErasurePlan).not.toHaveBeenCalled();
+      expect(base.effects).toEqual({ journal: 0, backup: 0, audit: 0, erase: 0 });
+    },
+  );
+
+  it("changes preferences generation when same-size content changes with restored mtime", async () => {
+    const root = temporaryRoot("workflow-preferences-generation-");
+    const file = path.join(root, "config.json");
+    fs.writeFileSync(file, "AAAA");
+    const original = fs.statSync(file);
+    const adapter = createPreferencesLifecycleAdapter({ root, relativeFiles: ["config.json"] });
+    const first = await adapter.inventory.listResources();
+
+    fs.writeFileSync(file, "BBBB");
+    fs.utimesSync(file, original.atime, original.mtime);
+    const second = await adapter.inventory.listResources();
+
+    expect(second[0]!.metadata?.lifecycleGeneration).not.toBe(
+      first[0]!.metadata?.lifecycleGeneration,
+    );
+  });
+
+  it("rejects a symlinked preferences root", async () => {
+    const actual = temporaryRoot("workflow-preferences-real-root-");
+    fs.writeFileSync(path.join(actual, "config.json"), "{}");
+    const parent = temporaryRoot("workflow-preferences-root-link-");
+    const linkedRoot = path.join(parent, "linked");
+    fs.symlinkSync(actual, linkedRoot, "dir");
+    const { lifecycle } = runtime([
+      createPreferencesLifecycleAdapter({ root: linkedRoot, relativeFiles: ["config.json"] }),
+    ]);
+
+    await expect(lifecycle.inventory()).rejects.toThrow("root is not a regular directory");
+  });
+
+  it("rejects symlinked preference files instead of following them", async () => {
+    const root = temporaryRoot("workflow-preferences-symlink-");
+    const outside = path.join(temporaryRoot("workflow-preferences-outside-"), "outside.json");
+    fs.writeFileSync(outside, "{}");
+    fs.symlinkSync(outside, path.join(root, "config.json"));
+    const { lifecycle } = runtime([
+      createPreferencesLifecycleAdapter({ root, relativeFiles: ["config.json"] }),
+    ]);
+
+    await expect(lifecycle.inventory()).rejects.toThrow("not a regular file");
+  });
+
+  it("preserves the host erasure preflight when adapters are composed", async () => {
+    const base = host();
+    const assertErasable = vi.fn(async () => undefined);
+    base.erasure.assertErasable = assertErasable;
+    const composed = composeLifecycleHosts(base, []);
+    const target = { id: "log", kind: "logs" as const, bytes: 1 };
+
+    await composed.erasure.assertErasable?.([target]);
+
+    expect(assertErasable).toHaveBeenCalledWith([target]);
+  });
+});

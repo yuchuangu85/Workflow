@@ -235,7 +235,7 @@ describe("cases lifecycle adapter", () => {
           confirmed: true,
           requestedAt: NOW.toISOString(),
         }),
-      ).rejects.toThrow("delegates through case.cleanup");
+      ).rejects.toThrow("inventory-only");
 
       expect(createErasurePlan).not.toHaveBeenCalled();
       expect(base.effects).toEqual({ journal: 0, backup: 0, audit: 0, erase: 0 });
@@ -272,7 +272,7 @@ describe("cases lifecycle adapter", () => {
           confirmationPhrase: "ERASE ALL DATA",
           requestedAt: NOW.toISOString(),
         }),
-      ).rejects.toThrow("delegates through case.cleanup");
+      ).rejects.toThrow("inventory-only");
 
       expect(createErasurePlan).not.toHaveBeenCalled();
       expect(base.effects).toEqual({ journal: 0, backup: 0, audit: 0, erase: 0 });
