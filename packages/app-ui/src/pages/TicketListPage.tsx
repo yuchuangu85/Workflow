@@ -16,12 +16,14 @@ import {
   MCP_PROMPT_GROUPS,
 } from "../mcp-prompt-templates";
 import { useTranslation } from "react-i18next";
+import { limitForMemoryPressure } from "../memory-pressure";
 
 interface Props {
   bridge: IpcBridge;
   onOpen: (key: string) => void;
   /** 开始分析后跳转流程页。 */
   onStartTask: (taskId: string) => void;
+  memoryDegraded?: boolean;
 }
 
 type GroupKey = "all" | "human" | "active" | "done" | "failed";
@@ -85,7 +87,7 @@ function mergePulledRows(current: SearchResult[], issues: PullResult["issues"]):
   return [...byKey.values()];
 }
 
-export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Element {
+export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = false }: Props): JSX.Element {
   const { t } = useTranslation();
   const tickets = useMemo(() => ticketApi(bridge), [bridge]);
   const tasks = useMemo(() => taskApi(bridge), [bridge]);
@@ -387,6 +389,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
   }, [bridge]);
 
   const filtered = group === "all" ? rows : rows.filter((r) => (r.localStatus ?? "none") === group);
+  const renderedRows = limitForMemoryPressure(filtered, memoryDegraded);
   const toggle = (key: string): void => {
     const next = new Set(selected);
     if (next.has(key)) next.delete(key);
@@ -618,6 +621,9 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
         </p>
       )}
 
+      {memoryDegraded && filtered.length > renderedRows.length ? (
+        <p className="settings-feedback" role="status">内存压力模式：当前仅渲染前 {renderedRows.length} 条，共 {filtered.length} 条。</p>
+      ) : null}
       <table style={{ width: "100%", borderCollapse: "collapse" }}>
         <thead>
           <tr>
@@ -633,7 +639,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask }: Props): JSX.Elem
           </tr>
         </thead>
         <tbody>
-          {filtered.map((r) => (
+          {renderedRows.map((r) => (
             <tr key={r.key} style={{ borderBottom: "1px solid #eee" }}>
               <td>
                 <input

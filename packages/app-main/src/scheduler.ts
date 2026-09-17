@@ -75,6 +75,8 @@ export interface SchedulerAlert {
   durationMs?: number;
   budgetMs?: number;
   reason?: string;
+  mainLevel?: "ok" | "soft" | "hard";
+  rendererLevel?: "ok" | "soft" | "hard" | "unknown";
 }
 
 interface JobEntry {

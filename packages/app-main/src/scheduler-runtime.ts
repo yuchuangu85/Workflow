@@ -215,6 +215,7 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
   let diskLow = false;
   let memoryHard = false;
   let lastMainMemoryLevel: "ok" | "soft" | "hard" = "ok";
+  let lastRendererMemoryLevel: "ok" | "soft" | "hard" | "unknown" = "unknown";
   const scheduler = new Scheduler({
     onStatusChanged: (status: SchedulerJobStatus) =>
       deps.broadcast(TOPICS.schedulerStatusChanged, status),
@@ -358,7 +359,10 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
           main.level === "hard" && lastMainMemoryLevel !== "hard"
             ? (deps.registry.pauseForResourcePressure?.("main_process_memory_hard") ?? [])
             : [];
-        if (main.level !== "ok" || (renderer && renderer.level !== "ok")) {
+        const rendererLevel = renderer?.level ?? "unknown";
+        const memoryLevelChanged =
+          main.level !== lastMainMemoryLevel || rendererLevel !== lastRendererMemoryLevel;
+        if (main.level !== "ok" || rendererLevel === "soft" || rendererLevel === "hard") {
           deps.audit?.append({
             actor: "system",
             action: "resource.memory.watermark",
@@ -372,16 +376,21 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
               pausedTaskCount: pausedTaskIds.length,
             },
           });
+        }
+        if (memoryLevelChanged) {
           scheduler.reportAlert({
             type: "watermark",
             jobId: "memory.watermark",
-            reason: `mainRssBytes=${snapshot.mainRssBytes};mainLevel=${main.level};mainAction=${main.action ?? "none"};rendererRssBytes=${snapshot.rendererRssBytes ?? "unknown"};rendererLevel=${renderer?.level ?? "unknown"};rendererAction=${renderer?.action ?? "none"}`,
+            mainLevel: main.level,
+            rendererLevel,
+            reason: `mainRssBytes=${snapshot.mainRssBytes};mainLevel=${main.level};mainAction=${main.action ?? "none"};rendererRssBytes=${snapshot.rendererRssBytes ?? "unknown"};rendererLevel=${rendererLevel};rendererAction=${renderer?.action ?? "none"}`,
           });
         }
         if (main.level !== "ok" && main.level !== lastMainMemoryLevel) {
           deps.captureMemoryReport?.({ ...snapshot, level: main.level });
         }
         lastMainMemoryLevel = main.level;
+        lastRendererMemoryLevel = rendererLevel;
         return { reason: `main=${main.level};renderer=${renderer?.level ?? "unknown"}` };
       }),
     )

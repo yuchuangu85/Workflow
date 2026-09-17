@@ -214,6 +214,14 @@ describe("application Scheduler runtime", () => {
       rendererRssBytes: 128 * 1024 ** 2,
     });
     await f.scheduler.runNow("memory.watermark");
+    expect(f.broadcast).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        jobId: "memory.watermark",
+        mainLevel: "ok",
+        rendererLevel: "ok",
+      }),
+    );
     await f.scheduler.runNow("queue.tick");
     expect(f.registry.tick).toHaveBeenCalledTimes(1);
   });

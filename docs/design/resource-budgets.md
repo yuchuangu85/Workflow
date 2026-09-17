@@ -3,7 +3,7 @@
 > 量化目标资源边界：日志/附件、源码索引、LLM 上下文、磁盘、内存、网络。分**硬限**（拒绝）与**软限**（告警/降级）两级。
 >
 > 文档类型：目标设计与实现边界并列说明。
-> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。N2 自动 Jira 附件下载已在流式传输时遵从 `attachmentBytesPerSecond`，并使用主进程生成的 canonical attachment inventory：单附件超过 100 MiB 显示警告，超过 500 MiB 需要对同一清单二次确认；确认前会重新读取 Jira 元数据，任意已选附件的 identity、filename、size、mimeType 或 created 发生变化都会重新请求首次确认。下载的网络与解压都先落到私有 staging；自动路径只将有界分析结果持久化，原始 artifact 不会再提交到可手动替换的 ticket 目录。每个成功 N2 artifact 会立即记录 canonical directory 与每个文件的 `dev`/`ino`/size/SHA-256 快照；N3 和恢复在同一可信读取边界重新核验目录、完整清单、文件 identity 与内容 hash。skip、abort、retry、终态失败和恢复阻断都会按该精确 identity 清理私有 staging；identity 漂移时不递归删除替换后的目录。N5 自动和手动路径都会解析运行时 `logBytes` / `logLines`：普通与 gzip 输入逐块扫描，soft limit 转为分段/首尾采样，配置的硬限拒绝；**Agent-visible** evidence 与可持久化 evidence 都只从默认总上限 256 KiB / 20,000 行（分段/采样标记计入上限）的 host-owned 保留表示重建，绝不重新读取原始日志。主/渲染进程 RSS watchdog 已接入：30 秒采样，soft/hard 变化生成调度告警，main soft/hard 首次进入时写本地 Node diagnostic report，main hard 水位阻断新的 queue.tick 准入，并向所有非终态 TaskRunner 发出节点边界 pause；运行中节点不会被强杀或提前释放并发槽，完成当前节点后持久化暂停。`attachmentBytesPerSecond` 已统一接入 TaskRunner 自动下载、ticket 直接下载的 aria2/内置流式路径和 JiraLogDownloader；其他非附件网络请求与 Renderer 虚拟化降级仍未完成。
+> 实现状态（2026-09-16）：根级 `budgets` Schema、类型与安全默认值已存在；主进程提供配置解析与预算评估，LLM dispatch 已强制执行模型上下文预算。N2 自动 Jira 附件下载已在流式传输时遵从 `attachmentBytesPerSecond`，并使用主进程生成的 canonical attachment inventory：单附件超过 100 MiB 显示警告，超过 500 MiB 需要对同一清单二次确认；确认前会重新读取 Jira 元数据，任意已选附件的 identity、filename、size、mimeType 或 created 发生变化都会重新请求首次确认。下载的网络与解压都先落到私有 staging；自动路径只将有界分析结果持久化，原始 artifact 不会再提交到可手动替换的 ticket 目录。每个成功 N2 artifact 会立即记录 canonical directory 与每个文件的 `dev`/`ino`/size/SHA-256 快照；N3 和恢复在同一可信读取边界重新核验目录、完整清单、文件 identity 与内容 hash。skip、abort、retry、终态失败和恢复阻断都会按该精确 identity 清理私有 staging；identity 漂移时不递归删除替换后的目录。N5 自动和手动路径都会解析运行时 `logBytes` / `logLines`：普通与 gzip 输入逐块扫描，soft limit 转为分段/首尾采样，配置的硬限拒绝；**Agent-visible** evidence 与可持久化 evidence 都只从默认总上限 256 KiB / 20,000 行（分段/采样标记计入上限）的 host-owned 保留表示重建，绝不重新读取原始日志。主/渲染进程 RSS watchdog 已接入：30 秒采样，soft/hard 变化生成调度告警，main soft/hard 首次进入时写本地 Node diagnostic report，main hard 水位阻断新的 queue.tick 准入，并向所有非终态 TaskRunner 发出节点边界 pause；运行中节点不会被强杀或提前释放并发槽，完成当前节点后持久化暂停。`attachmentBytesPerSecond` 已统一接入 TaskRunner 自动下载、ticket 直接下载的 aria2/内置流式路径和 JiraLogDownloader；Renderer 已订阅结构化 memory watermark，在主进程 hard 或 Renderer soft/hard 水位下将工单表和日志树 DOM 限制为前 100 行，并在 `ok` 恢复事件后自动恢复完整渲染；其他非附件网络请求仍未完成。
 > 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与 `packages/llm-client/src/context-budget.ts`。
 > 关联：主设计 N3/N4/N5、toolbox 契约 §1 截断、Agent 分册 §7.1、P1-6 §5、日志分册 §7
 
@@ -127,7 +127,7 @@ LLM Client 默认按 128k 模型窗口的 80% 限制输入，并可按 provider/
 
 - **当前事实**：根级 config Schema 已包含 `budgets`，类型和安全默认值随配置加载；未知预算名、危险形状、缺少必要行为以及不合法阈值会被拒绝。
 - **当前运行时**：app-main 解析预算并对已接入的 lifecycle/free-disk 与 LLM context 执行相应逻辑；源码索引保留其显式 Host 注入预算。
-- **尚未统一接入**：Renderer 虚拟化降级、非附件网络速率与所有磁盘对象的软硬限仍需要具体执行端口、用户提示和端到端验证；已存在 Schema 不是这些能力已完成的证据。
+- **尚未统一接入**：更完整的可滚动虚拟化、非附件网络速率与所有磁盘对象的软硬限仍需要具体执行端口、用户提示和端到端验证；已存在 Schema 不是这些能力已完成的证据。
 
 ---
 

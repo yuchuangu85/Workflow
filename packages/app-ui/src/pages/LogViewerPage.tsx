@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { useTranslation } from "react-i18next";
 import type { LogEntryView, LogQueryFilters, LogQueryResponse } from "@jira/shared-ipc";
 import type { IpcBridge } from "../bridge";
+import { limitForMemoryPressure } from "../memory-pressure";
 
 export type LogEntry = LogEntryView;
 type LogFilters = LogQueryFilters;
@@ -10,6 +11,7 @@ type LogQueryResult = LogQueryResponse;
 interface Props {
   bridge: IpcBridge;
   onOpenTask: (taskId: string) => void;
+  memoryDegraded?: boolean;
 }
 
 const LEVELS = ["trace", "debug", "info", "warn", "error", "fatal"] as const;
@@ -100,7 +102,7 @@ function formatBytes(value: number): string {
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function LogViewerPage({ bridge, onOpenTask }: Props): JSX.Element {
+export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Props): JSX.Element {
   const { t } = useTranslation();
   const [levels, setLevels] = useState<Set<string>>(new Set());
   const [kinds, setKinds] = useState<Set<"log" | "span">>(new Set(["log", "span"]));
@@ -178,7 +180,8 @@ export function LogViewerPage({ bridge, onOpenTask }: Props): JSX.Element {
     };
   }, [appliedFilters, bridge, t]);
 
-  const rows = useMemo(() => buildLogDisplayRows(entries), [entries]);
+  const allRows = useMemo(() => buildLogDisplayRows(entries), [entries]);
+  const rows = limitForMemoryPressure(allRows, memoryDegraded);
 
   const toggleLevel = (level: string): void => {
     setLevels((current) => {
@@ -280,6 +283,9 @@ export function LogViewerPage({ bridge, onOpenTask }: Props): JSX.Element {
       </div>
 
       {error && <p className="error-message">{error}</p>}
+      {memoryDegraded && allRows.length > rows.length ? (
+        <p className="settings-feedback" role="status">内存压力模式：当前仅渲染前 {rows.length} 条日志，共 {allRows.length} 条。</p>
+      ) : null}
       {rows.length === 0 && !loading ? (
         <div className="empty-state"><p>{t("暂无日志记录")}</p></div>
       ) : (

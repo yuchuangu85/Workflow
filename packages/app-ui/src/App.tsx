@@ -1,5 +1,5 @@
 // UI 壳（S15~S17）：全局布局 + 双域搜索 + 工单列表/详情 + 分析流程可视化 + MCP 管理页。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createBridge } from "./bridge";
 import type { IpcBridge } from "./bridge";
 import { AppLayout } from "./components/AppLayout";
@@ -15,6 +15,7 @@ import { TicketDetailPage } from "./pages/TicketDetailPage";
 import { TicketListPage } from "./pages/TicketListPage";
 import { useTranslation } from "react-i18next";
 import "./i18n";
+import { isMemoryDegradedAlert } from "./memory-pressure";
 
 export function App({ bridge: bridgeOverride }: { bridge?: IpcBridge } = {}): JSX.Element {
   return <AppContent bridgeOverride={bridgeOverride} />;
@@ -28,6 +29,12 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
   const [flowTaskId, setFlowTaskId] = useState<string | null>(null);
   const [settingsModule, setSettingsModule] = useState<"source" | undefined>(undefined);
   const [returnToFlowFromSettings, setReturnToFlowFromSettings] = useState(false);
+  const [memoryDegraded, setMemoryDegraded] = useState(false);
+
+  useEffect(() => bridge.on("scheduler.alert", (payload) => {
+    const degraded = isMemoryDegradedAlert(payload);
+    if (degraded !== null) setMemoryDegraded(degraded);
+  }), [bridge]);
   // 流程页/详情页的来源页：从任务中心进去再返回，要回任务中心而不是工单中心。
   const [origin, setOrigin] = useState("工单中心");
 
@@ -68,7 +75,7 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
        * 都是组件内部状态，一旦卸载就会被销毁，切回工单中心会变成空列表。
        */}
       <div hidden={page !== "工单中心"}>
-        <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} />
+        <TicketListPage bridge={bridge} onOpen={openTicket} onStartTask={openFlow} memoryDegraded={memoryDegraded} />
       </div>
       {page === "工单中心" ? null : page === "工单详情" ? (
         openKey && (
@@ -89,7 +96,7 @@ function AppContent({ bridgeOverride }: { bridgeOverride?: IpcBridge }): JSX.Ele
       ) : page === "历史归档" ? (
         <ArchivePage bridge={bridge} onOpenTicket={(key) => openTicket(key, "历史归档")} />
       ) : page === "日志查看" ? (
-        <LogViewerPage bridge={bridge} onOpenTask={(taskId) => openFlow(taskId, "日志查看")} />
+        <LogViewerPage bridge={bridge} memoryDegraded={memoryDegraded} onOpenTask={(taskId) => openFlow(taskId, "日志查看")} />
       ) : page === "MCP 管理" ? (
         <McpPage bridge={bridge} />
       ) : page === "Skill 管理" ? (
