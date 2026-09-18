@@ -637,6 +637,7 @@ export interface AttachmentDownloader {
     dir: string;
     filename: string;
     onProgress?: (p: { percent: number }) => void;
+    maxBytesPerSecond?: number;
   }): Promise<{ path: string }>;
 }
 
@@ -651,6 +652,8 @@ export interface DownloadHandlersDeps {
   aria2?: AttachmentDownloader;
   /** 下载落盘根目录解析器（缺省 ~/Downloads）。 */
   downloadRootResolver?: () => string;
+  /** Host-owned throughput ceiling shared by aria2 and builtin streaming downloads. */
+  maxBytesPerSecond?: () => number | undefined;
   /** 进度事件推送（task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
 }
@@ -681,13 +684,13 @@ export function createDownloadHandlers(deps: DownloadHandlersDeps) {
         : {
             engine: "builtin",
             aria2Available: false,
-            description: "内置内存下载（aria2 二进制不可用，大文件将占用较多内存）",
+            description: "内置有界流式下载（aria2 二进制不可用时仍按主机速率和大小上限落盘）",
           };
     },
     /**
      * 通用下载：直接吃任意 http(s) URL（如解析出的 log 地址），返回 jobId。
      * 进度经 task.progress 事件推送（phase: downloading/done/failed，percent 0~100，
-     * done 时 message 为落盘绝对路径）。aria2 可用走分片/续传，否则回退内存下载。
+     * done 时 message 为落盘绝对路径）。aria2 可用走分片/续传，否则回退有界流式下载。
      */
     start(payload: unknown): { jobId: string } {
       const p = (payload ?? {}) as {
@@ -732,19 +735,70 @@ export function createDownloadHandlers(deps: DownloadHandlersDeps) {
           emit("downloading", 0, "下载中");
           fs.mkdirSync(root, { recursive: true });
           const saved = path.join(root, filename);
+          const maxBytesPerSecond = deps.maxBytesPerSecond?.();
           if (aria2 && (await aria2.isAvailable())) {
             await aria2.download({
               url,
               headers,
               dir: root,
               filename,
+              ...(maxBytesPerSecond === undefined ? {} : { maxBytesPerSecond }),
               onProgress: ({ percent }) => emit("downloading", percent, "下载中"),
             });
           } else {
-            // 回退：整包读入内存后落盘（大文件有内存压力，仅在 aria2 不可用时使用）。
+            const maxBytes = 2 * 1024 * 1024 * 1024;
             const resp = await fetch(url, headers ? { headers } : undefined);
-            if (!resp.ok) throw new TypedError("E_SERVER", "下载失败 HTTP " + resp.status);
-            fs.writeFileSync(saved, Buffer.from(await resp.arrayBuffer()));
+            if (!resp.ok || !resp.body) {
+              await resp.body?.cancel().catch(() => undefined);
+              throw new TypedError("E_SERVER", "下载响应无效 HTTP " + resp.status);
+            }
+            const declaredLength = Number(resp.headers.get("content-length") ?? "");
+            if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+              await resp.body.cancel().catch(() => undefined);
+              throw new TypedError("E_PAYLOAD_TOO_LARGE", "下载超过 2 GiB 大小上限");
+            }
+            const temporary = path.join(
+              root,
+              `.download-${process.pid}-${randomUUID()}.part`,
+            );
+            const writer = fs.createWriteStream(temporary, { flags: "wx", mode: 0o600 });
+            const reader = resp.body.getReader();
+            const throttle = createTransferThrottle({ maxBytesPerSecond });
+            let total = 0;
+            try {
+              for (;;) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                total += chunk.value.byteLength;
+                if (total > maxBytes) {
+                  await reader.cancel();
+                  throw new TypedError("E_PAYLOAD_TOO_LARGE", "下载超过 2 GiB 大小上限");
+                }
+                await throttle(chunk.value.byteLength);
+                if (!writer.write(Buffer.from(chunk.value))) {
+                  await new Promise<void>((resolve, reject) => {
+                    writer.once("drain", resolve);
+                    writer.once("error", reject);
+                  });
+                }
+                const percent =
+                  Number.isFinite(declaredLength) && declaredLength > 0
+                    ? Math.min(100, Math.floor((total / declaredLength) * 100))
+                    : 0;
+                emit("downloading", percent, "下载中");
+              }
+              await new Promise<void>((resolve, reject) => {
+                writer.once("error", reject);
+                writer.end(resolve);
+              });
+              fs.renameSync(temporary, saved);
+            } catch (error) {
+              writer.destroy();
+              fs.rmSync(temporary, { force: true });
+              throw error;
+            } finally {
+              reader.releaseLock();
+            }
           }
           emit("done", 100, saved);
         } catch (err) {
@@ -3962,6 +4016,7 @@ export function registerIpcHandlers(
   // One source manager/index generation is shared by Settings IPC and Agent Toolbox reads.
   // This prevents a Toolbox call from observing a different repository snapshot than the UI.
   const sourceManager = new RepoManager({ reposRoot: paths.repos });
+  const sourceContextLinesBudget = () => dataLifecycle.budgetLimits("sourceContextLines").hardLimit;
   const sourceService = new SourceIndexService({
     manager: sourceManager,
     indexRoot: path.join(paths.root, "index"),
@@ -3982,6 +4037,7 @@ export function registerIpcHandlers(
     },
     // Registry carries this host-only scope; direct port calls remain denied by default.
     canReadDiff: (_input, context) => context.approvedTools?.includes("git.diff") === true,
+    maxSourceContextLines: sourceContextLinesBudget,
   });
   const repo = createRepoHandlers({
     configFile,
@@ -4119,6 +4175,7 @@ export function registerIpcHandlers(
     configFile,
     path.join(paths.root, "provider-profiles.json"),
   );
+  const toolResultTokensBudget = { get: undefined as (() => number | undefined) | undefined };
   const configuredToolLoop = createConfiguredAgentToolLoopFromFile(
     configFile,
     mcpVault,
@@ -4126,6 +4183,7 @@ export function registerIpcHandlers(
     {
       onLlmAudit: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
       onLlmUsage: (event) => audit.append({ actor: "system", action: "llm.usage", payload: event }),
+      maxToolResultTokens: () => toolResultTokensBudget.get?.(),
       jiraLogDownloader: effectiveJira
         ? new JiraLogDownloader({
             jira: effectiveJira,
@@ -4256,13 +4314,33 @@ export function registerIpcHandlers(
         }
       };
       for (const row of taskDao.lifecycleArtifactOutputs()) {
+        // A terminal task has already passed the TaskRunner cleanup boundary. If a crash
+        // happened after its terminal checkpoint was persisted, the leftover private artifact
+        // is orphaned and must not remain protected forever. Running/paused/queued tasks still
+        // need their exact artifact directory protected for recovery.
+        const terminal =
+          row.phase === "DONE" || row.phase === "FAILED" || row.queue_state === "ABORTED";
+        if (terminal) continue;
         try {
           const output = JSON.parse(row.output_json ?? "{}") as {
             _logArtifact?: { directory?: unknown };
           };
-          if (typeof output._logArtifact?.directory === "string")
-            protectedDirectories.add(path.resolve(output._logArtifact.directory));
-          else if (output._logArtifact !== undefined) protectAll();
+          if (typeof output._logArtifact?.directory === "string") {
+            const candidate = path.resolve(output._logArtifact.directory);
+            try {
+              const stat = fs.lstatSync(candidate);
+              if (stat.isSymbolicLink() || !stat.isDirectory()) {
+                protectAll();
+              } else {
+                // Canonicalize the persisted path before comparing it with the adapter scan.
+                // On macOS, for example, /var may resolve to /private/var; comparing only
+                // path.resolve() would silently turn a live task artifact into an orphan.
+                protectedDirectories.add(fs.realpathSync(candidate));
+              }
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") protectAll();
+            }
+          } else if (output._logArtifact !== undefined) protectAll();
         } catch {
           protectAll();
         }
@@ -4388,6 +4466,7 @@ export function registerIpcHandlers(
       sourceIndexLifecycle,
     ]),
   });
+  toolResultTokensBudget.get = () => dataLifecycle.budgetLimits("toolResultTokens").hardLimit;
   const repairWorkspace =
     options.repairWorkspace ?? new GitRepairWorkspace(path.join(paths.workspaces, "repairs"));
   const registry = new TaskRegistry(
@@ -4409,6 +4488,7 @@ export function registerIpcHandlers(
       attachmentArtifactRoot: attachmentRoot,
       attachmentDownloadBytesPerSecond: () =>
         dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
+      caseRecallTopK: () => dataLifecycle.budgetLimits("caseInjectionCount").hardLimit,
       attachmentDownloadBudget: (key, observedBytes) =>
         dataLifecycle.evaluateBudget(key, observedBytes),
       logAnalysisBudgetLimits: () => ({
@@ -4611,6 +4691,7 @@ export function registerIpcHandlers(
   const download = createDownloadHandlers({
     aria2,
     downloadRootResolver,
+    maxBytesPerSecond: () => dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
     onEvent: broadcast,
   });
   ipcMain.handle("download.engineStatus", () => download.engineStatus());

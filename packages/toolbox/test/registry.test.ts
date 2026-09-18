@@ -159,6 +159,26 @@ describe("ToolboxRegistry", () => {
     expect(JSON.stringify(audit.append.mock.calls)).not.toContain("never-audit");
   });
 
+  it("uses the host-owned result byte ceiling when truncating read results", async () => {
+    const fixture = ports();
+    fixture.ports.source.locate = async () => ({ data: { body: "x".repeat(200) } });
+    const store = { put: vi.fn(async () => ({ ref: "toolbox-result://budget" })) };
+    const registry = new ToolboxRegistry(fixture.ports, {
+      agentCategories: ["general"],
+      maxResultBytes: 64,
+      resultStore: store,
+    });
+    const result = await registry.execute(
+      call("source.locate", { query: "needle", kind: "symbol" }),
+      { runId: "run-budget" },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      output: { truncated: true, data: { resultRef: "toolbox-result://budget" } },
+    });
+    expect(store.put).toHaveBeenCalledTimes(1);
+  });
+
   it("maps bounded call timeouts to a retryable stable ToolResult", async () => {
     const fixture = ports();
     fixture.ports.jira.getIssue = async (_input, context) =>

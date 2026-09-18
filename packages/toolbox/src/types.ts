@@ -127,6 +127,8 @@ export interface ToolboxExecutionScope {
   approvedTools?: readonly ToolboxToolName[];
   audit?: ToolboxAuditSink;
   resultStore?: ToolboxResultStore;
+  /** Host-owned result byte ceiling, normally derived from toolResultTokens. */
+  maxResultBytes?: number;
 }
 
 export interface ToolboxToolDefinition {

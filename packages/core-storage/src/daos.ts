@@ -531,12 +531,16 @@ export class TaskDao {
       .all(limit) as unknown as TaskSessionRow[];
   }
 
-  lifecycleArtifactOutputs(): Array<Pick<TaskSessionRow, "id" | "output_json">> {
+  lifecycleArtifactOutputs(): Array<
+    Pick<TaskSessionRow, "id" | "phase" | "queue_state" | "output_json">
+  > {
     return this.db
       .prepare(
-        "SELECT id, output_json FROM task_session WHERE output_json LIKE '%_logArtifact%' ORDER BY id",
+        "SELECT id, phase, queue_state, output_json FROM task_session WHERE output_json LIKE '%_logArtifact%' ORDER BY id",
       )
-      .all() as unknown as Array<Pick<TaskSessionRow, "id" | "output_json">>;
+      .all() as unknown as Array<
+      Pick<TaskSessionRow, "id" | "phase" | "queue_state" | "output_json">
+    >;
   }
 }
 

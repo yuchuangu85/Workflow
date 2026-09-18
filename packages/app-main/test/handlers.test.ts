@@ -1078,7 +1078,9 @@ describe("download.start 通用 URL 下载", () => {
         dir: string;
         filename: string;
         onProgress?: (p: { percent: number }) => void;
+        maxBytesPerSecond?: number;
       }) => {
+        expect(req.maxBytesPerSecond).toBe(4096);
         req.onProgress?.({ percent: 55 });
         downloadedTo = path.join(req.dir, req.filename);
         return { path: downloadedTo };
@@ -1087,6 +1089,7 @@ describe("download.start 通用 URL 下载", () => {
     const h = createDownloadHandlers({
       aria2,
       downloadRootResolver: () => dlDir,
+      maxBytesPerSecond: () => 4096,
       onEvent: (_t, payload) => events.push(payload as ProgressEvt),
     });
     const { jobId } = h.start({ url: "https://logs.example.com/app/server-2026.log" });
@@ -1099,16 +1102,27 @@ describe("download.start 通用 URL 下载", () => {
     fs.rmSync(dlDir, { recursive: true, force: true });
   });
 
-  it("aria2 不可用时回退整包内存下载", async () => {
+  it("aria2 不可用时回退有界流式下载", async () => {
     const events: ProgressEvt[] = [];
     const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-gdl-"));
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () =>
-      new Response("log-bytes", { status: 200 })) as typeof globalThis.fetch;
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-length": "9" }),
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("log-bytes"));
+            controller.close();
+          },
+        }),
+      }) as Response) as typeof globalThis.fetch;
     try {
       const h = createDownloadHandlers({
         aria2: { isAvailable: async () => false, download: async () => ({ path: "" }) },
         downloadRootResolver: () => dlDir,
+        maxBytesPerSecond: () => 1024 * 1024 * 1024,
         onEvent: (_t, payload) => events.push(payload as ProgressEvt),
       });
       h.start({ url: "https://logs.example.com/a/b/trace.log" });

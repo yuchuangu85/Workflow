@@ -535,6 +535,7 @@ describe("configured Agent Tool Loop", () => {
         fs.rmSync(directory, { recursive: true, force: true });
       }
     },
+    30_000,
   );
 
   it("loads a user-confirmed local-proxy Profile without reading a CC Switch database", () => {

@@ -91,6 +91,7 @@ const workflow = {
 } as unknown as JiraWorkflowService;
 
 const routePreferenceCommits = vi.fn();
+let configuredCaseRecallTopK: number | undefined;
 
 const testAgentExecution: AgentExecutionService = {
   async route() {
@@ -276,6 +277,7 @@ const registry = new TaskRegistry(
     downloadRoot: path.join(dir, "downloads"),
     sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
     agentExecution: testAgentExecution,
+    caseRecallTopK: () => configuredCaseRecallTopK,
     repairWorkspace: testRepairWorkspace,
     validationCommands: () => [{ command: "test" }],
     validationRunner: testValidationRunner,
@@ -1189,6 +1191,21 @@ describe("TaskRunner（S17 全流程）", () => {
       true,
     );
     expect(events.some((e) => e.topic === "task.waiting_human")).toBe(true);
+  });
+
+  it("caseInjectionCount budget caps production case recall", async () => {
+    configuredCaseRecallTopK = 1;
+    const searchRanked = vi.spyOn(cases, "searchRanked");
+    try {
+      const runner = await registry.create("MX-CASE-BUDGET");
+      await skipLogsForSourceLocation(runner);
+      await waitFor(() => runner.state.phase === "PLAN_READY" && runner.pending?.gate === "G1");
+      expect(searchRanked).toHaveBeenCalledWith(expect.any(String), { topK: 1, threshold: 0.6 });
+      runner.abort("budget test complete");
+    } finally {
+      searchRanked.mockRestore();
+      configuredCaseRecallTopK = undefined;
+    }
   });
 
   it("G1 批准 → G2 → G3 → 验证 → G4 逐级推进", async () => {

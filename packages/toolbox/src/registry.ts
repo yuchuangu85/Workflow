@@ -270,9 +270,9 @@ function redact(value: unknown): Record<string, unknown> {
 function resultBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
-function preview(value: unknown): string {
+function preview(value: unknown, maxBytes: number): string {
   const text = JSON.stringify(value);
-  return Buffer.from(text, "utf8").subarray(0, MAX_RESULT_BYTES).toString("utf8");
+  return Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8");
 }
 function mapError(error: unknown): { code: ToolboxErrorCode; message: string } {
   const source = error as { code?: unknown; name?: unknown; message?: unknown };
@@ -452,7 +452,11 @@ export class ToolboxRegistry implements ToolLoopExecutor {
     let truncated = portResult.truncated === true;
     let nextCursor = portResult.nextCursor;
     let resultRef: string | undefined;
-    if (resultBytes(data) > MAX_RESULT_BYTES) {
+    const maxResultBytes =
+      this.scope.maxResultBytes === undefined
+        ? MAX_RESULT_BYTES
+        : Math.max(1, Math.floor(this.scope.maxResultBytes));
+    if (resultBytes(data) > maxResultBytes) {
       truncated = true;
       const stored = this.scope.resultStore
         ? await this.scope.resultStore.put({
@@ -463,7 +467,7 @@ export class ToolboxRegistry implements ToolLoopExecutor {
           })
         : undefined;
       resultRef = stored?.ref;
-      data = { preview: preview(data), ...(resultRef ? { resultRef } : {}) };
+      data = { preview: preview(data, maxResultBytes), ...(resultRef ? { resultRef } : {}) };
       nextCursor ??= resultRef;
     }
     const output: ToolResult<unknown> = {

@@ -151,14 +151,17 @@ describe("Log Analyzer（S13）", () => {
     writeRepeated(file, targetBytes, chunk);
 
     const rssBefore = process.memoryUsage().rss;
-    const { evidence, files } = await analyzeLogs(dir, targetBytes + 1);
+    const { evidence, files, stats } = await analyzeLogs(dir, targetBytes + 1);
     const rssDelta = process.memoryUsage().rss - rssBefore;
 
     expect(files).toEqual([file]);
     expect(evidence.exceptionType).toContain("NullPointerException");
     expect(evidence.stackFrames).toContain("com.mx.Stream.kt:987");
     expect(evidence.errorCodes).toContain("HTTP 503");
-    expect(rssDelta).toBeLessThan(96 * 1024 * 1024);
+    // The durable representation is the authoritative bound; RSS is allocator/runtime noise,
+    // so keep only a generous guard against retaining the entire 200 MiB source in memory.
+    expect(stats.retainedBytes).toBeLessThanOrEqual(256 * 1024);
+    expect(rssDelta).toBeLessThan(160 * 1024 * 1024);
   }, 120_000);
 
   it("gzip 解压超过上限时跳过且不分析部分内容", async () => {

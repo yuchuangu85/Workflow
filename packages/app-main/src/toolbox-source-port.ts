@@ -25,6 +25,8 @@ export interface ToolboxSourceAndGitPortOptions {
   service: SourceIndexService;
   allowRepository: (repoId: string) => void | Promise<void>;
   canReadDiff?: (input: PortInput, context: PortContext) => boolean | Promise<boolean>;
+  /** Host-owned source context line ceiling; undefined keeps the bounded default. */
+  maxSourceContextLines?: () => number | undefined;
 }
 
 function validation(message: string): never {
@@ -144,8 +146,14 @@ export function createToolboxSourceAndGitPorts({
   service,
   allowRepository,
   canReadDiff,
+  maxSourceContextLines,
 }: ToolboxSourceAndGitPortOptions): Pick<ToolboxPorts, "source" | "git"> {
   const repoDirectory = (repoId: string): string => manager.status(repoId).path;
+  const sourceContextLimit = (): number => {
+    const configured = maxSourceContextLines?.();
+    if (configured === undefined || !Number.isFinite(configured)) return MAX_SOURCE_LINES;
+    return Math.max(1, Math.min(MAX_SOURCE_LINES, Math.floor(configured)));
+  };
 
   return {
     source: {
@@ -180,9 +188,10 @@ export function createToolboxSourceAndGitPorts({
         const repoId = stringField(input, "repoId")!;
         const file = safePath(stringField(input, "path")!);
         const fromLine = integerField(input, "fromLine", 1);
-        const toLine = integerField(input, "toLine", fromLine + MAX_SOURCE_LINES - 1);
-        if (toLine < fromLine || toLine - fromLine + 1 > MAX_SOURCE_LINES) {
-          validation(`源码行窗不能超过 ${MAX_SOURCE_LINES} 行`);
+        const maxLines = sourceContextLimit();
+        const toLine = integerField(input, "toLine", fromLine + maxLines - 1);
+        if (toLine < fromLine || toLine - fromLine + 1 > maxLines) {
+          validation(`源码行窗不能超过 ${maxLines} 行`);
         }
         await authorize(repoId, context, allowRepository);
         const content = await manager.readFile(repoId, file);
@@ -266,7 +275,8 @@ export function createToolboxSourceAndGitPorts({
         const repoId = stringField(input, "repoId")!;
         const ref = safeRef(stringField(input, "ref")!);
         const file = safePath(stringField(input, "path")!);
-        const maxLines = integerField(input, "maxLines", DEFAULT_SHOW_LINES, MAX_SOURCE_LINES);
+        const requestedMaxLines = integerField(input, "maxLines", DEFAULT_SHOW_LINES, MAX_SOURCE_LINES);
+        const maxLines = Math.min(requestedMaxLines, sourceContextLimit());
         await authorize(repoId, context, allowRepository);
         const output = await gitRaw(repoDirectory(repoId), [
           "show",

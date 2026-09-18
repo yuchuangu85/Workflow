@@ -122,6 +122,8 @@ export interface ConfiguredAgentNativeTools {
   jiraLogDownloader?: NativeJiraLogDownloaderPort;
   onLlmAudit?: (event: LlmAuditEvent) => void;
   onLlmUsage?: (event: LlmUsageEvent) => void;
+  /** Host-owned maximum Toolbox result tokens for the current run. */
+  maxToolResultTokens?: () => number | undefined;
   /** Registered read-only Toolbox ports. Omitted only in explicitly constrained host assemblies. */
   toolbox?: { ports: ToolboxPorts; audit?: ToolboxAuditSink; resultStore?: ToolboxResultStore };
 }
@@ -195,6 +197,9 @@ export function createConfiguredAgentToolLoop(
             approvedTools: scope.approvedReadTools as ToolboxToolName[],
             audit: nativeTools.toolbox.audit,
             resultStore: nativeTools.toolbox.resultStore,
+            ...(nativeTools.maxToolResultTokens?.() === undefined
+              ? {}
+              : { maxResultBytes: Math.max(1, Math.floor(nativeTools.maxToolResultTokens()! * 4)) }),
           }),
           applicationSkills,
         );

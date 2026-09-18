@@ -35,8 +35,19 @@ echo "==> 构建 workspace…"
 
 # 3) 出包。electron-builder 首次会从 github 下载 Electron 二进制（需联网），
 #    缓存到 ~/Library/Caches/electron；已缓存则直接复用。
+#    在受限网络或离线验收中，可用 MX_ELECTRON_DIST 指向版本匹配的本地
+#    Electron dist 目录，避免把下载超时误判为产品打包失败。
 echo "==> electron-builder 出包（${TARGET}）…"
-(cd "$ROOT/packages/app-main" && "$PNPM" exec electron-builder "--$TARGET" --config electron-builder.yml)
+BUILDER_ARGS=("--${TARGET}" --config electron-builder.yml)
+if [ -n "${MX_ELECTRON_DIST:-}" ]; then
+  if [ ! -d "$MX_ELECTRON_DIST" ]; then
+    echo "MX_ELECTRON_DIST 不是目录：${MX_ELECTRON_DIST}" >&2
+    exit 1
+  fi
+  BUILDER_ARGS+=("--config.electronDist=${MX_ELECTRON_DIST}")
+  echo "使用本地 Electron dist：${MX_ELECTRON_DIST}"
+fi
+(cd "$ROOT/packages/app-main" && "$PNPM" exec electron-builder "${BUILDER_ARGS[@]}")
 
 # 4) 校验 aria2 二进制已解包进 app.asar.unpacked（asarUnpack: node_modules/@naria2/**）。
 #    只在 mac 上能直接查 .app 结构；win/linux 打印产物目录供人工确认。

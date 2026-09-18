@@ -32,7 +32,10 @@ beforeAll(() => {
 
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
-function fixture(options: { canReadDiff?: (input: Record<string, unknown>, ctx: ReturnType<typeof context>) => boolean } = {}) {
+function fixture(options: {
+  canReadDiff?: (input: Record<string, unknown>, ctx: ReturnType<typeof context>) => boolean;
+  maxSourceContextLines?: () => number | undefined;
+} = {}) {
   const locate = vi.fn(async (): Promise<Suspect[]> => []);
   const blame = vi.fn(async () => ({
     hash: git("rev-parse", "HEAD"),
@@ -58,6 +61,7 @@ function fixture(options: { canReadDiff?: (input: Record<string, unknown>, ctx: 
       service,
       allowRepository,
       ...(options.canReadDiff ? { canReadDiff: options.canReadDiff } : {}),
+      ...(options.maxSourceContextLines ? { maxSourceContextLines: options.maxSourceContextLines } : {}),
     }),
   };
 }
@@ -86,6 +90,19 @@ describe("createToolboxSourceAndGitPorts", () => {
     await expect(
       ports.source.readFile({ repoId: "repo-1", path: "src/sample.ts", fromLine: 1, toLine: 201 }, context()),
     ).rejects.toMatchObject({ code: "E_VALIDATION" });
+  });
+
+  it("applies the host-owned sourceContextLines hard budget to read and show", async () => {
+    const { ports } = fixture({ maxSourceContextLines: () => 2 });
+    await expect(
+      ports.source.readFile({ repoId: "repo-1", path: "src/sample.ts", fromLine: 1, toLine: 3 }, context()),
+    ).rejects.toMatchObject({ code: "E_VALIDATION" });
+    const shown = await ports.git.show(
+      { repoId: "repo-1", ref: "HEAD", path: "src/sample.ts", maxLines: 5 },
+      context(),
+    );
+    expect(shown.data.lines).toHaveLength(2);
+    expect(shown.truncated).toBe(true);
   });
 
   it("maps bounded locate inputs and filters symbol definitions by signature kind", async () => {

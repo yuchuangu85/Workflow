@@ -534,6 +534,8 @@ export interface TaskRuntimeDeps {
   attachmentArtifactRoot?: string;
   /** Returns the active automatic attachment throughput ceiling, if configured. */
   attachmentDownloadBytesPerSecond?: () => number | undefined;
+  /** Returns the active maximum number of cases injected into an agent run. */
+  caseRecallTopK?: () => number | undefined;
   /** Evaluates the current configured attachment-size admission budget in the host process. */
   attachmentDownloadBudget?: (
     key: AttachmentBudgetKey,
@@ -1208,8 +1210,23 @@ export class TaskRunner {
       outcome: string;
       routeDecision: Record<string, unknown>;
     }> = [];
+    const configuredTopK = this.deps.caseRecallTopK?.();
+    const topK =
+      configuredTopK === undefined
+        ? CASE_RECALL_TOP_K
+        : Math.max(0, Math.min(CASE_RECALL_TOP_K, Math.floor(configuredTopK)));
+    if (topK === 0) {
+      this.output.caseMemory = [];
+      this.deps.audit.append({
+        actor: "system",
+        action: "case.recall_skipped",
+        taskId: this.state.id,
+        payload: { reason: "case_injection_budget" },
+      });
+      return [];
+    }
     for (const item of this.deps.cases.searchRanked(query, {
-      topK: CASE_RECALL_TOP_K,
+      topK,
       threshold: CASE_RECALL_THRESHOLD,
     })) {
       const safe = sanitizeRecalledCase(item);

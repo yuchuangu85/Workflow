@@ -19,7 +19,13 @@ interface ProtocolVersionResponse {
 }
 
 interface PreloadBridge {
-  invoke(channel: "protocol.version", payload: Record<string, never>): Promise<unknown>;
+  invoke(
+    channel:
+      | "protocol.version"
+      | "dataLifecycle.storageSummary"
+      | "dataLifecycle.manualCleanup.preview",
+    payload: Record<string, never>,
+  ): Promise<unknown>;
 }
 
 function newestSourceMtime(directory: string): number {
@@ -125,10 +131,68 @@ async function run(): Promise<void> {
     assert.ok(Number.isFinite(protocol.meta.ts));
     assert.deepEqual(protocol.data, { transport: "electron", version: "v1" });
 
+    const lifecycle = (await page.evaluate(async (): Promise<unknown> => {
+      const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
+      if (!bridge) throw new Error("typed preload bridge is unavailable");
+      const storageSummary = await bridge.invoke("dataLifecycle.storageSummary", {});
+      const manualCleanupPreview = await bridge.invoke("dataLifecycle.manualCleanup.preview", {});
+      if (
+        !storageSummary ||
+        typeof storageSummary !== "object" ||
+        Array.isArray(storageSummary) ||
+        (storageSummary as { kind?: unknown }).kind !== "res" ||
+        (storageSummary as { ok?: unknown }).ok !== true ||
+        !manualCleanupPreview ||
+        typeof manualCleanupPreview !== "object" ||
+        Array.isArray(manualCleanupPreview) ||
+        (manualCleanupPreview as { kind?: unknown }).kind !== "res" ||
+        (manualCleanupPreview as { ok?: unknown }).ok !== true
+      ) {
+        throw new Error("data lifecycle IPC response envelope is invalid");
+      }
+      return {
+        storageSummary: (storageSummary as { data?: unknown }).data,
+        manualCleanupPreview: (manualCleanupPreview as { data?: unknown }).data,
+      };
+    })) as {
+      storageSummary: {
+        categories?: unknown[];
+        totals?: { itemCount?: unknown; totalBytes?: unknown };
+      };
+      manualCleanupPreview: { inventory?: unknown[]; inventoryDigest?: unknown };
+    };
+    assert.ok(Array.isArray(lifecycle.storageSummary.categories));
+    assert.equal(typeof lifecycle.storageSummary.totals?.itemCount, "number");
+    assert.equal(typeof lifecycle.storageSummary.totals?.totalBytes, "number");
+    assert.ok(Array.isArray(lifecycle.manualCleanupPreview.inventory));
+    assert.match(String(lifecycle.manualCleanupPreview.inventoryDigest), /^[a-f0-9]{64}$/);
+
     const settings = page.getByRole("button", { name: "设置", exact: true });
     await settings.click();
     await page.getByRole("heading", { name: "设置", exact: true }).waitFor({ state: "visible" });
+    await page.locator("button.settings-module-button").filter({ hasText: "数据与隐私" }).click();
+    await page.getByRole("heading", { name: "本地存储用量", exact: true }).waitFor({
+      state: "visible",
+    });
+    await page.getByRole("heading", { name: "应用托管数据清理", exact: true }).waitFor({
+      state: "visible",
+    });
     assert.equal(await settings.getAttribute("aria-pressed"), "true");
+
+    for (const [navigation, heading] of [
+      ["任务中心", "任务中心"],
+      ["历史归档", "历史归档"],
+      ["日志查看", "日志查看"],
+      ["MCP 管理", "MCP 管理"],
+      ["Skill 管理", "Skill 管理"],
+      ["Agent 管理", "Agent 管理"],
+    ] as const) {
+      await page.getByRole("button", { name: navigation, exact: true }).click();
+      await page.getByRole("heading", { name: heading, exact: true }).waitFor({
+        state: "visible",
+        timeout: 45_000,
+      });
+    }
 
     console.log("Electron production renderer smoke passed");
   } catch (error) {

@@ -145,6 +145,31 @@ describe("aggregate lifecycle adapters", () => {
     expect(serialized).not.toMatch(/private-config|private-url|config\.json|mcp-servers/);
   });
 
+  it("keeps terminal cleanup decisions separate from active task protection", async () => {
+    const root = temporaryRoot("workflow-attachment-terminal-boundary-");
+    const active = path.join(root, "jira-log-download-active");
+    const terminal = path.join(root, "jira-log-download-terminal");
+    fs.mkdirSync(active, { mode: 0o700 });
+    fs.mkdirSync(terminal, { mode: 0o700 });
+    fs.writeFileSync(path.join(active, "active.log"), "active");
+    fs.writeFileSync(path.join(terminal, "terminal.log"), "terminal");
+
+    let activeTask = true;
+    const adapter = createAttachmentLifecycleAdapter({
+      root,
+      receiptRoot: temporaryRoot("workflow-attachment-terminal-receipts-"),
+      protectedDirectories: () =>
+        activeTask ? new Set([fs.realpathSync(active)]) : new Set<string>(),
+    });
+    const { lifecycle } = runtime([adapter]);
+    expect((await lifecycle.manualCleanupPreview()).inventory).toHaveLength(1);
+
+    activeTask = false;
+    const preview = await lifecycle.manualCleanupPreview();
+    expect(preview.inventory).toHaveLength(2);
+    expect(preview.inventory.every((candidate) => candidate.kind === "attachments")).toBe(true);
+  });
+
   it("cleans only orphan attachment artifacts and preserves task-referenced directories", async () => {
     const root = temporaryRoot("workflow-attachment-cleanup-");
     const active = path.join(root, "jira-log-download-active");

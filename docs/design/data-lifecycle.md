@@ -3,7 +3,7 @@
 > 定义全部本地数据的保留期与清理机制。原则：**用户数据（报告/审计/案例）默认不自动删；技术数据（日志/临时工作区）自动清理**；删除需确认；提供一键彻底清除。
 >
 > 文档类型：目标设计与当前安全实现边界。
-> 实现状态（2026-09-17）：`dataLifecycle` 配置、调度接线、工作区待清理计划和设置页的 aggregate-only 存储用量视图已实现；计划必须经用户对 exact inventory 确认后才删除。全对象生命周期 adapter 与逐类清理入口尚未完成，目标表中的其余保留期不是当前运行时保证。
+> 实现状态（2026-09-18）：`dataLifecycle` 配置、调度接线、工作区待清理计划、aggregate-only 存储用量视图，以及 logs、cases、tickets、audit、preferences、attachments、source-index 等生命周期 adapter 已接入主进程。通用清理保持 inventory-only / fail-closed 边界，数据与隐私页提供 opaque-handle exact inventory、按类别选择和确认入口；剩余附件生命周期扩展、完整端到端/生产资格验证和目标表中未接入的自动保留期仍未完成。
 > 验证依据：`packages/core-config/schema/config.schema.json`、`packages/app-main/src/data-lifecycle-runtime.ts` 与其集成测试。
 > 关联：日志分册 §7、P2-12 案例治理、P3-16 升级备份、P1-8 调度器
 
@@ -68,7 +68,7 @@
 
 - 根级 config Schema 已提供 `dataLifecycle`：`autoCleanup`、`workspaceRetentionDays`、`backupsKeep` 与 `eraseConfirmationPhrase`；类型、默认值和危险形状校验已接入。日志由同一运行时读取 `logging.retentionDays` / `logging.maxDirMb`。
 - 运行时会为 logs、workspace、backups 和 tickets 构造当前 policy；`autoCleanup` 不是绕过 workspace/case 显式确认的删除开关。
-- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；cases 通用 adapter 当前仅提供 inventory aggregate、稳定 generation digest 与 serialized logical-byte estimate，不提供 erase。generic selected erasure 只要选择任一 cases aggregate（包括 preview 会排除的 protected 分组），以及 generic erase-all 只要完整 inventory 中存在任一 cases resource，都会在 plan、journal、backup、audit、erase 之前 fail closed；删除仍由 `case.cleanup` 独占。设置页已有 aggregate-only 容量视图，以及 diagnostics / repository-clones / 默认 reports root / source-index 的主机原生确认式手动清理。source-index 明确为可重建免备份且大小未知；tickets、audit、preferences 已完成 inventory-only adapter，任何包含 inventory-only owner 的 selected/all generic erasure 都在 plan 和副作用前整体拒绝。attachments 已完成应用自有私有 artifact inventory 与 orphan exact cleanup；仍缺 task-referenced attachments 的终态协调，以及 tickets / audit / preferences 的 destructive bridge 与逐类清理入口。
+- logs 已接入托管文件 retention，workspace 与 cases 各自有确认式清理流程；cases 通过专用 `case.cleanup` 完成完整备份、exact plan、确认和删除，generic selected/erase-all 对 cases protected 分组保持 fail closed。设置页已有 aggregate-only 容量视图，以及 diagnostics / repository-clones / 默认 reports root / source-index / attachments / tickets / audit / preferences 的 opaque-handle exact inventory 预览、按类别选择和主机侧确认式清理入口；source-index 明确为可重建免备份且大小未知，用户手动下载目录不进入 attachments inventory。attachments 仅保护运行中、排队中、暂停中的 task-referenced artifact；DONE、FAILED 或 ABORTED 的残留 artifact 可进入 orphan exact cleanup。
 
 ---
 
@@ -82,7 +82,7 @@
 - [x] 「抹除所有数据」已有预览、主进程确认短语、审计、持久化 journal 和失败恢复；未把本地测试当作生产恢复演练。
 - [x] 存储管理页提供不泄露资源身份或路径的聚合体积视图。
 - [x] 应用托管 diagnostics / repository-clones / 默认 reports root 提供 opaque-handle 的选择性清理；Renderer 请求确认后，主进程从 fresh inventory 重建 path-free aggregate 并请求主机原生授权，确认前备份，确认时重验绑定 generation fingerprint / root identity 的 inventory、路径边界、符号链接根/树和 canonical target；外部 reports root 不在 inventory 中。
-- [ ] attachments、audit、tickets、preferences 等对象逐类清理可用，并在删除前提供 exact-inventory 预览与确认；source-index 通用 adapter 与 tickets / audit / preferences inventory-only adapter 已完成。
+- [x] attachments、audit、tickets、preferences 等对象通过统一 opaque-handle 入口按类别选择清理，并在删除前提供 exact-inventory 预览与确认；source-index 通用 adapter 与 tickets / audit / preferences inventory/erasure adapter 已完成。
 
 ---
 

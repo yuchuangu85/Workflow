@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { workspacePaths } from "@jira/core-config";
-import { AuditWriter, openDatabase, TicketDao } from "@jira/core-storage";
+import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import { registerIpcHandlers } from "../src/handlers";
 import type { IpcMainHandlePort } from "../src/ipc-security";
 
@@ -53,6 +53,39 @@ describe("production aggregate lifecycle registration", () => {
       action: "private.audit",
       payload: { private: "payload" },
     });
+    const attachmentRoot = path.join(paths.root, "attachments");
+    const activeArtifact = path.join(attachmentRoot, "jira-log-download-active");
+    const terminalArtifact = path.join(attachmentRoot, "jira-log-download-terminal");
+    fs.mkdirSync(activeArtifact, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(terminalArtifact, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(activeArtifact, "active.log"), "active");
+    fs.writeFileSync(path.join(terminalArtifact, "terminal.log"), "terminal");
+    const tasks = new TaskDao(db);
+    const taskBase = {
+      ticket_key: "MX-PRIVATE",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 0,
+      pending_json: null,
+      last_error: null,
+      created_at: "2026-09-17T00:00:00.000Z",
+      updated_at: "2026-09-17T00:00:00.000Z",
+    };
+    tasks.upsert({
+      ...taskBase,
+      id: "task-active-artifact",
+      phase: "ANALYZING",
+      queue_state: "RUNNING",
+      output_json: JSON.stringify({ _logArtifact: { directory: activeArtifact } }),
+    });
+    tasks.upsert({
+      ...taskBase,
+      id: "task-terminal-artifact",
+      phase: "DONE",
+      queue_state: "RUNNING",
+      output_json: JSON.stringify({ _logArtifact: { directory: terminalArtifact } }),
+    });
     db.close();
     process.env.MX_AGENT_HOME = home;
 
@@ -81,6 +114,13 @@ describe("production aggregate lifecycle registration", () => {
     expect(JSON.stringify(summary)).not.toMatch(
       /MX-PRIVATE|private ticket|private description|private\.audit|private.*payload|mcp-servers/,
     );
+
+    const cleanup = (await registered.get("dataLifecycle.manualCleanup.preview")?.({}, {})) as {
+      inventory: Array<{ kind: string; handle: string }>;
+    };
+    expect(cleanup.inventory.filter((item) => item.kind === "attachments")).toHaveLength(1);
+    expect(fs.existsSync(activeArtifact)).toBe(true);
+    expect(fs.existsSync(terminalArtifact)).toBe(true);
 
     await application.close();
   });

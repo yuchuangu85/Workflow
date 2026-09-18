@@ -165,6 +165,18 @@ describe("设置 > 数据与隐私 > 应用托管数据清理", () => {
     await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === "dataLifecycle.manualCleanup.preview")).toHaveLength(2));
   });
 
+  it("支持按资源类别一次选择全部候选项", async () => {
+    renderCleanup(baseInvoke());
+
+    const candidates = await screen.findByRole("list", { name: "应用托管数据清理候选项" });
+    fireEvent.click(screen.getByRole("button", { name: "选择全部仓库副本" }));
+
+    expect(
+      (within(candidates).getByLabelText("仓库副本 — 2.0 KB（创建恢复备份）") as HTMLInputElement).checked,
+    ).toBe(true);
+    expect((screen.getByRole("button", { name: "确认清理已选 1 项" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("选中报告时提示其不是可重建缓存", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const invoke = vi.fn(async (channel: string, payload: unknown) => {
@@ -185,7 +197,7 @@ describe("设置 > 数据与隐私 > 应用托管数据清理", () => {
     });
     renderCleanup(invoke);
 
-    expect(await screen.findByText("报告等文件资源清理前会创建恢复备份；源码索引可重建且免备份。体积仅为清单估计，不承诺释放等量磁盘空间。")).toBeTruthy();
+    expect(await screen.findByText("报告、审计、工单和偏好等文件或数据库资源清理前会创建恢复备份；源码索引和自动下载附件可重建且免备份。体积仅为清单估计，不承诺释放等量磁盘空间。")).toBeTruthy();
     const candidates = screen.getByRole("list", { name: "应用托管数据清理候选项" });
     fireEvent.click(within(candidates).getByLabelText("报告 — 1.0 KB（创建恢复备份）（最近更新 2026-09-16）"));
     fireEvent.click(screen.getByRole("button", { name: "确认清理已选 1 项" }));

@@ -6,6 +6,7 @@ import type {
   CaseCleanupPlanView,
   CaseCleanupPreviewResponse,
   DataLifecycleManualCleanupConfirmation,
+  DataLifecycleManualCleanupKind,
   DataLifecycleManualCleanupPreview,
   DataLifecycleStorageByteEstimateBasis,
   DataLifecycleStorageKind,
@@ -627,6 +628,22 @@ export function SettingsPage({
       const next = new Set(current);
       if (next.has(handle)) next.delete(handle);
       else next.add(handle);
+      return next;
+    });
+  };
+
+  const toggleManualCleanupKind = (kind: DataLifecycleManualCleanupKind): void => {
+    if (!manualCleanupPreview) return;
+    const handles = manualCleanupPreview.inventory
+      .filter((item) => item.kind === kind)
+      .map((item) => item.handle);
+    setManualCleanupSelection((current) => {
+      const next = new Set(current);
+      const allSelected = handles.every((handle) => next.has(handle));
+      for (const handle of handles) {
+        if (allSelected) next.delete(handle);
+        else next.add(handle);
+      }
       return next;
     });
   };
@@ -1352,7 +1369,24 @@ export function SettingsPage({
                   可选 {manualCleanupPreview.candidateCount} 项；已知文件体积估计 {formatLogSize(manualCleanupPreview.totalBytes)}；
                   {manualCleanupPreview.inventory.filter((item) => item.byteEstimateBasis === "unknown").length} 项大小未知。
                 </p>
-                <p className="muted">报告等文件资源清理前会创建恢复备份；源码索引可重建且免备份。体积仅为清单估计，不承诺释放等量磁盘空间。</p>
+                <p className="muted">报告、审计、工单和偏好等文件或数据库资源清理前会创建恢复备份；源码索引和自动下载附件可重建且免备份。体积仅为清单估计，不承诺释放等量磁盘空间。</p>
+                <div className="settings-actions" aria-label="按类别选择清理项">
+                  {[...new Set(manualCleanupPreview.inventory.map((item) => item.kind))].map((kind) => {
+                    const candidates = manualCleanupPreview.inventory.filter((item) => item.kind === kind);
+                    const selected = candidates.filter((item) => manualCleanupSelection.has(item.handle)).length;
+                    const allSelected = selected === candidates.length;
+                    return (
+                      <button
+                        type="button"
+                        key={kind}
+                        aria-label={`${allSelected ? "取消选择" : "选择全部"}${STORAGE_KIND_LABELS[kind]}`}
+                        onClick={() => toggleManualCleanupKind(kind)}
+                      >
+                        {allSelected ? "取消选择" : "选择全部"}{STORAGE_KIND_LABELS[kind]}（{candidates.length}）
+                      </button>
+                    );
+                  })}
+                </div>
                 <ul aria-label="应用托管数据清理候选项">{manualCleanupPreview.inventory.map((item) => (
                   <li key={item.handle}><label><input type="checkbox" checked={manualCleanupSelection.has(item.handle)} onChange={() => toggleManualCleanupSelection(item.handle)} />{STORAGE_KIND_LABELS[item.kind]} — {item.byteEstimateBasis === "unknown" ? "大小未知" : formatLogSize(item.bytes)}（{item.recovery === "backup" ? "创建恢复备份" : "可重建，免备份"}）{item.kind === "reports" ? `（最近更新 ${(item.lastAccessedAt ?? item.createdAt).slice(0, 10)}）` : ""}</label></li>
                 ))}</ul>

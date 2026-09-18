@@ -43,6 +43,65 @@ afterEach(() => {
 });
 
 describe("logical lifecycle inventories", () => {
+  it("returns lifecycle artifact checkpoints with task terminal state", () => {
+    const db = database();
+    const tasks = new TaskDao(db);
+    new TicketDao(db).upsert(ticket("MX-ARTIFACT", "2026-09-18T00:00:00.000Z"));
+    const base = {
+      ticket_key: "MX-ARTIFACT",
+      workspace: null,
+      source_repos: "[]",
+      branch: null,
+      node_index: 0,
+      pending_json: null,
+      last_error: null,
+      created_at: "2026-09-18T00:00:00.000Z",
+      updated_at: "2026-09-18T00:00:00.000Z",
+    };
+    tasks.upsert({
+      ...base,
+      id: "artifact-running",
+      phase: "ANALYZING",
+      queue_state: "RUNNING",
+      output_json: JSON.stringify({ _logArtifact: { directory: "/private/running" } }),
+    });
+    tasks.upsert({
+      ...base,
+      id: "artifact-done",
+      phase: "DONE",
+      queue_state: "RUNNING",
+      output_json: JSON.stringify({ _logArtifact: { directory: "/private/done" } }),
+    });
+    tasks.upsert({
+      ...base,
+      id: "artifact-aborted",
+      phase: "ANALYZING",
+      queue_state: "ABORTED",
+      output_json: JSON.stringify({ _logArtifact: { directory: "/private/aborted" } }),
+    });
+
+    expect(tasks.lifecycleArtifactOutputs()).toEqual([
+      {
+        id: "artifact-aborted",
+        phase: "ANALYZING",
+        queue_state: "ABORTED",
+        output_json: JSON.stringify({ _logArtifact: { directory: "/private/aborted" } }),
+      },
+      {
+        id: "artifact-done",
+        phase: "DONE",
+        queue_state: "RUNNING",
+        output_json: JSON.stringify({ _logArtifact: { directory: "/private/done" } }),
+      },
+      {
+        id: "artifact-running",
+        phase: "ANALYZING",
+        queue_state: "RUNNING",
+        output_json: JSON.stringify({ _logArtifact: { directory: "/private/running" } }),
+      },
+    ]);
+  });
+
   it("summarizes tickets without returning ticket identity or content", async () => {
     const tickets = new TicketDao(database());
     tickets.upsert(ticket("MX-PRIVATE-1", "2026-09-01T00:00:00.000Z"));

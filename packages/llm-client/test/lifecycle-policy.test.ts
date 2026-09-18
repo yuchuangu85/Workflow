@@ -259,7 +259,9 @@ describe.each<TurnKind>(["chat", "tool"])("%s retry and fallback policy", (kind)
       fallback: { enabled: true, providerIds: ["fallback"], requireExplicitApproval: true },
     });
 
-    const result = await invocation(kind, client, { timeoutMs: 20, retries: 1 });
+    // Keep enough headroom for a loaded CI/event-loop while still forcing the first
+    // intentionally unresponsive request to time out.
+    const result = await invocation(kind, client, { timeoutMs: 100, retries: 1 });
 
     expect(result).toMatchObject({ providerId: "primary", fallbackUsed: [] });
     expect(requestCount("/timeout-retry")).toBe(2);
