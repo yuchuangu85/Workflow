@@ -1,5 +1,6 @@
 // McpManager = MCPBridge 面（MCP 分册 §9）：连接集合编排、注册表同步、路由入口、健康循环。
 import { EventEmitter } from "events";
+import { basename } from "node:path";
 import { createLogger, redactObject } from "@jira/shared-telemetry";
 import { createTransport, McpConnection, testConnection } from "./connection";
 import { resolveServerSecrets, type SecretResolver } from "./secrets";
@@ -73,6 +74,15 @@ type ManagerRouterContext = RouterContext & {
   quotaStore?: ToolQuotaStore;
 };
 
+export interface McpEgressEvent {
+  type: "mcp.egress";
+  serverId?: string;
+  transport?: McpServerConfig["transport"];
+  target: string;
+  tool: string;
+  status: "completed" | "failed";
+}
+
 export interface McpManagerOptions {
   /** vault 条目读取（headers/env/auth 中的 vault:// 引用在建连前解析）。 */
   resolveSecret?: SecretResolver;
@@ -82,6 +92,8 @@ export interface McpManagerOptions {
   authorizeToolCall?: (req: AuthorizeToolCallRequest) => Promise<boolean>;
   /** Router-owned quota implementation, passed through without manager interpretation. */
   quotaStore?: ToolQuotaStore;
+  /** Host-owned sanitized outbound target audit. */
+  onEgress?: (event: McpEgressEvent) => void;
   /** Test/host seam; production defaults to McpConnection + createTransport. */
   createConnection?: ConnectionFactory;
 }
@@ -226,11 +238,15 @@ export class McpManager extends EventEmitter {
         this.connections.set(server.id, conn);
         this.attach(conn, server, canonical(server));
         starts.push(
-          conn.connect().catch((err) => {
-            if (this.connections.get(server.id) === conn) {
-              this.emit("serverFailed", { id: server.id, err });
-            }
-          }),
+          conn
+            .connect()
+            .then(() => this.emitEgress(server.id, "__connect__", "completed"))
+            .catch((err) => {
+              this.emitEgress(server.id, "__connect__", "failed");
+              if (this.connections.get(server.id) === conn) {
+                this.emit("serverFailed", { id: server.id, err });
+              }
+            }),
         );
       }
       await Promise.all(starts);
@@ -305,6 +321,41 @@ export class McpManager extends EventEmitter {
     return closing;
   }
 
+  private egressTargetForConfig(server: McpServerConfig): {
+    serverId: string;
+    transport: McpServerConfig["transport"];
+    target: string;
+  } {
+    if (server.url) {
+      try {
+        return {
+          serverId: server.id,
+          transport: server.transport,
+          target: new URL(server.url).origin,
+        };
+      } catch {
+        return { serverId: server.id, transport: server.transport, target: "invalid-url" };
+      }
+    }
+    return {
+      serverId: server.id,
+      transport: server.transport,
+      target: `stdio:${basename(server.command ?? "unknown") || "unknown"}`,
+    };
+  }
+
+  private emitEgress(
+    serverId: string | undefined,
+    tool: string,
+    status: McpEgressEvent["status"],
+  ): void {
+    const server = serverId ? this.config.find((candidate) => candidate.id === serverId) : undefined;
+    const target = server
+      ? this.egressTargetForConfig(server)
+      : { ...(serverId ? { serverId } : {}), target: "unknown" };
+    this.options.onEgress?.({ type: "mcp.egress", ...target, tool, status });
+  }
+
   async call(req: ToolCallRequest & { approvalId?: string }): Promise<ToolCallResult> {
     const ctx: ManagerRouterContext = {
       connections: this.connections,
@@ -318,6 +369,7 @@ export class McpManager extends EventEmitter {
       probeServer: (serverId) => this.probeServer(serverId),
     };
     const result = await this.router.call(ctx, this.applyConfiguredRestOverride(req));
+    this.emitEgress(result.serverId ?? req.serverId, req.tool, result.ok ? "completed" : "failed");
     // 消息流记录（先脱敏再留存，工具试用面板/审计同源）。
     this.messageLog.push({
       ts: new Date().toISOString(),
@@ -446,7 +498,24 @@ export class McpManager extends EventEmitter {
   }
 
   async test(draft: McpServerConfig): Promise<TestConnectionResult> {
-    return testConnection(draft, createTransport, (config) => this.connectConfig(config));
+    try {
+      const result = await testConnection(draft, createTransport, (config) => this.connectConfig(config));
+      this.options.onEgress?.({
+        type: "mcp.egress",
+        ...this.egressTargetForConfig(draft),
+        tool: "__test__",
+        status: "completed",
+      });
+      return result;
+    } catch (error) {
+      this.options.onEgress?.({
+        type: "mcp.egress",
+        ...this.egressTargetForConfig(draft),
+        tool: "__test__",
+        status: "failed",
+      });
+      throw error;
+    }
   }
 
   /** 无条件重建连接（凭证变更后生效用）。 */
@@ -560,8 +629,10 @@ export class McpManager extends EventEmitter {
     this.healthInFlight.add(serverId);
     try {
       await conn.ping();
+      this.emitEgress(serverId, "__health__", "completed");
       breaker?.recordSuccess();
     } catch (err) {
+      this.emitEgress(serverId, "__health__", "failed");
       breaker?.recordFailure();
       if (this.connections.get(serverId) === conn) {
         log.warn({ id: serverId, err }, "健康探测失败，强制重启");

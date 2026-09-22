@@ -19,6 +19,7 @@ import {
   FileVault,
   SkillRootStore,
   workspacePaths,
+  projectConfigFile,
   nativeProviderProfiles,
   ProviderProfileStore,
 } from "@jira/core-config";
@@ -125,6 +126,7 @@ import {
   createTicketLifecycleAdapter,
 } from "./data-lifecycle-runtime";
 import { readAppConfig, updateAppConfig } from "./app-config-store";
+import { createConfigHandlers } from "./config-handlers";
 import { writeStoredZip } from "./diagnostic-archive";
 import {
   createUpgradeIpcHandlers,
@@ -626,6 +628,8 @@ export interface TicketHandlersDeps {
   attachmentDownloadBytesPerSecond?: () => number | undefined;
   /** 事件推送（ticket.pulled / task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
+  /** Host-owned sanitized direct attachment target audit. */
+  onEgress?: (event: { type: "download.egress"; target: string; method: "GET"; path: string }) => void;
 }
 
 /** aria2 下载器最小契约（供 handler 依赖注入与单测替身）。 */
@@ -656,6 +660,8 @@ export interface DownloadHandlersDeps {
   maxBytesPerSecond?: () => number | undefined;
   /** 进度事件推送（task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
+  /** Host-owned sanitized direct-download target audit. */
+  onEgress?: (event: { type: "download.egress"; target: string; method: "GET"; path: string }) => void;
 }
 
 /** URL 文件名推断：取路径末段并做 basename 防穿越；空则回退到时间戳名。 */
@@ -713,6 +719,12 @@ export function createDownloadHandlers(deps: DownloadHandlersDeps) {
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         throw new TypedError("E_VALIDATION", "只支持 http/https 下载地址");
       }
+      deps.onEgress?.({
+        type: "download.egress",
+        target: parsed.origin,
+        method: "GET",
+        path: parsed.pathname,
+      });
       const filename =
         typeof p.filename === "string" && p.filename.trim()
           ? path.basename(p.filename.trim())
@@ -1334,6 +1346,17 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
             const stagingHandle = fs.openSync(trustedDestination.staging, "wx", 0o600);
             fs.closeSync(stagingHandle);
             const { url, headers } = await jira.attachmentDownloadDescriptor(attachmentId);
+            try {
+              const parsed = new URL(url);
+              deps.onEgress?.({
+                type: "download.egress",
+                target: parsed.origin,
+                method: "GET",
+                path: parsed.pathname,
+              });
+            } catch {
+              throw new TypedError("E_VALIDATION", "附件下载地址无效");
+            }
             await aria2.download({
               url,
               headers,
@@ -2368,9 +2391,9 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
       if (schemaIssues.length)
         return { schemaIssues, output: "", warnings: [], ruleResults: [], ok: false };
       const ctx = p.context ?? {};
-      const rendered = renderAndValidate(p.manifest, ctx);
+      const rendered = renderAndValidate(p.manifest, ctx, { enforceScope: true });
       const comment = p.manifest.commentTemplate
-        ? renderCommentTemplate(p.manifest, ctx).text
+        ? renderCommentTemplate(p.manifest, ctx, { enforceScope: true }).text
         : undefined;
       return {
         schemaIssues,
@@ -3709,11 +3732,19 @@ export function createJiraMcpHandlers(deps: {
   };
 }
 
+type JiraEgressAudit = (event: {
+  type: "jira.egress";
+  target: string;
+  method: string;
+  path: string;
+}) => void;
+
 export function createMcpJiraRestClient(
   configStore: JiraMcpConfigStore,
   mcpStore: McpConfigStore,
   vault: Vault,
   idempotencyDir: string,
+  onEgress?: JiraEgressAudit,
 ): JiraRestClient | undefined {
   const jiraConfig = configStore.load();
   if (!jiraConfig) return undefined;
@@ -3727,6 +3758,7 @@ export function createMcpJiraRestClient(
     idempotencyDir,
     deployment: "auto" as const,
     auth: { type: "bearer" as const },
+    onEgress,
     tokenProvider: async () => {
       try {
         return await vault.get(entry ?? "mcp-jira-token");
@@ -3742,6 +3774,7 @@ export function createConfiguredJiraRestClient(
   configFile: string,
   vaultSource: string | Vault,
   idempotencyDir: string,
+  onEgress?: JiraEgressAudit,
 ): JiraRestClient | undefined {
   const cfg = readAppConfig(configFile);
   if (!cfg.jira?.instanceUrl) return undefined;
@@ -3751,6 +3784,7 @@ export function createConfiguredJiraRestClient(
     idempotencyDir,
     deployment: cfg.jira.deployment ?? "auto",
     auth: cfg.jira.auth ?? { type: "bearer" as const },
+    onEgress,
     tokenProvider: async () => {
       try {
         return await vault.get("jira-pat");
@@ -3943,10 +3977,22 @@ export function registerIpcHandlers(
   const mcpVault = new FileVault(paths.vaultDir, { keyProtector: options.vaultKeyProtector });
   const allowStdio = readAllowMcpStdio(paths.userConfigFile);
   const audit = new AuditWriter(db);
+  const config = createConfigHandlers({
+    configFile: paths.userConfigFile,
+    projectFile: () => {
+      const root = readAppConfig(paths.userConfigFile).workspace?.root;
+      return root ? projectConfigFile(root) : undefined;
+    },
+    audit: (action, payload) => audit.append({ actor: "human", action, payload }),
+  });
+  const auditDownloadEgress = (event: { type: "download.egress"; target: string; method: "GET"; path: string }) =>
+    audit.append({ actor: "system", action: event.type, payload: event });
   const mcpManager = new McpManager(mcpStore, {
     resolveSecret: (entry) => mcpVault.get(entry),
     allowStdio,
     quotaStore: new SqliteMcpQuotaStore(db),
+    onEgress: (event) =>
+      audit.append({ actor: "system", action: event.type, payload: event }),
     authorizeToolCall: createMcpToolAuthorizer(options.confirmMcpTool, ({ action, record }) => {
       audit.append({
         actor:
@@ -3997,15 +4043,23 @@ export function registerIpcHandlers(
   const configFile = paths.userConfigFile;
   const jiraEffectsDir = path.join(paths.root, "jira-effects");
   // 优先使用显式 REST 配置；否则复用 Jira MCP 选中的站点地址和 vault Token。
-  const jira = createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir);
+  const auditJiraEgress: JiraEgressAudit = (event) =>
+    audit.append({ actor: "system", action: event.type, payload: event });
+  const jira = createConfiguredJiraRestClient(
+    configFile,
+    mcpVault,
+    jiraEffectsDir,
+    auditJiraEgress,
+  );
   const effectiveJira =
-    jira ?? createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir);
+    jira ??
+    createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress);
   // Resolve configuration afresh at dispatch: rotated/removed endpoints never keep a stale credential route.
   mcpManager.registerRestProvider(
     createJiraRestProvider(
       () =>
-        createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir) ??
-        createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir),
+        createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
+        createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress),
     ),
     JIRA_REST_READ_TOOLS,
   );
@@ -4157,6 +4211,7 @@ export function registerIpcHandlers(
     attachmentDownloadBytesPerSecond: () =>
       dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
     onEvent: broadcast,
+    onEgress: auditDownloadEgress,
   });
   const filter = createFilterHandlers({ filters: new FilterDao(db) });
 
@@ -4693,6 +4748,7 @@ export function registerIpcHandlers(
     downloadRootResolver,
     maxBytesPerSecond: () => dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
     onEvent: broadcast,
+    onEgress: auditDownloadEgress,
   });
   ipcMain.handle("download.engineStatus", () => download.engineStatus());
   ipcMain.handle("download.start", (_e, payload: unknown) => download.start(payload));
@@ -4860,6 +4916,32 @@ export function registerIpcHandlers(
   ipcMain.handle("ticket.duplicate.result", (_e, payload: unknown) => duplicate.result(payload));
   ipcMain.handle("ticket.duplicate.confirm", (_e, payload: unknown) => duplicate.confirm(payload));
   ipcMain.handle("app.getState", () => ({ mcpAggStatus: "gray", queueCount: 0, version: "0.1.0" }));
+  ipcMain.handle("vault.list", () => mcpVault.list());
+  ipcMain.handle("vault.set", async (_e, payload: unknown) => {
+    const value = (payload ?? {}) as { entry?: unknown; value?: unknown };
+    if (typeof value.entry !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value.entry)) {
+      throw new TypedError("E_VALIDATION", "vault entry 无效");
+    }
+    if (typeof value.value !== "string" || value.value.length === 0) {
+      throw new TypedError("E_VALIDATION", "vault value 不能为空");
+    }
+    await mcpVault.set(value.entry, value.value);
+    audit.append({ actor: "human", action: "vault.updated", payload: { entry: value.entry } });
+    return { ok: true };
+  });
+  ipcMain.handle("vault.delete", async (_e, payload: unknown) => {
+    const entry = (payload as { entry?: unknown } | undefined)?.entry;
+    if (typeof entry !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry)) {
+      throw new TypedError("E_VALIDATION", "vault entry 无效");
+    }
+    await mcpVault.delete(entry);
+    audit.append({ actor: "human", action: "vault.deleted", payload: { entry } });
+    return { ok: true };
+  });
+  ipcMain.handle("config.get", (_e, payload: unknown) => config.get(payload));
+  ipcMain.handle("config.set", (_e, payload: unknown) => config.set(payload));
+  ipcMain.handle("config.test", (_e, payload: unknown) => config.test(payload));
+  ipcMain.handle("config.approveProject", (_e, payload: unknown) => config.approveProject(payload));
   ipcMain.handle("mcp.list", () => mcp.list());
   ipcMain.handle("mcp.tools", () => mcp.tools());
   ipcMain.handle("mcp.callTool", (_e, payload: unknown) => mcp.callTool(payload));

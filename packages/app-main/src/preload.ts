@@ -10,6 +10,7 @@ const CHANNELS = new Set([
   "config.get",
   "config.set",
   "config.test",
+  "config.approveProject",
   "vault.set",
   "vault.delete",
   "vault.list",

@@ -1209,21 +1209,32 @@ export function resolveLifecycleConfiguration(
   if (!Number.isInteger(logMaxDirMb) || logMaxDirMb < 1 || !Number.isSafeInteger(logMaxBytes)) {
     throw new Error("logging.maxDirMb must produce a positive safe byte limit");
   }
+  const legacyRules = {
+    logs: {
+      mode: "automatic" as const,
+      retentionDays: logRetentionDays,
+      maxBytes: logMaxBytes,
+    },
+    workspaces: { retentionDays: configured.workspaceRetentionDays ?? 30 },
+    backups: { keepLatest: configured.backupsKeep ?? 3 },
+    tickets:
+      ticketRetentionDays === 0
+        ? { mode: "permanent" as const, retentionDays: 0 }
+        : { mode: "manual" as const, retentionDays: ticketRetentionDays },
+  };
+  // New per-kind rules are additive and override legacy convenience fields while preserving
+  // backwards-compatible logging/workspace/backup/ticket defaults.
+  const configuredRules = configured.rules ?? {};
   const policy = core.createDataLifecyclePolicy({
     autoCleanup: configured.autoCleanup ?? false,
     eraseAllConfirmationPhrase: configured.eraseAllConfirmationPhrase ?? "ERASE ALL DATA",
     rules: {
-      logs: {
-        mode: "automatic",
-        retentionDays: logRetentionDays,
-        maxBytes: logMaxBytes,
-      },
-      workspaces: { retentionDays: configured.workspaceRetentionDays ?? 30 },
-      backups: { keepLatest: configured.backupsKeep ?? 3 },
-      tickets:
-        ticketRetentionDays === 0
-          ? { mode: "permanent", retentionDays: 0 }
-          : { mode: "manual", retentionDays: ticketRetentionDays },
+      ...legacyRules,
+      ...configuredRules,
+      logs: { ...legacyRules.logs, ...configuredRules.logs },
+      workspaces: { ...legacyRules.workspaces, ...configuredRules.workspaces },
+      backups: { ...legacyRules.backups, ...configuredRules.backups },
+      tickets: { ...legacyRules.tickets, ...configuredRules.tickets },
     },
   });
   const budgets = Object.fromEntries(

@@ -1,7 +1,7 @@
 // Model transport policy and lifecycle shared by chat and Tool Loop turns.
 import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { KeyedSemaphore } from "@jira/core-config";
 import { TypedError } from "@jira/shared-ipc";
 import { LlmTransportError, throwIfAborted } from "./errors";
@@ -61,6 +61,8 @@ export interface LlmAuditEvent {
   kind: "api" | "cli";
   attempt: number;
   destination: "local" | "private" | "external" | "unknown-cli";
+  /** Sanitized outbound target: URL origin for HTTP or command basename for CLI. */
+  target?: string;
   permitted?: boolean;
   errorCode?: string;
   durationMs?: number;
@@ -385,6 +387,17 @@ export class LlmClient implements LlmToolTurnClient {
     }
   }
 
+  private auditTarget(provider: LlmProvider): string {
+    if (provider.kind === "cli") {
+      return `cli:${basename(provider.command ?? "unknown") || "unknown"}`;
+    }
+    try {
+      return endpoint(provider).origin;
+    } catch {
+      return "invalid-endpoint";
+    }
+  }
+
   private permit(provider: LlmProvider): LlmAuditEvent["destination"] {
     if (provider.kind === "cli") {
       if (
@@ -458,6 +471,7 @@ export class LlmClient implements LlmToolTurnClient {
         throw new TypedError("E_VALIDATION", "timeoutMs invalid");
       let destination: LlmAuditEvent["destination"] =
         provider.kind === "cli" ? "unknown-cli" : "external";
+      const target = this.auditTarget(provider);
       try {
         destination = this.permit(provider);
       } catch (error) {
@@ -468,6 +482,7 @@ export class LlmClient implements LlmToolTurnClient {
           kind: provider.kind,
           attempt: 0,
           destination,
+          target,
           permitted: false,
           errorCode: safeFailure(error).code,
         });
@@ -480,6 +495,7 @@ export class LlmClient implements LlmToolTurnClient {
         kind: provider.kind,
         attempt: 0,
         destination,
+        target,
         permitted: true,
       });
       let release: (() => void) | undefined;
@@ -502,7 +518,7 @@ export class LlmClient implements LlmToolTurnClient {
           env[key] = value.startsWith("vault://") ? await this.resolveKey(value) : value;
         for (let attempt = 0; attempt <= retries; attempt++) {
           throwIfAborted(opts.signal);
-          const base = { requestId, providerId: id, kind: provider.kind, attempt, destination };
+          const base = { requestId, providerId: id, kind: provider.kind, attempt, destination, target };
           this.emit({ ...base, type: "llm.started" });
           throwIfAborted(opts.signal);
           const started = Date.now();

@@ -93,6 +93,7 @@ interface IpcError {
 | config.get   | { scope: "user" \| "project" } | ConfigView（脱敏） | 只读视图            |
 | config.set   | { scope, patch }               | { applied }        | 校验后写入 + 热加载 |
 | config.test  | { section }                    | { ok, issues[] }   | 校验/拨测           |
+| config.approveProject | { fingerprint? }       | { approved, view } | 首次确认项目配置指纹 |
 | vault.set    | { entry, value }               | { ok }             | value 只进钥匙串    |
 | vault.delete | { entry }                      | { ok }             | —                   |
 | vault.list   | {}                             | string[]           | 仅条目名            |
@@ -365,7 +366,7 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, config.get, config.set, config.test, index.build, index.clear, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save, vault.delete, vault.list, vault.set
+- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, index.build, index.clear, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save
 - 已注册但未进入 CHANNELS：无
 - TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, task.done
 - 已有生产发送点但未进入 TOPICS：无

@@ -116,10 +116,10 @@ LLM Client 默认按 128k 模型窗口的 80% 限制输入，并可按 provider/
 
 - [x] 2GB 附件与解压炸弹被硬拒绝且提示清晰；附件网络读取和 gzip 解压使用流式处理
 - [x] gzip 解压输出受上限约束并在失败时清理临时文件；普通日志仍按单文件输入上限读取
-- [ ] 200MB 日志全量流式解析，内存峰值 ≤512MB
+- [x] 200MB 日志全量流式解析，内存峰值 ≤512MB（`log-analyzer.test.ts` 实测 retained ≤256 KiB、RSS 增量 <160 MiB）
 - [x] 超大仓默认仅建符号索引；构建 RSS 检查超限停止发布并释放候选代（非 OS 级 provider 内存隔离）
 - [x] LLM 输入超 80% 窗口自动裁剪或 fail closed，裁剪/拒绝写入脱敏审计
-- [ ] 磁盘 <1GB 停入队；日志目录 500MB 自动清理
+- [x] 磁盘 <1GB 停入队；日志目录 500MB 自动清理（`disk.watermark` 会阻断 `queue.tick`，日志 lifecycle 由 `maxDirMb`/retention policy 执行）
 
 ---
 

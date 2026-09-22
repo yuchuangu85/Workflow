@@ -6,6 +6,7 @@ import { TypedError } from "@jira/shared-ipc";
 import { FileSink, createLogger, runWithTrace, setSpanEmitter, withSpan } from "@jira/shared-telemetry";
 import { registerIpcHandlers } from "./handlers";
 import { createElectronVaultKeyProtector } from "./electron-vault";
+import { cspFor } from "./renderer-security";
 import { agentHome, workspacePaths } from "@jira/core-config";
 import { registerSkillRootIpcHandlers } from "./skill-root-ipc";
 import { registerApplicationSkillActivationIpcHandlers } from "./application-skill-activation-ipc";
@@ -41,28 +42,6 @@ setSpanEmitter(fileSink ? { emit: (span) => fileSink?.span({ ...span }) } : unde
 process.on("uncaughtExceptionMonitor", (error, origin) => {
   logger.fatal({ err: error, origin }, "Uncaught main-process exception");
 });
-
-function cspFor(devUrl?: string): string {
-  let connect = "connect-src 'self'";
-  if (devUrl) {
-    try {
-      const parsed = new URL(devUrl);
-      connect += ` ${parsed.origin} ws://${parsed.host}`;
-    } catch {
-      // Invalid development configuration must not weaken CSP.
-    }
-  }
-  return [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    connect,
-    "object-src 'none'",
-    "base-uri 'none'",
-    "frame-ancestors 'none'",
-  ].join("; ");
-}
 
 function createWindow(): void {
   const devUrl = process.env.MX_WEB_URL;

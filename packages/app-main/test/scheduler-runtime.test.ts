@@ -226,6 +226,30 @@ describe("application Scheduler runtime", () => {
     expect(f.registry.tick).toHaveBeenCalledTimes(1);
   });
 
+  it("stops queue admission when the disk watermark is hard and resumes after recovery", async () => {
+    const f = fixture();
+    vi.mocked(f.dataLifecycle.evaluateBudget).mockImplementation((key: string) =>
+      key === "freeDiskBytes"
+        ? { level: "hard", action: "reject-new-task" }
+        : { level: "ok" },
+    );
+
+    await f.scheduler.runNow("disk.watermark");
+    await f.scheduler.runNow("queue.tick");
+    expect(f.registry.tick).not.toHaveBeenCalled();
+    expect(f.scheduler.status("queue.tick")).toMatchObject({
+      lastResult: "skipped",
+      lastReason: "disk_watermark",
+    });
+
+    vi.mocked(f.dataLifecycle.evaluateBudget).mockImplementation((key: string) =>
+      key === "freeDiskBytes" ? { level: "ok" } : { level: "ok" },
+    );
+    await f.scheduler.runNow("disk.watermark");
+    await f.scheduler.runNow("queue.tick");
+    expect(f.registry.tick).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects malformed scheduler configuration instead of accepting unsafe intervals", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-scheduler-config-"));
     roots.push(root);

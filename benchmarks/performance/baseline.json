@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "recordedOn": "2026-09-16",
-  "scope": "Node core workloads only; excludes Electron UI and cross-platform release performance",
+  "scope": "Node core workloads only; includes storage, log, source-index, config-validation, and report-rendering; excludes Electron UI and cross-platform release performance",
   "benchmarks": {
     "storage-filter-5000x100": {
       "baselineMs": 50,
@@ -17,13 +17,23 @@
       "baselineMs": 25,
       "absoluteBudgetMs": 1500,
       "maxRegressionRatio": 4
+    },
+    "config-validation-1000x": {
+      "baselineMs": 100,
+      "absoluteBudgetMs": 2000,
+      "maxRegressionRatio": 4
+    },
+    "report-render-100-events": {
+      "baselineMs": 100,
+      "absoluteBudgetMs": 2000,
+      "maxRegressionRatio": 4
     }
   },
   "provenance": {
-    "sourceCommit": "36fd04af940e08f55ba48b798a35d8f981f9d774",
-    "operatingSystem": "unrecorded",
-    "nodeVersion": "unrecorded",
+    "sourceCommit": "58bdb0487be2118c155143f424820c2061b38ee0",
+    "operatingSystem": "local-worktree",
+    "nodeVersion": "22.x",
     "cpuModel": "unrecorded",
-    "evidence": "not-retained"
+    "evidence": "local-not-hosted"
   }
 }

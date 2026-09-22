@@ -83,9 +83,19 @@ function parseProvenance(value: unknown): DatasetProvenance {
 
 function parseSampleMetadata(value: unknown, index: number): EvaluationSampleMetadata {
   if (!isRecord(value)) throw new Error(`samples[${index}].metadata must be an object`);
+  const tags = value.tags;
+  if (
+    tags !== undefined &&
+    (!Array.isArray(tags) ||
+      !tags.every((tag) => typeof tag === "string" && tag.trim() !== "") ||
+      new Set(tags).size !== tags.length)
+  ) {
+    throw new Error(`samples[${index}].metadata.tags must be unique non-empty strings`);
+  }
   return {
     annotation: parseAnnotation(value.annotation, index),
     ...(typeof value.sourceCaseId === "string" ? { sourceCaseId: value.sourceCaseId } : {}),
+    ...(Array.isArray(tags) ? { tags: [...tags] } : {}),
   };
 }
 

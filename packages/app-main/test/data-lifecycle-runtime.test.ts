@@ -156,6 +156,38 @@ describe("data lifecycle runtime configuration", () => {
     expect(resolved.policy.rules.tickets.mode).toBe("permanent");
   });
 
+  it("applies explicit per-kind retention overrides across all lifecycle owners", () => {
+    const resolved = resolveLifecycleConfiguration(
+      config({
+        version: 1,
+        logging: { retentionDays: 14, maxDirMb: 250 },
+        dataLifecycle: {
+          autoCleanup: true,
+          rules: {
+            attachments: { mode: "automatic", retentionDays: 5, maxBytes: 1024 },
+            diagnostics: { mode: "automatic", keepLatest: 2 },
+            "repository-clones": { mode: "manual", recovery: "rebuildable" },
+            preferences: { mode: "manual", retentionDays: 90 },
+          },
+        },
+      }),
+      lifecycleCore as never,
+    ) as { policy: { rules: Record<string, Record<string, unknown>> } };
+
+    expect(resolved.policy.rules.attachments).toMatchObject({
+      mode: "automatic",
+      retentionDays: 5,
+      maxBytes: 1024,
+    });
+    expect(resolved.policy.rules.diagnostics).toMatchObject({ mode: "automatic", keepLatest: 2 });
+    expect(resolved.policy.rules["repository-clones"]).toMatchObject({
+      mode: "manual",
+      recovery: "rebuildable",
+    });
+    expect(resolved.policy.rules.preferences).toMatchObject({ mode: "manual", retentionDays: 90 });
+    expect(resolved.policy.rules.logs).toMatchObject({ retentionDays: 14, maxBytes: 250 * 1024 * 1024 });
+  });
+
   it("rejects semantically inverted budget thresholds", () => {
     expect(() =>
       resolveLifecycleConfiguration(

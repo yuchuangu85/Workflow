@@ -515,6 +515,7 @@ describe("egress policy fails closed before launch or fallback", () => {
       expect.objectContaining({
         type: "llm.egress",
         providerId: "unknown-public",
+        target: "https://unknown-public.invalid",
         permitted: false,
         errorCode: "E_PERMISSION",
       }),

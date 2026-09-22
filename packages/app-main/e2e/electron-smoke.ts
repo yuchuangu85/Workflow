@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import { _electron as electron, type ElectronApplication } from "playwright";
 
 const repoRoot = path.resolve(process.cwd(), "../..");
@@ -23,8 +24,17 @@ interface PreloadBridge {
     channel:
       | "protocol.version"
       | "dataLifecycle.storageSummary"
-      | "dataLifecycle.manualCleanup.preview",
-    payload: Record<string, never>,
+      | "dataLifecycle.manualCleanup.preview"
+      | "config.get"
+      | "config.set"
+      | "config.approveProject"
+      | "skill.save"
+      | "report.export"
+      | "skill.list"
+      | "skill.testRender"
+      | "skill.delete"
+      | "skill.restore",
+    payload: unknown,
   ): Promise<unknown>;
 }
 
@@ -92,12 +102,65 @@ function combineFailures(current: unknown, next: unknown, message: string): unkn
   return current === undefined ? next : new AggregateError([current, next], message);
 }
 
+function seedReportTask(home: string): void {
+  const root = path.join(home, "agent-home");
+  mkdirSync(root, { recursive: true });
+  const db = openDatabase(path.join(root, "storage.db"));
+  const tickets = new TicketDao(db);
+  tickets.upsert({
+    key: "MX-E2E-REPORT",
+    title: "Electron report fixture",
+    type: "Bug",
+    status: "Resolved",
+    priority: "P1",
+    assignee: null,
+    reporter: null,
+    project: "MX",
+    components: "[]",
+    labels: "[]",
+    fix_versions: "[]",
+    affects_versions: "[]",
+    description_md: "production renderer report fixture",
+    environment: null,
+    url: null,
+    created_at: "2026-09-22T00:00:00.000Z",
+    updated_at: "2026-09-22T00:00:00.000Z",
+  });
+  new TaskDao(db).upsert({
+    id: "e2e-report-task",
+    ticket_key: "MX-E2E-REPORT",
+    phase: "FAILED",
+    queue_state: "PAUSED_BY_USER",
+    workspace: null,
+    source_repos: "[]",
+    branch: null,
+    node_index: 0,
+    output_json: JSON.stringify({
+      ticket: { key: "MX-E2E-REPORT", title: "Electron report fixture", status: "Resolved" },
+      evidence: { summary: "fixture evidence", refs: ["fixture:1"] },
+      hypotheses: ["fixture hypothesis"],
+      suspects: [],
+      plan: { summary: "fixture plan", rootCause: "fixture root cause" },
+    }),
+    pending_json: null,
+    last_error: "fixture failure",
+    created_at: "2026-09-22T00:00:00.000Z",
+    updated_at: "2026-09-22T00:00:00.000Z",
+  });
+  db.close();
+}
+
 async function run(): Promise<void> {
   const newestBuildInputMtime = newestWorkspaceBuildInputMtime();
   assertFreshBuild(mainEntry, newestBuildInputMtime);
   assertFreshBuild(rendererEntry, newestBuildInputMtime);
 
   const home = mkdtempSync(path.join(os.tmpdir(), "workflow-electron-smoke-"));
+  const projectRoot = path.join(home, "project");
+  const projectConfig = path.join(projectRoot, ".mx-jira-agent", "config.json");
+  mkdirSync(path.dirname(projectConfig), { recursive: true });
+  writeFileSync(projectConfig, JSON.stringify({ version: 1, logging: { retentionDays: 7 } }));
+  seedReportTask(home);
   let application: ElectronApplication | undefined;
   let failure: unknown;
   try {
@@ -108,7 +171,7 @@ async function run(): Promise<void> {
       timeout: 45_000,
     });
 
-    const page = await application.firstWindow({ timeout: 45_000 });
+    let page = await application.firstWindow({ timeout: 45_000 });
     await page.waitForLoadState("domcontentloaded", { timeout: 45_000 });
     assert.equal(
       page.url(),
@@ -130,6 +193,86 @@ async function run(): Promise<void> {
     assert.ok(protocol.requestId.length > 0);
     assert.ok(Number.isFinite(protocol.meta.ts));
     assert.deepEqual(protocol.data, { transport: "electron", version: "v1" });
+
+    const projectConfig = (await page.evaluate(async (root): Promise<unknown> => {
+      const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
+      if (!bridge) throw new Error("typed preload bridge is unavailable");
+      const user = await bridge.invoke("config.set", {
+        scope: "user",
+        patch: { workspace: { root } },
+      });
+      const pending = await bridge.invoke("config.get", { scope: "project" });
+      if (!user || typeof user !== "object" || (user as { kind?: unknown }).kind !== "res") {
+        throw new Error("config.set response envelope is invalid");
+      }
+      if (!pending || typeof pending !== "object" || (pending as { kind?: unknown }).kind !== "res") {
+        throw new Error("config.get project response envelope is invalid");
+      }
+      return { user, pending };
+    }, projectRoot)) as {
+      pending: { kind?: string; ok?: boolean; data?: { projectApproval?: { state?: string; fingerprint?: string } } };
+    };
+    assert.equal(projectConfig.pending.ok, true);
+    assert.equal(projectConfig.pending.data?.projectApproval?.state, "pending");
+    const fingerprint = projectConfig.pending.data?.projectApproval?.fingerprint;
+    assert.match(String(fingerprint), /^[a-f0-9]{64}$/);
+    const approval = (await page.evaluate(async (value): Promise<unknown> => {
+      const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
+      if (!bridge) throw new Error("typed preload bridge is unavailable");
+      return bridge.invoke("config.approveProject", { fingerprint: value });
+    }, fingerprint)) as { kind?: string; ok?: boolean; data?: { view?: { projectApproval?: { state?: string } } } };
+    assert.equal(approval.ok, true);
+    assert.equal(approval.data?.view?.projectApproval?.state, "approved");
+
+    const skillId = `e2e.smoke.${Date.now().toString(36)}`;
+    const skillManifest = {
+      skillManifest: 1,
+      id: skillId,
+      name: "Electron smoke Skill",
+      version: "1.0.0",
+      bindTo: "n12.commit",
+      prompt: "test: $ticket.key",
+      variables: { key: "$ticket.key" },
+      rules: [],
+      requiresApproval: true,
+    };
+    const skillRoundtrip = (await page.evaluate(async (manifest): Promise<unknown> => {
+      const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
+      if (!bridge) throw new Error("typed preload bridge is unavailable");
+      const saved = await bridge.invoke("skill.save", { manifest, level: "user" });
+      const listed = await bridge.invoke("skill.list", {});
+      const rendered = await bridge.invoke("skill.testRender", {
+        manifest,
+        context: { ticket: { key: "MX-1" } },
+      });
+      const deleted = await bridge.invoke("skill.delete", { id: manifest.id, level: "user" });
+      const restored = await bridge.invoke("skill.restore", { id: manifest.id, level: "user" });
+      return { saved, listed, rendered, deleted, restored };
+    }, skillManifest)) as {
+      saved: { ok?: boolean };
+      listed: { ok?: boolean; data?: Array<{ id?: string }> };
+      rendered: { ok?: boolean; data?: { ok?: boolean; output?: string } };
+      deleted: { ok?: boolean };
+      restored: { ok?: boolean };
+    };
+    assert.equal(skillRoundtrip.saved.ok, true);
+    assert.equal(skillRoundtrip.listed.data?.some((item) => item.id === skillId), true);
+    assert.equal(skillRoundtrip.rendered.data?.ok, true);
+    assert.equal(skillRoundtrip.rendered.data?.output, "test: MX-1");
+    assert.equal(skillRoundtrip.deleted.ok, true);
+    assert.equal(skillRoundtrip.restored.ok, true);
+
+    const report = (await page.evaluate(async (): Promise<unknown> => {
+      const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
+      if (!bridge) throw new Error("typed preload bridge is unavailable");
+      return bridge.invoke("report.export", {
+        taskId: "e2e-report-task",
+        format: "md",
+      });
+    })) as { kind?: string; ok?: boolean; data?: { path?: string; fileName?: string } };
+    assert.equal(report.ok, true);
+    assert.equal(report.data?.fileName, "MX-E2E-REPORT-analysis-report.md");
+    assert.ok(report.data?.path);
 
     const lifecycle = (await page.evaluate(async (): Promise<unknown> => {
       const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
@@ -170,6 +313,10 @@ async function run(): Promise<void> {
     const settings = page.getByRole("button", { name: "设置", exact: true });
     await settings.click();
     await page.getByRole("heading", { name: "设置", exact: true }).waitFor({ state: "visible" });
+    await page.locator("button.settings-module-button").filter({ hasText: "通用" }).click();
+    await page.getByRole("heading", { name: "通用", exact: true }).waitFor({ state: "visible" });
+    await page.getByText(projectRoot, { exact: false }).waitFor({ state: "visible" });
+    await page.getByText(/状态：approved/).waitFor({ state: "visible" });
     await page.locator("button.settings-module-button").filter({ hasText: "数据与隐私" }).click();
     await page.getByRole("heading", { name: "本地存储用量", exact: true }).waitFor({
       state: "visible",
@@ -192,7 +339,37 @@ async function run(): Promise<void> {
         state: "visible",
         timeout: 45_000,
       });
+      if (navigation === "Skill 管理") {
+        await page.getByText("Electron smoke Skill", { exact: true }).waitFor({ state: "visible" });
+      }
+      if (navigation === "任务中心") {
+        const taskRow = page.locator("tr").filter({ hasText: "MX-E2E-REPORT" });
+        await taskRow.getByRole("button", { name: "查看", exact: true }).click();
+        await page.getByRole("heading", { name: /MX-E2E-REPORT.*分析流程/ }).waitFor({ state: "visible" });
+        await page.getByRole("button", { name: /导出报告/ }).click();
+        await page.getByRole("button", { name: "导出", exact: true }).click();
+        await page.getByText(/已导出:/).waitFor({ state: "visible" });
+        await page.getByRole("button", { name: "关闭", exact: true }).click();
+        await page.getByRole("button", { name: /回列表/ }).click();
+        await page.getByRole("heading", { name: "任务中心", exact: true }).waitFor({ state: "visible" });
+      }
     }
+
+    // Restart the same production app/home and verify the persisted failed task remains visible.
+    await application.close();
+    application = undefined;
+    application = await electron.launch({
+      args: [mainEntry],
+      cwd: repoRoot,
+      env: smokeEnvironment(home),
+      timeout: 45_000,
+    });
+    page = await application.firstWindow({ timeout: 45_000 });
+    await page.waitForLoadState("domcontentloaded", { timeout: 45_000 });
+    await page.getByRole("navigation", { name: "主导航" }).waitFor({ state: "visible", timeout: 45_000 });
+    await page.getByRole("button", { name: "任务中心", exact: true }).click();
+    await page.getByRole("heading", { name: "任务中心", exact: true }).waitFor({ state: "visible" });
+    await page.locator("tr").filter({ hasText: "MX-E2E-REPORT" }).waitFor({ state: "visible" });
 
     console.log("Electron production renderer smoke passed");
   } catch (error) {

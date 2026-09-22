@@ -244,6 +244,17 @@ describe("renderAndValidate（渲染结果校验）", () => {
     expect(renderAndValidate(skill, { ...fullCtx, targetStatus: "Resolved" }).ok).toBe(true);
     expect(renderAndValidate(skill, { ...fullCtx, targetStatus: "Closed" }).ok).toBe(false);
   });
+
+  it("生产渲染入口拒绝越过 bindTo scope 的 Manifest", () => {
+    const skill = {
+      ...BUILTIN_SKILLS[0]!,
+      bindTo: "n3.log-analysis" as const,
+      prompt: "$plan.summary",
+    };
+    expect(() => renderAndValidate(skill, fullCtx, { enforceScope: true })).toThrow(
+      /变量不适用于绑定节点 n3\.log-analysis/,
+    );
+  });
 });
 
 describe("renderCommentTemplate（走单评论）", () => {

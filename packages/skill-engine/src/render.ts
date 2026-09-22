@@ -1,6 +1,7 @@
 // Skill 渲染引擎（主设计 §12.4 + skill-variable-catalog P0-5）：
 // 变量注入 → 模板渲染（$ticket.key 与 {{ticket.key}} 等价）→ rules 确定性校验。
 import { isKnownVariable } from "./catalog";
+import { assertValidManifest } from "./validate";
 import type { SkillManifest, SkillRule } from "./types";
 
 export type RenderContext = Record<string, unknown>;
@@ -27,6 +28,11 @@ export interface RenderAndValidateResult {
   output: string;
   warnings: string[];
   errors: RuleError[];
+}
+
+export interface RenderOptions {
+  /** 生产入口启用，拒绝未通过 bindTo scope 语义校验的 Manifest。 */
+  enforceScope?: boolean;
 }
 
 /** 深度取值：ctx.ticket.key。 */
@@ -159,7 +165,9 @@ export function runRules(rules: SkillRule[] | undefined, ctx: RenderContext): Ru
 export function renderAndValidate(
   manifest: SkillManifest,
   ctx: RenderContext,
+  options: RenderOptions = {},
 ): RenderAndValidateResult {
+  if (options.enforceScope) assertValidManifest(manifest);
   const aliases = buildAliases(manifest, ctx);
   const rendered = renderTemplate(manifest.prompt ?? "", aliases, cleanAliasPaths(manifest));
   const lines = rendered.text.split(/\r?\n/);
@@ -189,7 +197,12 @@ function cleanAliasPaths(manifest: SkillManifest): Record<string, string> {
 }
 
 /** 走单评论模板渲染（commentTemplate，{{}} 写法）。 */
-export function renderCommentTemplate(manifest: SkillManifest, ctx: RenderContext): RenderResult {
+export function renderCommentTemplate(
+  manifest: SkillManifest,
+  ctx: RenderContext,
+  options: RenderOptions = {},
+): RenderResult {
+  if (options.enforceScope) assertValidManifest(manifest);
   const aliases = buildAliases(manifest, ctx);
   return renderTemplate(manifest.commentTemplate ?? "", aliases, cleanAliasPaths(manifest));
 }

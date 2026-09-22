@@ -1044,6 +1044,28 @@ describe("download.engineStatus 引擎状态", () => {
 });
 
 describe("download.start 通用 URL 下载", () => {
+  it("records a sanitized direct-download egress target", async () => {
+    const egress: Array<{ type: string; target: string; method: string; path: string }> = [];
+    const h = createDownloadHandlers({
+      aria2: {
+        isAvailable: async () => true,
+        download: async () => ({ path: "/tmp/download.txt" }),
+      },
+      onEgress: (event) => egress.push(event),
+      onEvent: () => undefined,
+    });
+    const { jobId } = h.start({ url: "https://download.example.test/path/log.txt?token=secret" });
+    expect(jobId).toMatch(/^dl_/);
+    expect(egress).toEqual([
+      {
+        type: "download.egress",
+        target: "https://download.example.test",
+        method: "GET",
+        path: "/path/log.txt",
+      },
+    ]);
+  });
+
   interface ProgressEvt {
     jobId: string;
     phase: string;

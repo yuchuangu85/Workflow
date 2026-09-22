@@ -20,8 +20,8 @@ const manifest: SkillManifest = {
   name: "测试提交规范",
   version: "1.0.0",
   bindTo: "n12.commit",
-  prompt: "test: $plan.summary",
-  variables: { summary: "$plan.summary" },
+  prompt: "test: $ticket.key",
+  variables: { summary: "$ticket.key" },
   rules: [],
   requiresApproval: true,
 };
@@ -203,7 +203,7 @@ describe("IPC skill handlers（S18）", () => {
   it("testRender 渲染样例上下文并定位告警", () => {
     const out = h.testRender({
       manifest: { ...manifest, id: "commit.trender" },
-      context: { plan: { summary: "样例方案" } },
+      context: { ticket: { key: "样例方案" } },
     });
     expect(out.ok).toBe(true);
     expect(out.output).toContain("test: 样例方案");
@@ -226,5 +226,5 @@ it("testRender rejects unknown providers and invalid rules before rendering", ()
   const handlers = createSkillHandlers({ store, providerIds: () => ["allowed"] });
   expect(handlers.testRender({ manifest: { ...manifest, model: { provider: "missing" } } })).toMatchObject({ ok: false, output: "", schemaIssues: [{ path: "/model/provider", message: expect.any(String) }] });
   expect(handlers.testRender({ manifest: { ...manifest, rules: [{ field: "output", pattern: "[", message: "broken" }] } })).toMatchObject({ ok: false, output: "" });
-  expect(handlers.testRender({ manifest: { ...manifest, model: { provider: "allowed" } }, context: { plan: { summary: "real" } } })).toMatchObject({ ok: true, output: "test: real" });
+  expect(handlers.testRender({ manifest: { ...manifest, model: { provider: "allowed" } }, context: { ticket: { key: "real" } } })).toMatchObject({ ok: true, output: "test: real" });
 });

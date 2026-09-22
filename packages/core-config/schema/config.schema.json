@@ -454,6 +454,24 @@
         "workspaceRetentionDays": { "type": "integer", "minimum": 0, "default": 30 },
         "backupsKeep": { "type": "integer", "minimum": 0, "default": 3 },
         "ticketRetentionDays": { "type": "integer", "minimum": 0, "default": 0 },
+        "rules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "logs": { "$ref": "#/$defs/dataLifecycleRule" },
+            "audit": { "$ref": "#/$defs/dataLifecycleRule" },
+            "tickets": { "$ref": "#/$defs/dataLifecycleRule" },
+            "attachments": { "$ref": "#/$defs/dataLifecycleRule" },
+            "workspaces": { "$ref": "#/$defs/dataLifecycleRule" },
+            "repository-clones": { "$ref": "#/$defs/dataLifecycleRule" },
+            "source-index": { "$ref": "#/$defs/dataLifecycleRule" },
+            "reports": { "$ref": "#/$defs/dataLifecycleRule" },
+            "cases": { "$ref": "#/$defs/dataLifecycleRule" },
+            "backups": { "$ref": "#/$defs/dataLifecycleRule" },
+            "diagnostics": { "$ref": "#/$defs/dataLifecycleRule" },
+            "preferences": { "$ref": "#/$defs/dataLifecycleRule" }
+          }
+        },
         "eraseAllConfirmationPhrase": {
           "type": "string",
           "minLength": 1,
@@ -488,6 +506,19 @@
         "rendererRssBytes": { "$ref": "#/$defs/budgetRule" },
         "attachmentBytesPerSecond": { "$ref": "#/$defs/budgetRule" },
         "incrementalPages": { "$ref": "#/$defs/budgetRule" }
+      }
+    },
+    "dataLifecycleRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["automatic", "manual", "permanent"] },
+        "retentionDays": { "type": "integer", "minimum": 0 },
+        "maxBytes": { "type": "integer", "minimum": 1 },
+        "keepLatest": { "type": "integer", "minimum": 0 },
+        "requiresArchive": { "type": "boolean" },
+        "softDelete": { "type": "boolean" },
+        "recovery": { "enum": ["backup", "rebuildable"] }
       }
     },
     "budgetRule": {

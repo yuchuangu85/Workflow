@@ -2,9 +2,9 @@
 
 > 定义三大质量指标的量化评测：路由准确率、幻觉率（evidenceRefs 真实性）、仲裁一致性；以及评测集三层结构、执行流程、CI 门禁阈值与数据治理。评测离线可重复，与内置 Agent match 规则（P2-10）共用样本。
 >
-> 状态：planned / 未实现　关联：Agent 分册 §5/§6.3/§9、builtin-agents-prompts.md、development-plan S21
+> 状态：本地确定性评测已实现；真实 Provider / Hosted 发布证据仍为 planned / 未实现　关联：Agent 分册 §5/§6.3/§9、builtin-agents-prompts.md、development-plan S21
 >
-> 当前仓库未包含 `evaluation/datasets/`、`jira-agent eval run` 实现、HTML/JSON 评测报告器或相应 CI 门禁。以下规模、命令和阈值均为目标设计；现有单元测试不能替代本评测体系。
+> 当前仓库包含版本化 L1/L2/L3 fixture、`scripts/eval-run.sh` 四套件 CLI、JSON/HTML 报告、历史趋势和 CI gate。内置 fixture 证明的是评测管线与确定性门禁，不替代真实 Provider、线上样本或 Hosted CI 资格。
 
 ---
 
@@ -57,7 +57,7 @@
 | e2e（L3）     | 完整 analyze → locate → planDraft    | 嫌疑点命中标注文件/行、根因假设与标注一致（相似度或人工抽检） |
 
 - 可重复性：评测配置固定 LLM provider（评测专用网关/本地模型）、temperature=0、记录模型版本与 git commit；随机种子固定。
-- 目标 CLI（planned）：`jira-agent eval run --suite route|hallucination|arbitration|e2e --dataset l1|l2|l3`；目标报告输出 JSON + HTML（混淆矩阵、失败样本清单）。
+- 当前 CLI：`scripts/eval-run.sh run --suite route|hallucination|arbitration|e2e --dataset l1|l2|l3`；输出 JSON + HTML（混淆矩阵、失败样本清单），可追加 history 和 gate provenance。
 
 ---
 
@@ -85,16 +85,17 @@
 | 标注   | 双人独立标注 + 分歧仲裁；标注记录入样本 metadata                |
 | 轮换   | 每季度从线上随机抽样新样本入 L2，防止过拟合                     |
 | 隔离   | 评测集不含线上真实日志原文（只含结构化摘要与 fixture 小仓）     |
+| 安全样本 | L1/L2 含脱敏 `prompt-injection` 样本；标签记录攻击类型与 expected handling，确定性 prediction 记录已忽略不可信指令 |
 
 ---
 
 ## 6. 验收标准
 
-- [ ] 三套评测集落盘并含标注（L1 200 / L2 ≥50 / L3 10）
-- [ ] CLI 四个套件可跑，报告含混淆矩阵与失败样本
-- [ ] CI 门禁接入（L1 route + hallucination + schema）
-- [ ] 与 P2-10 match 规则共用样本并全部命中正确域
-- [ ] 评测记录模型版本与 commit，结果可复现
+- [x] 三套评测集落盘并含标注（L1 200 / L2 ≥50 / L3 10）
+- [x] CLI 四个套件可跑，报告含混淆矩阵与失败样本
+- [x] CI 门禁接入（L1 route + hallucination + schema）
+- [x] 与 P2-10 match 规则共用样本并全部命中正确域（L1 fixture 使用生产 match keyword，`evaluation-match-fixture.test.ts` 验证 200 个样本）
+- [x] 评测记录模型版本与 commit，结果可复现（真实 Provider 仍需显式 opt-in）
 
 ---
 

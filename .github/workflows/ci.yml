@@ -35,6 +35,8 @@ jobs:
         run: corepack pnpm install --frozen-lockfile
       - name: Documentation check
         run: ./node_modules/.bin/pnpm docs:check
+      - name: Egress audit coverage
+        run: ./node_modules/.bin/pnpm egress:check
       - name: Lint
         run: ./node_modules/.bin/pnpm lint
       - name: Build workspace in dependency order

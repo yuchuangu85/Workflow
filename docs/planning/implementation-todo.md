@@ -429,7 +429,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 将核心包 coverage threshold 从 0 改为文档要求，并补足分支覆盖。
 - [x] 修复 UI 测试中的 React `act(...)` 警告，增加首次加载调用次数断言。
 - [ ] 增加安全、并发、重启、路径、网络失败和真实协议契约测试。
-- [ ] 完整 Playwright Electron E2E 业务场景仍未完成。已于 2026-09-16 新增 Playwright `_electron` production-renderer smoke：从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航和设置页；2026-09-18 又覆盖 `dataLifecycle.storageSummary`、`dataLifecycle.manualCleanup.preview` 真实 preload IPC，设置页“数据与隐私”存储用量/托管数据清理渲染入口，以及任务中心、历史归档、日志查看、MCP、Skill、Agent 六个主导航页面的 production-renderer heading smoke；MCP stub、Jira WireMock-equivalent 与本地 Git fixture 也已覆盖协议协商、畸形/分段响应、429、重启与 Git hook。该 smoke 不替代审批/任务主路径、安装包或三平台验收。
+- [ ] 完整 Playwright Electron E2E 业务场景仍未完成。`_electron` production-renderer smoke 已从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航、设置页、生命周期 IPC，以及临时项目配置 `workspace.root` → pending fingerprint → approve → Settings source/status 的真实 UI/IPC 闭环；同时覆盖 Skill 创建/测试渲染/删除/恢复、失败任务流程页、报告导出 UI、同一 HOME 重启后任务可见性、任务中心、历史归档、日志查看、MCP、Skill、Agent 六个主导航页面。MCP stub、Jira WireMock-equivalent 与本地 Git fixture 也已覆盖协议协商、畸形/分段响应、429、重启与 Git hook。该 smoke 不替代审批/任务主路径、安装包或三平台验收。
 - [x] CI workflow 已在无 `dist` 的干净 checkout 中装配 docs、lint、typecheck、test、coverage、build 与 Linux/Xvfb Electron smoke；尚无 GitHub hosted run 证据，不能标记为 hosted CI 通过。
 - [x] 禁止脚本通过 `|| true` 吞掉编译、打包或 smoke test 失败。
 
@@ -446,7 +446,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] 提供可移植的开发启动脚本，移除固定 `/tmp` Electron 包路径和无条件不安全参数。
 - [ ] Electron 安装包升级仍需在目标安装环境完成验证。npm/npx CLI 的本地分发验证已于 2026-09-16 通过：`scripts/pack-cli.sh` 将交付 tarball 移至无关临时目录，并在不可达 registry、独立空 cache、`--offline` 条件下完成全局安装和 `npx` smoke；它不替代 Electron installer 验收。2026-09-18 在 macOS arm64 尝试 `pnpm --filter @jira/app-main dist:mac`，workspace build 已通过，但默认 electron-builder 下载 Electron 37.10.3 时在 600 秒请求超时。随后使用已安装且版本匹配的本地 Electron dist，并通过 `MX_ELECTRON_DIST` 支持的 `scripts/dist-desktop.sh mac` 完成同配置 DMG 构建；产出 `release/Jira 故障自愈 Agent-0.1.0-arm64.dmg`，脚本检查确认 aria2 二进制入包，`hdiutil verify` 校验通过，readonly mount 检查确认 app bundle 与 built renderer 资源存在。该本地 custom-dist 包不代表标准网络下载、签名、升级回滚或目标安装环境验证。
 - [ ] 完成 macOS、Windows、Linux，以及目标 Git/Jira/MCP/LLM 版本矩阵。
-- [ ] 完整发版性能门禁仍未完成。Node core 性能 gate 已修复异步日志分析计时并在当前工作树本地通过（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引），无论成功或失败都写 JSON evidence；尚无 hosted run，且未覆盖 Electron UI、安装包或三平台发布路径。
+- [ ] 完整发版性能门禁仍未完成。Node core 性能 gate 已在当前工作树本地通过（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引、1,000 候选配置校验、100-event Markdown 报告渲染），无论成功或失败都写 JSON evidence；尚无 hosted run，且未覆盖 Electron UI、安装包或三平台发布路径。
 
 **关联：** `performance-compatibility.md`、`development-plan.md`
 

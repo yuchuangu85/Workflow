@@ -1,7 +1,7 @@
 // skillManifest 校验（config-schema-spec §6 Schema 5）：ajv2020 严格模式 + 语义校验。
 import Ajv2020 from "ajv/dist/2020";
 import { TypedError } from "@jira/shared-ipc";
-import { isKnownVariable } from "./catalog";
+import { isKnownVariable, isVariableAvailableForBindTo } from "./catalog";
 import type { SkillManifest } from "./types";
 
 const SCHEMA = {
@@ -130,6 +130,42 @@ export function semanticValidate(
     const clean = path.startsWith("$") ? path.slice(1) : path;
     if (!isKnownVariable(clean)) {
       issues.push({ path: "/variables/" + alias, message: "变量不在目录: " + path });
+    } else if (!isVariableAvailableForBindTo(clean, manifest.bindTo)) {
+      issues.push({
+        path: "/variables/" + alias,
+        message: "变量不适用于绑定节点 " + manifest.bindTo + ": " + path,
+      });
+    }
+  }
+
+  const aliases = new Set(Object.keys(manifest.variables ?? {}));
+  const checkTemplateScope = (
+    field: "/prompt" | "/commentTemplate",
+    template: string | undefined,
+  ): void => {
+    if (!template) return;
+    const pattern = /\{\{([A-Za-z][A-Za-z0-9.]*)\}\}|\$([A-Za-z][A-Za-z0-9.]*)/g;
+    for (const match of template.matchAll(pattern)) {
+      const token = match[1] ?? match[2];
+      if (!token || aliases.has(token) || !isKnownVariable(token)) continue;
+      if (!isVariableAvailableForBindTo(token, manifest.bindTo)) {
+        issues.push({
+          path: field,
+          message: "变量不适用于绑定节点 " + manifest.bindTo + ": $" + token,
+        });
+      }
+    }
+  };
+  checkTemplateScope("/prompt", manifest.prompt);
+  checkTemplateScope("/commentTemplate", manifest.commentTemplate);
+
+  for (const [index, rule] of (manifest.rules ?? []).entries()) {
+    if (!isKnownVariable(rule.field)) continue;
+    if (!isVariableAvailableForBindTo(rule.field, manifest.bindTo)) {
+      issues.push({
+        path: `/rules/${index}/field`,
+        message: "规则变量不适用于绑定节点 " + manifest.bindTo + ": " + rule.field,
+      });
     }
   }
   const provider = manifest.model?.provider;

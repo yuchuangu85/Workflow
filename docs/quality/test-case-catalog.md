@@ -2,7 +2,7 @@
 
 > 四层测试：单元（FSM/路由/规则引擎/脱敏/筛选编译/Skill 渲染/队列/调度器）、集成（本地 MCP/Jira/Git fixture、LLM mock）、E2E（主路径 + 异常）、AI 评测（P2-11，独立运行）。每类列关键用例、前置 mock、预期结果。
 >
-> 状态：测试设计清单（部分已实现）　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
+> 状态：单元/集成用例已实现并持续回归；完整业务 E2E 仍待发布验收　关联：development-plan S21、主设计 §6/§8/§15、P1-6/7/8、P2-11
 >
 > 实现校准（2026-09-17）：仓库以 Vitest 为主，已有本地 MCP stdio、Jira WireMock-equivalent 与 Git fixture，并新增 Playwright `_electron` production-renderer smoke。该 smoke 从构建目录启动 `file://` Electron，验证 built renderer、`protocol.version` preload IPC、主导航和设置页；它不等价于主流程 E2E、安装包升级、三平台验收或真实远端协议认证。案例清理另有 storage / main-process / Settings 三层定向回归：备份取消或失败不创建 plan、digest 漂移拒绝删除、`builtin` / active 受保护、renderer 仅显示候选 ID 与状态；生命周期存储摘要也验证 totals/decision 聚合及 renderer 不接收资源 ID、metadata 或路径；attachments / tickets / audit / preferences inventory-only adapter 另覆盖 logical/filesystem byte basis、写入失效缓存与批次间漂移重算、同大小/同 mtime 内容变化 generation、root/file symlink 拒绝、生产 IPC 装配及无参 `storageSummary` 时间默认值。应用托管 diagnostics / repository-clones / 默认 reports root 清理覆盖 opaque handle、绑定 generation fingerprint / root identity 的 exact inventory digest、重复/畸形确认载荷拒绝、确认前备份、同大小 generation drift 与符号链接根拒绝，以及审计路径脱敏；用户配置的外部 reports root 不进入清理 inventory，默认报告候选只显示受管目录树的最近更新日期与体积，并有“不是可重建缓存”的专门确认提示；主进程从 fresh preview 生成无路径 aggregate 并要求原生授权。source-index 另覆盖单仓共享 snapshot clear、跨仓保留、重启后不复活、未知仓库拒绝和 clear/build 串行；真实 Codex/Claude provider E2E 只会在专用 opt-in 开关与专用凭据同时提供时运行，默认跳过。
 
@@ -14,7 +14,7 @@
 | ------- | ---------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 单元    | vitest                 | 每次提交 CI                | 无（纯函数）。                                                                                                                                                                            |
 | 集成    | vitest + 本地 fixture  | 当前按 package 测试执行    | MCP stdio fixture 覆盖协商、分段/畸形响应、429、crash/restart；Jira fixture 覆盖顺序响应、429、畸形 JSON、断流和 same-port restart；Git fixture 覆盖 clone、commit、hook/push rejection。 |
-| E2E     | Playwright `_electron` | CI Linux/Xvfb；本地可运行  | 仅构建目录的 `file://` renderer smoke：首窗口、`mxBridge`、主导航和设置页。完整场景仍 planned。                                                                                           |
+| E2E     | Playwright `_electron` | CI Linux/Xvfb；本地可运行  | 构建目录的 `file://` renderer smoke：首窗口、`mxBridge`、主导航、设置页、临时项目配置指纹审批、生命周期 IPC、Skill 创建/渲染/删除/恢复；审批/任务主路径、安装包和三平台完整场景仍 planned。                                                                                           |
 | AI 评测 | eval CLI + fixture     | 当前 CI 的 evaluation gate | 确定性 builtin fixture；不代表真实 provider 评测。                                                                                                                                        |
 
 ---
@@ -129,11 +129,11 @@
 
 ## 7. 验收标准
 
-- [ ] 2.1~2.4 四组单元用例（24 条）全部落代码并绿
-- [ ] 集成用例（11 条）全部落代码并绿
+- [x] 2.1~2.4 四组单元用例（24 条）全部落代码并绿（workspace 全量测试与覆盖率门禁通过）
+- [x] 集成用例（11 条）全部落代码并绿（MCP/Jira/Git/LLM/Sandbox fixture 回归通过）
 - [ ] E2E用例（8 条）均落 Playwright 脚本；当前只完成 production-renderer smoke 并接入 Linux CI。
 - [x] 本地 MCP/Jira/Git fixture 与 LLM mock 基础设施已覆盖；真实远端/Provider fixture 仍需独立授权。
-- [ ] 覆盖率门禁接入 CI
+- [x] 覆盖率门禁接入 CI（`.github/workflows/ci.yml` 执行 workspace `test:coverage`）
 
 ---
 

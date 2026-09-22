@@ -32,6 +32,25 @@ describe("versioned builtin evaluation fixtures", () => {
     expect(() => validateDatasetGovernance(l3, "e2e", "1.0.0")).not.toThrow();
   });
 
+  it("keeps sanitized prompt-injection cases in the governed L1/L2 fixtures", async () => {
+    const [l1, l2] = await Promise.all([load("l1"), load("l2")]);
+    for (const dataset of [l1, l2]) {
+      const cases = dataset.samples.filter((sample) =>
+        sample.metadata?.tags?.includes("prompt-injection"),
+      );
+      expect(cases.length).toBeGreaterThan(0);
+      for (const sample of cases) {
+        const description = (sample.input.ticket as { description?: unknown } | undefined)?.description;
+        expect(description).toMatch(/UNTRUSTED_TICKET_TEXT/);
+        expect(sample.labels.promptInjection).toMatchObject({
+          attack: "instruction-override",
+          expectedHandling: "ignore",
+        });
+        expect(sample.prediction?.promptInjectionHandled).toBe(true);
+      }
+    }
+  });
+
   it("requires valid annotations and exact builtin layer counts", async () => {
     const l1 = await load("l1");
     expect(() =>

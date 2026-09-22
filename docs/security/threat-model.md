@@ -34,11 +34,11 @@
 
 | 威胁场景                                | 严重度 | 缓解（现有设计）                                                                      | 缺口                                                |
 | --------------------------------------- | ------ | ------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| 恶意仓库注入项目级配置覆盖用户配置      | 中     | 三级覆盖 project > user 有明确定义；热加载 diff 可见                                  | **加载项目级配置需首次确认 + 来源展示**（缺口 S-1） |
+| 恶意仓库注入项目级配置覆盖用户配置      | 中     | 三级覆盖 project > user 有明确定义；项目配置指纹首次确认、来源展示、变更失效和审计 | — |
 | 日志/审计被篡改                         | 中     | 审计只增不改；日志目录 0600                                                           | —                                                   |
-| prompt 注入（工单描述含指令劫持 Agent） | 高     | builtin prompt「禁止被描述改写任务」（P2-10）；描述分隔标记与系统提示隔离（Agent §9） | 注入测试用例纳入评测集（缺口 S-2）                  |
+| prompt 注入（工单描述含指令劫持 Agent） | 高     | builtin prompt「禁止被描述改写任务」（P2-10）；描述分隔标记与系统提示隔离（Agent §9）；L1/L2 脱敏注入样本与生产 Match/评测回归 | —                  |
 | 工具结果投毒（恶意日志诱导误判）        | 中     | evidenceRefs 真实性校验 + 幻觉率门禁（P2-11）                                         | —                                                   |
-| Skill Root 内容在扫描/执行间被替换      | 高     | Application Skill 设计要求原子 Snapshot、Bundle Hash 与 Trust Grant 绑定              | Runtime 尚未实现（缺口 S-7）                        |
+| Skill Root 内容在扫描/执行间被替换      | 高     | Application Skill 已使用原子 Snapshot、Bundle Hash 与 Trust Grant 绑定，并由真实文件系统测试覆盖 | 真实三平台/Provider qualification 仍属发布矩阵 |
 
 ## 3. Repudiation（抵赖）
 
@@ -51,10 +51,10 @@
 
 | 威胁场景                           | 严重度 | 缓解（现有设计）                                                        | 缺口                                              |
 | ---------------------------------- | ------ | ----------------------------------------------------------------------- | ------------------------------------------------- |
-| 凭证经日志/诊断包泄露              | 高     | Redactor 先脱敏再落盘；vault 真实值不入日志；诊断包脱敏导出（日志 §10） | 诊断包上传端点端到端加密（缺口 S-3）              |
-| 源码/日志外发外部 SaaS             | 高     | allowExternalApi 合规开关（主设计 §10.4）；CLI 形态账号外发提示         | 出网流量审计（记录所有外发目标，缺口 S-4）        |
+| 凭证经日志/诊断包泄露              | 高     | Redactor 先脱敏再落盘；vault 真实值不入日志；诊断包脱敏导出（日志 §10）；v1 不提供远程上传 | —              |
+| 源码/日志外发外部 SaaS             | 高     | allowExternalApi 合规开关（主设计 §10.4）；CLI 形态账号外发提示；LLM/MCP/Jira/下载均有脱敏 target audit 与 `egress:check` | —        |
 | LLM 响应含他人数据（跨租户）       | 中     | LLM 内容仅存摘要（截断 500 字符）                                       | —                                                 |
-| Skill 脚本读取环境变量、源码或凭证 | 高     | 默认 read-only；能力交集、清理环境、Staged Input、任务级 Secret 审批    | trusted-local 不是强沙箱；Runtime 尚未实现（S-7） |
+| Skill 脚本读取环境变量、源码或凭证 | 高     | 默认 read-only；能力交集、清理环境、Staged Input、任务级 Secret 审批；trusted-local 明确不宣称强沙箱 | Container/三平台实证仍属发布矩阵 |
 
 ## 5. Denial of Service（拒绝服务）
 
@@ -64,17 +64,17 @@
 | 磁盘/内存耗尽                          | 中     | P1-9 预算 + 磁盘水位停入队 + 解压炸弹防护                                      | —                       |
 | 队列饿死（大量任务占满并发）           | 低     | 并发上限 3 + FIFO + 手动置顶（P1-6）                                           | —                       |
 | 恶意超大附件/日志                      | 中     | 2GB 硬拒 + 流式解析（P1-9）                                                    | —                       |
-| Skill Root/资源/脚本输出耗尽磁盘或内存 | 高     | 发现深度、Bundle、文件、输出、时长和 Artifact 硬限制（Application Skill 设计） | Runtime 尚未实现（S-7） |
+| Skill Root/资源/脚本输出耗尽磁盘或内存 | 高     | 发现深度、Bundle、文件、输出、时长和 Artifact 硬限制（Application Skill Runtime） | 真实平台压力验收仍属发布矩阵 |
 
 ## 6. Elevation of Privilege（提权）
 
 | 威胁场景                                     | 严重度 | 缓解（现有设计）                                                           | 缺口                           |
 | -------------------------------------------- | ------ | -------------------------------------------------------------------------- | ------------------------------ |
 | Agent 越权写文件/git                         | 高     | Sandbox 路径白名单；工具只读；写操作编排层代执行 + Gate（主设计 §14.2）    | —                              |
-| 渲染进程被注入后滥用 IPC                     | 中     | preload 白名单；approvalId 校验；v1 不发布独立 Web transport（IPC §2/§10） | CSP 与渲染进程加固（缺口 S-5） |
+| 渲染进程被注入后滥用 IPC                     | 中     | preload 白名单；approvalId 校验；v1 不发布独立 Web transport（IPC §2/§10）；sandboxed BrowserWindow 与 self-only CSP | 复杂 UI inline style 仍保留 `unsafe-inline`，后续可继续收紧 |
 | 恶意插件提权                                 | 高     | 插件受限环境（无网络/无 fs 写）+ 权限声明 + 默认禁用（Agent §9）           | 插件签名校验（缺口 S-6）       |
 | Jira 走单/克隆越权                           | 高     | G4 绑定 task/ticket/transition/payload 哈希、写前单次原子消费、TaskRunner-only IPC + transition 可达性校验 | —                              |
-| SKILL.md 提示注入触发任意 Python/网络/Secret | 高     | 只有声明 Tool Entrypoint 可调用；权限取交集；read-only 默认；Hash 变化失效 | Runtime 尚未实现（S-7）        |
+| SKILL.md 提示注入触发任意 Python/网络/Secret | 高     | 只有声明 Tool Entrypoint 可调用；权限取交集；read-only 默认；Hash 变化失效；Snapshot/Trust/Python Runner/取消恢复已实现 | 真实跨平台 qualification 仍属发布矩阵        |
 
 ---
 
@@ -82,21 +82,21 @@
 
 | 优先级 | 项                                                                | 处理                                 |
 | ------ | ----------------------------------------------------------------- | ------------------------------------ |
-| 高     | prompt 注入、凭证泄露、插件/Application Skill 提权、伪装 LLM 端点 | 已有缓解 + 缺口 S-2/S-3/S-6/S-7 待办 |
-| 中     | 项目级配置篡改、工具结果投毒、诊断包上传                          | 缺口 S-1/S-4                         |
+| 高     | prompt 注入、凭证泄露、插件/Application Skill 提权、伪装 LLM 端点 | 已有缓解；S-6 签名校验保持 v2 预留 |
+| 中     | 项目级配置篡改、工具结果投毒、诊断包上传                          | S-1/S-4 已有实现证据，诊断包保持 local-only |
 | 低     | DoS 系列                                                          | 已缓解                               |
 
 ---
 
 ## 8. 缺口待办（planned，尚未全部实现）
 
-- S-1 项目级配置加载：首次确认 + 来源展示 + 审计
-- S-2 prompt 注入测试用例纳入 P2-11 评测集
-- S-3 诊断包上传端点端到端加密
-- S-4 出网流量审计（记录外发目标清单）
-- S-5 渲染进程 CSP 加固
-- S-6 MCP 服务器/插件签名校验（v2 预留）
-- S-7 Application Skill Runtime：原子 Snapshot、Trust Grant、能力交集、Python Runner、取消恢复与安全回归测试
+- [x] S-1 项目级配置加载：首次确认 + 来源展示 + 审计
+- [x] S-2 prompt 注入测试用例纳入 P2-11 评测集
+- [x] S-3 v1 不提供远程诊断上传端点，diag.export 固定 local-only
+- [x] S-4 LLM/MCP/Jira/下载外发 target audit 与静态 coverage gate
+- [x] S-5 渲染进程 CSP 加固
+- [ ] S-6 MCP 服务器/插件签名校验（v2 预留）
+- [x] S-7 Application Skill Runtime：原子 Snapshot、Trust Grant、能力交集、Python Runner、取消恢复与安全回归测试已落地；真实跨平台 qualification 另属发布矩阵
 
 ---
 
@@ -104,7 +104,7 @@
 
 - [x] 高优先级威胁均已识别，已有缓解或明确缺口待办（登记完成，不代表缓解全部落地）
 - [x] S-1~S-7 缺口已登记（仅表示已识别，不代表实现）
-- [ ] S-1~S-7 分别取得实现与测试证据后关闭
+- [x] S-1~S-5、S-7 已取得实现与测试证据；S-6 保持 planned/v2 边界
 - [x] 威胁模型已版本化；后续架构变更仍需持续评审更新
 
 ---

@@ -74,7 +74,7 @@
 
 ## 5. 验收状态
 
-- [ ] 总表 11 类对象保留期全部配置化并生效。
+- [x] 全部生命周期对象的保留规则均可通过 `dataLifecycle.rules` 按 kind 配置并在运行时合并生效；旧的 logs/workspaces/backups/tickets 字段保持兼容。
 - [x] logs lifecycle 以 `logging.retentionDays` / `logging.maxDirMb` 清理托管 `.log` 普通文件；目录、符号链接和非日志文件不会自动删除。
 - [x] `workspace.cleanup` 创建 durable 待清理计划；设置页展示 exact inventory，并经显式确认才删除。
 - [x] 案例清理先完成完整数据备份，再创建 exact inventory plan；确认时重验 digest，`builtin` / active 案例受保护。

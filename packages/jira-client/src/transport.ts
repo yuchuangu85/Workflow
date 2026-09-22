@@ -47,6 +47,13 @@ export interface JiraStreamOptions extends JiraRequestOptions {
   accept?: string;
 }
 
+export interface JiraEgressEvent {
+  type: "jira.egress";
+  target: string;
+  method: string;
+  path: string;
+}
+
 export interface JiraTransportOptions {
   baseUrl: string;
   tokenProvider: (options?: { signal?: AbortSignal }) => Promise<string>;
@@ -57,6 +64,8 @@ export interface JiraTransportOptions {
   maxRetryDelayMs?: number;
   maxJsonBytes?: number;
   maxAttachmentBytes?: number;
+  /** Host-owned sanitized outbound target audit. */
+  onEgress?: (event: JiraEgressEvent) => void;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
@@ -216,6 +225,7 @@ export class JiraTransport {
   private readonly maxRetryDelayMs: number;
   private readonly maxJsonBytes: number;
   private readonly maxAttachmentBytes: number;
+  private readonly onEgress: JiraTransportOptions["onEgress"];
 
   constructor(options: JiraTransportOptions) {
     let parsed: URL;
@@ -261,6 +271,7 @@ export class JiraTransport {
       DEFAULT_MAX_ATTACHMENT_BYTES,
       "maxAttachmentBytes",
     );
+    this.onEgress = options.onEgress;
   }
 
   async authorization(options: JiraRequestOptions = {}): Promise<string> {
@@ -285,6 +296,12 @@ export class JiraTransport {
     const timeoutMs = positiveInteger(options.timeoutMs, this.requestTimeoutMs, "timeoutMs");
     const context = operationContext(options.signal, timeoutMs, retryableMethod, ambiguous);
     const url = this.resolvePath(path);
+    this.onEgress?.({
+      type: "jira.egress",
+      target: this.baseOrigin,
+      method: normalizedMethod,
+      path: url.pathname,
+    });
     let serializedBody: string | undefined;
     try {
       if (context.signal.aborted) throw signalReason(context.signal, abortError(ambiguous));
@@ -362,6 +379,12 @@ export class JiraTransport {
     if (!accept || /[\r\n]/.test(accept)) throw new JiraHttpError("E_VALIDATION", "accept must be header-safe");
     const context = operationContext(options.signal, timeoutMs, true, false);
     const initialUrl = this.resolvePath(path);
+    this.onEgress?.({
+      type: "jira.egress",
+      target: this.baseOrigin,
+      method: "GET",
+      path: initialUrl.pathname,
+    });
     let response: Response;
     try {
       for (let attempt = 0; ; attempt += 1) {

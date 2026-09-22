@@ -148,6 +148,33 @@ export interface SchedulerJobConfig {
   intervalMs?: number;
 }
 
+export type DataLifecycleKind =
+  | "logs"
+  | "audit"
+  | "tickets"
+  | "attachments"
+  | "workspaces"
+  | "repository-clones"
+  | "source-index"
+  | "reports"
+  | "cases"
+  | "backups"
+  | "diagnostics"
+  | "preferences";
+export type DataLifecycleMode = "automatic" | "manual" | "permanent";
+export type DataLifecycleRecovery = "backup" | "rebuildable";
+
+/** Optional per-kind override; omitted fields retain the package's safe default. */
+export interface DataLifecycleRuleConfig {
+  mode?: DataLifecycleMode;
+  retentionDays?: number;
+  maxBytes?: number;
+  keepLatest?: number;
+  requiresArchive?: boolean;
+  softDelete?: boolean;
+  recovery?: DataLifecycleRecovery;
+}
+
 export interface DataLifecycleConfig {
   /** Automatic deletion is opt-in; preview and audit remain available while disabled. */
   autoCleanup?: boolean;
@@ -155,6 +182,8 @@ export interface DataLifecycleConfig {
   backupsKeep?: number;
   /** Zero means permanent retention. */
   ticketRetentionDays?: number;
+  /** Explicit overrides for every lifecycle kind; legacy fields remain supported. */
+  rules?: Partial<Record<DataLifecycleKind, DataLifecycleRuleConfig>>;
   eraseAllConfirmationPhrase?: string;
 }
 
@@ -193,11 +222,13 @@ export interface BudgetRuleConfig {
 
 export type BudgetsConfig = Partial<Record<BudgetKey, BudgetRuleConfig>>;
 
-export const DEFAULT_DATA_LIFECYCLE_CONFIG: Required<DataLifecycleConfig> = {
+export const DEFAULT_DATA_LIFECYCLE_CONFIG: Required<Omit<DataLifecycleConfig, "rules">> &
+  Pick<DataLifecycleConfig, "rules"> = {
   autoCleanup: false,
   workspaceRetentionDays: 30,
   backupsKeep: 3,
   ticketRetentionDays: 0,
+  rules: {},
   eraseAllConfirmationPhrase: "ERASE ALL DATA",
 };
 

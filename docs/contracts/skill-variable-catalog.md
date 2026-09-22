@@ -3,7 +3,7 @@
 > 定义 Skill 模板可引用的全部上下文变量：类型、示例、可用节点、渲染规则。prompt 模板内用 `$ticket.key` 写法，commentTemplate 内用 `{{ticket.key}}` 写法——两者指向同一目录、语义等价。config-schema 语义校验（variables 字段）以本目录为唯一依据。
 >
 > 文档类型：实现契约（v1）
-> 实现状态：9 组、60 个变量及渲染/校验逻辑已落地；目录提供 scope 查询，但生产 Manifest 验证与渲染路径尚未强制节点 scope。
+> 实现状态：9 组、60 个变量及渲染/校验逻辑已落地；生产 Manifest 校验和 N11/N15 渲染入口均按 bindTo 强制节点 scope，越界变量 fail closed。
 > 验证依据：`packages/skill-engine/src/catalog.ts`、`render.ts`、`validate.ts` 及对应测试。
 > 已确认决策：**未知变量渲染为空 + 告警（测试渲染标红）**
 
@@ -18,7 +18,7 @@
 | 类型渲染 | string 直出；string[] 默认 ", " 连接；number/bool 转字符串；object 不可直接渲染（必须取子字段）                                                                |
 | 缺失值   | 任务无该值（如 n12.commit 阶段无 $commit.hash）→ 渲染为空字符串；rules.required 引用缺失 → 校验失败并提示                                                      |
 | 未知变量 | 目录外变量 → **渲染为空 + 告警**（已确认）；测试渲染页标红定位                                                                                                 |
-| scope    | `all` / `commit` / `transition` 与源码一致；`isVariableAvailable` 可查询，但当前生产 `validateManifest`/渲染调用未按节点强制 scope，调用方仍需遵守本文可用节点 |
+| scope    | `all` / `commit` / `transition` 与源码一致；生产 `validateManifest` 和 N11/N15 渲染入口按 bindTo 强制 scope，越界变量拒绝执行 |
 | 过滤器   | v1 不提供（数组 join 为默认行为）；v2 预留                                                                                                                     | join / | upper / | truncate |
 
 ---
@@ -171,7 +171,7 @@ commentTemplate（主设计 §13.2）：
 - [x] 缺失变量渲染为空；rules.required 引用缺失给出校验错误（S18 render.ts）
 - [x] 数组默认 ", " join；{{}} 与 $ 两种写法等价（S18 render 单测）
 - [x] config-schema 的 variables 校验以本目录为唯一依据（S18 validate.ts 语义校验）
-- [ ] 生产 Manifest 验证与渲染入口按 bindTo 强制 scope（当前只有目录查询函数与单元能力）
+- [x] 生产 Manifest 验证与渲染入口按 bindTo 强制 scope（`semanticValidate` + N11/N15 `enforceScope`）
 
 ---
 

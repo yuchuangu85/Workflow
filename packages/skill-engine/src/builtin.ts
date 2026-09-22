@@ -9,13 +9,12 @@ export const BUILTIN_SKILLS: SkillManifest[] = [
     version: "1.0.0",
     bindTo: "n12.commit",
     prompt:
-      "fix($ticket.key): $plan.summary\n\n根因：$plan.rootCause\n证据：$evidence.summary\n验证：$verify.testResult\n\nCloses $ticket.key",
+      "fix($ticket.key): $plan.summary\n\n根因：$plan.rootCause\n证据：$evidence.summary\n\nCloses $ticket.key",
     variables: {
       key: "$ticket.key",
       summary: "$plan.summary",
       rootCause: "$plan.rootCause",
       evidence: "$evidence.summary",
-      testResult: "$verify.testResult",
     },
     rules: [
       {

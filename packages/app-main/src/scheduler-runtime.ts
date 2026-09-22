@@ -396,6 +396,7 @@ export function createApplicationScheduler(deps: SchedulerRuntimeDeps): Schedule
     )
     .register(
       definition(config, "queue.tick", () => {
+        if (diskLow) return defer("disk_watermark", 500);
         if (memoryHard) return defer("memory_watermark", 500);
         deps.registry.tick();
       }),

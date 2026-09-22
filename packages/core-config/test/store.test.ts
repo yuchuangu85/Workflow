@@ -344,7 +344,15 @@ describe("ConfigStore（S1）", () => {
   it("dataLifecycle/budgets 接受安全配置并可通过显式默认值合并", () => {
     const configured = {
       ...base,
-      dataLifecycle: { autoCleanup: true, workspaceRetentionDays: 14, backupsKeep: 2 },
+      dataLifecycle: {
+        autoCleanup: true,
+        workspaceRetentionDays: 14,
+        backupsKeep: 2,
+        rules: {
+          attachments: { mode: "automatic", retentionDays: 5, maxBytes: 1024 },
+          preferences: { mode: "manual", retentionDays: 90 },
+        },
+      },
       budgets: {
         freeDiskBytes: {
           softLimit: 3 * 1024 ** 3,
@@ -356,6 +364,12 @@ describe("ConfigStore（S1）", () => {
       scheduler: { jobs: { "workspace.cleanup": { enabled: true, intervalMs: 86_400_000 } } },
     };
     expect(validateConfig(configured)).toEqual([]);
+    expect(
+      validateConfig({
+        ...base,
+        dataLifecycle: { rules: { unknown: { mode: "manual" } } },
+      }).some((issue) => issue.path === "/dataLifecycle/rules"),
+    ).toBe(true);
 
     write(userFile, base);
     const loaded = new ConfigStore({

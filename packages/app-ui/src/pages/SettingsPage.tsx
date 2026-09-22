@@ -202,6 +202,21 @@ interface ReportConfig {
   configured: boolean;
 }
 
+interface ProjectConfigView {
+  scope: "project";
+  source: "loaded" | "fallback";
+  path: string;
+  exists: boolean;
+  config: Record<string, unknown>;
+  warnings: Array<{ path: string; message: string }>;
+  projectApproval?: {
+    state: "not-configured" | "pending" | "approved" | "changed";
+    path?: string;
+    fingerprint?: string;
+    approvedAt?: string;
+  };
+}
+
 interface DiagnosticExportResult {
   path: string;
   format: "zip";
@@ -221,6 +236,10 @@ export function SettingsPage({
     void changeAppLanguage(next);
   };
   const [activeModule, setActiveModule] = useState<SettingsModuleId>(initialModule ?? "general");
+  const [workspaceRoot, setWorkspaceRoot] = useState("");
+  const [projectConfigView, setProjectConfigView] = useState<ProjectConfigView | null>(null);
+  const [projectConfigMessage, setProjectConfigMessage] = useState("");
+  const [projectConfigBusy, setProjectConfigBusy] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [systemDark, setSystemDark] = useState(() =>
     typeof window.matchMedia === "function"
@@ -275,6 +294,33 @@ export function SettingsPage({
   useEffect(() => {
     if (initialModule) setActiveModule(initialModule);
   }, [initialModule]);
+
+  useEffect(() => {
+    if (activeModule !== "general" || !bridge) return;
+    let active = true;
+    setProjectConfigMessage("");
+    void Promise.all([
+      bridge.invoke("config.get", { scope: "user" }),
+      bridge.invoke("config.get", { scope: "project" }),
+    ]).then(([userResult, projectResult]) => {
+      if (!active) return;
+      if (userResult.ok) {
+        const config = (userResult.data as { config?: { workspace?: { root?: unknown } } }).config;
+        setWorkspaceRoot(typeof config?.workspace?.root === "string" ? config.workspace.root : "");
+      }
+      if (projectResult.ok) {
+        setProjectConfigView(projectResult.data as ProjectConfigView);
+      } else {
+        setProjectConfigView(null);
+        if (projectResult.error?.code !== "E_NOT_FOUND") {
+          setProjectConfigMessage(projectResult.error?.message ?? "读取项目配置失败");
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeModule, bridge]);
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
@@ -371,6 +417,41 @@ export function SettingsPage({
       setSchedulerMessage(result.error?.message ?? "更新调度任务失败");
     }
     setSchedulerBusyJobId(null);
+  };
+
+  const saveWorkspaceRoot = async (): Promise<void> => {
+    if (!bridge || !workspaceRoot.trim()) return;
+    setProjectConfigBusy(true);
+    setProjectConfigMessage("");
+    const result = await bridge.invoke("config.set", {
+      scope: "user",
+      patch: { workspace: { root: workspaceRoot.trim() } },
+    });
+    if (result.ok) {
+      setProjectConfigMessage("工作区路径已保存；正在重新读取项目配置。");
+      const project = await bridge.invoke("config.get", { scope: "project" });
+      if (project.ok) setProjectConfigView(project.data as ProjectConfigView);
+      else setProjectConfigMessage(project.error?.message ?? "项目配置尚不可用");
+    } else {
+      setProjectConfigMessage(result.error?.message ?? "保存工作区路径失败");
+    }
+    setProjectConfigBusy(false);
+  };
+
+  const approveProjectConfig = async (): Promise<void> => {
+    if (!bridge || !projectConfigView?.projectApproval?.fingerprint) return;
+    setProjectConfigBusy(true);
+    setProjectConfigMessage("");
+    const result = await bridge.invoke("config.approveProject", {
+      fingerprint: projectConfigView.projectApproval.fingerprint,
+    });
+    if (result.ok) {
+      setProjectConfigView((result.data as { view: ProjectConfigView }).view);
+      setProjectConfigMessage("项目配置指纹已确认。");
+    } else {
+      setProjectConfigMessage(result.error?.message ?? "确认项目配置失败");
+    }
+    setProjectConfigBusy(false);
   };
 
   const module = SETTINGS_MODULES.find((item) => item.id === activeModule)!;
@@ -1589,7 +1670,38 @@ export function SettingsPage({
               <strong>{t("工作区")}</strong>
               <p>{t("配置、缓存和任务数据按当前工作区隔离保存。")}</p>
             </div>
-            <span className="settings-status">{t("当前工作区")}</span>
+            <div className="settings-actions">
+              <input
+                aria-label="工作区路径"
+                value={workspaceRoot}
+                onChange={(event) => setWorkspaceRoot(event.target.value)}
+                placeholder="workspace.root"
+              />
+              <button type="button" disabled={projectConfigBusy || !workspaceRoot.trim()} onClick={() => void saveWorkspaceRoot()}>
+                {projectConfigBusy ? "处理中…" : "保存路径"}
+              </button>
+            </div>
+          </div>
+          <div className="settings-row">
+            <div>
+              <strong>工作区项目配置</strong>
+              <p>项目配置只在确认当前文件指纹后生效；文件变化会自动要求重新确认。</p>
+              <p>
+                {projectConfigView?.projectApproval?.path ?? "尚未配置 workspace.root"}
+                {projectConfigView?.projectApproval?.state
+                  ? ` · 状态：${projectConfigView.projectApproval.state}`
+                  : ""}
+              </p>
+              {projectConfigMessage && <p className="settings-feedback" role="status">{projectConfigMessage}</p>}
+            </div>
+            <div className="settings-actions">
+              {projectConfigView?.projectApproval?.state === "pending" ||
+              projectConfigView?.projectApproval?.state === "changed" ? (
+                <button type="button" disabled={projectConfigBusy} onClick={() => void approveProjectConfig()}>
+                  {projectConfigBusy ? "确认中…" : "确认项目配置指纹"}
+                </button>
+              ) : null}
+            </div>
           </div>
           <div className="settings-row">
             <div>

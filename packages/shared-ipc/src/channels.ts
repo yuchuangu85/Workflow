@@ -11,6 +11,7 @@ export const CHANNELS = {
     get: "config.get",
     set: "config.set",
     test: "config.test",
+    approveProject: "config.approveProject",
   },
   vault: {
     set: "vault.set",

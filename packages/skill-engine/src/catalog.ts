@@ -1,3 +1,5 @@
+import type { SkillBindTo } from "./types";
+
 // 变量目录（skill-variable-catalog.md P0-5 契约 v1）：Skill 模板可引用的全部上下文变量。
 // config-schema 语义校验（variables 值）以本目录为唯一依据。
 
@@ -99,9 +101,28 @@ export function catalogGroupCount(): number {
   return Object.keys(VARIABLE_CATALOG).length;
 }
 
+/** 将 Skill 绑定节点映射到变量目录的收口 scope。 */
+export function variableScopeForBindTo(bindTo: SkillBindTo): "commit" | "transition" | undefined {
+  if (bindTo === "n12.commit") return "commit";
+  if (bindTo === "n16.transition") return "transition";
+  return undefined;
+}
+
 /** 变量是否可用于指定节点（scope=all 或匹配节点）。 */
 export function isVariableAvailable(path: string, node: "commit" | "transition"): boolean {
   const entry = VARIABLE_CATALOG[path];
   if (!entry) return false;
+  return entry.scope === "all" || entry.scope === node;
+}
+
+/**
+ * 变量是否可用于指定 Skill Manifest。
+ * 未绑定 commit/transition 的节点只能使用 scope=all 变量；未知变量由模板层继续按
+ * “空字符串 + 告警”处理，但不能绕过已知变量的节点边界。
+ */
+export function isVariableAvailableForBindTo(path: string, bindTo: SkillBindTo): boolean {
+  const entry = VARIABLE_CATALOG[path];
+  if (!entry) return false;
+  const node = variableScopeForBindTo(bindTo);
   return entry.scope === "all" || entry.scope === node;
 }

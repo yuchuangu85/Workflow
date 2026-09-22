@@ -5,6 +5,8 @@ import { performance } from "node:perf_hooks";
 import { openDatabase, TicketDao } from "../../packages/core-storage/src/index";
 import { analyzeLogs } from "../../packages/task-core/src/index";
 import { SymbolIndex } from "../../packages/source-index/src/index";
+import { validateConfig } from "../../packages/core-config/src/index";
+import { renderMarkdown } from "../../packages/report-engine/src/index";
 import type { FilterCondition } from "@jira/shared-ipc";
 
 interface Measurement {
@@ -143,6 +145,55 @@ async function logParsing(root: string): Promise<Measurement> {
   );
 }
 
+async function configValidation(): Promise<Measurement> {
+  const candidate = {
+    version: 1 as const,
+    logging: { retentionDays: 7, maxDirMb: 500 },
+    dataLifecycle: { autoCleanup: false, rules: { logs: { mode: "automatic" as const, retentionDays: 7 } } },
+  };
+  const operations = 1_000;
+  return measure(
+    "config-validation-1000x",
+    "Core config schema validation over 1,000 deterministic candidates",
+    operations,
+    { candidates: operations, sections: 3 },
+    () => {
+      let checksum = 0;
+      for (let i = 0; i < operations; i += 1) checksum += validateConfig(candidate).length === 0 ? 1 : 0;
+      if (checksum !== operations) throw new Error("config validation benchmark rejected valid fixture");
+      return checksum;
+    },
+  );
+}
+
+async function reportRendering(): Promise<Measurement> {
+  const timeline = Array.from({ length: 100 }, (_, index) => ({
+    id: index + 1,
+    type: "task.progress",
+    at: "2026-09-16T00:00:00.000Z",
+    text: `progress ${index}`,
+  }));
+  const data = {
+    ticketKey: "MX-1000",
+    generatedAt: "2026-09-16T00:00:00.000Z",
+    task: { id: "task-performance", phase: "DONE", status: "DONE", updatedAt: "2026-09-16T00:00:00.000Z" },
+    ticket: { key: "MX-1000", title: "Performance fixture" },
+    timeline,
+    auditSummary: { total: 100, actions: ["task.progress", "task.node"] },
+  };
+  return measure(
+    "report-render-100-events",
+    "Markdown report rendering for a deterministic 100-event timeline",
+    1,
+    { events: 100 },
+    () => {
+      const output = renderMarkdown(data);
+      if (output.length < 100) throw new Error("report benchmark produced empty output");
+      return output.length;
+    },
+  );
+}
+
 async function sourceIndexing(root: string): Promise<Measurement> {
   const sourceRoot = path.join(root, "source");
   fs.mkdirSync(sourceRoot);
@@ -184,6 +235,8 @@ async function main(): Promise<void> {
       await storageFiltering(temporaryRoot),
       await logParsing(temporaryRoot),
       await sourceIndexing(temporaryRoot),
+      await configValidation(),
+      await reportRendering(),
     ];
     process.stdout.write(`${JSON.stringify({ schemaVersion: 1, measurements })}\n`);
   } finally {

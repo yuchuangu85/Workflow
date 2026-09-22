@@ -10,6 +10,8 @@ export interface AnnotationMetadata {
 export interface EvaluationSampleMetadata {
   annotation: AnnotationMetadata;
   sourceCaseId?: string;
+  /** Sanitized security tags used to ensure threat cases stay in governed fixtures. */
+  tags?: string[];
 }
 
 export interface DatasetProvenance {

@@ -2426,7 +2426,7 @@ export class TaskRunner {
           const skill = this.deps.skillStore?.resolve("n12.commit");
           let message: string;
           if (skill) {
-            const rendered = renderAndValidate(skill, ctx);
+            const rendered = renderAndValidate(skill, ctx, { enforceScope: true });
             this.output.commitSkill = {
               id: skill.id,
               ok: rendered.ok,
@@ -2625,7 +2625,9 @@ export class TaskRunner {
                 targetStatus: skill.defaults?.targetStatus,
                 resolution: skill.defaults?.resolution ?? "Fixed",
                 fixVersionSource: skill.defaults?.fixVersionSource ?? "ticket",
-                comment: renderCommentTemplate(skill, this.skillContext()).text,
+                comment: renderCommentTemplate(skill, this.skillContext(), {
+                  enforceScope: true,
+                }).text,
               }
             : null;
           this.gateRequest("G4", {

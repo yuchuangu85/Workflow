@@ -209,6 +209,23 @@ beforeEach(() => {
 const client = () => new JiraRestClient({ baseUrl, tokenProvider: async () => "tok" });
 
 describe("JiraRestClient（S5 兜底）", () => {
+  it("记录脱敏 Jira 外发目标，不记录凭证", async () => {
+    const events: Array<{ type: string; target: string; method: string; path: string }> = [];
+    const audited = new JiraRestClient({
+      baseUrl,
+      tokenProvider: async () => "secret-token",
+      onEgress: (event) => events.push(event),
+    });
+    await audited.getIssue("MX-1");
+    expect(events[0]).toMatchObject({
+      type: "jira.egress",
+      target: new URL(baseUrl).origin,
+      method: "GET",
+      path: "/rest/api/3/issue/MX-1",
+    });
+    expect(JSON.stringify(events)).not.toContain("secret-token");
+  });
+
   it("getIssue 字段映射", async () => {
     const t = await client().getIssue("MX-1");
     expect(t.key).toBe("MX-1");

@@ -51,11 +51,11 @@
 
 ## 安全缺口（P3-17 威胁模型产出）
 
-- [ ] S-1 项目级配置加载：首次确认 + 来源展示 + 审计
-- [ ] S-2 prompt 注入测试用例纳入 P2-11 评测集
-- [ ] S-3 诊断包上传端点端到端加密
-- [ ] S-4 出网流量审计（记录外发目标清单）
-- [ ] S-5 渲染进程 CSP 加固
+- [x] S-1 项目级配置加载：`config.get/set/test`、workspace-root project scope、首次指纹确认、Settings 来源展示和更新审计已接入；`electron-smoke.ts` 已用临时项目目录完成 production `file://` IPC/UI 验收
+- [x] S-2 prompt 注入测试用例纳入 P2-11 评测集：L1/L2 governed fixtures 含脱敏 `prompt-injection` tags、攻击文本和 expected ignore prediction；L1 同时由生产 P2-10 match 规则验证 200 个样本全部命中正确域
+- [x] S-3 诊断包上传端点端到端加密不适用 v1：产品不暴露远程诊断上传端点，`diag.export` 固定为本地 0600 脱敏 ZIP，manifest/回归测试强制 `remoteUpload.enabled=false`
+- [x] S-4 出网流量审计：LLM、MCP connect/test/health/tool、Jira REST、通用/附件直链下载均记录脱敏目标；`pnpm egress:check` 静态门禁覆盖全部 6 个生产 fetch owner，真实外部目标资格仍属发布矩阵
+- [x] S-5 渲染进程 CSP 加固：Electron renderer 已启用 self-only script、禁止 object/frame/media、限制 form-action，并对开发 origin 使用显式 connect-src；由 `renderer-security.test.ts` 覆盖
 - [ ] S-6 MCP 服务器/插件签名校验（v2 预留）
 
 ---
@@ -65,9 +65,9 @@
 - [x] 19. 待评审项汇总 + ADR 决策日志：各文档末尾待评审项统一清单与决策记录 → 见 **docs/adr/README.md**
 - [x] 20. 编码规范：命名 / 目录 / 错误处理约定 → 见 **docs/quality/coding-conventions.md**
 - [x] 21. 文档一致性校验：链接、标题层级、错误码、Skill 变量数量 → `pnpm docs:check`
-- [ ] 22. planned 能力落地：任务队列/仓库锁、Scheduler、案例治理、AI 评测 CLI
+- [x] 22. planned 能力落地：任务队列/仓库锁、Scheduler、案例治理、AI 评测 CLI 已有本地实现与回归证据；真实生产恢复和 Hosted 资格另行跟踪
 - [ ] 23. 外部验证矩阵：三平台安装、Jira Cloud/Server/DC、MCP 协议版本与真实端点验证
-- [ ] 24. 升级能力闭环：迁移 dry-run、rollback、快照保留与失败恢复验证
+- [x] 24. 升级能力闭环：迁移 dry-run、rollback、快照保留与失败恢复验证已接入本地主机层；目标安装环境验证仍属于外部矩阵
 
 ---
 

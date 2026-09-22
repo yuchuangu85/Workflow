@@ -56,7 +56,8 @@ describe("McpManager（S5 Bridge 面）", () => {
       }),
     );
     const store = new McpConfigStore(userFile);
-    const manager = new McpManager(store);
+    const egress: Array<{ target: string; transport?: string; status: string; tool: string }> = [];
+    const manager = new McpManager(store, { onEgress: (event) => egress.push(event) });
     manager.sync();
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("连接超时")), 5000);
@@ -75,6 +76,14 @@ describe("McpManager（S5 Bridge 面）", () => {
     const r = await manager.call({ tool: "get_issue", args: {} });
     expect(r.ok).toBe(true);
     expect(r.serverId).toBe("mock");
+    expect(egress).toContainEqual(
+      expect.objectContaining({
+        target: `stdio:${path.basename(process.execPath)}`,
+        transport: "stdio",
+        status: "completed",
+        tool: "get_issue",
+      }),
+    );
 
     // 同 id 修改需要重建连接，并清理旧命名空间中的工具。
     store.upsertServer({

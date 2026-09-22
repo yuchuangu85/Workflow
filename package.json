@@ -19,7 +19,8 @@
     "format": "prettier --write \"packages/**/*.{ts,tsx,json,md}\"",
     "bootstrap:pnpm": "node -e \"const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync(require.resolve('pnpm'), 'utf8')).version)\"",
     "scripts:check": "scripts/verify-scripts.sh",
-    "case:backup-drill": "pnpm --filter @jira/app-main exec tsx ../../scripts/case-library-backup-drill.ts"
+    "case:backup-drill": "pnpm --filter @jira/app-main exec tsx ../../scripts/case-library-backup-drill.ts",
+    "egress:check": "node scripts/validate-egress-audit.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.15.0",

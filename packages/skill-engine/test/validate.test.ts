@@ -81,6 +81,47 @@ describe("semanticValidate（语义校验）", () => {
     expect(issues.some((i) => i.path.includes("/model/provider"))).toBe(true);
   });
 
+  it("按 bindTo 拒绝变量绑定越过 commit/transition scope", () => {
+    const commitIssue = semanticValidate({
+      ...BUILTIN_SKILLS[0],
+      bindTo: "n12.commit",
+      variables: { hash: "$commit.shortHash" },
+    });
+    expect(commitIssue).toContainEqual({
+      path: "/variables/hash",
+      message: "变量不适用于绑定节点 n12.commit: $commit.shortHash",
+    });
+
+    const transitionIssue = semanticValidate({
+      ...BUILTIN_SKILLS[0],
+      bindTo: "n16.transition",
+      defaults: { targetStatus: "Resolved" },
+      commentTemplate: "{{plan.summary}}",
+      variables: undefined,
+    });
+    expect(transitionIssue).toContainEqual({
+      path: "/commentTemplate",
+      message: "变量不适用于绑定节点 n16.transition: $plan.summary",
+    });
+  });
+
+  it("按 bindTo 检查 prompt 与 rules 中的直接目录变量", () => {
+    const issues = semanticValidate({
+      ...BUILTIN_SKILLS[0],
+      bindTo: "n3.log-analysis",
+      prompt: "$verify.testResult",
+      rules: [{ field: "commit.shortHash", required: true }],
+    });
+    expect(issues).toContainEqual({
+      path: "/prompt",
+      message: "变量不适用于绑定节点 n3.log-analysis: $verify.testResult",
+    });
+    expect(issues).toContainEqual({
+      path: "/rules/0/field",
+      message: "规则变量不适用于绑定节点 n3.log-analysis: commit.shortHash",
+    });
+  });
+
   it("无效 rules.pattern 在 manifest 边界被拒绝", () => {
     const issues = semanticValidate({
       ...BUILTIN_SKILLS[0],
