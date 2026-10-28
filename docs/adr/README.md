@@ -43,6 +43,7 @@
 | ADR-017 | Python Tool Runtime       | 只有显式声明并取得绑定 Bundle Hash/权限/Backend 的 Trust Grant 后才能执行；read-only 默认                                                                                                                                                                     | [ADR 文件](./0017-trust-tiered-python-tool-runtime.md)、Application Skill Runtime 分册  |
 | ADR-018 | v1 代码托管集成范围       | v1 仅保留平台无关的普通 Git 分支推送；移除 GitLab/GitHub REST 与 Gerrit 评审提交目标，重新引入须通过认证、分页、幂等和真实平台测试门槛                                                                                                                        | [ADR 文件](./0018-v1-code-hosting-integration-scope.md)、REST 端点清单 §3、主设计 §12.3 |
 | ADR-019 | CC Switch 集成范围        | v1 仅支持用户确认的 loopback Local Proxy Profile；不解析 SQL 备份、不读写私有 SQLite、不调用未公开管理接口                                                                                                                                                | [ADR 文件](./0019-cc-switch-local-proxy-scope.md)、TODO-P1-11、Provider Profile       |
+| ADR-020 | 模块化全流程平台          | GUI/CLI/MCP 统一应用契约；持久引擎/版本化定义/业务模块分离；会话可选、模块内事务与命令回执；接受目标不代表实现完成 | [ADR 文件](./0020-modular-workflow-platform.md)、[平台架构](../architecture/workflow-platform-architecture.md) |
 
 ---
 

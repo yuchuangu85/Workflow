@@ -5,6 +5,8 @@
 > 版本：v1.0（设计基线）　状态：部分实现；案例库、完整编排与逐嫌疑点引用仍为 planned
 >
 > 实现校准：当前 `AgentResult` 已包含报告级 `evidenceRefs`，`Hypothesis` 包含逐假设引用；`Suspect` 当前仅有 `evidence: string`，没有 `evidenceRefs`。本文其余更完整的上下文、案例库 RAG、仲裁和恢复能力属于目标设计，不能据此推断已落地。
+>
+> **平台边界（2026-10-28）**：[Workflow 全流程平台架构](workflow-platform-architecture.md)定义外层持久流程与 GUI/CLI/MCP 应用契约。本文 Supervisor/Orchestrator 只组织定位/诊断能力内部的专家协作，作为一个节点或受控子流程返回类型化结果；不再拥有外层任务相位、执行游标、批准或 Git/Jira 写入。Conversation 是可选入口，不是 Supervisor 或外层引擎。新模块不能通过扩展本文黑板/全局 switch 修改其他业务模块。
 
 ---
 
@@ -135,10 +137,10 @@ flowchart TB
 | ----------------- | --------------------------------------------------------------- | ------------------------------------ |
 | AgentRegistry     | Agent 注册/发现/生命周期钩子；三种扩展方式的统一入口            | 内核只依赖 SPI，不认识任何具体 Agent |
 | Router            | L1 规则打分 + L2 LLM 分类融合，产出 RouteDecision               | 输出必须可解释、可改派               |
-| Orchestrator      | 监督者：按 RouteDecision 组织 DAG（顺序/并行/移交/回环）        | 不执行诊断逻辑，只编排               |
+| Orchestrator      | 分析能力内部按 RouteDecision 组织专家协作（顺序/并行/移交/回环） | 外层引擎拥有执行身份、等待与恢复；无第二任务权威 |
 | HandoffController | 校验交接合法性（accepts/emits 声明）、传递黑板引用              | 交接不改任务状态，只换执行者         |
 | Arbitrator        | 并行结果仲裁：择优/融合，落选存档                               | 仲裁标准显式化（§6.3）               |
-| Blackboard        | 共享工作内存：evidence/suspects/hypotheses/plan/decision 五分区 | 每分区只有一个写入者（§7.2）         |
+| Blackboard        | 单次分析能力内部的 evidence/suspects/hypotheses/plan/decision 工作内存 | 不作跨业务模块共享 output；边界只输出公开产物 |
 | ContextManager    | 证据裁剪、上下文装配、token 预算分配                            | 证据快照不可变                       |
 | Memory            | 案例库向量检索 + 路由偏好记忆                                   | 只增不改，可清理                     |
 | AgentBus          | 事件流：route/agent/handoff/arbitration 全事件                  | 单向发布，订阅方审计与 UI            |

@@ -4,7 +4,7 @@
 
 ## 使用方式
 
-- **从主设计开始**：阅读 [主设计总纲](architecture/jira-agent-client-design.md)，再进入关联的设计与契约。
+- **从主设计开始**：产品范围与既有基线读 [主设计总纲](architecture/jira-agent-client-design.md)；全流程、模块演进与 GUI/CLI/MCP 目标架构读 [Workflow 平台总纲](architecture/workflow-platform-architecture.md)，再进入子系统设计与契约。目标设计不代表代码已迁移。
 - **实现或排障**：先查 [实施 TODO](planning/implementation-todo.md)、[测试目录](quality/test-case-catalog.md) 和对应契约。
 - **修改协议或配置**：必须同步更新 `contracts/` 中的规范，并运行 `pnpm docs:check`。
 - **做架构决策**：先查 [ADR 索引](adr/README.md) 与对应独立 ADR；涉及领域术语时以根目录 [CONTEXT.md](../CONTEXT.md) 为准。
@@ -14,11 +14,13 @@
 | 文档                                                                          | 内容                                                                    |
 | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | [主设计总纲](architecture/jira-agent-client-design.md)                        | 产品边界、分层架构、任务状态机、主流程与安全门禁。                      |
+| [Workflow 全流程平台](architecture/workflow-platform-architecture.md)       | 三入口契约、持久流程、模块/版本、显式异常分支、结果报告与未知写对账。     |
 | [Agent 路由与编排](architecture/agent-routing-orchestration-design.md)        | Agent SPI、路由、编排、黑板上下文与长期记忆。                           |
 | [MCP 多服务器设计](architecture/mcp-multi-server-design.md)                   | 传输、连接状态机、工具命名空间、路由与审计。                            |
 | [Application Skill Runtime](architecture/application-skill-runtime-design.md) | Skill Root、Activation、Trust Grant、Python Tool Runtime 与 Tool Loop。 |
 | [内置 Agent Prompt](architecture/builtin-agents-prompts.md)                   | 内置 Agent 的 Prompt 模板与工具集声明。                                 |
 | [分析流程状态图](architecture/analysis-flow-state-diagram.md)                 | 任务阶段、人工门禁与状态流转图。                                        |
+| [对话式工单 Agent](architecture/conversation-agent-architecture.md)           | 可选会话入口、回合/引用/只读 Runtime、自有数据与公开交互投影。           |
 
 ## 设计
 
@@ -40,6 +42,7 @@
 | [配置 Schema](contracts/config-schema-spec.md)        | 配置层级、校验与迁移契约。                  |
 | [错误码](contracts/error-code-spec.md)                | 统一错误码、展示与审计约定。                |
 | [IPC 协议](contracts/ipc-protocol-spec.md)            | IPC envelope、channel、topic 与错误码映射。 |
+| [外部 API 与 CLI](contracts/external-api-spec.md)     | 共享宿主、stdio MCP、CLI 全流程、权限与 Vault 边界。 |
 | [REST 端点](contracts/rest-api-endpoints.md)          | Jira REST 范围、字段与错误处理。            |
 | [Skill 变量目录](contracts/skill-variable-catalog.md) | Node Skill 模板变量、类型和作用域。         |
 | [Toolbox 工具](contracts/toolbox-tools-spec.md)       | 只读工具的输入、输出、权限和审计契约。      |
@@ -74,6 +77,7 @@
 | [ADR-017：Python Tool Runtime](adr/0017-trust-tiered-python-tool-runtime.md)       | Trust Grant 与 Python 执行边界。         |
 | [ADR-018：代码托管集成范围](adr/0018-v1-code-hosting-integration-scope.md)         | v1 移除平台专属代码托管 API 的范围决策。 |
 | [ADR-019：CC Switch Local Proxy](adr/0019-cc-switch-local-proxy-scope.md)       | v1 的 CC Switch loopback Proxy 边界。    |
+| [ADR-020：模块化全流程平台](adr/0020-modular-workflow-platform.md)             | 三入口、业务模块、工作流/会话边界与持久一致性的目标决策。 |
 
 ## Agent 协作约定
 

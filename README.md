@@ -46,6 +46,8 @@ bash scripts/pack-cli.sh
 
 ## CLI 用法
 
+全流程模块化的目标设计见 [Workflow 平台架构](docs/architecture/workflow-platform-architecture.md)：统一应用命令/查询、版本化持久工作流、独立业务模块，以及三入口共享的交互/活动/产物契约。[会话设计](docs/architecture/conversation-agent-architecture.md)只定义可选对话入口与投影。上述平台重构尚未实现，不代表现有 CLI/MCP 已具备目标契约或全部失败分支的对等能力。
+
 ```bash
 jira-agent mcp list | add <json> | remove <id> | test <json>
 jira-agent logs tail [--lines N] [-f]

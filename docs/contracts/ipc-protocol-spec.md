@@ -7,6 +7,8 @@
 > 验证依据：`packages/shared-ipc/src/protocol.ts`、`packages/shared-ipc/src/channels.ts`、`packages/app-main/src/handlers.ts`。
 > 关联：UI 分册 §12、日志分册 §6.3 跨进程关联、主设计 §14 门禁
 
+> **阅读边界**：§1~§12 保留现有 v1 IPC 说明、清单、验收项和源码覆盖差异，不因本次文档更新改变实现状态；表内列名或常量存在不等于已注册可调用。§13~§14 是已批准的目标应用契约与三入口对等要求，**不是当前 IPC/API**；§15 单列开发工作区观察到的待修复差距，相关实现独立于本次文档提交。目标架构以 [Workflow 平台架构](../architecture/workflow-platform-architecture.md) 为准。
+
 ---
 
 ## 1. 目标与范围
@@ -201,7 +203,7 @@ interface IpcError {
 | report.getConfig                                                            | {}                                                      | { root, configured }                                                 | 读取报告导出路径                                                                   |
 | report.saveConfig                                                           | { root }                                                | { root, configured }                                                 | 保存报告导出路径                                                                   |
 | report.selectDirectory                                                      | {}                                                      | string \| null                                                       | 调用系统目录选择器                                                                 |
-| report.export                                                               | { taskId, format: "md" \| "html", fileName?, dir? }     | { path, jobId? }                                                     | 报告导出                                                                           |
+| report.export                                                               | { taskId, format: "md" \| "html", fileName?, destDir? } | { path, fileName }                                                   | 当前同步导出；destDir 必须位于允许的报告根目录内，外部 schema 暂未接受该字段            |
 | repo.list / add / remove                                                    | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                                       |
 | repo.sync                                                                   | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                                           |
 | index.build / index.clear / index.status                                    | { repoId, allowLargeVectors? } / { repoId } / { repoId? } | build totals / aggregate clear totals / { repoId: {...} }                         | 构建、按已启用仓库清理其可重建索引、读取索引状态；清理不接收路径或文件列表         |
@@ -408,3 +410,125 @@ channel/topic 在进入 Electron 前返回 `E_CHANNEL_UNKNOWN`。请求 payload 
 ---
 
 _契约 v1。变更走 §4 版本规则；本文由 P0-1 任务产出，结论回填 refinement-backlog。_
+
+---
+
+## 13. 目标应用契约（已批准架构，非当前 IPC）
+
+本节与 [外部 API 的目标应用契约](external-api-spec.md#target-application-contract-approved-not-current-api)
+共同落实 [Workflow 平台架构](../architecture/workflow-platform-architecture.md)。现有 Electron IPC、CLI 和
+stdio MCP API 是兼容适配器；未来统一应用契约不由当前 Channel 表或 MCP tool DTO 定义，也不等于现在可运行的命令。
+以下 `interaction.*`、`activity.*` 和 artifact 操作是目标语义名称，不表示已加入 `CHANNELS`、preload、handler 或外部操作注册表。
+本目标不恢复浏览器产品入口，不引入公网 API、多租户或网络部署。
+
+### 13.1 业务模块贡献 OperationDefinition
+
+业务模块向应用层贡献 transport-neutral `OperationDefinition`，GUI/CLI/MCP 适配器调用同一业务实现。
+业务定义不得继承 MCP tool 类型或 IPC DTO，不依赖 Electron event、preload 或 JSON-RPC 请求作为领域输入或授权来源。
+IPC 的 `IpcEnvelope`/`IpcError` 继续由适配器负责封装和映射，不成为应用层的基类。
+
+每个定义必须完整声明：
+
+- `name`、数值 `version`、`kind: command | query`：操作语义和 schema 版本独立于 IPC 协议版本与 MCP 协商版本；适配器不得隐式改变语义。
+- `inputSchema`、`outputSchema`、`errorSchema`：包含所有嵌套字段、必填项、边界、分支、可解析引用及脱敏规则；宽泛 `{}` 或仅有 input schema 不算完整契约。输出与错误必须区分受理、pending、成功和失败。
+- `effects`：声明读取、应用状态修改、外部写入、破坏性影响及资源范围、重试/对账限制；MCP hint 不能替代这些约束。
+- required authority：操作以 `requiredCapabilities` 与策略声明 grant、资源权限、决策者要求、委托执行策略和门禁，Interaction 单独带 `requiredAuthority`；接收侧在受理及受保护副作用发生前校验，不能从 UI 文本或 payload 自授权限。
+- `interactionTypes` 与 `completion: immediate | activity`：声明可产生的交互与完成方式；Host 显式注册并检查冲突、依赖和版本，GUI 的专用视图之外须有通用 schema 输入/交互/结果呈现。
+
+静态 catalog 是模块贡献的定义及版本集合；有效 capabilities 是对当前可信主体、host/facade grants、资源、策略、凭据、运行时和状态的求值结果。
+两者分离：catalog 中有定义不等于当前可执行，capabilities 应给出不可用原因和限制且每次调用重新检查；发现元数据仍受权限与脱敏约束。
+当前 `tools/list`、CLI operations 和 IPC 白名单不等于这套完整模型，§11.1 的常量/注册/发送覆盖差异仍独立有效。
+
+### 13.2 CommandEnvelope 与接收侧持久 CommandReceipt
+
+目标写请求按架构使用 `CommandEnvelope`，携带 `commandId`、`operation`、`schemaVersion`、`input`、`correlationId`，以及适用时的 `subjectRef`、`expectedRevision`、`causationId`。
+接收侧按版本化 canonical 规则计算 `payloadHash`，绑定 operation、schema version、subject、revision 和 input 并存入 receipt；请求自带 hash 不能替代服务端计算。
+`expectedRevision` 绑定被修改资源或 intent 的版本，修改有版本主体的操作必须要求它；创建/无前序版本操作须明确其省略规则，不能默认跳过并发保护。
+主体、grants 和审批权限由可信 `ActorContext` 解析，不接受客户端伪造 `human` 或 gate authority。
+
+接收应用在自身一致性边界内原子写入 durable `CommandReceipt`、去重记录、初始状态/事件或调度记录，提交后才执行副作用或回报受理，不要求无关模块参加共享事务。
+receipt 提供 `commandId`、`payloadHash`、`admission: accepted | rejected` 及适用的 `activityRef`、`interactionRefs`、`resultRef` 或类型化 `error`；持久接纳记录绑定操作版本、revision、可信主体和时间，不能把接纳当业务完成：
+
+- 在应用 owner 与授权主体作用域内，同 `commandId` 且操作/版本/hash/revision 绑定相同的重试返回原 receipt，不重复执行业务，重连或重启后仍成立；同 ID 换内容返回冲突。
+- 初次执行校验 `expectedRevision`；合法重放读取原 receipt，不因首次执行已推进 revision 而再次写入或错误地重做。读取 receipt 仍需当前资源/结果访问权。
+- accepted/running 不等于 completed；异步命令通过关联 Activity 给出最终结果。超时或断连后按 `commandId` 查询接收侧，不换 ID 盲目重发未知写入；保留期/过期须显式，不能因记录缺失而悄悄视为首次执行。
+- IPC `requestId`、JSON-RPC id、一般 audit 记录、§8 的 `idempotencyKey` 意向以及已有 TaskEffects 不能被宣称为完整的通用 CommandReceipt。
+- 外部副作用不因 receipt 获得跨系统 exactly-once 保证；未知结果必须保留证据并对账，不能宣称已回滚或自动重试。
+
+### 13.3 持久 Interaction 的 list/get/respond
+
+目标 `interaction.list` / `interaction.get` / `interaction.respond` 覆盖任务内外的业务交互，不依赖临时 GUI 卡片。
+`Interaction` 必须持久化 `id`、`subjectRef`、可选执行关联、`kind`、`requestSchema` / `responseSchema` 及 schema version、`revision`、`intentHash`、`requiredAuthority`、`state`，并保留创建/消费证据。
+expiry 策略须明确，适用时记录 `expiresAt`，不得以字段缺失绕过策略要求的过期时间。
+list/get 提供权限过滤的分页读取；可读不等于可响应，respond 需校验当前主体对该精确资源的决策权限。
+
+必须区分以下语义，不能统一当作 approve：
+
+- **选择（selection）**：在受 schema 限定的选项中补全业务输入；改变意图须推进 revision/intentHash，旧内容的审批不能复用。
+- **反馈（feedback）**：补充、修正或评价，不产生写权限。
+- **VERIFY**：针对精确执行、产物与环境的人工验收及支持证据；自动检查通过不等于人工 VERIFY，验收也不等于安全批准或执行授权。
+- **安全批准（safety approval）**：只批准被审阅的精确 intent、effects、scope、期限与策略，独立校验决策者资格，不能由其他 kind 推导。
+
+respond 作为命令绑定 `interactionId`、预期 `revision`、`intentHash` 和 schema 合法的 answer。
+接收侧在同一原子消费流程检查 pending 状态、expiry、权限、revision 和 intent，保存响应与 receipt 后才恢复后续业务。
+每个交互只能消费一次；过期、被替换、取消或已消费的交互均不能再次授权副作用。
+同一命令重放只返回原 receipt；另一命令不能再次消费。list/get 必须能在重启后读取 pending/resolved/expired/invalidated 状态及取消/替换原因，不能仅靠 `task.waiting_human` 推送恢复。
+CLI 可 prompt 或提交结构化响应；MCP 返回 interaction reference 与 response schema 后用响应命令推进，不依赖客户端支持某个可选 MCP 交互扩展。
+
+### 13.4 Activity 的 get/events/cancel 与结果语义
+
+所有长工作（包括非 TaskRunner 工作）使用目标 `activity.get` / `activity.events` / `activity.cancel`。
+受理返回 `activityRef`；get 返回持久化 revision、状态、时间、Interaction/Artifact 关联、result 或类型化 error。
+queued、running、waiting、cancel-requested 是非终态；succeeded、failed、cancelled 是明确终态，终态不会因重启倒退为运行中。
+interrupted 与 outcome_unknown 须作为不同的恢复/结果状态暴露，不能伪装成功或可安全重试；管理状态与业务交付结果分开记录，包括 Git 已交付但 Jira 待回写等部分成功。
+异步失败不得表现为无限期 pending 或 `null`，调用受理成功也不能被当作业务完成成功。
+
+events 按声明的 Activity 作用域持久有序，提供分页、不透明 cursor 和 high-watermark，支持重连补发、去重和终态补查。
+游标失效或超出保留期返回明确 gap/resync 结果，不能伪装成空页成功；快照/事件使用同一资源权限检查。
+§6 的即时 Topic 与当前 task-local audit timeline 不自动等于通用 Activity 事件服务。
+
+cancel 是单独授权、带 receipt 的取消请求，可按能力和状态拒绝不支持的请求。
+**取消请求被受理 != 业务已经中止，也 != 已回滚**；cancel-requested 不是 cancelled 终态。
+已发出的写入必须结算，实际终态仍可能成功或失败；客户端继续查询真实结果，未知副作用进入对账而非重发。
+MCP notifications/cancelled、CLI 中断与 Renderer unsubscribe 仅终止 transport 等待，不能自动映射为业务 abort。
+当前 `task.abort` 仍按已有任务边界工作，不能推广为所有非任务工作的取消契约。
+
+### 13.5 ArtifactRef 与受控 read/import/export
+
+目标 `ArtifactRef` 使用不可变 opaque identity，核心元数据包括 `type`、`schemaVersion`、带算法的 `digest`、`size`、`producerExecutionRef`、`provenanceRefs`、`classification`。
+类型化元数据还描述显示/文件名、media type、创建时间、来源身份及生成 operation/version、command/activity、适用的 task 与访问/保留规则；导入内容与应用生成内容须可区分。
+Artifact ID、digest 或展示路径本身不是读取/写入授权。
+
+受控 list/get/read/import/export 操作按权限提供有限读取/流、校验大小/类型/digest 后发布导入，并将导出限定在获准目标 handle 或配置根内，重验路径归属、符号链接、覆盖与副作用边界。
+不得以任意 `path` 作为应用文件访问协议；兼容 DTO 中的本机路径不能变成任意文件能力，也不能将 vault secret 当产物导出。
+未来 ArtifactRef 不改变现有报告、下载与 vault 的保护边界。
+
+### 13.6 显式分支与全结果报告
+
+目标 Activity 快照/事件必须暴露持久 branch 引用、definition/execution 身份、reason、revision、等待原因、Interaction/effect 引用和权限过滤后的合法 continuation。缺日志、补充输入、方案修订、验证失败、部分成功和外部写未知按[平台总纲](../architecture/workflow-platform-architecture.md) §7.4-7.6 分支处理，不从消息文本或通用错误推断下一步；GUI/CLI/MCP 使用同一命令/响应契约，不能任意选择重启节点或写 nodeIndex。
+
+新输入/方案使相关验证与批准按依赖失效；无日志继续必须有明确允许的路径与决定。验证失败按代码问题/环境故障/取消/证据不足/未知效果分类，普通重试只针对已证明安全的检查。部分成功分别记录 completed/pending/failed/unknown 结果，只处理未完成的安全部分，不伪装全成功；终态后采用关联补救流程，不原地恢复。
+
+未知写只读对账，结果区分“确认完成”“权威证明未生效”“仍未知/冲突”。查询未找到不等于未生效，即使已知未生效也按模块专用恢复契约处理，不能直接重置 pending/retry；新 commandId/attempt、重新批准或换入口不解除未知屏障。
+
+所有已接纳运行在成功、失败、确认安全终止和部分成功结束时持久化结果与报告义务；独立暴露 report pending/ready/failed、受控 artifact 引用、证据和未决项。报告失败不覆盖业务结果；等待/对账期间的阶段报告不代表最终成功，终止请求也不等于实际终止。本节不增加当前 Channel/Topic 或新可运行操作，当前兼容实现和验收缺口仍按现有章节记录。
+
+## 14. GUI / CLI / MCP 三入口对等（目标）
+
+相同可信身份、资源 scope、grants 与策略下，三个入口必须通过统一应用层提供同等业务能力与结果，包括配置/业务输入、选择、反馈、VERIFY、被允许的安全决策、Activity 恢复和产物传输。
+对等不要求相同 UI、CLI 拼写或消息封装，也不承诺没有授权的调用可以执行；权限拒绝和不可用原因应保持一致。
+
+MCP 与 CLI 即使获得 `approve` 也不自动成为 `human`，GUI payload 同样不能自行声称 human 权限。
+需要真人的策略必须验证可信响应者和绑定 intent 的决策证明；非 GUI 路径也须能完成这种可信交互，不能接受 `confirmed: true`、actor 字段或模型声称已获批准作为替代。
+无人模型若没有该 authority，继续 fail closed；三入口对等不削弱审批、自动授权或 vault 保护。
+
+目录 picker、OS 打开/定位等桌面便利动作可以 GUI-only；其背后的业务输入、审批和产物 read/import/export 必须有结构化、受控的非 GUI 完成路径。
+不能把 native confirmation 或保存弹窗当成业务能力的永久 GUI-only 豁免。
+现有 CLI/stdio MCP/host/grants/vault 的可运行说明见 [外部 API 与 CLI](external-api-spec.md)，不是用本节目标替换其现行调用方式。
+
+## 15. 当前适配器差距与兼容边界（未修复）
+
+- **report.export 外部 schema 不一致**：当前 handler 接受受报告根保护的 `destDir?` 并返回 `{ path, fileName }`，§5.7 已据此校准；外部 `external-operations.ts` 的 schema 只允许 `taskId`、`format`、`fileName`，会拒绝额外的 `destDir`。默认导出仍可运行，外部显式目标目录 schema 仍需后续统一；本次校正文档不代表实现对等，也不能借此放开任意路径。
+- **非任务异步失败/pending 区分缺失**：部分 job 仅返回 jobId，失败仅走瞬时 `task.progress`。例如重复查找只将成功结果放入内存，`ticket.duplicate.result` 的 `null` 不能区分等待、失败、未知或重启丢失。§8 的长任务/幂等描述是既有契约意向，不证明所有列出的操作都返回 jobId、可持久补查失败、可取消或具有通用 receipt；现有报告导出实际同步完成。当前 task timeline 和已 awaited 的 `mcp.test` 不能填补全部非任务缺口。
+- **native confirmation 仍待迁移**：升级/清理以及部分导入导出仍依赖主机原生确认或 picker callback，外部入口目前排除或不可用。保留 fail-closed 和 exact-plan/digest 校验；在可信、限 scope 的非 GUI Interaction/transfer 路径实现前，不以 grant 或布尔确认替代，不宣称业务审批已实现三入口对等。
+- **清单与注册分离**：§5/§6 清单、§11.1 四项差异声明及已有未完成验收全部保留；它们分别表达契约条目、静态源码扫描与验证状态，不是目标 operation 的自动注册。§11.1 的直接 `handlers.ts` 扫描和域摘要也不能替代各独立注册模块的运行时覆盖核验。新增 OperationDefinition、CommandReceipt、Interaction、Activity、ArtifactRef 及相应 adapter 均需实现、注册和独立验证，本次没有交付这些能力。
