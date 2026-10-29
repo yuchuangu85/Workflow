@@ -1,10 +1,12 @@
 # Workflow 全流程平台架构
 
-> 版本：v0.2（显式分支与结果契约）　更新：2026-10-28　状态：已选择的目标架构，尚未完成实现迁移
+> 版本：v0.3（当前落地与目标契约分层）　更新：2026-10-29　状态：共享宿主与统一 Skill 已实现，通用工作流引擎仍待迁移
 >
-> 本文是 GUI、CLI、MCP 全流程、业务模块边界和运行一致性的目标设计来源。它替代旧设计中“固定节点数组 + 全局业务相位 + 单个 TaskRunner 承载全部业务”的扩展方式，不宣称现有实现已经具备这些契约。
+> 本文同时记录当前落地边界（§1.3-1.4）和全流程平台的目标契约（§2-9）。统一 Application Skill 已经使用共享宿主、持久回执与跨入口调用；这不代表固定 `TaskRunner` 已迁移成通用图引擎，也不代表所有业务操作已有统一 Interaction/Activity/Artifact 契约。
 >
 > 关联：[产品与现有设计基线](jira-agent-client-design.md)、[对话子系统](conversation-agent-architecture.md)、[Agent 路由](agent-routing-orchestration-design.md)、[外部 API 与 CLI](../contracts/external-api-spec.md)、[IPC](../contracts/ipc-protocol-spec.md)、[暂停与恢复](../design/task-pause-abort-resume.md)、[队列与资源锁](../design/task-queue-concurrency.md)。
+>
+> 当前使用顺序见[项目功能流程](project-functional-flows.md)；Skill 的已实现接口、脚本与安装契约见[统一 Application Skills](unified-application-skills.md)。
 
 ## 1. 目标、约束与当前差距
 
@@ -25,20 +27,59 @@
 
 ### 1.3 当前实现与目标的区别
 
-以下实现快照来自 2026-10-28 的开发工作区，包含独立于本次文档提交的 GUI/Agent/外部接口改动；不能据文档提交认定这些实现已纳入版本历史或发布。
+以下快照同步到 2026-10-29。共享宿主、日志 Agent、运行时接线和统一 Skill 已在 `51400f7` 中提交；工作区中的独立任务自动化界面与文档整理仍有未提交改动。本文说明代码边界，不把文档更新、提交或本机打包等同于正式发布。
 
 | 当前事实 | 目标变化 | 不能据此宣称 |
 | --- | --- | --- |
 | `app-main/task-runner.ts` 内嵌 N1-N16、自动策略、业务决定和返工；`task-core` 有固定 FSM/Pipeline | 通用引擎、流程定义、业务节点分离 | 已有可插拔持久图引擎 |
-| GUI、CLI、stdio MCP 已复用处理器和私有 owner host | 应用契约独立于 IPC/MCP，适配器从同一目录派生 | 共用函数已保证所有参数、交互和失败分支对等 |
+| GUI、CLI、stdio MCP 共用 owner host，GUI 可附着既有 headless；各入口有独立 actor/token/grants | 将所有业务能力迁移到传输无关的应用操作目录 | 所有旧查询、原生确认或维护流程均已三入口对等；已有独立受监督 daemon |
+| `applicationSkill.*` 已有完整目录导入、Agent 调用、脚本执行、Profile 配置和运行/事件/产物查询 | 将明确的版本、完成回执与恢复语义推广到其他业务模块 | 任意外部包均能零配置执行；通用 Activity/Artifact 服务已经实现 |
+| Skill run 先持久化接收回执，再执行；相同 commandId/等价 JSON 返回原回执，重启未完成项标记 interrupted | 接纳身份、保留、授权和重投规则形成全平台契约 | 工单创建或外部写已经具备相同幂等契约；跨系统 exactly-once |
 | GateManager / TaskEffects 已有门禁与未知写阻塞 | 持久 Interaction、命令接收回执、节点级 effect identity | 已具备通用命令去重或跨系统 exactly-once |
 | 日志获取 Agent 已使用受控附件 ID 和宿主 ports | 将获取、解析等提升为完整能力模块 | 所有流程都已模块化，或每步都需要 LLM |
 | 自动任务在 N10 做前置验证，通用 N14 验证位于 push 后 | 所有模式统一推送前本地质量检查；发布后验收独立 | 人工路径已有相同前置验证 |
 | ConversationStore、ChatPage、本文新平台契约尚未实现 | 会话作为可选自然语言入口与投影 | 本次文档更新交付了新 API、迁移或 GUI |
 
-源码依据：[TaskRunner](../../packages/app-main/src/task-runner.ts)、[Pipeline](../../packages/task-core/src/pipeline.ts)、[FSM](../../packages/task-core/src/fsm.ts)、[TaskEffects](../../packages/app-main/src/task-effects.ts)；开发快照另含 `packages/app-main/src/external-operations.ts`、`packages/app-main/src/log-acquisition-agent.ts`。后两项实现不随本次文档提交，行为以对应实现提交及配套测试为准。
+源码依据：[TaskRunner](../../packages/app-main/src/task-runner.ts)、[Pipeline](../../packages/task-core/src/pipeline.ts)、[FSM](../../packages/task-core/src/fsm.ts)、[TaskEffects](../../packages/app-main/src/task-effects.ts)、[外部操作目录](../../packages/app-main/src/external-operations.ts)、[Skill 执行服务](../../packages/app-main/src/application-skill-execution.ts)、[日志获取 Agent](../../packages/app-main/src/log-acquisition-agent.ts)。
+
+### 1.4 当前已落地的宿主与 Skill 架构
+
+```mermaid
+flowchart TD
+    GUI["Electron GUI / trusted renderer IPC"] --> OWNER["每个 MX_AGENT_HOME 一个 owner host"]
+    CLI["jira-agent CLI / 短命令"] --> SOCKET["私有 socket / 独立 actor 与 grants"]
+    MCP["stdio MCP facade / JSON-RPC"] --> SOCKET
+    ATTACH["附着已有宿主的 GUI"] --> SOCKET
+    SOCKET --> OPS["ExternalOperationRegistry / Schema 与权限检查"]
+    OPS --> OWNER
+    OWNER --> TASK["TaskRegistry / 固定 TaskRunner / Gate 与 TaskEffects"]
+    OWNER --> EXEC["ApplicationSkillExecutionService / 持久 run"]
+    EXEC --> IMPORT["完整包导入 / 内置包注册 / 显式 Root"]
+    EXEC --> AGENT["AgentService / invoke"]
+    EXEC --> RUNNER["ApplicationSkillToolRunner / runTool"]
+    AGENT --> LOOP["Model Transport Tool Loop"]
+    AGENT --> SDK["Codex / Claude SDK Runtime"]
+    SDK --> GATEWAY["按 run 受限的 Workflow Gateway"]
+    LOOP --> SERVICES["共享 Catalog / Activation / Trust / Environment"]
+    GATEWAY --> SERVICES
+    SERVICES --> RUNNER
+    RUNNER --> PROCESS["Python / Node / Shell / Python Container"]
+    EXEC --> RECORD["运行记录 / 事件 / 宿主确认产物"]
+    TASK --> SQLITE["SQLite / 审计 / 工单检查点"]
+```
+
+- `registerIpcHandlers()` 仍是生产装配入口，业务规则尚未全部下沉成独立模块；上图不代表已完成 §2 的依赖解耦。
+- `invoke` 由模型按一个 Skill 的快照完成工作，`runTool` 直接运行声明工具，不经过模型；两者都不是创建 N1-N16 工单任务。
+- 统一 Skill 服务不依赖个人 Codex/Claude 的 Skill 目录；独立 Skill 的 SDK 调用使用应用 Profile/Vault 和应用配置目录，通过 run 级 Gateway 回到宿主能力。不能据此推断所有遗留工单 Runtime 都已采用相同的凭证装配路径。
+- 内置包和导入包共享执行契约，但不共享隐式信任。Node/Shell 使用显式解释器和 `externalProcess` 权限；本机进程限制不是操作系统沙箱。
+- GUI 关闭最后一个窗口时 owner 可以继续服务，显式退出会排空/中断执行；附着 GUI 退出不关闭别人的 host。headless 不解锁或降级 GUI 保护的 Vault。
+- Skill 状态文件、工具回执、产物分页读取与 TaskRunner 的 SQLite 检查点各有范围；不能将 Skill 的重启不重放规则推广成所有工单副作用的保证。
+
+装配来源：[main.ts](../../packages/app-main/src/main.ts)、[external-runtime.ts](../../packages/app-main/src/external-runtime.ts)、[application-skill-services.ts](../../packages/app-main/src/application-skill-services.ts)、[application-skill-provider.ts](../../packages/app-main/src/application-skill-provider.ts)、[workflow-gateway-runtime.ts](../../packages/app-main/src/workflow-gateway-runtime.ts)。本机真实脚本、协议闭环和打包 Electron 的证据及未验收范围见[验证基线](../quality/application-skill-runtime-validation.md)。
 
 ## 2. 分层与依赖方向
+
+以下是迁移目标，不是上述当前模块已经完全满足的依赖图。
 
 ```text
 GUI / IPC Adapter       CLI Adapter       MCP Adapter
@@ -380,6 +421,8 @@ Effect identity 至少绑定 runId、nodeExecutionId、logicalEffectId 和规范
 - Conversation：会话自身数据、回合、上下文、引用、Runtime 与呈现；不定义任务私表、统一命令权威或第二审批系统。
 - Agent 路由：单个分析能力内部的专家协作/仲裁/受控 handoff；不是整个任务的第二工作流引擎。
 - IPC/外部 API：现有通道及目标应用契约的传输映射；新增操作实现并注册之前明确标为目标，不添加虚假的可运行命令。
+- 项目功能流程：当前用户从启动、配置到任务/Skill 执行、取消与结果读取的操作顺序；不另建完成状态清单。
+- 统一 Application Skills：已实现的 Skill 包、Profile、运行时、回执、权限与产物契约；不替代全平台的目标 Activity/Artifact 设计。
 
 ## 9. 架构验收
 

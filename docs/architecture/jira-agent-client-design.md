@@ -1,12 +1,14 @@
 # Jira 故障自愈 Agent 客户端 — 设计方案
 
-> 一个通过 npm 分发、独立安装的本地客户端：从 Jira 工单出发，查询工单 → 获取日志 → 分析证据 → 路由与源码定位 → 方案/授权 → 隔离修复 → 本地质量检查 → 提交/推送 → 集成或人工验收 → Jira 回写 → 报告归档。
+> 一个通过桌面安装包或 CLI bundle 分发的本地客户端：从 Jira 工单出发，查询工单 → 获取日志 → 分析证据 → 路由与源码定位 → 方案/授权 → 隔离修复 → 提交/推送 → 验证 → Jira 回写 → 报告归档；也可独立调用应用 Skill，不创建工单任务。推送前本地检查在当前自动模式已接入，所有模式统一的前置检查仍是平台演进目标。
 >
-> 版本：v1.0　作者：MX / Workflow　状态：设计基线（部分实现）
+> 版本：v1.1　作者：MX / Workflow　同步：2026-10-29　状态：产品基线与当前落地边界
 >
 > **架构演进（2026-10-28）**：[Workflow 全流程平台架构](workflow-platform-architecture.md)与 [ADR-020](../adr/0020-modular-workflow-platform.md)定义已选择的目标：GUI/CLI/MCP 共用独立应用契约，持久引擎/流程定义/能力模块分离，会话可选。本文 §3-8 的固定节点/业务相位和旧编排层是既有基线/兼容说明，不再作为新增模块方式；目标执行顺序采用所有模式统一的推送前本地检查，推送后验收独立。代码尚未迁移时以源码行为为准，不由本次修订推导新引擎或 API 已交付。
 >
-> **当前实现状态（截至 2026-08-24）**：仓库已按 pnpm workspace 拆为 15 个 package，并实现配置/存储、stdio + 基础 HTTP/SSE MCP 适配、Jira REST、任务 FSM/Pipeline、IPC/UI、报告与重复检测等代码基线。`task-runner` 的路由、源码定位、方案生成、patch、commit 与 push 已接入真实运行边界；`e2e-main-path.test.ts` 仍是 handler 级等价隔离集成测试，不替代真实生产凭证/远端验证；另有真实本地 Git worktree 与 argv 验证契约测试。完整 Streamable HTTP 会话、队列/仓库锁、统一 Scheduler、迁移 dry-run/rollback及部分安全与 AI 质量门禁尚未实现。发生冲突时，以源码、测试、ADR 和专题文档中的“当前实现状态”为准。
+> **当前实现状态（2026-10-29）**：`51400f7` 已提交共享 owner host、GUI/CLI/MCP 适配器、统一 Application Skill、声明式 Python/Node/Shell 执行、应用 SDK Profile/Vault、运行回执和产物读取。现有工单执行仍使用固定 `TaskRunner` + FSM/Pipeline，并有队列、仓库锁、Scheduler 与副作用门禁。MCP Client 支持 stdio、Streamable HTTP 和 legacy SSE，协议范围见模块契约；这些不再统一标为“尚未实现”。工作区另有未提交的任务自动化界面扩展。真实外部账号、完整三平台安装/容器与签名验收仍独立，不由本机测试或文档状态推定通过。
+>
+> **阅读路线**：[项目功能流程](project-functional-flows.md)说明当前操作顺序；[分析状态图](analysis-flow-state-diagram.md)解释旧节点/相位；[统一 Application Skills](unified-application-skills.md)定义已实现的 Skill 契约；[平台架构](workflow-platform-architecture.md)区分当前宿主与未来通用引擎。
 
 ---
 
@@ -36,7 +38,7 @@
 
 ### 1.1 需求一句话
 
-> 开发者装一个 npm 客户端，工单由客户端通过 Jira MCP 自动拉取（我的待办 / JQL 筛选），也支持手动输入jira单查找，选定后剩下的（下日志 → 分析 → 定位 → 出方案 → 确认 → 修 → 提交 → 推送 → 标记 → 验证 → 走单）由「AI Agent 编排 + 人在关键环节确认」自动完成。
+> 开发者安装桌面应用或 CLI bundle，通过 GUI、CLI 或 MCP 接入同一宿主；可以查询工单并在人工门禁或受限自动授权下完成分析与交付，也可以独立使用内置或导入的 Application Skill。两类执行都由宿主掌握凭证、脚本能力与结果，不由模型自行授予权限。
 
 ### 1.2 设计目标
 
@@ -45,8 +47,8 @@
 | **人在环上（Human-in-the-Loop）** | 高风险动作须精确授权；默认人工，有效显式委托可由受限自动策略回应；人类专属决定不可代批，模型不自授权 |
 | **可审计**                        | 每一次 AI 动作、工具调用、人工确认全部落本地审计日志，可回放                           |
 | **可恢复**                        | 隔离工作副本、持久检查点、命令回执与副作用对账；不可逆/未知写不自动回滚或盲目重发      |
-| **本地优先**                      | 源码、日志、凭证都在开发者本机，不把代码上传到第三方云                                 |
-| **一键安装**                      | npm i -g 或 npx 即可运行，MCP 服务器自动拉起                                           |
+| **本地优先**                      | 源码、日志和凭证以本机存储为主；模型调用按显式 Provider 和数据边界外发，本地存储不等于没有网络外发 |
+| **可搬运分发**                    | 桌面安装包或独立 CLI bundle；内置 Skill 随包发布，外部 MCP、解释器和依赖需显式配置      |
 | **MCP 标准接入**                  | Jira 查询走 MCP 协议，附件下载/走单走 REST 兜底（见 §9）                               |
 
 > 客户端界面设计（工单列表/详情、流程可视化、双域搜索、状态同步与追溯）见 **docs/design/ui-design.md**。
@@ -58,22 +60,24 @@
 | #   | 决策点        | 方案                                                                                                                                                                                                                                                                       | 备选 / 说明                                                                                              |
 | --- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | D1  | 客户端形态    | **Electron 桌面客户端（TypeScript + React）**，内置 Node 运行时可直接承载 MCP client 与 git 操作；同时提供 **CLI**。v1 的 Vite renderer 仅作 Electron 热更新资源，不发布本地 Web UI。                                                                                      | Tauri（包更小，但 Rust 维护成本高）；纯 Web（无法本地跑 MCP stdio 与 git，且不在 v1 范围）               |
-| D2  | 分发方式      | npm 包 @jira/jira-agent-client，npm i -g 安装；Electron 壳用 electron-builder 打安装包                                                                                                                                                                                     | npx @jira/jira-agent-client 即开即用                                                                     |
-| D3  | Jira 查询通道 | **MCP 客户端**：stdio 拉起本地服务器；当前 HTTP 仅为 JSON-RPC POST（可解析 JSON/缓冲 SSE 响应）；基础 SSE 用于兼容旧网关                                                                                                                                                   | 完整 Streamable HTTP 会话/增量流式/恢复及 legacy SSE 握手均 planned；附件下载用 **Jira REST + PAT** 兜底 |
-| D4  | LLM 接入      | 多形态 Provider 注册表（多种可选）：① **本地 CLI 调起**（claude / codex / codebuddy，headless json 输出）；② **打包 SDK + 配置 key**（@anthropic-ai/sdk、@openai/codex、openai SDK）；③ 内网网关 / 本地推理（OpenAI 兼容 / Anthropic）；支持默认 + 运行期切换 + 故障降级链 | 不允许把源码/日志发送到外部 SaaS；官方 API 直连默认关闭、需显式同意（见 §10.4）                          |
+| D2  | 分发方式      | electron-builder 桌面安装包，以及 `scripts/pack-cli.sh` 生成的自包含 `@jira/app-main` bundle | 工作区 private 包不等于已经发布 npm Registry；CLI 安装/npx 示例见 §16。 |
+| D3  | Jira 查询通道 | 工单中心远程读取必须绑定 Jira MCP。MCP Client 支持 stdio、Streamable HTTP 和 legacy SSE；任务读取/附件下载可按显式配置使用 Jira REST。 | 工单中心不自动改走 REST；传输重连不重放结果未知的工具调用，具体范围见 `mcp-client` 契约。 |
+| D4  | LLM 接入      | Model Transport（HTTP/OpenAI-compatible、Anthropic、受信 CLI）与 Agent Runtime（Codex SDK、Claude Agent SDK）分离。Skill 指令调用可显式选择应用 Profile；直接脚本执行不需要模型。 | 凭证使用 Vault 引用，SDK 配置目录归应用所有；请求受数据外发边界与能力范围约束，不隐式复用个人 CLI OAuth。 |
 | D5  | Agent 框架    | **自研轻量编排**：Router(分类器) + AgentRegistry + 专用 Agent，基于统一 AgentContext 与工具总线                                                                                                                                                                            | LangGraph 可替代编排层；MVP 阶段自研更可控                                                               |
 | D6  | 源码定位      | 源码配置支持**本地目录 / 在线仓库双端**与**多仓库**（项目 ↔ 仓库多对多映射）；每仓库建立索引：**AST 符号索引 + 向量检索 + git blame** 三层，跨仓库联合检索                                                                                                                 | ctags/LSIF 可作 AST 索引替代；在线仓库默认不 clone（按需只读拉取），可选浅克隆（§11.1）                  |
-| D7  | 修复执行      | 在本地 git 工作副本上由 Agent 生成 patch，**sandbox 化文件写入**（仅限工作副本目录），diff 展示后人工确认                                                                                                                                                                  | 不允许直接写远端                                                                                         |
-| D8  | 凭证          | Jira PAT、Git 凭证存**系统钥匙串**（Electron safeStorage/keytar），不落明文                                                                                                                                                                                                | 支持公司 SSO 预取 PAT                                                                                    |
+| D7  | 修复执行      | Agent 产出 patch 建议，由宿主在隔离 Git worktree 与授权文件范围内校验和应用，再经 diff/commit/push 门禁。 | 路径校验和 worktree 隔离不是敌对进程 OS 沙箱；不授予模型任意写入能力。 |
+| D8  | 凭证          | 应用密钥存 FileVault，配置仅保留 `vault://` 引用；Electron 使用 OS safeStorage 保护主密钥。 | headless 默认不能解锁 GUI 保护的 Vault；显式文件密钥后端不是系统钥匙串，也不得降级既有 Vault。 |
 | D9  | Commit 格式   | 用户配置模板，默认 fix(JIRA-KEY): subject + body + Closes JIRA-KEY                                                                                                                                                                                                         | 模板可含变量：{key} {type} {scope} {subject} {body} {coauthor}；已由 Skill 机制统一承载（见 D11）        |
 | D10 | 走单          | 客户端「已验证」后人工点击，调 Jira REST POST /rest/api/3/issue/{key}/transitions，附 resolution/fixVersion/评论                                                                                                                                                           | transition 名可配置（Resolve/Done/自定义）                                                               |
-| D11 | Skill 机制    | 提交与走单等节点支持**动态配置 Skill**（Prompt 模板 + 变量注入 + 确定性校验规则 + 模型参数）；三级覆盖：内置默认 < 用户级 < 项目级；运行期可切换、热加载                                                                                                                   | 详见 §12.4；未来可扩展到方案生成、评论回写等节点                                                         |
+| D11 | Skill 机制    | Node Skill 为固定节点的模板/变量/规则，保持三级覆盖；Application Skill 为应用托管的完整包、资源与声明 Tool，支持独立 invoke/runTool。 | 两者持久化与权限分开；§12.4 描述 Node Skill，独立脚本执行以统一 Skill 契约为准。 |
 | D12 | 报告导出      | 分析报告支持 **Markdown / HTML** 双格式导出并保存到本地；文件名**默认使用 Jira 单号**（如 MX-1234-analysis-report.md），可手动输入修改                                                                                                                                     | 默认保存到 ~/.mx-jira-agent/reports/<key>/，可另存为（见 §8 N18）                                        |
 | D13 | 重复问题检测  | **一键获取重复问题 / 按单号查找重复**；跨项目、跨版本；AI 语义分析以**标题 + 中间描述 + 修复时添加的问题原因（或解决步骤）**为依据（向量召回 + LLM 逐对判定 + 人工确认）；支持 **Jira 克隆整理**（创建副本单 + 可选关联链接）                                              | 搜索范围复用 §5.1 全部筛选条件，默认不选 = 全库（UI 分册 §5.3）                                          |
 
 ---
 
 ## 3. 总体架构
+
+**当前实现先读**：[平台架构 §1.4](workflow-platform-architecture.md#14-当前已落地的宿主与-skill-架构)。GUI、CLI、stdio MCP 复用同一 owner host；`ApplicationSkillExecutionService` 与 `TaskRegistry` 是独立执行入口。下图保留旧工单业务的逻辑分层，不代表已经实现目标中的通用图引擎或所有能力模块隔离。
 
 ```mermaid
 flowchart TB
@@ -108,7 +112,7 @@ flowchart TB
     end
 
     subgraph CAP["能力层 · 工具总线 Toolbox"]
-        C1["MCP Client（stdio / 基础 HTTP POST / 基础 SSE）"]
+        C1["MCP Client（stdio / Streamable HTTP / legacy SSE）"]
         C2["Jira REST Client（附件下载 / 走单）"]
         C3["Git Service（clone / branch / commit / push）"]
         C4["Source Index Service（AST + 向量 + blame）"]
@@ -163,8 +167,11 @@ flowchart TB
 | Router            | 智能层 | 依据日志分析结论做原因分类，选出目标 Agent                                                                                        | route(analysis) → agentId[]                 |
 | AgentRegistry     | 智能层 | 注册/发现 Agent，管理 Agent 能力描述与适用条件                                                                                    | resolve(category)                           |
 | 各专用 Agent      | 智能层 | 针对特定故障域的分析/定位/方案生成                                                                                                | analyze(ctx) → AnalysisReport               |
-| LLM Client        | 智能层 | 统一模型调用、重试、超时、用量统计；Provider 注册表（本地 CLI / 打包 SDK / 网关）适配、切换与降级                                 | chat(messages, opts)                        |
-| MCP Client        | 能力层 | MCP 生命周期（initialize/list_tools/call_tool）；stdio、基础 HTTP POST、基础兼容 SSE。完整 Streamable HTTP 会话/流式/恢复 planned | callTool(name, args)                        |
+| LLM Client        | 智能层 | Model Transport、Tool Call/Result 归一化、超时/用量及受配置的降级；不负责 Script Tool 的执行或授权                                 | chat / tool turn                           |
+| Agent Runtime     | 智能层 | Codex/Claude SDK 适配、会话取消与受控 Workflow Gateway；不拥有应用 Skill 目录和 Trust Grant                                       | execute / resume / cancel                  |
+| MCP Client        | 能力层 | initialize、工具目录/调用、stdio、Streamable HTTP 和 legacy SSE；连接代次及请求恢复按当前传输契约执行                              | McpManager / call                          |
+| Skill Execution   | 能力层 | 完整包导入、invoke/runTool 接收回执、事件、取消与宿主确认产物；与工单 TaskRunner 分开                                               | applicationSkill.*                         |
+| Skill Runtime     | 能力层 | Catalog、不可变 Activation、内容绑定 Trust、显式环境准备和声明脚本执行；本机 Runner 不宣称 OS 沙箱                                 | load / preparedExecution / start           |
 | Jira REST Client  | 能力层 | 附件下载、transition、comment、fields 更新                                                                                        | downloadAttachment(id), transition(key, id) |
 | Git Service       | 能力层 | 分支、diff、commit、push，全部可审计                                                                                              | commit(msg), push(remote, branch)           |
 | Source Index      | 能力层 | 源码索引构建与语义/符号检索                                                                                                       | locate(symbols, stacktrace)                 |
@@ -294,6 +301,8 @@ stateDiagram-v2
 ---
 
 ## 7. 主流程图
+
+下图和 §8 保留早期产品设计的业务节点编号，不等于当前 `TaskRunner` 的 `nodeIndex` 或真实副作用发生点。当前 N1-N16、日志 Agent、自动/人工分支与恢复行为以[分析流程状态图](analysis-flow-state-diagram.md)为准；独立 Skill 调用见[项目功能流程](project-functional-flows.md)。
 
 ```mermaid
 flowchart TD
@@ -531,7 +540,7 @@ flowchart TD
 flowchart LR
     C["客户端 (Node 主进程)<br/>自研基础 MCP Client"]
     S1["jira-mcp-server<br/>(stdio 子进程)"]
-    S2["公司 MCP 网关<br/>(当前基础 HTTP；完整 Streamable planned)"]
+    S2["公司 MCP 网关<br/>(Streamable HTTP / legacy SSE)"]
     J["Jira 实例"]
     R["Jira REST API<br/>(PAT, 兜底)"]
     C -->|stdio| S1 --> J
@@ -806,7 +815,7 @@ Closes MX-1234
 
 > 可视化管理（列表 / 创建 / 导入导出 / 删除恢复 / 设默认）见 UI 分册 **docs/design/ui-design.md §10**。
 >
-> 本节定义的是固定流水线节点使用的 **Node Skill**。用户通过自定义路径配置、由 Agent 渐进加载并可调用声明式 Python Tool 的 **Application Skill** 是独立的 planned Runtime，见 [`application-skill-runtime-design.md`](./application-skill-runtime-design.md)；两者不共享 Manifest 或持久化模型。
+> 本节定义的是固定流水线节点使用的 **Node Skill**。已实现的 **Application Skill** 使用完整 `SKILL.md` 包、资源与显式工具声明，支持 GUI/CLI/MCP 的 Agent 指令调用及直接脚本执行，见[统一 Skill 契约](unified-application-skills.md)和[运行时设计](application-skill-runtime-design.md)。两者不共享 Manifest 或持久化模型；旧 Node Skill 的“文件夹导入并保留脚本正文”不等于安装了可执行工具。
 
 ---
 
@@ -951,24 +960,27 @@ sequenceDiagram
 
 | 形态       | 命令                                          | 适用                           |
 | ---------- | --------------------------------------------- | ------------------------------ |
-| 全局 CLI   | npm i -g @jira/jira-agent-client → jira-agent | 命令行驱动；不启动 Web UI 端点 |
-| npx 即用   | npx @jira/jira-agent-client                   | 不落地安装                     |
-| 桌面安装包 | electron-builder 产出 dmg/exe                 | GUI 体验完整（通知/托盘）      |
+| 全局 CLI   | `npm install -g ./dist-packages/jira-app-main-0.1.0.tgz` | 安装已构建的自包含 bundle，生成 `jira-agent`；不启动 Web UI |
+| npx 执行   | `npx --package ./dist-packages/jira-app-main-0.1.0.tgz -- jira-agent --help` | 使用本地分发包执行；不代表已发布 npm Registry 包 |
+| 桌面安装包 | electron-builder 产出 macOS 应用/DMG、Windows NSIS、Linux AppImage | 与 CLI 共用应用能力；其他平台、签名和公证需各自验收 |
 
-- 首次运行自动执行：npm exec jira-mcp-server --version 探测，缺失则引导安装（或自动安装到用户级目录）。
-- 升级：npm update -g；MCP 服务器版本与客户端版本兼容矩阵随发布说明维护。
+- `scripts/pack-cli.sh` 构建可搬运 bundle，并验证搬迁后的断网空缓存安装/npx、内置 Skill 资源与只读默认权限。工作区包为 private，不承诺 Registry 上存在可安装的发布版本。
+- 内置 Skill 随桌面与 CLI 产物提供；外部 MCP 服务、解释器和依赖不在 Agent Run 中自动安装。先启动 GUI 或 `jira-agent host start`，再由 CLI/MCP 调用同一宿主。
+- 本机 macOS arm64 未签名应用已有统一 Skill 验收；通知/托盘、跨平台升级和完整兼容矩阵不得据此一并宣称完成。
 
 ---
 
 ## 17. 实施里程碑
 
-| 阶段        | 范围                                                                                | 目标验收标准                 | 当前状态                                                                |
-| ----------- | ----------------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------- |
-| M1 地基     | npm 包骨架、配置/凭证/工作区、MCP Client、Jira REST Client、审计                    | 能查单、能下附件、全程审计   | 基础实现；真实 Jira 环境未全量验证                                      |
-| M2 分析     | Log Analyzer、Router、GeneralAgent、源码 AST 索引                                   | 单号 → 报告 + 嫌疑点         | 模块基线已具备；task-runner 路由/定位/方案已接入 AgentResult 严格校验   |
-| M3 修复闭环 | 专用 Agent（Crash/ANR 先行）、方案/diff、G1、Sandbox 写、预检、commit/push（G2/G3） | 单号 → 人工确认 → 代码进远端 | FSM/审批骨架已具备；patch/commit/push 真实执行未闭环                    |
-| M4 走单闭环 | 验证清单、G4、transition、评论/字段回写、复盘页                                     | 全链路走通一个真实工单       | handler 级 mock 集成路径通过；真实工单 E2E 未验收                       |
-| M5 规模化   | 其余 Agent、向量检索、多 Agent 仲裁、批量队列                                       | 团队内 10+ 人日常使用        | 部分实现；批量队列与团队规模化未验收；平台 API 集成不属于 v1（ADR-018） |
+本节保留产品里程碑范围，不再维护第二份完成状态表；当前代码、延期能力及发布门禁以[实现 TODO](../planning/implementation-todo.md)、[细化 Backlog](../planning/refinement-backlog.md)和[验证基线](../quality/application-skill-runtime-validation.md)为准。历史 S0-S22 依赖见[开发依赖图](development-dependency-diagram.md)。
+
+| 阶段 | 范围 | 目标验收标准 |
+| --- | --- | --- |
+| M1 地基 | 安装包、配置、Vault、工作区、MCP/Jira Client、审计 | 能查单、下载并追溯授权与结果 |
+| M2 分析 | 日志 Agent、解析、Router、源码检索、Application Skill | 工单或 Skill 输入到可核验结果 |
+| M3 修复闭环 | 方案、G1-G3、隔离 patch、本地检查、commit/push | 明确授权与验证版本的代码交付 |
+| M4 走单闭环 | VERIFY/G4、Jira 回写、报告与复盘 | 真实环境端到端验收，不由 mock 替代 |
+| M5 规模化 | 多 Agent、批量队列、长期运行和平台兼容 | 团队规模、平台与外部依赖矩阵验收 |
 
 ---
 

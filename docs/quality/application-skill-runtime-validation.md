@@ -126,7 +126,7 @@ Task ID
   断网、独立空缓存条件下完成全局安装与 npx 验证，默认仍为只读权限。
 - 本机 macOS arm64 `.app` 已通过 electron-builder directory 打包。
   实际包内 Codex/Claude 二进制 `--version` 可执行；这不是模型请求成功证明。
-- `MX_SKILL_SMOKE_EXECUTABLE=<built-app-executable> pnpm --filter @jira/app-main test:skill-smoke`
+- `MX_SKILL_SMOKE_EXECUTABLE=<built-app-executable> pnpm --filter @jira/app-main --fail-if-no-match test:skill-smoke`
   使用真实打包 Electron，完成 GUI 完整目录导入、显式 Trust/环境准备、真实 Python、
   本地模型协议 fixture 的多轮 Skill 调用、CLI/MCP 查询、原生文件下载、窗口关闭后继续服务、
   重启后 headless 宿主附着，并检查 1440/820 宽度截图。

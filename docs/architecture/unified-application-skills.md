@@ -4,6 +4,11 @@ This contract extends the original Python-first Application Skill design. It doe
 not merge Application Skills with pipeline-bound Node Skills, and does not turn a
 Markdown instruction into executable shell code.
 
+For the current user-facing sequence, see [Project Functional Flows](project-functional-flows.md).
+[The platform architecture](workflow-platform-architecture.md) separately identifies
+the implemented owner-host/Skill boundary and the still-targeted generic workflow
+engine; this Skill contract does not claim the latter has been delivered.
+
 ## Ownership and Entrances
 
 One owner host per `MX_AGENT_HOME` owns the catalog, snapshots, trust, interpreters,
@@ -59,6 +64,12 @@ an artifact. Built-ins do not receive implicit script trust.
 It can use the configured model Tool Loop or an explicitly selected SDK Profile.
 It does not mutate a persistent Agent binding. The host limits catalog/loading to
 the selected package; scripts still require current trust and prepared runtimes.
+
+The current invocation path preflights every declared Tool before its first model
+turn, even if the model ultimately uses only instructions. Packages declaring
+scripts therefore require their Tool environments and grants to be ready for
+`invoke`; instruction-only packages without declared Tools do not. Direct
+activation/resource inspection is a separate read path, not an implicit execution.
 
 `applicationSkill.runTool` executes one explicitly declared Tool without a model.
 The operation does not accept a model Profile or arbitrary executable/command.

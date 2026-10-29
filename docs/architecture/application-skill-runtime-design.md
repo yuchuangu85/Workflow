@@ -1,10 +1,10 @@
 # Application Skill Runtime 设计方案
 
-> 设计状态：已确认　实现状态：planned / 当前仅有实验性适配代码　基线日期：2026-09-03
+> 设计状态：已确认　同步日期：2026-10-29　实现状态：统一宿主、目录导入与多脚本 Runtime 已落地；真实外部服务和完整发布矩阵仍待验收
 >
 > 本文定义 Workflow 如何从用户配置的本地路径发现、激活和调用 Application Skill。它不改变现有绑定 N2/N3/N8/N12/N16 的 Node Skill；领域术语见根目录 [`CONTEXT.md`](../../CONTEXT.md)。
 >
-> 后续实现已扩展统一 GUI/CLI/MCP 执行、完整目录导入及显式 Node/Shell Runtime；当前扩展契约见[统一 Application Skills](unified-application-skills.md)。下文 v1 非目标保留原始范围，不代表后续扩展仍未实现。
+> 后续实现已扩展统一 GUI/CLI/MCP 执行、完整目录导入及显式 Node/Shell Runtime；当前扩展契约见[统一 Application Skills](unified-application-skills.md)。下文 Python-first 子协议和分阶段计划保留设计背景，不能作为当前完成状态表；使用步骤见[项目功能流程](project-functional-flows.md)。
 
 ## 1. 目标与边界
 
@@ -13,7 +13,7 @@
 - 用户可在 Electron 应用中配置一个或多个 Skill Root，不依赖 Codex、Claude 或其他 Agent 的安装目录。
 - 兼容开放 [Agent Skills Specification](https://github.com/agentskills/agentskills/blob/main/docs/specification.mdx)：`SKILL.md`、`scripts/`、`references/`、`assets/`。
 - Agent 可按任务自动选择 Application Skill，也可使用用户固定的 Pinned Skill。
-- Skill 内容按需披露；Python 只通过声明式 Script Tool 执行，不把任意脚本当作命令。
+- Skill 内容按需披露；Python、Node、Shell 仅通过显式 Tool 声明和对应 Runtime 执行，不把 Markdown 中的任意命令直接交给 shell。
 - 每次 Skill Activation 使用不可变 Snapshot，可审计、可取消、可恢复并能解释降级原因。
 - macOS、Windows、Linux 均支持目录发现、只读激活和 trusted-local Python Runner。
 
@@ -26,27 +26,34 @@
 
 两者不得共享同一个持久化 Manifest。Node Skill 继续使用 `SkillManifest`；Application Skill 使用标准 `SKILL.md` 和可选 `skill.json`。
 
-### 1.3 v1 非目标
+### 1.3 范围与后续扩展
 
-v1 不包含 Marketplace、Git 自动同步、远程安装、隐式扫描 Codex/Claude 目录、其他脚本 Runtime、Agent Run 中自动安装依赖和未授权网络/Secret/子进程访问。延期项及持续禁止项登记在 [`implementation-todo.md`](../planning/implementation-todo.md)。
+原 Python-first v1 不包含其他脚本 Runtime；后续统一执行已增加显式 Node/Shell，不能继续把两者整体描述为未实现。当前仍不包含 Marketplace、Git 自动同步、URL/归档安装、隐式扫描 Codex/Claude 目录或 Agent Run 内自动安装依赖。未授权网络、Secret 和子进程访问仍禁止；Node 第三方依赖、Windows Shell 与非 Python 容器执行明确不支持。规划清单见[实现 TODO](../planning/implementation-todo.md)，当前执行约束以[统一契约](unified-application-skills.md)为准。
 
 ## 2. 当前代码基线与缺口
 
 | 当前能力 | 代码位置 | 结论 |
 | --- | --- | --- |
 | Local Catalog、Schema 与 Snapshot | `packages/skill-runtime` | `LocalSkillCatalog` 仅扫描显式 Root，提供 Standard/Legacy/Invalid 分类、候选冲突、稳定 Bundle Hash 和原子不可变 Snapshot。 |
-| Root 配置与 Trust/环境 | `packages/core-config`、`packages/app-main/src/application-skill-runtime.ts` | `skills.roots`、Trust Grant、环境准备与失效检查由主进程装配，执行配置不泄漏给 renderer。 |
+| Root 配置与 Trust/环境 | `packages/core-config`、`packages/app-main/src/application-skill-runtime.ts` | `skills.roots`、Trust Grant、环境准备与失效检查由宿主装配；授权配置界面可以读写 Root/解释器，凭证与私有执行对象不交给模型。 |
 | Provider Tool Loop | `packages/agent-runtime`、`packages/llm-client`、`packages/app-main/src/configured-agent-tool-loop.ts` | Provider-neutral Tool Call/Tool Result 和多轮限制已接入；loopback OpenAI-compatible Provider 覆盖真实 Python Tool 回传。 |
 | Node Skill | `packages/skill-engine`、`SkillPage.tsx` | 保留固定节点模板语义，与 Application Skill 的目录、Snapshot 和 Trust 持久化分离。 |
 | MCP Skill 兼容适配 | `packages/app-main/src/agent-skill-catalog.ts` | 可保留为可选 Provider；用户的显式本地 Root 是生产默认发现路径。 |
+| 共享服务与独立运行 | `application-skill-services.ts`、`application-skill-execution.ts` | 不依赖普通 LLM 配置构造 Skill 服务；invoke/runTool 有持久回执、去重、事件、取消和重启中断语义。 |
+| 完整包导入与内置分发 | `application-skill-import.ts`、`builtin-application-skills.ts` | 内置包随产物提供，外部目录受限复制并只读注册；导入不执行代码或授予 Trust。 |
+| SDK Profile 与入口 | `application-skill-provider.ts`、`external-operations.ts`、`ApplicationSkillExecutionPanel.tsx` | GUI/CLI/MCP 同源操作、应用 Vault/配置目录、请求级 Profile 选择与宿主确认产物下载。 |
 
-尚未完成的是 Pinned/automatic 恢复语义、完整管理 UI、真实外部 Provider 与三平台/Container 发布验收；这些不得因现有 loopback 或策略测试被误报为完成。
+已有目录、信任、环境和执行管理 UI；Pinned/automatic 与 SDK Gateway 的作用域检查有定向测试。独立 Skill run 重启后只标记 interrupted，不承诺自动续跑；原工单 Tool Loop/SDK 的恢复各按其检查点契约处理。真实外部 Provider、完整三平台/Container 和签名发布验收仍未完成，不得因现有 loopback、真实本机脚本或策略测试被误报为完成。
 
 ## 3. 总体架构
 
 ```mermaid
 flowchart LR
-    UI[Skill 管理 UI] --> CFG[SkillRootStore]
+    UI["GUI / CLI / MCP"] --> HOST["共享 owner host / 注册操作"]
+    HOST --> EXEC["Skill Execution / 独立 run"]
+    HOST --> CFG[SkillRootStore]
+    EXEC --> IMPORT["完整包导入 / 内置资源"]
+    IMPORT --> CFG
     CFG --> CAT[LocalSkillCatalog]
     MCP[可选 MCP Catalog Provider] --> CATI[SkillCatalogProvider]
     CAT --> CATI
@@ -54,8 +61,11 @@ flowchart LR
     SEL --> ACT[SkillActivationService]
     ACT --> SNAP[SnapshotStore]
     ACT --> TOOL[SkillToolRuntime]
-    TOOL --> LOCAL[TrustedLocalPythonRunner]
-    TOOL --> BOX[ContainerSandboxRunner]
+    TOOL --> LOCAL["Trusted-local Python / Node / Shell"]
+    TOOL --> BOX["Python Container Backend"]
+    EXEC --> AGENT
+    EXEC --> TOOL
+    EXEC --> RUNS["持久回执 / 事件 / 产物读取"]
     AGENT[AgentService / ToolLoopEngine] --> SEL
     AGENT --> ACT
     AGENT --> TOOL
@@ -68,10 +78,10 @@ flowchart LR
 
 | 模块            | 责任                                                                 | 不负责                     |
 | --------------- | -------------------------------------------------------------------- | -------------------------- |
-| `skill-runtime` | 标准解析、Catalog、候选选择、Bundle Hash、Snapshot、Trust、Tool 契约 | Electron IPC、进程启动、UI |
+| `skill-runtime` | 标准解析、Catalog、Bundle Hash、不可变 Snapshot、Tool Schema/类型契约 | Electron IPC、进程启动、Trust 授予、UI |
 | `agent-runtime` | Provider-neutral Agent Turn、Tool Loop、Skill progressive disclosure | 文件系统扫描、Python 环境  |
 | `llm-client`    | OpenAI/Anthropic/CLI Tool Call 归一化                                | Tool 执行和权限判断        |
-| `app-main`      | 配置/IPC、文件系统适配、Python Runner、进程树取消、审计装配          | 领域 Schema 的重复定义     |
+| `app-main`      | Host/入口装配、导入、执行回执、Trust/环境、Runner、进程树取消与审计 | 领域 Schema 的重复定义     |
 | `app-ui`        | Skill Sources、发现结果、授权、环境准备、运行记录                    | 直接访问路径或执行脚本     |
 
 ## 4. Skill Root 配置
@@ -430,6 +440,8 @@ Renderer 只接收 DTO，不获得任意文件读取和子进程权限。
 
 ## 15. 恢复与失败语义
 
+下表描述工单 Agent 内部的 Skill 选择/工具失败策略；独立 `applicationSkill.invoke/runTool` 使用另一套持久 run 状态，宿主重启后为 interrupted，没有“继续执行该 Skill run”的自动恢复接口。
+
 | 场景                  | 自动 Skill               | Pinned Skill             |
 | --------------------- | ------------------------ | ------------------------ |
 | Root 不可用           | 记录并无 Skill 降级      | 暂停并要求修复路径       |
@@ -444,6 +456,8 @@ Renderer 只接收 DTO，不获得任意文件读取和子进程权限。
 
 ## 16. 当前实验代码迁移
 
+本节保留从旧 Node Skill 内联脚本迁向 Application Skill 的设计步骤。当前已提供完整包与 Runner，但旧 Node Skill 字段仍用于兼容，不宣称所有历史数据或旧导入入口已经自动迁移。
+
 1. 保留 `SkillCatalogProvider` 作为 Provider SPI。
 2. 新增 `LocalSkillCatalog`，生产默认使用本地配置 Root。
 3. `AgentSkillLoaderMcpProvider` 改为可选兼容 Provider，不要求固定 MCP ID 才能使用本地 Skill。
@@ -456,6 +470,8 @@ Renderer 只接收 DTO，不获得任意文件读取和子进程权限。
 迁移前先用当前测试锁定 Node Skill 行为，避免删除实验字段时影响 N2/N3/N8/N12/N16。
 
 ## 17. 分阶段实施计划
+
+以下阶段是原 Python-first 实施顺序，不是 2026-10-29 的未完成事项列表。当前能力见 §2，统一入口扩展见统一 Skill 契约；外部验收与延期项目仍由[实现 TODO](../planning/implementation-todo.md)和[验证基线](../quality/application-skill-runtime-validation.md)记录。
 
 ### Phase A：契约与行为锁定
 
@@ -498,6 +514,8 @@ Renderer 只接收 DTO，不获得任意文件读取和子进程权限。
 **门禁：** Task → Agent Run → Activation → Tool Call → Artifact 全链路证据可追踪。
 
 ## 18. v1 验收清单
+
+以下复选项保留原验收维度，不另行维护总完成率。某项本机实现或策略测试通过不能自动勾选真实 Provider、跨平台、容器或发布门禁；具体已运行的证据以验证基线为准。
 
 - [ ] 用户配置的任意本地 Skill Root 可被应用发现，无需 Codex/Claude。
 - [ ] 标准 Skill、Legacy Skill、Invalid Skill 状态准确且可解释。

@@ -2,12 +2,14 @@
 
 > 单号 → 下载日志 → AI 分析 → 按原因路由 Agent → 结合本地源码定位根因 → 修复方案 → 人工确认 → 修复 → 按 commit 模板提交 → push → 标记已解决 → 人工验证 → 点击走单同步 Jira。
 
+GUI、CLI、stdio MCP 共用本地宿主；除工单主流程外，也支持独立调用内置或导入的 Application Skill，包括声明式脚本和产物下载。当前使用顺序见[项目功能流程](docs/architecture/project-functional-flows.md)，当前实现与未来通用引擎的区别见[平台架构](docs/architecture/workflow-platform-architecture.md)。
+
 ## 发布形态
 
 | 形态             | 入口                                                       | 说明                                              |
 | ---------------- | ---------------------------------------------------------- | ------------------------------------------------- |
 | 桌面（Electron） | `pnpm --filter @jira/app-main dev:electron`（构建见下）    | UI 基线：列表/筛选/流程可视化/Skill 管理/报告导出 |
-| CLI              | `pnpm --filter @jira/app-main dev:cli` 或 `npx jira-agent` | 脚本化：logs tail / mcp / skill / report          |
+| CLI / MCP        | 开发用 `pnpm --filter @jira/app-main dev:cli`，分发包安装后用 `jira-agent` | 同一宿主的工单/Skill 操作与 stdio MCP；不承诺公共 Registry 上存在发布包 |
 
 **v1 不发布独立 Web 应用。** `app-ui` 的 Vite 服务只用于 Electron 渲染层热更新：先运行
 `pnpm dev:renderer`，再以 `MX_WEB_URL=http://127.0.0.1:5173 pnpm dev:electron` 启动 Electron。
@@ -46,7 +48,22 @@ bash scripts/pack-cli.sh
 
 ## CLI 用法
 
+CLI 和外部 MCP 与 GUI 复用任务运行时、日志 Agent 和门禁。先打开 GUI，或在独立终端启动持久宿主；默认只读，写入权限需显式授予。GUI 的外部授权通过启动前的 `MX_AGENT_CLI_GRANTS` / `MX_AGENT_MCP_GRANTS` 设置。完整参数、自动任务策略、MCP 客户端配置及安全边界见 [外部 API 与 CLI 契约](docs/contracts/external-api-spec.md)。
+
+GUI 可附着相同 `MX_AGENT_HOME` 的已有 headless 宿主，附着端权限由宿主的 `MX_AGENT_DESKTOP_GRANTS` 指定，默认只读。三个入口必须指向相同应用目录才能看到同一批任务与 Skill run；附着 GUI 不会解锁或降级 headless 无法访问的 OS 保护 Vault。
+
 全流程模块化的目标设计见 [Workflow 平台架构](docs/architecture/workflow-platform-architecture.md)：统一应用命令/查询、版本化持久工作流、独立业务模块，以及三入口共享的交互/活动/产物契约。[会话设计](docs/architecture/conversation-agent-architecture.md)只定义可选对话入口与投影。上述平台重构尚未实现，不代表现有 CLI/MCP 已具备目标契约或全部失败分支的对等能力。
+
+```bash
+jira-agent host start --allow control,approve,configure,automatic
+jira-agent task create MX-123
+jira-agent task get TASK_ID
+jira-agent task watch TASK_ID
+jira-agent call config.get --params '{"scope":"user"}'
+jira-agent mcp serve
+```
+
+`host start` 和 `mcp serve` 是长驻进程，分别在宿主终端与 MCP 客户端进程中运行；其他命令从独立终端调用。
 
 ```bash
 jira-agent mcp list | add <json> | remove <id> | test <json>
@@ -63,20 +80,22 @@ jira-agent report export --format md|html --task <taskId> [--name <文件名>]
 packages/
   shared-ipc        # 协议/错误码/channel/筛选契约
   shared-telemetry  # 日志/脱敏/追踪/文件轮转
-  core-config       # 配置 Schema/vault/工作区路径
+  core-config       # 配置 Schema/Vault/Profile/工作区路径
   core-storage      # SQLite(node:sqlite) 迁移/DAO/审计/FTS
   mcp-client        # MCP 多服务器/9 状态连接机/路由降级
   jira-client       # Jira REST 兜底/走单闭环/JQL 编译
   source-index      # 源码索引(符号/blame/向量/git)
   llm-client        # LLM 多 Provider + 本地 CLI
-  agent-runtime     # Agent SPI/路由/内置 7 Agent
+  agent-runtime     # Agent SPI/路由/Tool Loop/Codex 与 Claude SDK Adapter
   task-core         # TaskFSM/门禁/流水线/沙箱/日志分析
   skill-engine      # Node Skill 三级覆盖/渲染引擎/内置 skill
-  skill-runtime     # Application Skill Catalog/Snapshot/Trust/Tool 契约
+  skill-runtime     # Application Skill Catalog/不可变 Snapshot/Tool Schema
   toolbox           # 16 个受限只读 Agent 工具及结果边界
   report-engine     # 报告 md/html 渲染
   duplicate-detector# 重复问题召回/判定/聚类
-  app-main          # 主进程 handlers/任务运行时/CLI
+  data-lifecycle    # 数据保留/预算/清理与备份边界
+  upgrade-manager   # 升级日志/快照/恢复协议
+  app-main          # owner host/任务/Skill 执行与 Trust/GUI-CLI-MCP 装配
   app-ui            # React 渲染层（列表/流程/Skill/报告）
 ```
 
@@ -95,12 +114,40 @@ packages/
 
 Token 只保存在本机加密凭证库 `~/.mx-jira-agent/vault/`，`mcp-servers.json` 里只留 `vault://<条目名>` 引用，不会写入明文，也不会在界面回显。填完 Token 会自动重连对应服务器，不必重启应用。删掉按模板添加的服务器后不会在下次启动被塞回来，可在“MCP 管理 > 内置模板”里重新填地址添加。
 
-## Agent Skill Loader（可选）
+## 内置与导入 Skill
 
-Agent 分析支持从 [`agent-skill-loader`](https://github.com/back1ply/agent-skill-loader) 动态发现 `SKILL.md`。这是可选的只读增强：未配置或服务不可用时，任务继续使用原有 Agent，不影响主流程。
+三入口共用应用的 Application Skill 服务，不依赖个人 Codex/Claude 的 Skill 目录。内置包随桌面和 CLI 分发，外部目录通过“导入完整 Skill”或 `application-skill import` 接入，保留 `SKILL.md`、scripts、references、assets 和依赖声明。
+
+1. 配置或导入 Skill Root，查看标准等级、冲突与声明 Tool；导入默认只读，不执行脚本。
+2. 若需要脚本，选择受支持 Runtime、显式解释器及信任级别，授予当前内容对应的 Trust，再准备环境。Python 使用现有离线依赖准备；Node/Shell 需要 `externalProcess`。
+3. 选择“指令调用”让配置好的模型/SDK 使用 Skill，或“脚本执行”直接运行声明 Tool；后者不需要模型。SDK Profile 可在界面配置，密钥只写入 Vault。
+4. 按返回的 run ID 在任一已授权入口查询状态、事件、取消或下载宿主确认的产物。关闭 CLI/MCP 连接不撤销任务；宿主重启后未完成 Skill run 标记 interrupted，不自动重放。
+
+当前指令调用会先预检包内全部声明 Tool；有脚本声明的包，即使模型最后没有执行脚本，也需先完成对应 Trust/环境准备。纯说明包可不配置脚本 Runtime。
+
+```bash
+# 同一宿主的其他终端；先完成上面的 Runtime、Trust 和环境准备
+jira-agent application-skill list
+jira-agent application-skill providers
+jira-agent application-skill import /absolute/path/to/team-skill
+jira-agent application-skill run-tool builtin-application-skills/offline-report build-report --params '{"title":"离线报告"}'
+# app-codex 是已配置且启用的应用 SDK Profile，不是自动存在的个人 CLI 登录态
+jira-agent application-skill invoke builtin-application-skills/offline-report --profile app-codex --params '{"title":"Agent 报告"}'
+jira-agent application-skill get RUN_ID
+jira-agent application-skill events RUN_ID
+jira-agent application-skill cancel RUN_ID
+```
+
+导入、Profile/Root 配置、Trust 和环境准备需要 `configure`，生产执行/取消需要 `control`，结果查询需要 `read`。CLI/MCP 默认只有读取权限；不能用执行权限自行授予 Trust。无 `skill.json` 的包可提供说明/资源，但不会凭空获得脚本执行入口。旧 `skill import` 仍用于 Node Skill manifest，不等同于完整 Application Skill 包安装。
+
+当前支持显式 Python、Node、Shell；Node 第三方依赖安装、Windows Shell、非 Python 容器执行不支持，URL/归档安装未实现。本地 Runner 不是 OS 沙箱。完整接口和例子见[统一 Skill 契约](docs/architecture/unified-application-skills.md)，验证范围见[验收基线](docs/quality/application-skill-runtime-validation.md)。
+
+## MCP Skill Catalog（可选只读兼容）
+
+除应用管理的本地 Root 外，Agent 分析可配置只读 MCP Skill Catalog。该适配器通过 `list_skills` / `read_skill` 读取服务端返回的元数据和说明，不将远端返回的路径当成本地 Root，也不授予脚本执行权限；不可用时不影响本地 Root。无需为了运行应用内置或已导入的 Skill 安装额外 Loader。
 
 1. 安装并确认 `agent-skill-loader` 命令可用；
-2. 在“MCP 管理”添加一个 **id 必须为 `agent-skill-loader`** 的 stdio 服务器；
+2. 在“MCP 管理”添加一个 stdio 服务器，并将相同 ID 显式写入 `skills.catalogProviders.mcpSkillLoader.serverId`；下例使用 `agent-skill-loader`，不是硬编码的唯一 ID；
 3. 只允许 `list_skills`、`read_skill` 两个工具，保持 `install_skill` 禁用；
 4. 通过 `MCP_SKILL_PATHS` 指向团队/项目 Skill 目录，并显式设置 `MCP_WORKSPACE_ROOT`。
 
@@ -125,28 +172,25 @@ Agent 分析支持从 [`agent-skill-loader`](https://github.com/back1ply/agent-s
 }
 ```
 
-运行时流程为：Agent Router 先根据工单证据选 Agent，再用 Agent 描述、工单和证据对 Skill 元数据做保守匹配；仅最高分明确且不并列时调用 `read_skill`，正文只注入本次 Agent 上下文。每次分析重新调用 `list_skills`，因此新增或删除 `SKILL.md` 无需重启应用。
+此配置保存到 `mcp-servers.json`；另在应用 `config.json` 中添加 `skills.catalogProviders.mcpSkillLoader.serverId`。stdio 启动仍受应用 `security.mcp.allowStdio` 和服务器工具策略约束。
 
-Skill 文件夹可以附带 `.py` 文件（根目录或子目录均可）。项目会在导入或动态加载时读取这些 Python 源文件，并记录相对路径、大小和 SHA-256；最多 32 个、单文件不超过 256 KiB、总计不超过 1 MiB，符号链接和虚拟环境目录不会被加载。脚本正文仅作为本次 Agent 的只读参考上下文，**不会自动执行**。审计只记录 Skill id、版本、来源、匹配依据以及 Skill/脚本哈希，不记录正文，也不会在任务路径调用 `install_skill`。
+Agent 的自动/固定候选先经过宿主目录和 Profile 作用域筛选，再按执行路径加载说明。MCP 兼容来源仅提供只读内容；可执行工具必须来自应用显式 Root 的有效快照和声明，不能用 MCP 元数据替代本地授权。
+
+旧 Node Skill 文件夹导入可以保留 `.py` 源码、相对路径和哈希，但这些内容仅是上下文资产，不自动执行。需要真实脚本调用时使用上面的 Application Skill 导入和 Runtime 流程；应用不会从 Markdown 推断命令，也不在任务路径调用 `install_skill`。
 
 如果此前把 Token 直接写在 `mcp-servers.json` 的 `headers` 里，升级后首次启动会自动把它搬进凭证库并把该字段改成 `vault://` 引用，原值不丢；“编辑”弹窗对已填过的 Token 显示“已配置”和尾部掩码（如 `****wxyz`），输入框保持为空，留空即不修改，粘贴新值则替换。
 工单中心将查询分为两个区域：**MCP 查询**只显示一个自然语言输入框，原文交由 Jira MCP 的自然语言工具解释（模块/项目范围一律可选，即使 MCP 工具 Schema 把项目字段标为必填，客户端也不再本地拦截，缺省时直接省略该参数由 MCP 决定检索范围）；**Jira 条件查询**集中承载模块名称、关键字和结构化筛选条件，并生成 JQL。筛选、重复查找和增量拉取都依赖结构化条件，只在 Jira 条件查询区显示。增量拉取必须输入模块名称（内部作为 Jira 项目标识固定加入 JQL）；关键字和其他筛选条件均为可选。拉取过程中可安全停止：当前请求页会先保存到本地并持久化游标，后续点击增量拉取会从已保存进度继续。
 
-## 里程碑
+## 实现与验收状态
 
-> S0~S22 是开发计划步骤编号，不代表每一步的全部验收项均已完成。当前 `task-runner` 已接入 Agent Router、源码定位、方案校验、隔离 patch、真实 Git commit/push 与 Jira 走单门禁；但 `e2e-main-path.test.ts` 仍是 handler 装配配合 mock IPC/Jira HTTP 的集成测试，不是 Electron UI、真实仓库、真实 LLM 或真实 Jira 的端到端验收。
+未完成需求、延期能力和最终验收规则统一维护在[实现 TODO](docs/planning/implementation-todo.md)，外部验证与延期安全项见[细化 Backlog](docs/planning/refinement-backlog.md)。历史 S0~S22 依赖与 M1~M5 映射见[开发依赖图](docs/architecture/development-dependency-diagram.md)，不再单独维护一份里程碑完成表。
 
-| 里程碑      | 步骤        | 当前状态                                                                   |
-| ----------- | ----------- | -------------------------------------------------------------------------- |
-| M1 地基     | S0~S6       | 基础代码与仓库内测试已具备；外部 MCP/Jira 兼容仍需专项验证                 |
-| M2 分析     | S7~S11      | Agent 路由、源码定位与方案校验已接入；真实 LLM/仓库环境仍需专项验收        |
-| M3 修复闭环 | S12~S17     | FSM、审批、隔离 patch、验证与 Git commit/push 门禁已接入；生产门禁仍未验收 |
-| M4 走单闭环 | S14+S18+S21 | handler 级 mock 集成测试已覆盖走单主路径；不等同真实环境 E2E               |
-| M5 规模化   | S19~S22     | 报告、重复检测与分发基线已具备；队列锁、生产门禁和规模化使用未验收         |
+仓库内测试通过不代表真实 Electron/Jira/MCP/LLM、真实远程 Git、安装包或三平台验收通过；各项结论必须附带对应环境和证据。
 
 ## 文档
 
-- 设计：[docs/architecture/jira-agent-client-design.md](docs/architecture/jira-agent-client-design.md)（主设计总纲）
-- 分册：[MCP](docs/architecture/mcp-multi-server-design.md) · [Agent 路由](docs/architecture/agent-routing-orchestration-design.md) · [Application Skill Runtime](docs/architecture/application-skill-runtime-design.md) · [UI](docs/design/ui-design.md) · [日志追踪](docs/design/client-logging-tracing-design.md)
-- 契约：[IPC](docs/contracts/ipc-protocol-spec.md) · [配置 Schema](docs/contracts/config-schema-spec.md) · [Skill 变量目录](docs/contracts/skill-variable-catalog.md) · [REST 端点](docs/contracts/rest-api-endpoints.md)
-- 工程：[开发计划](docs/planning/development-plan.md) · [ADR 索引](docs/adr/README.md) · [独立 ADR](docs/adr/) · [编码规范](docs/quality/coding-conventions.md) · [威胁模型](docs/security/threat-model.md) · [测试目录](docs/quality/test-case-catalog.md)
+- [文档总索引](docs/README.md)：全部设计、架构与流程图、契约、验收规范及模块说明。
+- [主设计总纲](docs/architecture/jira-agent-client-design.md) · [平台架构](docs/architecture/workflow-platform-architecture.md) · [界面设计约定](DESIGN.md)。
+- [项目功能流程](docs/architecture/project-functional-flows.md) · [统一 Application Skills](docs/architecture/unified-application-skills.md)：启动、配置、内置/导入包、三入口执行、取消和产物读取。
+- [分析流程图](docs/architecture/analysis-flow-state-diagram.md) · [开发依赖图](docs/architecture/development-dependency-diagram.md)。
+- [未完成需求](docs/planning/implementation-todo.md) · [待补充与外部验收](docs/planning/refinement-backlog.md)。

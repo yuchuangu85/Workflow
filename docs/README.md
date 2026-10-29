@@ -5,6 +5,7 @@
 ## 使用方式
 
 - **从主设计开始**：产品范围与既有基线读 [主设计总纲](architecture/jira-agent-client-design.md)；全流程、模块演进与 GUI/CLI/MCP 目标架构读 [Workflow 平台总纲](architecture/workflow-platform-architecture.md)，再进入子系统设计与契约。目标设计不代表代码已迁移。
+- **了解当前操作流程**：读[项目功能流程](architecture/project-functional-flows.md)，区分工单 TaskRunner 与独立 Skill run；旧节点/相位、门禁及重启行为见[分析流程状态图](architecture/analysis-flow-state-diagram.md)。
 - **实现或排障**：先查 [实施 TODO](planning/implementation-todo.md)、[测试目录](quality/test-case-catalog.md) 和对应契约。
 - **修改协议或配置**：必须同步更新 `contracts/` 中的规范，并运行 `pnpm docs:check`。
 - **做架构决策**：先查 [ADR 索引](adr/README.md) 与对应独立 ADR；涉及领域术语时以根目录 [CONTEXT.md](../CONTEXT.md) 为准。
@@ -14,13 +15,15 @@
 | 文档                                                                          | 内容                                                                    |
 | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | [主设计总纲](architecture/jira-agent-client-design.md)                        | 产品边界、分层架构、任务状态机、主流程与安全门禁。                      |
-| [Workflow 全流程平台](architecture/workflow-platform-architecture.md)       | 三入口契约、持久流程、模块/版本、显式异常分支、结果报告与未知写对账。     |
+| [Workflow 全流程平台](architecture/workflow-platform-architecture.md)       | 当前共享宿主/Skill 落地与通用引擎目标分层；三入口、模块/版本与结果一致性。 |
+| [项目功能流程](architecture/project-functional-flows.md)                    | 当前启动/配置、工单主流程、内置/导入 Skill、跨入口控制和结果读取。       |
 | [Agent 路由与编排](architecture/agent-routing-orchestration-design.md)        | Agent SPI、路由、编排、黑板上下文与长期记忆。                           |
 | [MCP 多服务器设计](architecture/mcp-multi-server-design.md)                   | 传输、连接状态机、工具命名空间、路由与审计。                            |
-| [Application Skill Runtime](architecture/application-skill-runtime-design.md) | Skill Root、Activation、Trust Grant、Python Tool Runtime 与 Tool Loop。 |
+| [Application Skill Runtime](architecture/application-skill-runtime-design.md) | Skill Root、Activation、Trust Grant、显式脚本 Runtime 与 Tool Loop 的基线和扩展边界。 |
 | [统一 Application Skills](architecture/unified-application-skills.md) | 三入口、完整包导入、多脚本运行时、SDK Profile、持久执行与产物读取契约。 |
 | [内置 Agent Prompt](architecture/builtin-agents-prompts.md)                   | 内置 Agent 的 Prompt 模板与工具集声明。                                 |
-| [分析流程状态图](architecture/analysis-flow-state-diagram.md)                 | 任务阶段、人工门禁与状态流转图。                                        |
+| [分析流程状态图](architecture/analysis-flow-state-diagram.md)                 | 当前 N1-N16、日志 Agent、人工/自动门禁及暂停/接管/恢复语义。             |
+| [开发依赖图与验收索引](architecture/development-dependency-diagram.md)         | 原 S0~S22 依赖图、步骤验收、里程碑映射与阶段门禁；不另维护实现状态。    |
 | [对话式工单 Agent](architecture/conversation-agent-architecture.md)           | 可选会话入口、回合/引用/只读 Runtime、自有数据与公开交互投影。           |
 
 ## 设计

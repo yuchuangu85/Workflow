@@ -721,3 +721,33 @@ Node Skill 状态使用 `level:id`，默认项记录精确 `{id, level}`，UI/IP
 - 未返回 token usage 时记录 `usageKnown: false`，零值仅为兼容字段占位，不代表免费。`reportedCostUsd` 是 CLI 报告值；`estimatedCostUsd` 只根据配置的每百万 token 单价及已知 usage 计算，不内置可能过期的商业价目表，也不冒充服务端账单。响应丢失的远端计费无法回推，失败事件不伪造用量。
 
 验收使用真实本地 HTTP 服务与 Node 子进程，不向真实模型供应商发送数据。对应测试位于 `llm-client/test/cli-contract.test.ts`、`lifecycle-policy.test.ts` 和 `app-main/test/configured-llm-p2.test.ts`、`agent-provider-cancel-p1.test.ts`。
+
+## 17. N2 日志下载 Agent（2026-10-28）
+
+`TaskRunner` N2 完成当前工单附件发现、下载许可和大附件二次确认后，调用 `AgentService.acquireLogs`。此任务角色为 `log-download-agent`，独立于后续七类领域分析 Agent；它不需要伪造源码嫌疑点或修复方案来满足 `AgentResult`。N3 的确定性日志解析和 N4 之后的领域分析链保持原职责。
+
+- 模型工具仅有 `jira.listLogAttachments({})` 与 `jira.downloadLogs({attachmentIds})`。宿主返回授权快照中的逻辑 ID、文件名和大小；模型可选择相关子集，不能指定 URL、目录、凭据、工单号或额外下载参数。
+- 列表和下载均在任务/run 范围内。下载前再次读取当前 Jira 清单、检查原始许可/有效期、附件身份和预算；变化须重新确认。自动模式的下载许可同样绑定本任务自动授权 ID，接管后不得继续使用。
+- Model Transport 复用现有 `LlmClient` 与 `runToolLoop`，最多五轮，每个工具最多两次调用，每轮下载执行器只准一次下载工具执行；底层幂等 GET 保留受限重试，权限/取消失败不重试。SDK Runtime 在隔离的空 Git 工作目录、read-only sandbox 和任务 Gateway 内调用同一宿主执行器；普通分析 Gateway 没有 N2 下载端口，不会因工具名存在而获得下载能力。
+- 下载器在每次请求/重试、流读取和限速等待边界检查取消与授权；取消/权限失败不重试，失败只清理确切私有 staging。Jira 读取可以物化私有任务 artifact，但不代表获得任意网络地址或工作区写权限。
+- 模型声明、SDK final prose 或不完整 Tool Loop 不构成成功；必须有宿主下载工具回执，并由 TaskRunner 核对私有 artifact 指纹。没有配置模型时转人工，不伪造 Agent 或绕过它恢复固定下载路径。
+- 中断后已有下载产物须人工确认使用；未确认的下载轮次不静默重放。显式“重试日志 Agent”回到新的下载确认，既有大附件门禁继续生效。压缩包和外链仍按原流程转人工；独立附件下载和已有 Application Skill 原生下载接口未被替换。
+
+- 暂停导致 N2 Agent 或下载工具中断时，按人工接管处理；恢复后需重新确认或使用已保留产物，不把未完成的 Agent 轮次当作可自动恢复的成功记录。
+- GUI 保留 `N2 下载日志` 节点标识以兼容历史时间线，增加日志 Agent 状态、附件数量和转人工原因。工具/运行时事件及下载回执进入任务审计，不将原始日志、宿主路径或凭据作为工具结果交给模型。
+
+证据分层：`log-acquisition-agent.test.ts` 验证工具与回执边界，`agent-service-log-acquisition.test.ts` 验证 Model Transport/SDK 宿主装配，`task-runner-log-agent.test.ts` 验证 N2 到 N3/N4 的授权、真实私有文件和恢复路径，`task-core/test/log-download.test.ts` 验证流取消/限速/大小/清理。上述测试不替代真实模型、Jira 和 SDK 的联调验收。
+
+## 18. 独立 Application Skill 调用（2026-10-29）
+
+`AgentService.invokeApplicationSkill()` 是请求级 Skill 执行路径，不是工单 Router 选专家的另一种名字，也不创建 N1-N16 任务或修改持久 Agent binding。当前功能顺序见[项目功能流程](project-functional-flows.md)，完整执行契约见[统一 Application Skills](unified-application-skills.md)。
+
+- `applicationSkill.invoke` 接收 Skill ID、JSON 输入、commandId 和可选 Profile ID，由宿主持久接纳并创建独立 run；完成响应为文本与宿主确认的工具回执，不要求伪造工单 `AgentResult`。
+- 普通 Model Transport 使用已配置 Tool Loop；SDK Profile 请求通过宿主 factory 解析应用 Vault、模型和应用配置目录。不依赖个人 Codex/Claude Skill 目录；此装配范围不能无条件推广到所有遗留工单 Runtime。
+- 本次调用固定选中 Skill 的不可变 Activation；Tool Loop/Gateway 按宿主候选和 Profile 范围过滤，脚本仍须通过内容绑定 Trust、环境准备与能力交集检查。
+- `applicationSkill.runTool` 直接使用同一 Runner，不经过 Router 或模型。Python/Node/Shell 的进程启动、输入输出和产物边界由宿主执行，不从 Markdown 推断命令。
+- 内置 Jira Skill 的 SDK 原生下载只向有效的规范内置快照提供受控路由，不因同名导入包或任意 activation 而授权。它与 §17 的 N2 任务级日志获取 Agent 是独立入口。
+- 真实 Script Tool 回执先由宿主 checkpoint，再交给模型；模型后续失败不抹去已完成工具和产物。断开 CLI/MCP 只结束连接，业务取消使用 run ID；重启只标记 interrupted，不自动执行未完成 Skill。
+- 严格 conversation runtime 仍仅允许其只读 Gateway，不因为任务 Skill 支持脚本而放开 Bash、Skill 或写工具。
+
+实现来源：[独立执行服务](../../packages/app-main/src/application-skill-execution.ts)、[AgentService](../../packages/app-main/src/agent-service.ts)、[Profile factory](../../packages/app-main/src/application-skill-provider.ts)、[Workflow Gateway](../../packages/app-main/src/workflow-gateway-runtime.ts)。真实账号与平台验收仍按[验证基线](../quality/application-skill-runtime-validation.md)单独记录。
