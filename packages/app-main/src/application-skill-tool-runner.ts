@@ -9,6 +9,7 @@ import type {
   ApplicationSkillContainerEngine,
   ApplicationSkillContainerNetworkPolicy,
   ApplicationSkillJsonSchema,
+  ApplicationSkillToolOutputMode,
   ApplicationSkillToolRunDto,
   TestApplicationSkillToolDto,
 } from "@jira/shared-ipc";
@@ -208,6 +209,7 @@ function containerLaunch(
   snapshotRoot: string,
   callDirectory: string,
   entry: string,
+  args: readonly string[],
 ): { command: string; args: string[] } {
   const user = containerUser();
   return {
@@ -240,6 +242,7 @@ function containerLaunch(
       "python",
       "-I",
       `/skill/${entry}`,
+      ...args,
     ],
   };
 }
@@ -290,7 +293,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * A single explicit Python Tool execution. It deliberately does not create environments,
+ * A single explicit Tool execution. It deliberately does not create environments,
  * search for scripts, inherit process.env, or allow any source-directory execution.
  */
 export class ApplicationSkillToolRunner {
@@ -326,7 +329,10 @@ export class ApplicationSkillToolRunner {
 
   /** The Tool declaration is the sole source of recovery idempotency. */
   isIdempotent(input: Pick<TestApplicationSkillToolDto, "skillId" | "toolName">): boolean {
-    const prepared = this.runtime.preparedExecution({ skillId: input.skillId });
+    const prepared = this.runtime.preparedExecution({
+      skillId: input.skillId,
+      toolName: input.toolName,
+    });
     return (
       prepared.activation.tools.find((candidate) => candidate.name === input.toolName)
         ?.idempotent === true
@@ -356,7 +362,10 @@ export class ApplicationSkillToolRunner {
         "Tool 调用 Task ID 无效",
       );
     }
-    const prepared = this.runtime.preparedExecution({ skillId: input.skillId });
+    const prepared = this.runtime.preparedExecution({
+      skillId: input.skillId,
+      toolName: input.toolName,
+    });
     const tool = prepared.activation.tools.find((candidate) => candidate.name === input.toolName);
     if (!tool || !tool.entry.startsWith("scripts/")) {
       throw new ApplicationSkillToolRunError(
@@ -365,15 +374,20 @@ export class ApplicationSkillToolRunner {
       );
     }
     const { inputSchema, outputSchema } = tool;
+    const runtime = tool.runtime ?? "python";
+    const requiredCapability = runtime === "python" ? "python" : "externalProcess";
+    if (runtime === "shell" && this.platform === "win32") {
+      throw new ApplicationSkillToolRunError("E_SKILL_TOOL_RUNTIME_UNAVAILABLE", "Windows 不支持 Shell Runtime");
+    }
     const capabilities = effectiveCapabilities(
-      tool.capabilities ?? ["python"],
+      tool.capabilities ?? [requiredCapability],
       prepared.grantedCapabilities,
       authority,
     );
-    if (!capabilities.includes("python")) {
+    if (!capabilities.includes(requiredCapability)) {
       throw new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_RUNTIME_UNAVAILABLE",
-        "Tool 的 Python 能力未同时获得 Agent、Trust Grant 和 Task Gate 授权",
+        `Tool 的 ${requiredCapability} 能力未同时获得 Agent、Trust Grant 和 Task Gate 授权`,
       );
     }
     if (inputSchema === undefined || outputSchema === undefined) {
@@ -420,11 +434,15 @@ export class ApplicationSkillToolRunner {
         image: prepared.container.image,
       });
     }
-    const envelope = JSON.stringify({
-      tool: tool.name,
-      input: input.input,
-      context: { artifacts: [], artifactDirectory: "artifacts" },
-    });
+    const envelope = tool.inputMode === "none"
+      ? undefined
+      : tool.inputMode === "json"
+        ? JSON.stringify(input.input)
+        : JSON.stringify({
+            tool: tool.name,
+            input: input.input,
+            context: { artifacts: [], artifactDirectory: "artifacts" },
+          });
     this.writeAudit({
       event: "started",
       runId,
@@ -509,7 +527,9 @@ export class ApplicationSkillToolRunner {
       try {
         const launch =
           prepared.backend === "trusted-local"
-            ? { command: prepared.python, args: ["-I", entry] }
+            ? prepared.runtime === "python"
+              ? { command: prepared.python, args: ["-I", entry, ...(tool.args ?? [])] }
+              : { command: prepared.interpreter, args: ["--", entry, ...(tool.args ?? [])] }
             : containerLaunch(
                 prepared.container.engine,
                 prepared.container.image,
@@ -517,6 +537,7 @@ export class ApplicationSkillToolRunner {
                 snapshotRoot,
                 callDirectory,
                 tool.entry,
+                tool.args ?? [],
               );
         child = this.spawn(launch.command, launch.args, {
           cwd: callDirectory,
@@ -532,7 +553,7 @@ export class ApplicationSkillToolRunner {
           finish(
             new ApplicationSkillToolRunError(
               "E_SKILL_TOOL_RUNTIME_UNAVAILABLE",
-              "Python Tool 标准流不可用",
+              "Tool 标准流不可用",
             ),
           );
           return;
@@ -563,7 +584,7 @@ export class ApplicationSkillToolRunner {
           finish(
             new ApplicationSkillToolRunError(
               "E_SKILL_TOOL_RUNTIME_UNAVAILABLE",
-              "Python Tool 无法启动",
+              "Tool 无法启动",
             ),
           );
         });
@@ -572,13 +593,13 @@ export class ApplicationSkillToolRunner {
           this.persistStderr(callDirectory, stderrOutput);
           if (stopReason === "timeout") {
             finish(
-              new ApplicationSkillToolRunError("E_SKILL_TOOL_TIMEOUT", "Python Tool 执行超时"),
+              new ApplicationSkillToolRunError("E_SKILL_TOOL_TIMEOUT", "Tool 执行超时"),
             );
             return;
           }
           if (stopReason === "cancelled") {
             finish(
-              new ApplicationSkillToolRunError("E_SKILL_TOOL_CANCELLED", "Python Tool 调用已取消"),
+              new ApplicationSkillToolRunError("E_SKILL_TOOL_CANCELLED", "Tool 调用已取消"),
             );
             return;
           }
@@ -586,7 +607,7 @@ export class ApplicationSkillToolRunner {
             finish(
               new ApplicationSkillToolRunError(
                 "E_SKILL_TOOL_OUTPUT_LIMIT",
-                "Python Tool stdout 超过限制",
+                "Tool stdout 超过限制",
               ),
             );
             return;
@@ -595,12 +616,14 @@ export class ApplicationSkillToolRunner {
             finish(
               new ApplicationSkillToolRunError(
                 "E_SKILL_TOOL_EXIT_NONZERO",
-                "Python Tool 以非零状态退出",
+                "Tool 以非零状态退出",
               ),
             );
             return;
           }
-          const parsed = this.parseEnvelope(Buffer.concat(stdout), outputSchema);
+          const parsed = this.parseOutput(
+            Buffer.concat(stdout), outputSchema, tool.outputMode ?? "json-envelope",
+          );
           if (parsed instanceof ApplicationSkillToolRunError) {
             finish(parsed);
             return;
@@ -626,7 +649,7 @@ export class ApplicationSkillToolRunner {
             finish(
               new ApplicationSkillToolRunError(
                 "E_SKILL_TOOL_PROTOCOL_INVALID",
-                "Python Tool stderr 不是 UTF-8 文本",
+                "Tool stderr 不是 UTF-8 文本",
               ),
             );
             return;
@@ -644,12 +667,18 @@ export class ApplicationSkillToolRunner {
             backend: prepared.backend,
           });
         });
+        child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+          // Tools using args/none may exit before consuming stdin; close still owns the result.
+          if (error.code !== "EPIPE") {
+            finish(new ApplicationSkillToolRunError("E_SKILL_TOOL_RUNTIME_UNAVAILABLE", "Tool 输入流不可用"));
+          }
+        });
         child.stdin.end(envelope);
       } catch {
         finish(
           new ApplicationSkillToolRunError(
             "E_SKILL_TOOL_RUNTIME_UNAVAILABLE",
-            "Python Tool 无法启动",
+            "Tool 无法启动",
           ),
         );
       }
@@ -678,25 +707,32 @@ export class ApplicationSkillToolRunner {
     }
   }
 
-  private parseEnvelope(
+  private parseOutput(
     stdout: Buffer,
     outputSchema: ApplicationSkillJsonSchema,
+    mode: ApplicationSkillToolOutputMode,
   ): ParsedEnvelope | ApplicationSkillToolRunError {
     const text = utf8(stdout);
     if (text === undefined) {
       return new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_PROTOCOL_INVALID",
-        "Python Tool stdout 不是 UTF-8 文本",
+        "Tool stdout 不是 UTF-8 文本",
       );
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(text);
+      parsed = mode === "text" ? text : JSON.parse(text);
     } catch {
       return new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_PROTOCOL_INVALID",
-        "Python Tool stdout 必须是单一 JSON Envelope",
+        "Tool stdout 必须是单一 JSON 值",
       );
+    }
+    if (mode !== "json-envelope") {
+      if (validateApplicationSkillValue(outputSchema, parsed).length > 0) {
+        return new ApplicationSkillToolRunError("E_SKILL_TOOL_OUTPUT_INVALID", "Tool 输出不符合声明的 Schema");
+      }
+      return { ok: true, result: parsed, artifacts: [] };
     }
     if (
       !isRecord(parsed) ||
@@ -706,19 +742,19 @@ export class ApplicationSkillToolRunner {
     ) {
       return new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_PROTOCOL_INVALID",
-        "Python Tool 输出 Envelope 无效",
+        "Tool 输出 Envelope 无效",
       );
     }
     if (parsed.artifacts.some((artifact) => typeof artifact !== "string")) {
       return new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_PROTOCOL_INVALID",
-        "Python Tool Artifact 列表无效",
+        "Tool Artifact 列表无效",
       );
     }
     if (validateApplicationSkillValue(outputSchema, parsed.result).length > 0) {
       return new ApplicationSkillToolRunError(
         "E_SKILL_TOOL_OUTPUT_INVALID",
-        "Python Tool 输出不符合声明的 Schema",
+        "Tool 输出不符合声明的 Schema",
       );
     }
     return { ok: true, result: parsed.result, artifacts: parsed.artifacts as string[] };

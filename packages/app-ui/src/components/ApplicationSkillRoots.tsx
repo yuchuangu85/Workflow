@@ -148,6 +148,18 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                         <code>{root.runtime.python}</code>
                       </>
                     )}
+                    {root.runtime.node && (
+                      <>
+                        <br />
+                        <code>node: {root.runtime.node}</code>
+                      </>
+                    )}
+                    {root.runtime.shell && (
+                      <>
+                        <br />
+                        <code>shell: {root.runtime.shell}</code>
+                      </>
+                    )}
                   </td>
                   <td>
                     <StatusBadge
@@ -295,6 +307,24 @@ export function ApplicationSkillRoots({ bridge }: Props): JSX.Element {
                 }}
               />
             </label>
+            {(["node", "shell"] as const).map((interpreter) => (
+              <label key={interpreter}>
+                {interpreter === "node"
+                  ? "Node.js Interpreter（可选）"
+                  : "Shell Interpreter（可选）"}
+                <input
+                  aria-label={interpreter === "node" ? "Node.js Interpreter" : "Shell Interpreter"}
+                  value={draft.runtime[interpreter] ?? ""}
+                  onChange={(event) => {
+                    const runtime = { ...draft.runtime };
+                    const value = event.target.value;
+                    if (value) runtime[interpreter] = value;
+                    else delete runtime[interpreter];
+                    setDraft({ ...draft, runtime });
+                  }}
+                />
+              </label>
+            ))}
             <label style={{ alignSelf: "end" }}>
               <input
                 type="checkbox"

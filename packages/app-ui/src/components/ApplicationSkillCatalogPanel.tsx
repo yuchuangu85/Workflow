@@ -11,6 +11,7 @@ import { applicationSkillActivationApi } from "../application-skill-activation-a
 import { applicationSkillRootApi } from "../application-skill-root-api";
 import { applicationSkillRuntimeApi } from "../application-skill-runtime-api";
 import { StatusBadge } from "./StatusBadge";
+import { ApplicationSkillExecutionPanel } from "./ApplicationSkillExecutionPanel";
 
 interface Props {
   bridge: IpcBridge;
@@ -34,7 +35,9 @@ function requestedCapabilities(
 ): ApplicationSkillCapability[] {
   const requested = new Set<ApplicationSkillCapability>();
   for (const tool of entry.tools) {
-    for (const capability of tool.capabilities ?? ["python"]) requested.add(capability);
+    const defaultCapability =
+      !tool.runtime || tool.runtime === "python" ? "python" : "externalProcess";
+    for (const capability of tool.capabilities ?? [defaultCapability]) requested.add(capability);
   }
   return CAPABILITY_ORDER.filter((capability) => requested.has(capability));
 }
@@ -54,11 +57,7 @@ function trustTone(
   return "red";
 }
 
-/**
- * Renderer-safe Application Skill observability and user-confirmed runtime controls.
- * It receives catalog metadata and opaque runtime DTOs only; source paths, snapshots,
- * interpreter paths, Tool inputs, outputs, and script execution remain main-process-only.
- */
+/** Catalog, user-confirmed Trust controls and execution through the shared host. */
 export function ApplicationSkillCatalogPanel({ bridge }: Props): JSX.Element {
   const activation = useMemo(() => applicationSkillActivationApi(bridge), [bridge]);
   const roots = useMemo(() => applicationSkillRootApi(bridge), [bridge]);
@@ -73,6 +72,7 @@ export function ApplicationSkillCatalogPanel({ bridge }: Props): JSX.Element {
   const load = useCallback(async () => {
     try {
       const catalog = await activation.list();
+      if (!Array.isArray(catalog)) throw new Error("Skill 目录接口不可用或响应无效");
       setEntries(catalog);
       setError("");
     } catch (loadError) {
@@ -329,6 +329,7 @@ export function ApplicationSkillCatalogPanel({ bridge }: Props): JSX.Element {
           </table>
         </div>
       )}
+      <ApplicationSkillExecutionPanel bridge={bridge} entries={entries} onImported={load} />
     </section>
   );
 }

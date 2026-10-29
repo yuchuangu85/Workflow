@@ -43,7 +43,7 @@ export function createLogger(moduleName: string, opts?: LoggerOptions): Logger {
         },
       },
     },
-    opts?.consoleStream ?? process.stdout,
+    opts?.consoleStream ?? process.stderr,
   );
   const child = root.child({ logger: moduleName });
   if (sink) {

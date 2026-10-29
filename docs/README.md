@@ -18,6 +18,7 @@
 | [Agent 路由与编排](architecture/agent-routing-orchestration-design.md)        | Agent SPI、路由、编排、黑板上下文与长期记忆。                           |
 | [MCP 多服务器设计](architecture/mcp-multi-server-design.md)                   | 传输、连接状态机、工具命名空间、路由与审计。                            |
 | [Application Skill Runtime](architecture/application-skill-runtime-design.md) | Skill Root、Activation、Trust Grant、Python Tool Runtime 与 Tool Loop。 |
+| [统一 Application Skills](architecture/unified-application-skills.md) | 三入口、完整包导入、多脚本运行时、SDK Profile、持久执行与产物读取契约。 |
 | [内置 Agent Prompt](architecture/builtin-agents-prompts.md)                   | 内置 Agent 的 Prompt 模板与工具集声明。                                 |
 | [分析流程状态图](architecture/analysis-flow-state-diagram.md)                 | 任务阶段、人工门禁与状态流转图。                                        |
 | [对话式工单 Agent](architecture/conversation-agent-architecture.md)           | 可选会话入口、回合/引用/只读 Runtime、自有数据与公开交互投影。           |

@@ -2,6 +2,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { once } from "node:events";
 import { TypedError } from "@jira/shared-ipc";
 import { createLogger } from "@jira/shared-telemetry";
 import type { JiraRestClient } from "@jira/jira-client";
@@ -11,7 +12,10 @@ const log = createLogger("task.logs");
 
 export interface LogDownloadOptions {
   jira: JiraRestClient & {
-    downloadAttachmentStream?: (id: string) => Promise<Response>;
+    downloadAttachmentStream?: (
+      id: string,
+      options?: { signal?: AbortSignal; maxBytes?: number },
+    ) => Promise<Response>;
   };
   /** Retained for call-site compatibility; manual downloads continue to use the configured root. */
   destRoot: string;
@@ -19,6 +23,9 @@ export interface LogDownloadOptions {
   artifactRoot?: string;
   maxBytes?: number;
   retries?: number;
+  signal?: AbortSignal;
+  /** Host authority, rechecked at attachment request and stream boundaries. */
+  authorize?: () => void;
   /** Canonical Jira attachment filenames keyed by attachment id; only direct log extensions are accepted. */
   attachmentFileNames?: Readonly<Record<string, string>>;
   /** Optional per-download-run throughput ceiling. Omit to preserve the existing unrestricted stream. */
@@ -28,25 +35,67 @@ export interface LogDownloadOptions {
   sleep?: (milliseconds: number) => Promise<void>;
 }
 
+function cancellationError(signal: AbortSignal): Error {
+  return signal.reason instanceof TypedError
+    ? signal.reason
+    : new TypedError("E_ABORTED", "附件下载已取消");
+}
+
+function checkCancellation(signal?: AbortSignal): void {
+  if (signal?.aborted) throw cancellationError(signal);
+}
+
+function checkActive(options: Pick<LogDownloadOptions, "signal" | "authorize">): void {
+  checkCancellation(options.signal);
+  options.authorize?.();
+  checkCancellation(options.signal);
+}
+
+async function awaitWithCancellation<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(cancellationError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export function createTransferThrottle(
-  options: Pick<LogDownloadOptions, "maxBytesPerSecond" | "now" | "sleep">,
+  options: Pick<LogDownloadOptions, "maxBytesPerSecond" | "now" | "sleep" | "signal">,
 ): (bytes: number) => Promise<void> {
   const limit = options.maxBytesPerSecond;
-  if (limit === undefined) return async () => undefined;
+  if (limit === undefined) return async () => checkCancellation(options.signal);
   if (!Number.isFinite(limit) || limit <= 0) {
     throw new TypedError("E_VALIDATION", "附件下载速率上限必须是正数");
   }
   const now = options.now ?? Date.now;
-  const sleep =
-    options.sleep ??
-    ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
   const startedAt = now();
   let transferred = 0;
   return async (bytes: number): Promise<void> => {
+    checkCancellation(options.signal);
     transferred += bytes;
     const targetElapsedMs = (transferred / limit) * 1_000;
     const remainingMs = Math.ceil(targetElapsedMs - (now() - startedAt));
-    if (remainingMs > 0) await sleep(remainingMs);
+    if (remainingMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const sleeping = options.sleep
+          ? options.sleep(remainingMs)
+          : new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, remainingMs);
+            });
+        await awaitWithCancellation(sleeping, options.signal);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      checkCancellation(options.signal);
+    }
   };
 }
 
@@ -55,40 +104,61 @@ async function streamToFile(
   temporary: string,
   maxBytes: number,
   throttle: (bytes: number) => Promise<void>,
+  options: Pick<LogDownloadOptions, "signal" | "authorize">,
 ): Promise<number> {
-  if (!response.body) throw new TypedError("E_SERVER", "附件响应没有可读内容");
-  const writer = fs.createWriteStream(temporary, { flags: "wx", mode: 0o600 });
+  if (!response.body) {
+    checkActive(options);
+    throw new TypedError("E_SERVER", "附件响应没有可读内容");
+  }
   const reader = response.body.getReader();
+  let writer: fs.WriteStream | undefined;
+  let closed: Promise<void> | undefined;
+  let writeError: Error | undefined;
+  const onWriteError = (error: Error): void => {
+    writeError = error;
+  };
   let size = 0;
   try {
+    checkActive(options);
+    const declared = Number(response.headers.get("content-length") ?? "") || 0;
+    if (declared > maxBytes) {
+      throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
+    }
+    writer = fs.createWriteStream(temporary, { flags: "wx", mode: 0o600 });
+    writer.on("error", onWriteError);
+    const activeWriter = writer;
+    closed = new Promise<void>((resolve) => activeWriter.once("close", resolve));
     for (;;) {
-      const chunk = await reader.read();
+      checkActive(options);
+      const chunk = await awaitWithCancellation(reader.read(), options.signal);
+      checkActive(options);
+      if (writeError) throw writeError;
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > maxBytes) {
-        await reader.cancel();
         throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
       }
       await throttle(chunk.value.byteLength);
+      checkActive(options);
+      if (writeError) throw writeError;
       if (!writer.write(Buffer.from(chunk.value))) {
-        await new Promise<void>((resolve, reject) => {
-          writer.once("drain", resolve);
-          writer.once("error", reject);
-        });
+        await once(writer, "drain", { signal: options.signal });
+        checkActive(options);
       }
     }
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => reject(error);
-      writer.once("error", onError);
-      writer.once("close", resolve);
-      writer.end();
-    });
+    writer.end();
+    await awaitWithCancellation(closed, options.signal);
+    checkActive(options);
+    if (writeError) throw writeError;
     return size;
   } catch (error) {
-    writer.destroy();
-    if (!writer.closed) await new Promise<void>((resolve) => writer.once("close", resolve));
+    // A provider's cancel hook may never settle. Closing the reader still releases a held read.
+    void reader.cancel().catch(() => undefined);
+    writer?.destroy();
+    await closed;
     throw error;
   } finally {
+    writer?.removeListener("error", onWriteError);
     reader.releaseLock();
   }
 }
@@ -167,6 +237,7 @@ export async function downloadLogs(
   if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(ticketKey)) {
     throw new TypedError("E_VALIDATION", "工单号格式无效");
   }
+  checkCancellation(opts.signal);
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024 * 1024;
   const throttle = createTransferThrottle(opts);
   const staging = createPrivateStagingDirectory(opts.artifactRoot);
@@ -186,16 +257,14 @@ export async function downloadLogs(
         const temporary = path.join(staging, `.${id}.download-${attempt}`);
         try {
           const streamDownload = opts.jira.downloadAttachmentStream;
+          checkActive(opts);
+          const requestOptions = { signal: opts.signal, maxBytes };
           if (streamDownload) {
-            const response = await streamDownload.call(opts.jira, id);
-            const declared = Number(response.headers.get("content-length") ?? "") || 0;
-            if (declared > maxBytes) {
-              await response.body?.cancel();
-              throw new TypedError("E_PAYLOAD_TOO_LARGE", `附件超过大小上限（${maxBytes} bytes）`);
-            }
-            await streamToFile(response, temporary, maxBytes, throttle);
+            const response = await streamDownload.call(opts.jira, id, requestOptions);
+            await streamToFile(response, temporary, maxBytes, throttle, opts);
           } else {
-            const data = await opts.jira.downloadAttachment(id);
+            const data = await opts.jira.downloadAttachment(id, requestOptions);
+            checkActive(opts);
             if (data.length > maxBytes) {
               throw new TypedError(
                 "E_PAYLOAD_TOO_LARGE",
@@ -222,12 +291,22 @@ export async function downloadLogs(
         } catch (error) {
           lastErr = error instanceof Error ? error : new Error(String(error));
           fs.rmSync(temporary, { force: true });
-          if (lastErr instanceof TypedError && lastErr.code === "E_PAYLOAD_TOO_LARGE") break;
+          checkCancellation(opts.signal);
+          const code = "code" in lastErr ? lastErr.code : undefined;
+          if (
+            (typeof code === "string" &&
+              ["E_PAYLOAD_TOO_LARGE", "E_ABORTED", "E_PERMISSION", "E_GATE_REQUIRED"].includes(
+                code,
+              )) ||
+            lastErr.name === "AbortError"
+          ) {
+            throw lastErr;
+          }
+          checkActive(opts);
           log.warn({ id, attempt, err: error }, "附件下载重试");
         }
       }
       if (!stagedDownload) {
-        if (lastErr instanceof TypedError && lastErr.code === "E_PAYLOAD_TOO_LARGE") throw lastErr;
         throw new TypedError("E_SERVER", "附件下载失败: " + id, lastErr?.message);
       }
 
@@ -237,6 +316,7 @@ export async function downloadLogs(
         outputFilename = filename.replace(/\.(?:bin|gz)$/i, ".log");
         const decompressed = path.join(staging, outputFilename);
         await gunzipFile(stagedDownload, decompressed, maxBytes);
+        checkActive(opts);
         fs.rmSync(stagedDownload, { force: true });
         stagedOutput = decompressed;
       } else {
@@ -250,6 +330,7 @@ export async function downloadLogs(
       }
       out.push(stagedOutput);
     }
+    checkActive(opts);
     completed = true;
     return out;
   } finally {

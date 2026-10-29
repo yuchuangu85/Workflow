@@ -17,7 +17,7 @@ export interface SkillRootView extends SkillRootConfig {
 }
 
 const ROOT_KEYS = new Set(["id", "path", "scope", "enabled", "priority", "trustLevel", "runtime"]);
-const RUNTIME_KEYS = new Set(["backend", "python", "container"]);
+const RUNTIME_KEYS = new Set(["backend", "python", "node", "shell", "container"]);
 const CONTAINER_KEYS = new Set(["engine", "image", "network"]);
 const CONTAINER_IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}$/;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -85,10 +85,12 @@ function parseRuntime(value: unknown): SkillRootRuntimeConfig {
       ...(runtime.python === undefined
         ? {}
         : { python: absolutePath(runtime.python, "Python 路径") }),
+      ...(runtime.node === undefined ? {} : { node: absolutePath(runtime.node, "Node 路径") }),
+      ...(runtime.shell === undefined ? {} : { shell: absolutePath(runtime.shell, "Shell 路径") }),
     };
   }
-  if (runtime.python !== undefined) {
-    throw new TypedError("E_VALIDATION", "container Runtime 不允许配置主机 Python 路径");
+  if (runtime.python !== undefined || runtime.node !== undefined || runtime.shell !== undefined) {
+    throw new TypedError("E_VALIDATION", "container Runtime 不允许配置主机解释器路径");
   }
   return { backend, container: parseContainerRuntime(runtime.container) };
 }

@@ -9,6 +9,7 @@ import type {
   ApplicationSkillEnvironmentDto,
   ApplicationSkillEnvironmentProgress,
   ApplicationSkillPythonCheckDto,
+  ApplicationSkillToolRuntime,
   ApplicationSkillTrustGrantDto,
   ApplicationSkillTrustInvalidReason,
   ApplicationSkillTrustStatus,
@@ -34,6 +35,12 @@ export type ApplicationSkillRuntimeErrorCode =
   | "E_SKILL_GRANT_INVALID"
   | "E_SKILL_PYTHON_NOT_CONFIGURED"
   | "E_SKILL_PYTHON_INVALID"
+  | "E_SKILL_NODE_NOT_CONFIGURED"
+  | "E_SKILL_NODE_INVALID"
+  | "E_SKILL_SHELL_NOT_CONFIGURED"
+  | "E_SKILL_SHELL_INVALID"
+  | "E_SKILL_DEPENDENCIES_UNAVAILABLE"
+  | "E_SKILL_TOOL_NOT_DECLARED"
   | "E_SKILL_RUNTIME_UNAVAILABLE"
   | "E_SKILL_ENVIRONMENT_BUSY"
   | "E_SKILL_ENVIRONMENT_FAILED"
@@ -122,6 +129,7 @@ export type ApplicationSkillPreparedExecution =
       rootId: string;
       bundleHash: string;
       backend: "trusted-local";
+      runtime: "python";
       activation: ApplicationSkillActivationDto;
       grantedCapabilities: ApplicationSkillCapability[];
       python: string;
@@ -130,7 +138,18 @@ export type ApplicationSkillPreparedExecution =
       skillId: string;
       rootId: string;
       bundleHash: string;
+      backend: "trusted-local";
+      runtime: "node" | "shell";
+      activation: ApplicationSkillActivationDto;
+      grantedCapabilities: ApplicationSkillCapability[];
+      interpreter: string;
+    }
+  | {
+      skillId: string;
+      rootId: string;
+      bundleHash: string;
       backend: "container";
+      runtime: "python";
       activation: ApplicationSkillActivationDto;
       grantedCapabilities: ApplicationSkillCapability[];
       container: NonNullable<SkillRootView["runtime"]["container"]>;
@@ -168,6 +187,36 @@ function interpreterHash(interpreter: string | undefined): string {
   return hash(["application-skill-interpreter-v1", interpreter ?? ""]);
 }
 
+/** New interpreter grants bind file contents as well as their configured identity. */
+function scriptInterpreterHash(runtime: SkillRootView["runtime"]): string {
+  if (runtime.node === undefined && runtime.shell === undefined) return interpreterHash(runtime.python);
+  const identities = [interpreterHash(runtime.python)];
+  for (const name of ["node", "shell"] as const) {
+    const interpreter = runtime[name];
+    identities.push(name, interpreter ?? "");
+    if (!interpreter) continue;
+    try {
+      const stat = fs.lstatSync(interpreter);
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("unsafe interpreter");
+      const digest = createHash("sha256");
+      const descriptor = fs.openSync(interpreter, "r");
+      try {
+        const chunk = Buffer.alloc(64 * 1024);
+        let bytes: number;
+        while ((bytes = fs.readSync(descriptor, chunk, 0, chunk.length, null)) > 0) {
+          digest.update(chunk.subarray(0, bytes));
+        }
+      } finally {
+        fs.closeSync(descriptor);
+      }
+      identities.push(fs.realpathSync(interpreter), digest.digest("hex"));
+    } catch {
+      identities.push("unavailable");
+    }
+  }
+  return hash(["application-skill-interpreters-v1", ...identities]);
+}
+
 function runtimeConfigHash(runtime: SkillRootView["runtime"]): string {
   return hash([
     "application-skill-runtime-config-v1",
@@ -176,6 +225,9 @@ function runtimeConfigHash(runtime: SkillRootView["runtime"]): string {
     runtime.container?.engine ?? "",
     runtime.container?.image ?? "",
     runtime.container?.network ?? "",
+    ...(runtime.node === undefined && runtime.shell === undefined
+      ? []
+      : [runtime.node ?? "", runtime.shell ?? ""]),
   ]);
 }
 
@@ -247,7 +299,7 @@ function stableGrant(value: unknown): value is StoredTrustGrant {
 }
 
 /**
- * Durable Trust Grant and Python-environment preparation boundary.
+ * Durable Trust Grant and explicit environment preparation boundary.
  * It snapshots a Skill before hashing/reading requirements, but never executes Skill scripts.
  */
 export class ApplicationSkillRuntimeService {
@@ -334,19 +386,24 @@ export class ApplicationSkillRuntimeService {
    * Resolve one explicit Tool execution binding. It never invokes venv/pip or
    * pulls an image, so an Agent Run cannot silently install or downgrade a Runtime.
    */
-  preparedExecution(input: { skillId: string }): ApplicationSkillPreparedExecution {
+  preparedExecution(input: { skillId: string; toolName?: string }): ApplicationSkillPreparedExecution {
     const grant = this.findGrant(input.skillId);
     if (!grant || grant.revokedAt) {
       throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_REQUIRED", "执行 Tool 前需要有效的 Trust Grant");
-    }
-    if (!grant.capabilities.includes("python")) {
-      throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 未包含 Python 能力");
     }
     const binding = this.currentBinding(input.skillId, grant.capabilities, true);
     if (this.invalidReasons(grant, binding).length > 0) {
       throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 已失效，需重新授权");
     }
+    const runtime = this.selectedRuntime(binding, { toolName: input.toolName });
+    this.requireCapability(grant, runtime);
     if (binding.root.runtime.backend === "container") {
+      if (runtime !== "python") {
+        throw new ApplicationSkillRuntimeError(
+          "E_SKILL_RUNTIME_UNAVAILABLE",
+          "Container Runtime 仅支持 Python，不会回退到主机执行",
+        );
+      }
       if (process.platform === "win32") {
         throw new ApplicationSkillRuntimeError(
           "E_SKILL_RUNTIME_UNAVAILABLE",
@@ -364,6 +421,7 @@ export class ApplicationSkillRuntimeService {
         rootId: binding.root.id,
         bundleHash: binding.bundleHash,
         backend: "container",
+        runtime: "python",
         activation: binding.activation!,
         grantedCapabilities: [...grant.capabilities],
         container: { ...binding.root.runtime.container },
@@ -372,8 +430,25 @@ export class ApplicationSkillRuntimeService {
     if (binding.root.trustLevel !== "trusted-local") {
       throw new ApplicationSkillRuntimeError(
         "E_SKILL_RUNTIME_UNAVAILABLE",
-        "当前 Runtime 没有可用的本地 Python Tool 执行器",
+        "当前 Runtime 没有可用的本地 Tool 执行器",
       );
+    }
+    if (runtime !== "python") {
+      const interpreter = this.requireScriptInterpreter(binding, runtime);
+      const key = this.scriptEnvironmentKey(binding, runtime);
+      if (!this.scriptCacheReady(path.join(this.environmentsRoot, key), key, binding, runtime)) {
+        throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_REQUIRED", "请先显式准备当前 Skill 的脚本环境");
+      }
+      return {
+        skillId: binding.skillId,
+        rootId: binding.root.id,
+        bundleHash: binding.bundleHash,
+        backend: "trusted-local",
+        runtime,
+        activation: binding.activation!,
+        grantedCapabilities: [...grant.capabilities],
+        interpreter,
+      };
     }
     const python = this.requirePython(binding.interpreter);
     const requirements = this.requirements(binding.activation!);
@@ -387,6 +462,7 @@ export class ApplicationSkillRuntimeService {
       rootId: binding.root.id,
       bundleHash: binding.bundleHash,
       backend: "trusted-local",
+      runtime: "python",
       activation: binding.activation!,
       grantedCapabilities: [...grant.capabilities],
       python: environmentPython(path.join(directory, "venv")),
@@ -398,7 +474,11 @@ export class ApplicationSkillRuntimeService {
     return this.activations.readSkillToolEntrypoint({ activationId, path: entry });
   }
 
-  prepareEnvironment(input: { skillId: string }): ApplicationSkillEnvironmentDto {
+  prepareEnvironment(input: {
+    skillId: string;
+    toolName?: string;
+    runtime?: ApplicationSkillToolRuntime;
+  }): ApplicationSkillEnvironmentDto {
     let binding: SkillBinding | undefined;
     let key = "";
     let lockPath = "";
@@ -408,29 +488,39 @@ export class ApplicationSkillRuntimeService {
     try {
       const grant = this.findGrant(input.skillId);
       if (!grant || grant.revokedAt) {
-        throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_REQUIRED", "准备 Python 环境前需要有效的 Trust Grant");
-      }
-      if (!grant.capabilities.includes("python")) {
-        throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 未包含 Python 能力");
+        throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_REQUIRED", "准备环境前需要有效的 Trust Grant");
       }
       binding = this.currentBinding(input.skillId, grant.capabilities, true);
       const reasons = this.invalidReasons(grant, binding);
       if (reasons.length > 0) {
         throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "Trust Grant 已失效，需重新授权");
       }
+      const runtime = this.selectedRuntime(binding, input);
+      this.requireCapability(grant, runtime);
       if (binding.root.trustLevel !== "trusted-local" || binding.root.runtime.backend !== "trusted-local") {
         throw new ApplicationSkillRuntimeError(
           "E_SKILL_RUNTIME_UNAVAILABLE",
-          "当前 Runtime 没有可用的本地 Python 环境执行器",
+          "当前 Runtime 没有可用的本地环境执行器，Container 不会回退到主机执行",
         );
       }
 
-      progress.push("checking_python");
-      const python = this.requirePython(binding.interpreter);
-      const requirements = this.requirements(binding.activation!);
-      key = this.environmentKey(binding, python.version, requirements.hash);
+      progress.push(
+        runtime === "python" ? "checking_python" : runtime === "node" ? "checking_node" : "checking_shell",
+      );
+      const python = runtime === "python" ? this.requirePython(binding.interpreter) : undefined;
+      const requirements = runtime === "python" ? this.requirements(binding.activation!) : undefined;
+      if (runtime !== "python") {
+        this.requireScriptInterpreter(binding, runtime, true);
+        this.checkScriptDependencies(binding, runtime);
+      }
+      key = runtime === "python"
+        ? this.environmentKey(binding, python!.version, requirements!.hash)
+        : this.scriptEnvironmentKey(binding, runtime);
       const finalDirectory = path.join(this.environmentsRoot, key);
-      if (this.cacheReady(finalDirectory, key, binding, python.version, requirements.hash)) {
+      const cached = runtime === "python"
+        ? this.cacheReady(finalDirectory, key, binding, python!.version, requirements!.hash)
+        : this.scriptCacheReady(finalDirectory, key, binding, runtime);
+      if (cached) {
         this.writeAudit({ event: "prepare_environment_cached", rootId: binding.root.id, skillId: binding.skillId, bundleHash: binding.bundleHash, key });
         return { skillId: binding.skillId, key, state: "ready", cached: true, progress: [...progress, "ready"] };
       }
@@ -443,32 +533,33 @@ export class ApplicationSkillRuntimeService {
         lockCreated = true;
       } catch (error) {
         if (isRecord(error) && error.code === "EEXIST") {
-          throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_BUSY", "Python 环境正在由另一项操作准备");
+          throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_BUSY", "Skill 环境正在由另一项操作准备");
         }
-        throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "无法创建 Python 环境写入锁");
+        throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "无法创建 Skill 环境写入锁");
       }
 
       fs.rmSync(finalDirectory, { recursive: true, force: true });
       staging = path.join(this.environmentsRoot, ".staging", `${key}.${process.pid}.${randomUUID()}`);
       fs.mkdirSync(staging, { recursive: true });
-      const environment = path.join(staging, "venv");
+      if (runtime === "python") {
+        const environment = path.join(staging, "venv");
+        progress.push("creating_venv");
+        this.command(binding.interpreter!, ["-m", "venv", environment], "创建 Python venv 失败", "E_SKILL_ENVIRONMENT_FAILED");
+        if (!fs.existsSync(environmentPython(environment))) {
+          throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "Python venv 未生成可执行解释器");
+        }
 
-      progress.push("creating_venv");
-      this.command(binding.interpreter!, ["-m", "venv", environment], "创建 Python venv 失败", "E_SKILL_ENVIRONMENT_FAILED");
-      if (!fs.existsSync(environmentPython(environment))) {
-        throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "Python venv 未生成可执行解释器");
-      }
-
-      if (requirements.content !== undefined) {
-        progress.push("installing_offline");
-        const requirementsFile = path.join(staging, "requirements.txt");
-        fs.writeFileSync(requirementsFile, requirements.content, { mode: 0o600 });
-        this.command(
-          environmentPython(environment),
-          ["-m", "pip", "install", "--no-index", "--require-hashes", "-r", requirementsFile],
-          "离线安装固定 requirements 失败",
-          "E_SKILL_ENVIRONMENT_FAILED",
-        );
+        if (requirements!.content !== undefined) {
+          progress.push("installing_offline");
+          const requirementsFile = path.join(staging, "requirements.txt");
+          fs.writeFileSync(requirementsFile, requirements!.content, { mode: 0o600 });
+          this.command(
+            environmentPython(environment),
+            ["-m", "pip", "install", "--no-index", "--require-hashes", "-r", requirementsFile],
+            "离线安装固定 requirements 失败",
+            "E_SKILL_ENVIRONMENT_FAILED",
+          );
+        }
       }
 
       const metadata = {
@@ -478,10 +569,11 @@ export class ApplicationSkillRuntimeService {
         skillId: binding.skillId,
         rootId: binding.root.id,
         bundleHash: binding.bundleHash,
-        requirementsHash: requirements.hash,
+        ...(runtime === "python"
+          ? { requirementsHash: requirements!.hash, pythonVersion: python!.version }
+          : { runtime }),
         runtimeBackend: binding.root.runtime.backend,
         interpreterHash: binding.interpreterHash,
-        pythonVersion: python.version,
       };
       fs.writeFileSync(path.join(staging, "environment.json"), `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
       fs.renameSync(staging, finalDirectory);
@@ -495,7 +587,7 @@ export class ApplicationSkillRuntimeService {
         this.writeAudit({ event: "prepare_environment_failed", rootId: binding.root.id, skillId: binding.skillId, bundleHash: binding.bundleHash, key: key || undefined, errorCode: code });
       }
       if (error instanceof ApplicationSkillRuntimeError) throw error;
-      throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "准备 Python 环境失败");
+      throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "准备 Skill 环境失败");
     } finally {
       if (staging) fs.rmSync(staging, { recursive: true, force: true });
       if (lockCreated) fs.rmSync(lockPath, { recursive: true, force: true });
@@ -531,9 +623,113 @@ export class ApplicationSkillRuntimeService {
       capabilitiesHash: capabilitiesHash(capabilities),
       runtimeConfigHash: runtimeConfigHash(root.runtime),
       ...(root.runtime.python ? { interpreter: root.runtime.python } : {}),
-      interpreterHash: interpreterHash(root.runtime.python),
+      interpreterHash: scriptInterpreterHash(root.runtime),
       ...(activation ? { activation } : {}),
     };
+  }
+
+  private selectedRuntime(
+    binding: SkillBinding,
+    input: { toolName?: string; runtime?: ApplicationSkillToolRuntime },
+  ): ApplicationSkillToolRuntime {
+    const tool = input.toolName === undefined
+      ? undefined
+      : binding.activation?.tools.find((candidate) => candidate.name === input.toolName);
+    if (input.toolName !== undefined && !tool) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_TOOL_NOT_DECLARED", "Tool 未在 Standard Skill 中显式声明");
+    }
+    const runtime = tool ? tool.runtime ?? "python" : input.runtime ?? "python";
+    if (
+      (input.runtime !== undefined && !["python", "node", "shell"].includes(input.runtime)) ||
+      !["python", "node", "shell"].includes(runtime) ||
+      (tool && input.runtime !== undefined && input.runtime !== (tool.runtime ?? "python"))
+    ) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_RUNTIME_UNAVAILABLE", "请求的 Runtime 与 Tool 声明不一致或不受支持");
+    }
+    return runtime;
+  }
+
+  private requireCapability(grant: StoredTrustGrant, runtime: ApplicationSkillToolRuntime): void {
+    const capability = runtime === "python" ? "python" : "externalProcess";
+    if (!grant.capabilities.includes(capability)) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", `Trust Grant 未包含 ${capability} 能力`);
+    }
+  }
+
+  private requireScriptInterpreter(binding: SkillBinding, runtime: "node" | "shell", probe = false): string {
+    if (runtime === "shell" && process.platform === "win32") {
+      throw new ApplicationSkillRuntimeError("E_SKILL_RUNTIME_UNAVAILABLE", "Windows 不支持 Shell Runtime");
+    }
+    const interpreter = binding.root.runtime[runtime];
+    if (!interpreter) {
+      throw new ApplicationSkillRuntimeError(
+        runtime === "node" ? "E_SKILL_NODE_NOT_CONFIGURED" : "E_SKILL_SHELL_NOT_CONFIGURED",
+        "Skill Root 未配置所选脚本解释器",
+      );
+    }
+    try {
+      const stat = fs.lstatSync(interpreter);
+      if (!path.isAbsolute(interpreter) || !stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error("unsafe interpreter");
+      }
+      fs.accessSync(interpreter, fs.constants.X_OK);
+      // Execution revalidates the prepared identity without launching a pre-gate process.
+      if (probe) {
+        const result = this.runCommand(interpreter, runtime === "node" ? ["--version"] : ["-c", "exit 0"], { env: {} });
+        if (result.status !== 0 || (runtime === "node" && !/^v\d+\.\d+\.\d+\s*$/.test(result.stdout.trim()))) {
+          throw new Error("invalid interpreter");
+        }
+      }
+    } catch {
+      throw new ApplicationSkillRuntimeError(
+        runtime === "node" ? "E_SKILL_NODE_INVALID" : "E_SKILL_SHELL_INVALID",
+        "脚本解释器不可用或类型不匹配",
+      );
+    }
+    return interpreter;
+  }
+
+  private checkScriptDependencies(binding: SkillBinding, runtime: "node" | "shell"): void {
+    if (runtime !== "node" || !binding.activation!.resources.some((resource) => resource.path === "package.json")) {
+      return;
+    }
+    try {
+      const resource = this.activations.readSkillResource({
+        activationId: binding.activation!.activationId,
+        path: "package.json",
+      });
+      if (resource.kind !== "text") throw new Error("invalid manifest");
+      const manifest: unknown = JSON.parse(resource.content);
+      if (!isRecord(manifest)) throw new Error("invalid manifest");
+      // Dependency installation is not supported here; never run npm or lifecycle scripts implicitly.
+      for (const key of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "bundledDependencies", "bundleDependencies"]) {
+        const value = manifest[key];
+        if (value !== undefined && ((!isRecord(value) && !Array.isArray(value)) || Object.keys(value).length > 0)) {
+          throw new Error("dependencies unavailable");
+        }
+      }
+    } catch {
+      throw new ApplicationSkillRuntimeError("E_SKILL_DEPENDENCIES_UNAVAILABLE", "Node 依赖尚不支持离线准备，需提供无外部依赖的脚本包");
+    }
+  }
+
+  private scriptEnvironmentKey(binding: SkillBinding, runtime: "node" | "shell"): string {
+    return hash([RUNTIME_CACHE_SCHEMA, binding.skillId, binding.bundleHash, binding.runtimeConfigHash, binding.interpreterHash, runtime]);
+  }
+
+  private scriptCacheReady(directory: string, key: string, binding: SkillBinding, runtime: "node" | "shell"): boolean {
+    try {
+      const stat = fs.lstatSync(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+      const raw: unknown = JSON.parse(fs.readFileSync(path.join(directory, "environment.json"), "utf8"));
+      return (
+        isRecord(raw) && raw.schema === RUNTIME_CACHE_SCHEMA && raw.state === "ready" && raw.key === key &&
+        raw.skillId === binding.skillId && raw.rootId === binding.root.id && raw.bundleHash === binding.bundleHash &&
+        raw.runtimeBackend === binding.root.runtime.backend && raw.interpreterHash === binding.interpreterHash && raw.runtime === runtime
+      );
+    } catch {
+      return false;
+    }
   }
 
   private invalidReasons(grant: StoredTrustGrant, binding: SkillBinding): ApplicationSkillTrustInvalidReason[] {

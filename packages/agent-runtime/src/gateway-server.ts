@@ -288,6 +288,7 @@ export class WorkflowGatewayServer {
       command: this.nodeExecutable,
       args: ["-e", WORKFLOW_GATEWAY_CHILD_SOURCE],
       env: {
+        ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
         WORKFLOW_GATEWAY_PORT: String(this.address.port),
         WORKFLOW_GATEWAY_TOKEN: this.token,
         WORKFLOW_GATEWAY_ID: this.identity.gatewayId,

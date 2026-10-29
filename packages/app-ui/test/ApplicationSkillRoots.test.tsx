@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ApplicationSkillRootViewDto } from "@jira/shared-ipc";
 import type { IpcBridge } from "../src/bridge";
@@ -150,5 +150,64 @@ describe("ApplicationSkillRoots", () => {
 
     expect(await screen.findByText("Root 路径必须是绝对路径")).toBeTruthy();
     expect(screen.getByDisplayValue("relative/path")).toBeTruthy();
+  });
+
+  it("编辑及启停时保留 Node/Shell 配置，清空时移除可选解释器字段", async () => {
+    const root = {
+      ...configuredRoot,
+      runtime: {
+        ...configuredRoot.runtime,
+        node: "/usr/local/bin/node",
+        shell: "/bin/bash",
+      },
+    };
+    const { bridge, calls } = makeBridge([root]);
+    render(<ApplicationSkillRoots bridge={bridge} />);
+    expect(await screen.findByText("node: /usr/local/bin/node")).toBeTruthy();
+    expect(screen.getByText("shell: /bin/bash")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "禁用 workspace-skills" }));
+    });
+    await screen.findByRole("button", { name: "启用 workspace-skills" });
+    expect(calls).toContainEqual({
+      channel: "skillRoot.save",
+      payload: {
+        root: {
+          id: root.id,
+          path: root.path,
+          scope: root.scope,
+          enabled: false,
+          priority: root.priority,
+          trustLevel: root.trustLevel,
+          runtime: root.runtime,
+        },
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "编辑 workspace-skills" }));
+    expect(screen.getByLabelText("Node.js Interpreter")).toHaveProperty("value", root.runtime.node);
+    expect(screen.getByLabelText("Shell Interpreter")).toHaveProperty("value", root.runtime.shell);
+    fireEvent.change(screen.getByLabelText("Node.js Interpreter"), {
+      target: { value: "/opt/node" },
+    });
+    fireEvent.change(screen.getByLabelText("Shell Interpreter"), { target: { value: "" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存 Root" }));
+    });
+    await vi.waitFor(() =>
+      expect(calls).toContainEqual({
+        channel: "skillRoot.save",
+        payload: {
+          root: {
+            id: root.id,
+            path: root.path,
+            scope: root.scope,
+            enabled: false,
+            priority: root.priority,
+            trustLevel: root.trustLevel,
+            runtime: { backend: "trusted-local", python: root.runtime.python, node: "/opt/node" },
+          },
+        },
+      }),
+    );
   });
 });

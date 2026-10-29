@@ -331,6 +331,8 @@
           "properties": {
             "backend": { "enum": ["trusted-local", "container"] },
             "python": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" },
+            "node": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" },
+            "shell": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[\\\\/])" },
             "container": {
               "type": "object",
               "additionalProperties": false,

@@ -281,6 +281,29 @@ describe("JiraRestClient（S14 业务闭环）", () => {
     expect(state.transitionCalls).toBe(0);
   });
 
+  it("transition 在读取前置状态后重新检查宿主授权，撤销时不 POST", async () => {
+    let checks = 0;
+    await expect(client().transition("MX-1", "21", {}, {
+      beforeWrite: () => { checks++; throw new TypedError("E_PERMISSION", "authorization revoked"); },
+    })).rejects.toMatchObject({ code: "E_PERMISSION" });
+    expect(checks).toBe(1);
+    expect(state.transitionCalls).toBe(0);
+  });
+
+  it("transition 在异步凭据查询期间撤销授权时不发送 POST", async () => {
+    let lookups = 0;
+    let allowed = true;
+    const guarded = new JiraRestClient({ baseUrl, tokenProvider: async () => {
+      if (++lookups === 3) allowed = false;
+      return "tok";
+    } });
+    await expect(guarded.transition("MX-1", "21", {}, {
+      beforeWrite: () => { if (!allowed) throw new TypedError("E_PERMISSION", "revoked"); },
+    })).rejects.toMatchObject({ code: "E_PERMISSION" });
+    expect(lookups).toBe(3);
+    expect(state.transitionCalls).toBe(0);
+  });
+
   it("transition 走通：可达校验→POST→回查状态变更", async () => {
     const out = await client().transition(
       "MX-1",

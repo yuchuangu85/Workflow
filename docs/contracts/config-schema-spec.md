@@ -47,6 +47,12 @@ Jira 部署类型：`jira.deployment` 可选 `auto`（生产默认）、`cloud`�
 配置无需迁移。`skills.roots` 仅持久化用户显式配置的 Application Skill Root，
 不复用 Node Skill Manifest，也不表示对 Codex、Claude 或插件目录的隐式扫描。
 
+统一执行扩展允许 Root 的 `runtime.node` 和 `runtime.shell` 配置显式解释器；
+两者均需绝对路径、内容绑定授权及显式环境准备。Tool 的可选 `runtime`、
+`args`、`inputMode`、`outputMode` 在 `skill.json` 中声明，不改变旧 Python 默认。
+完整包、Profile 选择和各入口的生产执行契约见
+[统一 Application Skills](../architecture/unified-application-skills.md)。
+
 ---
 
 ## 3. Schema 2：llm.providers（config.json 的 `$defs.llm`）

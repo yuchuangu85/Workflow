@@ -92,6 +92,9 @@ for (const { dir, source, json } of packages) {
   fs.mkdirSync(destination, { recursive: true });
   fs.cpSync(path.join(source, "dist"), path.join(destination, "dist"), { recursive: true });
   if (fs.existsSync(path.join(source, "schema"))) fs.cpSync(path.join(source, "schema"), path.join(destination, "schema"), { recursive: true });
+  if (json.name === "@jira/app-main") {
+    fs.cpSync(path.join(source, "resources", "builtin-skills"), path.join(destination, "resources", "builtin-skills"), { recursive: true });
+  }
 
   json.private = false;
   delete json.devDependencies;
@@ -104,6 +107,7 @@ for (const { dir, source, json } of packages) {
     }
   }
   json.files = fs.existsSync(path.join(destination, "schema")) ? ["dist", "schema"] : ["dist"];
+  if (json.name === "@jira/app-main") json.files.push("resources/builtin-skills");
   if (json.name === "@jira/app-main") json.bundleDependencies = Object.keys(json.dependencies ?? {}).sort();
   fs.writeFileSync(path.join(destination, "package.json"), JSON.stringify(json, null, 2) + "\n");
 }
@@ -202,6 +206,16 @@ const missingBundles = dependencies.map(([name]) => name).filter((name) => !bund
 if (missingBundles.length > 0) throw new Error(`bundleDependencies misses runtime dependencies: ${missingBundles.join(", ")}`);
 const missingInstalled = dependencies.map(([name]) => path.join(packageDir, "node_modules", ...name.split("/"))).filter((entry) => !fs.existsSync(entry));
 if (missingInstalled.length > 0) throw new Error(`packed bundle omits runtime dependencies: ${missingInstalled.join(", ")}`);
+const builtinSource = path.join(root, "packages", "app-main", "resources", "builtin-skills");
+const builtinPacked = path.join(packageDir, "resources", "builtin-skills");
+for (const entry of fs.readdirSync(builtinSource, { recursive: true })) {
+  const sourceFile = path.join(builtinSource, entry);
+  if (!fs.lstatSync(sourceFile).isFile()) continue;
+  const packedFile = path.join(builtinPacked, entry);
+  if (!fs.existsSync(packedFile) || !fs.readFileSync(sourceFile).equals(fs.readFileSync(packedFile))) {
+    throw new Error(`packed bundle omits or changes builtin Skill resource: ${entry}`);
+  }
+}
 for (const entry of fs.readdirSync(packageDir, { recursive: true })) {
   if (entry.endsWith("package.json")) {
     const content = fs.readFileSync(path.join(packageDir, entry), "utf8");
@@ -225,11 +239,36 @@ GLOBAL_CLI="$GLOBAL_PREFIX/bin/jira-agent"
 [[ -f "$GLOBAL_PACKAGE_JSON" ]] || { echo "断网全局安装缺少 package.json：$GLOBAL_PACKAGE_JSON" >&2; exit 1; }
 assert_package_version "$GLOBAL_PACKAGE_JSON" "$CLI_VERSION" "断网全局安装"
 
+# Resolve only the relocated installation; no checkout path, Codex home, or network is needed.
+PACKAGE_DIR="$GLOBAL_ROOT/@jira/app-main" SKILL_VERIFY_HOME="$CLI_HOME/skill-verification" node <<'NODE_VERIFY_BUILTIN_SKILLS'
+const fs = require("node:fs");
+const path = require("node:path");
+const { createRequire } = require("node:module");
+const packageDir = process.env.PACKAGE_DIR;
+const home = process.env.SKILL_VERIFY_HOME;
+const installedRequire = createRequire(path.join(packageDir, "package.json"));
+const { ensureBuiltinApplicationSkills } = installedRequire("./dist/builtin-application-skills.js");
+const { SkillRootStore } = installedRequire("@jira/core-config");
+const { LocalSkillCatalog } = installedRequire("@jira/skill-runtime");
+const configFile = path.join(home, "config.json");
+const result = ensureBuiltinApplicationSkills(home, configFile);
+const store = new SkillRootStore(configFile);
+const entries = new LocalSkillCatalog(store).scan().entries;
+for (const name of ["jira-log-downloader", "offline-report"]) {
+  if (!entries.some((entry) => entry.name === name && entry.status === "ready")) throw new Error(`installed builtin Skill unavailable: ${name}`);
+}
+const demo = entries.find((entry) => entry.name === "offline-report");
+if (demo.tools.length !== 1 || !demo.resources.references || !demo.resources.assets || !demo.resources.scripts) throw new Error("installed demo Skill is incomplete");
+if (store.list().some((root) => root.trustLevel !== "read-only")) throw new Error("builtin Skills must not receive code execution trust");
+if (!fs.existsSync(path.join(result.rootDirectory, "offline-report", "requirements.txt"))) throw new Error("installed demo requirements missing");
+console.log("Relocated builtin Skills verified: instructions, scripts, references, assets; read-only by default.");
+NODE_VERIFY_BUILTIN_SKILLS
+
 run_global_smoke() {
   local label=$1
   shift
   local output="$TEMP_ROOT/global-$label.log"
-  HOME="$CLI_HOME" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
+  HOME="$CLI_HOME" MX_AGENT_HOME="$CLI_HOME/agent-home" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
     "$GLOBAL_CLI" "$@" >"$output" 2>&1
   sed -n '1,6p' "$output"
 }
@@ -242,7 +281,7 @@ printf '[6/6] 以独立空缓存断网 npx 执行已迁移的 bundle\n'
 NPX_OUTPUT="$TEMP_ROOT/npx-banner.log"
 (
   cd "$NPX_DIR"
-  HOME="$CLI_HOME" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" NPM_CONFIG_UPDATE_NOTIFIER=false XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
+  HOME="$CLI_HOME" MX_AGENT_HOME="$CLI_HOME/agent-home" NPM_CONFIG_USERCONFIG="$NPM_USERCONFIG" NPM_CONFIG_UPDATE_NOTIFIER=false XDG_CONFIG_HOME="$CLI_HOME/.config" XDG_CACHE_HOME="$CLI_HOME/.cache" \
     npx --yes --offline --cache "$NPX_NPM_CACHE" --package "$RELOCATED_TARBALL" -- jira-agent >"$NPX_OUTPUT" 2>&1
 )
 sed -n '1,6p' "$NPX_OUTPUT"

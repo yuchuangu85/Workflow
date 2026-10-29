@@ -1,5 +1,6 @@
 // 审计写入器（主设计 §14.3）：只增不改（无更新/删除接口）、先脱敏再落库、按范围导出。
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createLogger, redactObject } from "@jira/shared-telemetry";
@@ -12,6 +13,18 @@ import {
 } from "./lifecycle-inventory";
 
 const log = createLogger("core.storage.audit");
+
+export type ExternalAuditActor = "cli" | "mcp" | "desktop";
+const auditActor = new AsyncLocalStorage<ExternalAuditActor>();
+
+/** Set only by a trusted host transport, never by request payload fields. */
+export function runWithAuditActor<T>(actor: ExternalAuditActor, fn: () => T): T {
+  return auditActor.run(actor, fn);
+}
+
+export function currentAuditActor(): ExternalAuditActor | undefined {
+  return auditActor.getStore();
+}
 
 export interface AuditInput {
   actor: string;
@@ -62,7 +75,7 @@ export class AuditWriter {
   append(input: AuditInput): AuditRow {
     const row = {
       ts: new Date().toISOString(),
-      actor: input.actor,
+      actor: input.actor === "human" ? (currentAuditActor() ?? input.actor) : input.actor,
       action: input.action,
       task_id: input.taskId ?? null,
       trace_id: input.traceId ?? null,

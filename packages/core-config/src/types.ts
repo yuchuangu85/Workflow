@@ -111,6 +111,8 @@ export interface SkillContainerRuntimeConfig {
 export interface SkillRootRuntimeConfig {
   backend: SkillRuntimeBackend;
   python?: string;
+  node?: string;
+  shell?: string;
   container?: SkillContainerRuntimeConfig;
 }
 

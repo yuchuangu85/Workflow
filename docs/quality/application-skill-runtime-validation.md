@@ -110,3 +110,40 @@ Task ID
 - 已完成 macOS Docker/Podman 真实 Provider 验收（除非发布附带该平台成功 job 或人工验证记录）。
 
 关联契约：[`config-schema-spec.md`](../contracts/config-schema-spec.md)、[`ipc-protocol-spec.md`](../contracts/ipc-protocol-spec.md)、[`threat-model.md`](../security/threat-model.md)、[`implementation-todo.md`](../planning/implementation-todo.md)。
+
+## 7. Unified Skill Runtime 本机验收（2026-10-29）
+
+后续扩展契约见[统一 Application Skills](../architecture/unified-application-skills.md)。
+以下证据来自当前开发工作区，不表示已经提交或发布。
+
+- 全 workspace 构建、类型检查、lint、文档校验、脚本校验和 egress 校验通过。
+- `pnpm -r --no-bail test`：19 个包，2901 passed、1 failed、15 skipped。
+  唯一失败是已有的 `SettingsPage-case-library.test.tsx` 迟到响应测试，包含
+  `SettingsPage.tsx:666` 的 undefined response rejection；没有将全量测试描述为绿色。
+  `app-main` 全部 106 个文件通过，1617 passed、1 skipped。
+- 性能门禁的 5 个本机 workload 均通过，不替代 hosted 性能证据。
+- `scripts/pack-cli.sh` 完整通过：内置脚本、references、assets 字节保留，搬迁产物在
+  断网、独立空缓存条件下完成全局安装与 npx 验证，默认仍为只读权限。
+- 本机 macOS arm64 `.app` 已通过 electron-builder directory 打包。
+  实际包内 Codex/Claude 二进制 `--version` 可执行；这不是模型请求成功证明。
+- `MX_SKILL_SMOKE_EXECUTABLE=<built-app-executable> pnpm --filter @jira/app-main test:skill-smoke`
+  使用真实打包 Electron，完成 GUI 完整目录导入、显式 Trust/环境准备、真实 Python、
+  本地模型协议 fixture 的多轮 Skill 调用、CLI/MCP 查询、原生文件下载、窗口关闭后继续服务、
+  重启后 headless 宿主附着，并检查 1440/820 宽度截图。
+- 同一 smoke 验证包内 Electron binary 以 Node 模式启动 Gateway child；该环境例外仅作用于
+  Gateway child，不继承到 Agent 主进程。
+
+可重复命令：
+
+```sh
+pnpm -r --workspace-concurrency=1 --if-present build
+pnpm typecheck
+pnpm lint
+pnpm -r --no-bail test
+pnpm --filter @jira/app-main --fail-if-no-match test:skill-smoke
+scripts/pack-cli.sh
+```
+
+本轮没有真实 Codex/Claude 账号、真实 Jira、Docker/Podman、Windows/Linux 安装包、签名、
+公证或 hosted CI 验收。Node 当前不安装第三方依赖，Windows Shell 和非 Python 容器执行
+仍明确失败，不因本机 Python/Node/Shell 通过而宣称任意外部 Skill 均能零配置运行。

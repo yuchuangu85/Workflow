@@ -12,6 +12,30 @@ function fixture(): { dir: string; configFile: string; store: SkillRootStore } {
 }
 
 describe("SkillRootStore", () => {
+  it("persists explicit Node/Shell interpreter paths and rejects relative or container host paths", () => {
+    const { dir, configFile, store } = fixture();
+    const root = {
+      id: "scripts",
+      path: dir,
+      scope: "user",
+      enabled: true,
+      priority: 0,
+      trustLevel: "trusted-local",
+      runtime: { backend: "trusted-local", node: path.join(dir, "node"), shell: path.join(dir, "sh") },
+    };
+    store.save(root);
+    expect(store.list()[0]!.runtime).toEqual(root.runtime);
+    expect(validateConfig(JSON.parse(fs.readFileSync(configFile, "utf8")))).toEqual([]);
+    for (const runtime of [
+      { backend: "trusted-local", node: "node" },
+      { backend: "trusted-local", shell: "sh" },
+      { backend: "container", node: path.join(dir, "node") },
+      { backend: "container", shell: path.join(dir, "sh") },
+    ]) {
+      expect(() => store.save({ ...root, runtime })).toThrow();
+    }
+  });
+
   it("在 version: 1 配置中持久化 Root，并保留旧配置字段", () => {
     const { dir, configFile, store } = fixture();
     fs.writeFileSync(

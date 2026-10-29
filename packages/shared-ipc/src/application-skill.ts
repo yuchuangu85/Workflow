@@ -28,17 +28,26 @@ export interface ApplicationSkillResourceSummaryDto {
 }
 
 export type ApplicationSkillJsonSchema = boolean | Record<string, unknown>;
+export type ApplicationSkillToolRuntime = "python" | "node" | "shell";
+export type ApplicationSkillToolInputMode = "json-envelope" | "json" | "none";
+export type ApplicationSkillToolOutputMode = "json-envelope" | "json" | "text";
 
 /** An executable Tool is explicit and schema-bound; scripts outside this declaration remain read-only resources. */
 export interface ApplicationSkillToolDto {
   name: string;
   entry: string;
+  /** Omitted runtime and I/O modes preserve the Python JSON-envelope contract. */
+  runtime?: ApplicationSkillToolRuntime;
+  /** Literal script arguments, never interpreter options or a shell command string. */
+  args?: string[];
+  inputMode?: ApplicationSkillToolInputMode;
+  outputMode?: ApplicationSkillToolOutputMode;
   description?: string;
   inputSchema?: ApplicationSkillJsonSchema;
   outputSchema?: ApplicationSkillJsonSchema;
   /** Automatic recovery retries are allowed only when explicitly true. */
   idempotent?: boolean;
-  /** Absent declarations fail closed to the minimum Python-only capability set. */
+  /** Defaults to python for Python, externalProcess for Node/Shell. */
   capabilities?: ApplicationSkillCapability[];
 }
 
@@ -119,6 +128,8 @@ export interface ApplicationSkillContainerRuntimeDto {
 export interface ApplicationSkillRuntimeDto {
   backend: ApplicationSkillRuntimeBackend;
   python?: string;
+  node?: string;
+  shell?: string;
   container?: ApplicationSkillContainerRuntimeDto;
 }
 
@@ -185,7 +196,7 @@ export interface ApplicationSkillPythonCheckDto {
 
 export type ApplicationSkillEnvironmentState = "ready" | "failed";
 export type ApplicationSkillEnvironmentProgress =
-  "checking_python" | "creating_venv" | "installing_offline" | "ready";
+  "checking_python" | "checking_node" | "checking_shell" | "creating_venv" | "installing_offline" | "ready";
 
 export interface ApplicationSkillEnvironmentDto {
   skillId: string;
@@ -212,6 +223,8 @@ export interface CheckApplicationSkillPythonDto {
 
 export interface PrepareApplicationSkillEnvironmentDto {
   skillId: string;
+  toolName?: string;
+  runtime?: ApplicationSkillToolRuntime;
 }
 
 export interface TestApplicationSkillToolDto {

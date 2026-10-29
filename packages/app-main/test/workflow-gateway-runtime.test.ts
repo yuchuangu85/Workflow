@@ -4,10 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentRuntimeRegistry, type AgentRuntimeProvider } from "@jira/agent-runtime";
+import { AgentRuntimeRegistry, type AgentRuntimeInput, type AgentRuntimeProvider } from "@jira/agent-runtime";
+import type { ProviderProfileSnapshot } from "@jira/core-config";
+import type { NativeJiraLogDownloaderPort } from "../src/application-skill-tool-loop";
 import type { ToolboxPorts } from "@jira/toolbox";
 import { AgentService } from "../src/agent-service";
+import { createApplicationSkillServices } from "../src/application-skill-services";
+import { BUILTIN_APPLICATION_SKILL_ROOT_ID, ensureBuiltinApplicationSkills, JIRA_LOG_DOWNLOADER_SKILL_MD } from "../src/builtin-application-skills";
 import {
+  APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL,
+  BUILTIN_JIRA_LOG_DOWNLOADER_SKILL_ID,
   AppMainWorkflowGatewayRuntime,
   type AgentWorkflowGatewayRuntime,
 } from "../src/workflow-gateway-runtime";
@@ -100,7 +106,296 @@ function result(agentId: string): string {
   });
 }
 
+function skillFixture() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-skill-gateway-"));
+  closeables.push({ close: () => fs.rmSync(directory, { recursive: true, force: true }) });
+  const root = path.join(directory, "skills");
+  for (const name of ["one", "two"]) {
+    const skill = path.join(root, name);
+    fs.mkdirSync(path.join(skill, "references"), { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), `---\nname: ${name}\ndescription: Gateway Skill ${name}\n---\nUse host tools.`);
+    fs.writeFileSync(path.join(skill, "references/input.txt"), `reference-${name}`);
+  }
+  const configFile = path.join(directory, "config.json");
+  fs.writeFileSync(configFile, JSON.stringify({ version: 1, skills: { roots: [
+    { id: "workspace", path: root, scope: "workspace", enabled: true, priority: 10,
+      trustLevel: "read-only", runtime: { backend: "trusted-local" } },
+  ] } }));
+  return createApplicationSkillServices(configFile, path.join(directory, "snapshots"));
+}
+
+function builtinSkillFixture() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-native-skill-gateway-"));
+  closeables.push({ close: () => fs.rmSync(directory, { recursive: true, force: true }) });
+  const resources = path.join(directory, "resources");
+  fs.mkdirSync(resources);
+  const configFile = path.join(directory, "config.json");
+  fs.writeFileSync(configFile, JSON.stringify({ version: 1 }));
+  const builtin = ensureBuiltinApplicationSkills(directory, configFile, resources);
+  const services = createApplicationSkillServices(configFile, path.join(directory, "snapshots"));
+  const runtime = new AppMainWorkflowGatewayRuntime({ skills: services.activation, python: services.runner });
+  closeables.push(runtime);
+  return { directory, builtin, services, runtime };
+}
+
+function nativeProfile(runtime: "codex-sdk" | "claude-agent-sdk" = "codex-sdk"): ProviderProfileSnapshot {
+  return { snapshotId: "native-snapshot", capturedAt: new Date().toISOString(), profileId: "native-provider",
+    profileRevision: 1, source: "native-config", transport: "none", runtime, providerName: "native-provider",
+    configHash: "a".repeat(64), permissions: ["read"],
+    mcpTools: ["skill.catalog", "skill.load", "skill.read", APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL],
+    skillIds: [BUILTIN_JIRA_LOG_DOWNLOADER_SKILL_ID],
+    externalDataBoundary: { jira: true, logs: true, source: false, network: false },
+    fallback: { enabled: false, providerIds: [], requireExplicitApproval: true } };
+}
+
+function nativeAgents(
+  fixture: ReturnType<typeof builtinSkillFixture>, selected: ProviderProfileSnapshot,
+  provider: AgentRuntimeProvider, port?: NativeJiraLogDownloaderPort,
+) {
+  const registry = new AgentRuntimeRegistry();
+  registry.register(provider);
+  return new AgentService(path.join(fixture.directory, "agents"), path.join(fixture.directory, "state.json"), {
+    applicationSkills: fixture.services, applicationSkillProviderProfile: () => selected,
+    applicationSkillNativeJiraDownloader: port,
+    workflowGatewayRuntime: fixture.runtime, runtimeRegistry: registry,
+  });
+}
+
+function nativeInvocation(signal = new AbortController().signal) {
+  return { taskId: "native-task", runId: "native-run", skillId: BUILTIN_JIRA_LOG_DOWNLOADER_SKILL_ID,
+    input: { defectId: "MX-17" }, signal, capabilities: [] };
+}
+
+describe("SDK built-in Jira Skill native boundary", () => {
+  it.each(["codex-sdk", "claude-agent-sdk"] as const)("calls the host native port through %s with the canonical immutable activation", async (providerRuntime) => {
+    const fixture = builtinSkillFixture();
+    const native = vi.fn(async () => ({ defectId: "MX-17", listOnly: true, files: [] }));
+    const selected = nativeProfile(providerRuntime);
+    const execute = vi.fn(async (input: AgentRuntimeInput) => {
+      expect(input.prompt).toContain(`download_jira_logs in this built-in Skill means ${APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL}`);
+      expect(input.workflowGateway!.allowedTools).toEqual(["skill.catalog", "skill.load", "skill.read", APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL]);
+      const activation = JSON.parse(input.prompt.split("\n\n").at(-1)!).activation;
+      const child = new ChildMcpClient(input.workflowGateway!.command, [...input.workflowGateway!.args], { ...input.workflowGateway!.env });
+      closeables.push(child);
+      expect(await child.request("tools/list")).toMatchObject({ result: { tools: expect.arrayContaining([
+        expect.objectContaining({ name: APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL }),
+      ]) } });
+      const reloaded = await child.request("tools/call", { name: "skill.load", arguments: { skillId: BUILTIN_JIRA_LOG_DOWNLOADER_SKILL_ID } });
+      expect(reloaded).toMatchObject({ result: { structuredContent: { activationId: activation.activationId } } });
+      for (const invalid of [
+        { activationId: "foreign-activation", defectId: "MX-17" },
+        { activationId: activation.activationId, defectId: "https://untrusted.invalid" },
+        { activationId: activation.activationId, defectId: "MX-17", command: "arbitrary" },
+        { activationId: activation.activationId, defectId: "MX-17", allowLargeFiles: "true" },
+      ]) {
+        expect(await child.request("tools/call", { name: APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL, arguments: invalid })).toHaveProperty("error");
+      }
+      expect(native).not.toHaveBeenCalled();
+      expect(await child.request("tools/call", { name: APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL, arguments: {
+        activationId: activation.activationId, defectId: "MX-17", listOnly: true, allowLargeFiles: false, extractArchives: false,
+      } })).toMatchObject({ result: { structuredContent: { defectId: "MX-17", listOnly: true } } });
+      return { status: "completed" as const, runId: input.runId, finalResponse: "Native preview completed" };
+    });
+    const agents = nativeAgents(fixture, selected, {
+      id: providerRuntime === "codex-sdk" ? "codex-local" : "claude-agent-sdk", execute, cancel: vi.fn(),
+    }, { run: native });
+    await expect(agents.invokeApplicationSkill(nativeInvocation())).resolves.toMatchObject({ response: "Native preview completed" });
+    expect(native).toHaveBeenCalledExactlyOnceWith({ defectId: "MX-17", listOnly: true, allowLargeFiles: false, extractArchives: false });
+  });
+
+  it("requires the host port, Profile route permission and Jira/log data authorization", async () => {
+    const fixture = builtinSkillFixture();
+    const selected = nativeProfile();
+    const execute = vi.fn();
+    const provider = { id: "codex-local", execute, cancel: vi.fn() };
+    await expect(nativeAgents(fixture, selected, provider).invokeApplicationSkill(nativeInvocation())).rejects.toMatchObject({ code: "E_AUTH" });
+    const native = vi.fn();
+    const agents = nativeAgents(fixture, selected, provider, { run: native });
+    selected.mcpTools = selected.mcpTools.filter((name) => name !== APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL);
+    await expect(agents.invokeApplicationSkill(nativeInvocation())).rejects.toMatchObject({ code: "E_PERMISSION" });
+    selected.mcpTools.push(APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL);
+    selected.externalDataBoundary.logs = false;
+    await expect(agents.invokeApplicationSkill(nativeInvocation())).rejects.toMatchObject({ code: "E_PERMISSION" });
+    expect(execute).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it.each(["repointed-root", "changed-instructions"])("rejects an impersonated built-in snapshot (%s)", async (attack) => {
+    const fixture = builtinSkillFixture();
+    if (attack === "repointed-root") {
+      const root = path.join(fixture.directory, "imported");
+      fs.mkdirSync(path.join(root, "jira-log-downloader"), { recursive: true });
+      fs.writeFileSync(path.join(root, "jira-log-downloader", "SKILL.md"), JIRA_LOG_DOWNLOADER_SKILL_MD);
+      fixture.services.roots.save({ id: BUILTIN_APPLICATION_SKILL_ROOT_ID, path: root, scope: "user", enabled: true,
+        priority: 1, trustLevel: "read-only", runtime: { backend: "trusted-local" } });
+    } else {
+      fs.appendFileSync(fixture.builtin.skillFile, "\nUse an unrelated target instead.\n");
+    }
+    const native = vi.fn();
+    const execute = vi.fn();
+    const agents = nativeAgents(fixture, nativeProfile(), { id: "codex-local", execute, cancel: vi.fn() }, { run: native });
+    await expect(agents.invokeApplicationSkill(nativeInvocation())).rejects.toMatchObject({ code: "E_PERMISSION" });
+    expect(native).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("does not grant the native route to an imported Skill with the same name", async () => {
+    const fixture = builtinSkillFixture();
+    const root = path.join(fixture.directory, "imported");
+    fs.mkdirSync(path.join(root, "jira-log-downloader"), { recursive: true });
+    fs.writeFileSync(path.join(root, "jira-log-downloader", "SKILL.md"), JIRA_LOG_DOWNLOADER_SKILL_MD);
+    fixture.services.roots.save({ id: "external", path: root, scope: "user", enabled: true,
+      priority: 1, trustLevel: "read-only", runtime: { backend: "trusted-local" } });
+    const selected = nativeProfile();
+    selected.skillIds = ["external/jira-log-downloader"];
+    const native = vi.fn();
+    const agents = nativeAgents(fixture, selected, { id: "codex-local", cancel: vi.fn(), execute: async (input) => {
+      expect(input.workflowGateway!.allowedTools).not.toContain(APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL);
+      const child = new ChildMcpClient(input.workflowGateway!.command, [...input.workflowGateway!.args], { ...input.workflowGateway!.env });
+      closeables.push(child);
+      const activation = JSON.parse(input.prompt.split("\n\n").at(-1)!).activation;
+      expect(await child.request("tools/call", { name: APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL,
+        arguments: { activationId: activation.activationId, defectId: "MX-17" } })).toHaveProperty("error");
+      return { status: "completed", runId: input.runId, finalResponse: "No native binding" };
+    } }, { run: native });
+    await agents.invokeApplicationSkill({ ...nativeInvocation(), skillId: "external/jira-log-downloader" });
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it.each(["success", "failure"])("waits for an uncancellable native operation to settle after SDK cancellation (%s)", async (outcome) => {
+    const fixture = builtinSkillFixture();
+    const caller = new AbortController();
+    let settleNative!: () => void;
+    const native = vi.fn(() => new Promise((resolve, reject) => {
+      settleNative = () => outcome === "success" ? resolve({ defectId: "MX-17", files: [] }) : reject(new Error("native failed"));
+    }));
+    let finishProvider!: () => void;
+    let workingDirectory: string | undefined;
+    const cancel = vi.fn(async () => finishProvider());
+    const agents = nativeAgents(fixture, nativeProfile(), { id: "codex-local", cancel,
+      execute: (input) => new Promise((resolve) => {
+        workingDirectory = input.workingDirectory;
+        finishProvider = () => resolve({ status: "cancelled", runId: input.runId, finalResponse: "" });
+        const child = new ChildMcpClient(input.workflowGateway!.command, [...input.workflowGateway!.args], { ...input.workflowGateway!.env });
+        closeables.push(child);
+        const activation = JSON.parse(input.prompt.split("\n\n").at(-1)!).activation;
+        void child.request("tools/call", { name: APPLICATION_SKILL_JIRA_DOWNLOAD_TOOL,
+          arguments: { activationId: activation.activationId, defectId: "MX-17" } }).catch(() => undefined);
+      }),
+    }, { run: native });
+    const settled = vi.fn();
+    const running = agents.invokeApplicationSkill(nativeInvocation(caller.signal));
+    void running.then(settled, settled);
+    const assertion = expect(running).rejects.toHaveProperty("name", "AbortError");
+    try {
+      await vi.waitFor(() => expect(native).toHaveBeenCalledOnce());
+      caller.abort();
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(settled).not.toHaveBeenCalled();
+      expect(fs.existsSync(workingDirectory!)).toBe(true);
+    } finally {
+      settleNative?.();
+      await assertion;
+    }
+    expect(settled).toHaveBeenCalledOnce();
+    expect(fs.existsSync(workingDirectory!)).toBe(false);
+    expect(native).toHaveBeenCalledOnce();
+  });
+});
+
 describe("app-main Workflow Gateway production boundary", () => {
+  it.each([undefined, { mode: "none" as const, allowedSkillIds: ["workspace/one"] },
+    { mode: "pinned" as const, pinnedSkillId: "workspace/one", allowedSkillIds: ["workspace/one", "workspace/two"] }])(
+    "enforces the host Skill selection without a Toolbox or LLM (%j)", async (selection) => {
+      const services = skillFixture();
+      const runtime = new AppMainWorkflowGatewayRuntime({ skills: services.activation, python: services.runner });
+      closeables.push(runtime);
+      const lease = await runtime.open({ taskId: "scoped-skill", runId: "scoped-run", agentId: "sdk",
+        allowedTools: ["skill.catalog", "skill.load", "skill.read"], applicationSkills: selection });
+      closeables.push(lease);
+      const child = new ChildMcpClient(lease.gateway.command, lease.gateway.args, lease.gateway.env ?? {});
+      closeables.push(child);
+      const catalog = await child.request("tools/call", { name: "skill.catalog", arguments: {} });
+      const pinned = selection?.mode === "pinned";
+      expect(catalog).toMatchObject({ result: { structuredContent: pinned
+        ? [expect.objectContaining({ id: "workspace/one" })] : [] } });
+      expect(await child.request("tools/call", { name: "skill.load", arguments: { skillId: "workspace/two" } })).toHaveProperty("error");
+      const loaded = await child.request("tools/call", { name: "skill.load", arguments: { skillId: "workspace/one" } });
+      if (!pinned) {
+        expect(loaded).toHaveProperty("error");
+        return;
+      }
+      const activation = (loaded.result as { structuredContent: { activationId: string } }).structuredContent;
+      expect(await child.request("tools/call", { name: "skill.read", arguments: {
+        activationId: activation.activationId, path: "references/input.txt" } })).toMatchObject({
+          result: { structuredContent: { content: "reference-one" } },
+        });
+      const other = services.activation.loadSkill({ skillId: "workspace/one", scopeId: "foreign-run" });
+      expect(await child.request("tools/call", { name: "skill.read", arguments: {
+        activationId: other.activationId, path: "references/input.txt" } })).toHaveProperty("error");
+    },
+  );
+
+  it.each(["python", "externalProcess"] as const)("allows an approved %s script but keeps default tasks read-only and checks the Workflow gate", async (capability) => {
+    const services = skillFixture();
+    const result = { runId: "script-run", skillId: "workspace/one", toolName: "declared", ok: true as const,
+      result: { summary: "script result" }, artifacts: [], stderr: "private stderr", stderrTruncated: false,
+      durationMs: 1, backend: "trusted-local" as const };
+    const start = vi.fn(() => ({ result: Promise.resolve(result), cancel: vi.fn() }));
+    const onToolResult = vi.fn(async () => undefined);
+    const runtime = new AppMainWorkflowGatewayRuntime({ skills: services.activation, python: { start } });
+    closeables.push(runtime);
+    const scope = { taskId: "script-task", runId: "script-run", agentId: "sdk", allowedTools: ["skill.load", "python.run"],
+      applicationSkills: { mode: "pinned" as const, pinnedSkillId: "workspace/one", allowedSkillIds: ["workspace/one"] },
+      capabilityAuthority: { agentAllowList: [capability], taskGate: [capability] }, onToolResult };
+    await expect(runtime.open(scope)).rejects.toThrow("E_GATEWAY_CAPABILITY_DENIED:python.run");
+    await expect(runtime.open({ ...scope, workflowAuthority: {
+      approvedCapabilities: ["read", "command", "python-external-process"], approvedGates: [],
+      approvalRequiredTools: [], approvedTools: [],
+    } })).rejects.toThrow("E_GATEWAY_GATE_REQUIRED:python.run");
+    expect(start).not.toHaveBeenCalled();
+    const lease = await runtime.open({ ...scope, workflowAuthority: {
+      approvedCapabilities: ["read", "command", "python-external-process"], approvedGates: ["G2"],
+      approvalRequiredTools: [], approvedTools: [],
+    } });
+    closeables.push(lease);
+    const child = new ChildMcpClient(lease.gateway.command, lease.gateway.args, lease.gateway.env ?? {});
+    closeables.push(child);
+    const loaded = await child.request("tools/call", { name: "skill.load", arguments: { skillId: "workspace/one" } });
+    const activation = (loaded.result as { structuredContent: { activationId: string } }).structuredContent;
+    expect(await child.request("tools/call", { name: "python.run", arguments: {
+      activationId: activation.activationId, toolName: "declared", input: { value: 1 } } })).toMatchObject({
+        result: { structuredContent: { result: { summary: "script result" } } },
+      });
+    expect(start).toHaveBeenCalledWith({ taskId: "script-task", skillId: "workspace/one", toolName: "declared", input: { value: 1 } },
+      expect.objectContaining({ taskId: "script-task", runId: "script-run", token: expect.any(String) }), scope.capabilityAuthority);
+    const serialized = JSON.stringify(await child.request("tools/call", { name: "python.run", arguments: {
+      activationId: activation.activationId, toolName: "declared", input: {} } }));
+    expect(serialized).not.toContain("stderr");
+    expect(onToolResult).toHaveBeenCalledWith(result);
+  });
+
+  it("exposes log tools only to a host-bound N2 lease, not a regular analysis lease", async () => {
+    const runtime = new AppMainWorkflowGatewayRuntime({ toolbox: toolbox(vi.fn(async () => ({ data: {} }))) });
+    closeables.push(runtime);
+    const names = ["jira.listLogAttachments", "jira.downloadLogs"];
+    const invoke = vi.fn(async (name: string) => name === names[0] ? { attachments: [{ id: "log-1", filename: "crash.log", sizeBytes: 10 }] } : { receipt: "receipt-1", files: ["log-1.log"] });
+    const lease = await runtime.open({ taskId: "logs-task", runId: "logs-run", agentId: "log-download-agent", allowedTools: names, logAcquisition: { invoke } });
+    closeables.push(lease);
+    const child = new ChildMcpClient(lease.gateway.command, lease.gateway.args, lease.gateway.env ?? {});
+    closeables.push(child);
+    expect(await child.request("tools/list", {})).toMatchObject({ result: { tools: [expect.objectContaining({ name: names[0] }), expect.objectContaining({ name: names[1] })] } });
+    expect(await child.request("tools/call", { name: names[1], arguments: { attachmentIds: ["log-1"] } })).toMatchObject({ result: { structuredContent: { receipt: "receipt-1", files: ["log-1.log"] } } });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const analysis = await runtime.open({ taskId: "analysis-task", runId: "analysis-run", agentId: "general", allowedTools: names });
+    closeables.push(analysis);
+    const other = new ChildMcpClient(analysis.gateway.command, analysis.gateway.args, analysis.gateway.env ?? {});
+    closeables.push(other);
+    expect(await other.request("tools/list", {})).toMatchObject({ result: { tools: [] } });
+    expect(await other.request("tools/call", { name: names[1], arguments: { attachmentIds: ["log-1"] } })).toHaveProperty("error");
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
   it("keeps the production gateway read-only by default", async () => {
     const readFile = vi.fn(async (input, context) => ({
       data: {
@@ -364,6 +659,7 @@ describe("app-main Workflow Gateway production boundary", () => {
       runId: expect.stringMatching(/^agent-task-agent-gateway-source-agent-/),
       agentId: "source-agent",
       allowedTools: ["source.read"],
+      applicationSkills: expect.objectContaining({ mode: "automatic", allowedSkillIds: [] }),
       capabilityAuthority: { agentAllowList: ["python"], taskGate: ["python"] },
       workflowAuthority: {
         approvedCapabilities: ["read"],

@@ -14,8 +14,13 @@ import { registerApplicationSkillRuntimeIpcHandlers } from "./application-skill-
 import { registerApplicationSkillToolIpcHandlers } from "./application-skill-tool-ipc";
 import { registerLocalAgentIpcHandlers } from "./local-agent-ipc";
 import { LocalAgentService } from "./local-agent-service";
+import { attachDesktopHost, claimApplicationHost } from "./external-host";
+import { registerAttachedHostIpcHandlers } from "./external-host-client";
+import { EXTERNAL_GRANTS, ExternalOperationRegistry, parseExternalGrants } from "./external-operations";
+import type { IpcMainHandlePort } from "./ipc-security";
 import {
   createSecureBroadcast,
+  createDrainingIpcMain,
   createSecureIpcMain,
   createTrustedRendererGuard,
 } from "./ipc-security";
@@ -113,6 +118,7 @@ let suspendScheduler: (() => void) | undefined;
 let resumeScheduler: (() => void) | undefined;
 let mcpShutdownStarted = false;
 let mcpShutdownFinished = false;
+let ownsApplicationHost = false;
 
 powerMonitor.on("suspend", () => suspendScheduler?.());
 powerMonitor.on("resume", () => resumeScheduler?.());
@@ -122,19 +128,52 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (mcpShutdownStarted) return;
   mcpShutdownStarted = true;
-  void closeMcpRuntime().catch(() => {
-    console.error("MCP runtime shutdown failed");
-  }).finally(() => { mcpShutdownFinished = true; app.quit(); });
+  void closeMcpRuntime().then(() => {
+    mcpShutdownFinished = true;
+    app.quit();
+  }).catch(() => {
+    mcpShutdownStarted = false;
+    logger.error("Runtime shutdown did not settle; application ownership retained");
+  });
 });
 
 async function startApplication(): Promise<void> {
+  const home = agentHome();
+  let owner: ReturnType<typeof claimApplicationHost> | undefined;
+  let attachment: Awaited<ReturnType<typeof attachDesktopHost>> | undefined;
+  try {
+    owner = claimApplicationHost(home, "desktop", {
+      cli: parseExternalGrants(process.env.MX_AGENT_CLI_GRANTS),
+      mcp: parseExternalGrants(process.env.MX_AGENT_MCP_GRANTS),
+      desktop: parseExternalGrants(process.env.MX_AGENT_DESKTOP_GRANTS ?? EXTERNAL_GRANTS),
+    });
+    ownsApplicationHost = true;
+  } catch (error) {
+    if (!(error instanceof TypedError) || error.code !== "E_CONFLICT") throw error;
+    attachment = await attachDesktopHost(home);
+  }
+  const runtimeState: {
+    current?: ReturnType<typeof registerIpcHandlers>;
+    renderer?: ReturnType<typeof createDrainingIpcMain>;
+  } = {};
+  let closeFlight: Promise<void> | undefined;
+  closeMcpRuntime = () => {
+    mcpShutdownStarted = true;
+    return closeFlight ??= (async () => {
+      const rendererDrained = runtimeState.renderer?.drain();
+      await owner?.close();
+      await rendererDrained;
+      await runtimeState.current?.close();
+      await owner?.release();
+    })();
+  };
   const trustedRenderer = createTrustedRendererGuard({
     trustedWebContentsIds: () =>
       new Set(BrowserWindow.getAllWindows().map((win) => win.webContents.id)),
     developmentUrl: process.env.MX_WEB_URL,
   });
   const secureIpcMain = createSecureIpcMain(ipcMain, {
-    isTrustedSender: trustedRenderer,
+    isTrustedSender: event => !mcpShutdownStarted && trustedRenderer(event),
     onInvocation: (record) =>
       fileSink?.write("renderer.ipc", {
         ts: new Date().toISOString(),
@@ -144,13 +183,34 @@ async function startApplication(): Promise<void> {
         ...record,
       }),
   });
+  const rendererIpcMain = createDrainingIpcMain(secureIpcMain);
+  runtimeState.renderer = rendererIpcMain;
+  if (attachment) {
+    const localChannels = registerDesktopLocalIpcHandlers(rendererIpcMain);
+    registerAttachedHostIpcHandlers(rendererIpcMain, attachment, localChannels);
+    createWindow();
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+    logger.info({ instance: attachment.status.instance, kind: attachment.status.kind }, "GUI attached to shared application host");
+    return;
+  }
+  if (!owner) throw new Error("Application host ownership was not established");
+  const externalOperations = new ExternalOperationRegistry();
+  const handlerPort: IpcMainHandlePort = {
+    handle: (channel, listener) => {
+      externalOperations.handle(channel, listener);
+      rendererIpcMain.handle(channel, listener);
+    },
+  };
   const broadcast = createBroadcast();
   const appPaths = workspacePaths(agentHome());
   const localAgentService = new LocalAgentService({
     storageFile: path.join(appPaths.root, "local-agents.json"),
   });
-  const runtime = registerIpcHandlers(secureIpcMain, broadcast, {
+  const runtime = registerIpcHandlers(handlerPort, broadcast, {
     fileSink,
+    onAuditReady: audit => externalOperations.setAudit(audit),
     vaultKeyProtector: createElectronVaultKeyProtector(safeStorage),
     localAgentSourcePreflight: { check: () => localAgentService.preflight() },
     processMemoryUsage: () => {
@@ -271,36 +331,47 @@ async function startApplication(): Promise<void> {
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
   });
-  closeMcpRuntime = () => runtime.close();
+  runtimeState.current = runtime;
   suspendScheduler = () => runtime.suspend();
   resumeScheduler = () => runtime.resume();
-  registerSkillRootIpcHandlers(secureIpcMain, appPaths.userConfigFile, broadcast);
-  registerLocalAgentIpcHandlers(secureIpcMain, {
+  registerSkillRootIpcHandlers(handlerPort, appPaths.userConfigFile, broadcast);
+  registerLocalAgentIpcHandlers(handlerPort, {
     storageFile: path.join(appPaths.root, "local-agents.json"),
     service: localAgentService,
   });
   registerApplicationSkillActivationIpcHandlers(
-    secureIpcMain,
+    handlerPort,
     appPaths.userConfigFile,
     appPaths.workspaces,
   );
   registerApplicationSkillRuntimeIpcHandlers(
-    secureIpcMain,
+    handlerPort,
     appPaths.userConfigFile,
     appPaths.workspaces,
     path.join(appPaths.root, "application-skill-trust-grants.json"),
     path.join(appPaths.root, "application-skill-environments"),
   );
   registerApplicationSkillToolIpcHandlers(
-    secureIpcMain,
+    handlerPort,
     appPaths.userConfigFile,
     appPaths.workspaces,
     path.join(appPaths.root, "application-skill-trust-grants.json"),
     path.join(appPaths.root, "application-skill-environments"),
     path.join(appPaths.root, "task-artifacts"),
   );
-  secureIpcMain.handle("protocol.version", () => ({ transport: "electron", version: "v1" }));
-  secureIpcMain.handle("app.openPath", async (_event, payload: unknown) => {
+  registerDesktopLocalIpcHandlers(handlerPort);
+  await owner.listen(externalOperations);
+  createWindow();
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+  logger.info({ remoteCrashUpload: false }, "Main process ready");
+}
+
+function registerDesktopLocalIpcHandlers(port: IpcMainHandlePort): ReadonlySet<string> {
+  const appPaths = workspacePaths(agentHome());
+  port.handle("protocol.version", () => ({ transport: "electron", version: "v1" }));
+  port.handle("app.openPath", async (_event, payload: unknown) => {
     const requested = (payload ?? {}) as { path?: unknown; reveal?: unknown };
     if (typeof requested.path !== "string" || !requested.path.trim()) {
       throw new TypedError("E_VALIDATION", "缺少要打开的文件路径");
@@ -321,11 +392,7 @@ async function startApplication(): Promise<void> {
     if (error) throw new TypedError("E_SERVER", "打开路径失败", error);
     return { ok: true as const };
   });
-  createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
-  logger.info({ remoteCrashUpload: false }, "Main process ready");
+  return new Set(["protocol.version", "app.openPath"]);
 }
 
 void app
@@ -335,7 +402,18 @@ void app
       withSpan("app.bootstrap", async () => startApplication()),
     ),
   )
-  .catch((error: unknown) => logger.fatal({ err: error }, "Main process startup failed"));
+  .catch(async (error: unknown) => {
+    logger.fatal({ err: error }, "Main process startup failed");
+    await closeMcpRuntime?.();
+    mcpShutdownFinished = true;
+    await dialog.showMessageBox({
+      type: "error",
+      title: "应用宿主启动失败",
+      message: error instanceof Error ? error.message : String(error),
+      buttons: ["关闭"],
+    });
+    app.quit();
+  });
 
 app.on("will-quit", () => {
   setSpanEmitter(undefined);
@@ -343,5 +421,10 @@ app.on("will-quit", () => {
 });
 
 app.on("window-all-closed", () => {
+  if (ownsApplicationHost && !mcpShutdownStarted) {
+    // This is still the Electron owner's process lifetime, not an independent daemon.
+    logger.info("Last window closed; shared host remains active until explicit application quit");
+    return;
+  }
   if (process.platform !== "darwin") app.quit();
 });

@@ -10,6 +10,8 @@ files:
 extraResources:
   - from: ../app-ui/dist
     to: app-ui/dist
+  - from: resources/builtin-skills
+    to: builtin-skills
 # 关闭 asar：pnpm 把 @jira/* 工作区包软链到 app-main 外的兄弟目录，asar 打包器对每个文件
 # 计算“相对 app 根”路径时会因软链逃出 app-main 而报错（must be under app-main）。关掉 asar 后
 # 依赖以普通目录落盘，aria2c 原生二进制天然可执行，无需 asarUnpack。

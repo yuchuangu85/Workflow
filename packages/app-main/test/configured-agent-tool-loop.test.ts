@@ -570,6 +570,28 @@ describe("configured Agent Tool Loop", () => {
     ).toBeDefined();
   });
 
+  it.each(["codex-sdk", "claude-agent-sdk"] as const)("does not overwrite an existing same-id %s Profile while constructing a native model Tool Loop", (runtime) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configured-agent-preserve-sdk-"));
+    try {
+      const profileFile = path.join(directory, "provider-profiles.json");
+      const profiles = new ProviderProfileStore(profileFile);
+      const sdk = profiles.import({ id: "shared", name: "Explicit SDK Profile", source: "imported-profile",
+        transport: "none", runtime, providerName: runtime, model: "sdk-model",
+        credentialRef: "vault://sdk-credential", enabled: true });
+      const before = fs.readFileSync(profileFile, "utf8");
+      const loop = createConfiguredAgentToolLoop({ version: 1, llm: { default: "shared", providers: [
+        { id: "shared", kind: "api", protocol: "openai-compatible", baseUrl: base + "/v1",
+          model: "native-model", apiKey: "vault://native-credential" },
+      ] } }, path.join(directory, "config.json"), new FileVault(path.join(directory, "vault")), path.join(directory, "snapshots"));
+      expect(loop).toBeDefined();
+      expect(loop!.providerId).toBe("shared");
+      expect(fs.readFileSync(profileFile, "utf8")).toBe(before);
+      expect(new ProviderProfileStore(profileFile).get("shared")).toEqual(sdk);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("does not create a Tool Loop when no usable LLM is configured", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configured-agent-no-llm-"));
     expect(

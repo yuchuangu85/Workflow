@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "tools": [
+    {
+      "name": "build-report",
+      "description": "Create an offline report using the bundled reference and template.",
+      "entry": "scripts/build_report.py",
+      "capabilities": ["python"],
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "title": { "type": "string", "minLength": 1, "maxLength": 120 } },
+        "required": ["title"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "title": { "type": "string" }, "guidance": { "type": "string" } },
+        "required": ["title", "guidance"]
+      }
+    }
+  ]
+}

@@ -335,6 +335,27 @@ function parseManifest(
         error: `skill.json Tool entry 不存在、不是普通文件或大小写不匹配: ${entry}`,
       };
     }
+    if (tool.runtime !== undefined && !["python", "node", "shell"].includes(tool.runtime as string)) {
+      return {
+        tools: [], legacyToolDeclarations: false,
+        error: "skill.json Tool runtime 必须是 python、node 或 shell",
+      };
+    }
+    if (
+      tool.args !== undefined &&
+      (!Array.isArray(tool.args) || tool.args.some((arg) => typeof arg !== "string" || arg.includes("\0")))
+    ) {
+      return {
+        tools: [], legacyToolDeclarations: false,
+        error: "skill.json Tool args 必须是不含 NUL 的字符串数组",
+      };
+    }
+    if (tool.inputMode !== undefined && !["json-envelope", "json", "none"].includes(tool.inputMode as string)) {
+      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool inputMode 无效" };
+    }
+    if (tool.outputMode !== undefined && !["json-envelope", "json", "text"].includes(tool.outputMode as string)) {
+      return { tools: [], legacyToolDeclarations: false, error: "skill.json Tool outputMode 无效" };
+    }
     const inputSchemaError = applicationSkillSchemaError(tool.inputSchema);
     if (inputSchemaError)
       return {
@@ -356,8 +377,10 @@ function parseManifest(
         error: "skill.json Tool idempotent 必须是布尔值",
       };
     }
+    const requiredCapability = tool.runtime === undefined || tool.runtime === "python"
+      ? "python" : "externalProcess";
     const capabilities =
-      tool.capabilities === undefined ? ["python"] : tool.capabilities;
+      tool.capabilities === undefined ? [requiredCapability] : tool.capabilities;
     if (
       !Array.isArray(capabilities) ||
       capabilities.some(
@@ -373,11 +396,11 @@ function parseManifest(
       };
     }
     const normalizedCapabilities = [...new Set(capabilities)].sort() as ApplicationSkillCapability[];
-    if (!normalizedCapabilities.includes("python")) {
+    if (!normalizedCapabilities.includes(requiredCapability)) {
       return {
         tools: [],
         legacyToolDeclarations: false,
-        error: "skill.json Tool capabilities 必须显式包含 python",
+        error: `skill.json Tool capabilities 必须显式包含 ${requiredCapability}`,
       };
     }
     if (names.has(tool.name))
@@ -391,6 +414,13 @@ function parseManifest(
       name: tool.name,
       description: tool.description.trim(),
       entry,
+      ...(tool.runtime === undefined
+        ? {} : { runtime: tool.runtime as ApplicationSkillToolDto["runtime"] }),
+      ...(tool.args === undefined ? {} : { args: [...(tool.args as string[])] }),
+      ...(tool.inputMode === undefined
+        ? {} : { inputMode: tool.inputMode as ApplicationSkillToolDto["inputMode"] }),
+      ...(tool.outputMode === undefined
+        ? {} : { outputMode: tool.outputMode as ApplicationSkillToolDto["outputMode"] }),
       inputSchema: tool.inputSchema as ApplicationSkillJsonSchema,
       outputSchema: tool.outputSchema as ApplicationSkillJsonSchema,
       ...(tool.idempotent === true ? { idempotent: true } : {}),

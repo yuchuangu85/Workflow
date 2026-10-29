@@ -1,4 +1,6 @@
+/// <reference lib="dom" />
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -89,6 +91,8 @@ function smokeEnvironment(home: string): Record<string, string> {
   // The smoke must exercise the production file:// renderer, not a developer server.
   delete environment.MX_WEB_URL;
   delete environment.ELECTRON_RUN_AS_NODE;
+  delete environment.MX_AGENT_CLI_GRANTS;
+  delete environment.MX_AGENT_MCP_GRANTS;
   return {
     ...environment,
     HOME: home,
@@ -141,6 +145,7 @@ function seedReportTask(home: string): void {
       hypotheses: ["fixture hypothesis"],
       suspects: [],
       plan: { summary: "fixture plan", rootCause: "fixture root cause" },
+      logAgent: { agentId: "log-download-agent", status: "completed", attachmentCount: 2 },
     }),
     pending_json: null,
     last_error: "fixture failure",
@@ -156,6 +161,7 @@ async function run(): Promise<void> {
   assertFreshBuild(rendererEntry, newestBuildInputMtime);
 
   const home = mkdtempSync(path.join(os.tmpdir(), "workflow-electron-smoke-"));
+  const logAgentEvidence = mkdtempSync(path.join(os.tmpdir(), "workflow-log-agent-gui-"));
   const projectRoot = path.join(home, "project");
   const projectConfig = path.join(projectRoot, ".mx-jira-agent", "config.json");
   mkdirSync(path.dirname(projectConfig), { recursive: true });
@@ -182,6 +188,19 @@ async function run(): Promise<void> {
       .getByRole("navigation", { name: "主导航" })
       .waitFor({ state: "visible", timeout: 45_000 });
     assert.equal(await page.title(), "Jira 故障自愈 Agent 客户端");
+
+    const externalCli = (...args: string[]) => spawnSync(process.execPath,
+      [path.join(packagesRoot, "app-main/dist/cli.js"), ...args],
+      { env: smokeEnvironment(home), encoding: "utf8", timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
+    const hostStatus = externalCli("host", "status");
+    assert.equal(hostStatus.status, 0, hostStatus.stderr);
+    assert.equal(JSON.parse(hostStatus.stdout).kind, "desktop");
+    const sharedTask = externalCli("task", "get", "e2e-report-task");
+    assert.equal(sharedTask.status, 0, sharedTask.stderr);
+    assert.equal(JSON.parse(sharedTask.stdout).ticketKey, "MX-E2E-REPORT");
+    const deniedControl = externalCli("task", "create", "MX-E2E-REPORT");
+    assert.notEqual(deniedControl.status, 0);
+    assert.match(deniedControl.stderr, /control/);
 
     const protocol = (await page.evaluate(async (): Promise<unknown> => {
       const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
@@ -346,6 +365,21 @@ async function run(): Promise<void> {
         const taskRow = page.locator("tr").filter({ hasText: "MX-E2E-REPORT" });
         await taskRow.getByRole("button", { name: "查看", exact: true }).click();
         await page.getByRole("heading", { name: /MX-E2E-REPORT.*分析流程/ }).waitFor({ state: "visible" });
+        const logAgent = page.getByRole("status", { name: "日志下载 Agent", exact: true });
+        await logAgent.waitFor({ state: "visible" });
+        for (const width of [1280, 820]) {
+          await application.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(size, 900), width);
+          await page.waitForFunction((expected) => innerWidth === expected, width);
+          const layout = await logAgent.evaluate((element) => {
+            const bounds = element.getBoundingClientRect();
+            return { viewport: innerWidth, pageWidth: document.documentElement.scrollWidth, x: bounds.x, right: bounds.right, scroll: element.scrollWidth, client: element.clientWidth };
+          });
+          assert.ok(layout.x >= 0 && layout.right <= layout.viewport + 1, "log Agent band exceeds the viewport");
+          assert.ok(layout.pageWidth <= layout.viewport + 1, "log Agent flow page overflows horizontally");
+          assert.ok(layout.scroll <= layout.client + 1, "log Agent status overflows its container");
+          await page.screenshot({ path: path.join(logAgentEvidence, `log-agent-${width}.png`) });
+        }
+        await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 900));
         await page.getByRole("button", { name: /导出报告/ }).click();
         await page.getByRole("button", { name: "导出", exact: true }).click();
         await page.getByText(/已导出:/).waitFor({ state: "visible" });
@@ -371,6 +405,7 @@ async function run(): Promise<void> {
     await page.getByRole("heading", { name: "任务中心", exact: true }).waitFor({ state: "visible" });
     await page.locator("tr").filter({ hasText: "MX-E2E-REPORT" }).waitFor({ state: "visible" });
 
+    console.log(`Log Agent GUI evidence: ${logAgentEvidence}`);
     console.log("Electron production renderer smoke passed");
   } catch (error) {
     failure = error;

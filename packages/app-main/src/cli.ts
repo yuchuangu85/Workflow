@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-// CLI 形态入口（S0 空壳 + S3 logs tail 雏形；S22 shebang 供 npm bin 直接执行）。
-// 其余命令体系（mcp/skill/report/diag/eval）在对应 S 步骤接入。
+// CLI 与 stdio MCP 入口；业务操作复用持久宿主，stdout 保持可机器读取。
 import * as fs from "fs";
 import * as path from "path";
 import { agentHome, workspacePaths } from "@jira/core-config";
-import { McpConfigStore, McpManager } from "@jira/mcp-client";
-import type { McpServerConfig } from "@jira/mcp-client";
+import { McpConfigStore } from "@jira/mcp-client";
+import { TypedError } from "@jira/shared-ipc";
 import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import { FileSink, createLogger, runWithTrace, setSpanEmitter, withSpan } from "@jira/shared-telemetry";
 import { renderHtml, renderMarkdown } from "@jira/report-engine";
@@ -17,6 +16,10 @@ import {
   readConfiguredSkillProviderIds,
 } from "./handlers";
 import * as pkg from "../package.json";
+import { ExternalHostClient } from "./external-host";
+import { parseExternalGrants } from "./external-operations";
+import { EXTERNAL_CLI_HELP, runExternalCli } from "./external-cli";
+import { serveExternalMcp } from "./external-mcp";
 
 export function banner(): string {
   return pkg.name + " v" + pkg.version + "（Jira 故障自愈 Agent：查单/分析/修复/走单全链路）";
@@ -65,53 +68,25 @@ export function tailLogs(dir: string, opts: TailOptions): void {
         }
       }
     };
-    setInterval(tick, 1000).unref();
+    setInterval(tick, 1000);
   }
 }
 
 // MCP CLI 命令（MCP 分册 §3.5）：list/add/remove/test。
-export function mcpCommand(args: string[], print: (t: string) => void): void {
-  const store = new McpConfigStore(path.join(agentHome(), "mcp-servers.json"));
-  const manager = new McpManager(store);
-  manager.sync();
-  if (args[0] === "list") {
-    for (const s of manager.listServers()) {
-      print(s.id + "\t" + s.state + "\t工具 " + s.toolsCount);
+export async function mcpCommand(args: string[], print: (t: string) => void): Promise<void> {
+  const client = new ExternalHostClient(agentHome(), "cli");
+  if (args[0] === "list" && args.length === 1) {
+    try { print(JSON.stringify(await client.call("mcp.list", {}))); }
+    catch (error) {
+      if (!(error instanceof TypedError && error.code === "E_NOT_FOUND")) throw error;
+      const store = new McpConfigStore(path.join(agentHome(), "mcp-servers.json"));
+      print(JSON.stringify(store.load().config.servers.map(server => ({ id: server.id, state: "disconnected" }))));
     }
-    return;
-  }
-  if (args[0] === "add" && args[1]) {
-    const cfg = JSON.parse(args[1]) as McpServerConfig;
-    store.upsertServer(cfg);
-    manager.sync();
-    print("已添加 " + cfg.id);
-    return;
-  }
-  if (args[0] === "remove" && args[1]) {
-    store.removeServer(args[1]);
-    manager.sync();
-    print("已移除 " + args[1]);
-    return;
-  }
-  if (args[0] === "test" && args[1]) {
-    const cfg = JSON.parse(args[1]) as McpServerConfig;
-    void manager
-      .test(cfg)
-      .then((r) =>
-        print(
-          "协议 " +
-            r.protocolVersion +
-            " · 工具 " +
-            r.tools.length +
-            " · 延迟 " +
-            r.latencyMs +
-            "ms",
-        ),
-      )
-      .catch((err: Error) => print("测试失败: " + err.message));
-    return;
-  }
-  print("用法：jira-agent mcp list | add <json> | remove <id> | test <json>");
+  } else if ((args[0] === "add" || args[0] === "test") && args.length === 2) {
+    print(JSON.stringify(await client.call(`mcp.${args[0]}`, JSON.parse(args[1]) as Record<string, unknown>)));
+  } else if (args[0] === "remove" && args.length === 2) {
+    print(JSON.stringify(await client.call("mcp.remove", { id: args[1] })));
+  } else throw new TypedError("E_VALIDATION", "用法：jira-agent mcp list | add <json> | remove <id> | test <json>");
 }
 
 // S18 Skill CLI（UI §10.3：与 UI 同源）：list / import <json> / export <id>。
@@ -225,21 +200,85 @@ export function diagCommand(args: string[], print: (t: string) => void): void {
   }
 }
 
-function dispatch(args: string[]): void {
+function commandFlags(args: string[], values: readonly string[], switches: readonly string[] = []): Map<string, string> {
+  const flags = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 1) {
+    const flag = args[i];
+    if (flags.has(flag)) throw new TypedError("E_VALIDATION", `重复参数: ${flag}`);
+    if (switches.includes(flag)) flags.set(flag, "true");
+    else if (values.includes(flag) && args[i + 1] && !args[i + 1].startsWith("--")) flags.set(flag, args[++i]);
+    else throw new TypedError("E_VALIDATION", `未知参数或缺少值: ${flag}`);
+  }
+  return flags;
+}
+
+export async function dispatch(args: string[], print: (text: string) => void = console.log): Promise<void> {
+  if (args[0] === "host" && args[1] === "start") {
+    const flags = commandFlags(args.slice(2), ["--allow", "--mcp-allow"], ["--allow-file-vault"]);
+    const grants = { cli: parseExternalGrants(flags.get("--allow")), mcp: parseExternalGrants(flags.get("--mcp-allow")) };
+    const { startHeadlessHost } = await import("./external-runtime");
+    let stop!: () => void;
+    const stopped = new Promise<void>(resolve => { stop = resolve; });
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    let host: Awaited<ReturnType<typeof startHeadlessHost>> | undefined;
+    try {
+      host = await startHeadlessHost({ grants, allowFileVault: flags.has("--allow-file-vault"), onStop: stop });
+      print(JSON.stringify(host.status()));
+      await stopped;
+      await host.close();
+    } finally {
+      process.removeListener("SIGINT", stop);
+      process.removeListener("SIGTERM", stop);
+    }
+    return;
+  }
+  if (args[0] === "mcp" && args[1] === "serve") {
+    const flags = commandFlags(args.slice(2), ["--allow"]);
+    const grants = parseExternalGrants(flags.get("--allow"));
+    const stop = () => process.stdin.destroy();
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    try { await serveExternalMcp(new ExternalHostClient(agentHome(), "mcp", grants)); }
+    finally {
+      process.removeListener("SIGINT", stop);
+      process.removeListener("SIGTERM", stop);
+    }
+    return;
+  }
+  if (await runExternalCli(args, { home: agentHome(), print })) return;
   if (args[0] === "mcp") {
-    mcpCommand(args.slice(1), (t) => console.log(t));
+    await mcpCommand(args.slice(1), print);
     return;
   }
   if (args[0] === "skill") {
-    skillCommand(args.slice(1), (t) => console.log(t));
+    const client = new ExternalHostClient(agentHome(), "cli");
+    if (args[1] === "list" && args.length === 2) {
+      try { print(JSON.stringify(await client.call("skill.list", {}))); }
+      catch (error) {
+        if (!(error instanceof TypedError && error.code === "E_NOT_FOUND")) throw error;
+        skillCommand(["list"], print);
+      }
+    } else if (args[1] === "import" && args.length === 3) {
+      print(JSON.stringify(await client.call("skill.import", { content: fs.readFileSync(args[2], "utf8") })));
+    } else if (args[1] === "export" && args.length === 3) {
+      print(JSON.stringify(await client.call("skill.export", { id: args[2] })));
+    } else throw new TypedError("E_VALIDATION", "用法：jira-agent skill list | import <file> | export <id>");
     return;
   }
   if (args[0] === "report") {
-    reportCommand(args.slice(1), (t) => console.log(t));
+    if (args[1] !== "export") throw new TypedError("E_VALIDATION", "用法：jira-agent report export --format md|html --task <id> [--name <file>]");
+    const flags = commandFlags(args.slice(2), ["--task", "--format", "--name"], ["--json"]);
+    if (!flags.get("--task") || !["md", "html"].includes(flags.get("--format") ?? "md")) throw new TypedError("E_VALIDATION", "缺少任务 id 或报告格式无效");
+    print(JSON.stringify(await new ExternalHostClient(agentHome(), "cli").call("report.export", {
+      taskId: flags.get("--task"), format: flags.get("--format") ?? "md",
+      ...(flags.has("--name") ? { fileName: flags.get("--name") } : {}),
+    })));
     return;
   }
   if (args[0] === "diag") {
-    diagCommand(args.slice(1), (t) => console.log(t));
+    if (args.length !== 2 || args[1] !== "export") throw new TypedError("E_VALIDATION", "用法：jira-agent diag export");
+    print(JSON.stringify(await new ExternalHostClient(agentHome(), "cli").call("diag.export", {})));
     return;
   }
   if (args[0] === "logs" && args[1] === "tail") {
@@ -247,13 +286,13 @@ function dispatch(args: string[]): void {
     const lines = linesIdx >= 0 ? Number(args[linesIdx + 1] ?? "20") : 20;
     const follow = args.includes("-f");
     const dir = workspacePaths(agentHome()).logs;
-    tailLogs(dir, { lines, follow, print: (t) => console.log(t) });
+    if (!Number.isInteger(lines) || lines < 1 || lines > 10000) throw new TypedError("E_VALIDATION", "lines 必须在 1 到 10000 之间");
+    tailLogs(dir, { lines, follow, print });
     return;
   }
-  console.log(banner());
-  console.log(
-    "用法：jira-agent mcp list|add|remove|test · jira-agent logs tail [--lines N] [-f] · jira-agent skill list|import <file>|export <id> · jira-agent report export --format md|html --task <taskId> · jira-agent diag export",
-  );
+  if (args.length > 0 && !["help", "--help", "-h", "--version"].includes(args[0])) throw new TypedError("E_VALIDATION", `未知命令: ${args[0]}`);
+  print(banner());
+  if (args[0] !== "--version") print(EXTERNAL_CLI_HELP + "\nhost start [--allow read,control,approve,configure,automatic] [--mcp-allow read,control] [--allow-file-vault]\nmcp serve [--allow read,control]\nmcp list|add|remove|test · skill list|import|export · report export --task <id> · diag export · logs tail");
 }
 
 if (typeof require !== "undefined" && require.main === module) {
@@ -265,7 +304,7 @@ if (typeof require !== "undefined" && require.main === module) {
   void runWithTrace({ traceId }, () =>
     withSpan("cli.command", async (span) => {
       span.setAttribute("command", process.argv[2] ?? "help");
-      dispatch(process.argv.slice(2));
+      await dispatch(process.argv.slice(2));
       logger.info({ command: process.argv[2] ?? "help" }, "CLI command completed");
     }),
   )

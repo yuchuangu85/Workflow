@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Jira 故障自愈 Agent 桌面客户端",
   "author": "MX",
+  "engines": { "node": ">=22.5" },
   "private": true,
   "main": "dist/main.js",
   "bin": {
@@ -19,7 +20,9 @@
     "dist:mac": "pnpm -r --if-present build && electron-builder --mac --config electron-builder.yml",
     "dist:win": "pnpm -r --if-present build && electron-builder --win --config electron-builder.yml",
     "dist:linux": "pnpm -r --if-present build && electron-builder --linux --config electron-builder.yml",
-    "test:electron-smoke": "tsx e2e/electron-smoke.ts"
+    "test:electron-smoke": "tsx e2e/electron-smoke.ts",
+    "test:external-smoke": "tsx e2e/external-api-smoke.ts",
+    "test:skill-smoke": "tsx e2e/application-skill-smoke.ts"
   },
   "dependencies": {
     "@jira/agent-runtime": "workspace:*",

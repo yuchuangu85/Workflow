@@ -275,6 +275,7 @@ export class GateManager {
     approvalId: string,
     note?: string,
     binding?: Partial<ApprovalBinding> & { payload?: unknown },
+    decisionSource: "human" | "automation" | "cli" | "mcp" = "human",
   ): ApprovalRecord {
     const rec = this.require(approvalId);
     const nextBinding: ApprovalBinding = {
@@ -311,7 +312,7 @@ export class GateManager {
       decidedAt: this.now(),
     };
     this.save(approved);
-    this.emit("approval.approved", approved);
+    this.emit("approval.approved", approved, { decisionSource });
     return approved;
   }
 

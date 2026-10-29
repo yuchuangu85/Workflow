@@ -38,6 +38,8 @@ export class JiraHttpError extends TypedError {
 export interface JiraRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Host authority, checked after credential lookup immediately before a write fetch. */
+  beforeWrite?: () => void;
 }
 
 export interface JiraStreamOptions extends JiraRequestOptions {
@@ -317,6 +319,11 @@ export class JiraTransport {
         let response: Response;
         try {
           const authorization = await this.authorizationWithin(context);
+          if (!retryableMethod) {
+            try { options.beforeWrite?.(); } catch {
+              throw new JiraHttpError("E_PERMISSION", "Jira write authorization was revoked");
+            }
+          }
           response = await raceWithSignal(
             fetch(url, {
               method: normalizedMethod,

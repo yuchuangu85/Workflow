@@ -4,9 +4,7 @@ import {
   FileVault,
   isVaultRef,
   llmProviderFromProfile,
-  nativeProviderProfiles,
   ProviderProfileStore,
-  SkillRootStore,
 } from "@jira/core-config";
 import type { AppConfig, LlmConfig, Vault } from "@jira/core-config";
 import { createLlmToolLoopProvider } from "@jira/agent-runtime";
@@ -18,12 +16,10 @@ import {
   type AgentToolLoopOptions,
   type AgentToolLoopScope,
 } from "./agent-service";
-import { ApplicationSkillActivationService } from "@jira/skill-runtime";
 import {
   ApplicationSkillRuntimeError,
-  ApplicationSkillRuntimeService,
 } from "./application-skill-runtime";
-import { ApplicationSkillToolRunner } from "./application-skill-tool-runner";
+import { createApplicationSkillServices, type ApplicationSkillServices } from "./application-skill-services";
 import { AppMainWorkflowGatewayRuntime } from "./workflow-gateway-runtime";
 import { readAppConfig } from "./app-config-store";
 import {
@@ -38,7 +34,6 @@ function configuredLlm(config: AppConfig, configFile: string): LlmConfig | undef
   if (!llm?.default?.trim() || !Array.isArray(llm.providers)) return undefined;
   const profileStore = new ProviderProfileStore(
     path.join(path.dirname(configFile), "provider-profiles.json"),
-    nativeProviderProfiles(llm),
   );
   const nativeIds = new Set(llm.providers.map((provider) => provider.id));
   const importedProviders = profileStore
@@ -119,6 +114,7 @@ function recoveredActivations(
  * selection plan scopes the executor to advertised logical Skill IDs.
  */
 export interface ConfiguredAgentNativeTools {
+  applicationSkills?: ApplicationSkillServices;
   jiraLogDownloader?: NativeJiraLogDownloaderPort;
   onLlmAudit?: (event: LlmAuditEvent) => void;
   onLlmUsage?: (event: LlmUsageEvent) => void;
@@ -150,23 +146,13 @@ export function createConfiguredAgentToolLoop(
       onAudit: nativeTools.onLlmAudit,
       onUsage: nativeTools.onLlmUsage,
     });
-    const root = path.dirname(configFile);
-    const roots = new SkillRootStore(configFile);
-    const activation = new ApplicationSkillActivationService(roots, snapshotsRoot);
-    const runtime = new ApplicationSkillRuntimeService(
-      roots,
-      snapshotsRoot,
-      path.join(root, "application-skill-trust-grants.json"),
-      path.join(root, "application-skill-environments"),
-    );
-    const runner = new ApplicationSkillToolRunner(runtime, path.join(root, "task-artifacts"));
-    const workflowGatewayRuntime = nativeTools.toolbox
-      ? new AppMainWorkflowGatewayRuntime({
-          toolbox: nativeTools.toolbox.ports,
-          skills: activation,
-          python: runner,
-        })
-      : undefined;
+    const { activation, runtime, runner } = nativeTools.applicationSkills ??
+      createApplicationSkillServices(configFile, snapshotsRoot);
+    const workflowGatewayRuntime = new AppMainWorkflowGatewayRuntime({
+      toolbox: nativeTools.toolbox?.ports,
+      skills: activation,
+      python: runner,
+    });
     return {
       llm: client,
       provider: createLlmToolLoopProvider({
@@ -184,7 +170,7 @@ export function createConfiguredAgentToolLoop(
           allowedSkillIds: scope.allowedSkillIds,
           capabilityAuthority: scope.capabilityAuthority,
           advertisedSkills: scope.candidates,
-          restoredActivations: recoveredActivations(scope),
+          restoredActivations: [...recoveredActivations(scope), ...(scope.restoredActivations ?? [])],
           jiraLogDownloader: nativeTools.jiraLogDownloader,
         });
         if (!nativeTools.toolbox) return applicationSkills;

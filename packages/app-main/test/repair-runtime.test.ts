@@ -23,6 +23,27 @@ function repoFixture() {
 }
 
 describe("隔离修复工作区", () => {
+  it("rejects a different pushurl before contacting either remote", async () => {
+    const { root, repo, remote } = repoFixture();
+    const other = path.join(root, "other.git");
+    git(root, ["init", "--bare", other]);
+    const runtime = new GitRepairWorkspace(path.join(root, "workspaces"));
+    const workspace = await runtime.prepare({ taskId: "pushurl", repository: { id: "repo", path: repo }, allowedFiles: ["src/Main.kt"] });
+    git(repo, ["remote", "set-url", "--push", "origin", other]);
+    await expect(runtime.push({ workspace, remote: "origin", branch: workspace.branch, commitHash: workspace.baseHead })).rejects.toThrow("pushurl");
+    expect(git(remote, ["for-each-ref", "--format=%(refname)"])).toBe("");
+    expect(git(other, ["for-each-ref", "--format=%(refname)"])).toBe("");
+  });
+
+  it("checks patch paths before touching an unauthorized working-tree file", async () => {
+    const { root, repo } = repoFixture();
+    const runtime = new GitRepairWorkspace(path.join(root, "workspaces"));
+    const workspace = await runtime.prepare({ taskId: "unauthorized-patch", repository: { id: "repo", path: repo }, allowedFiles: ["src/other.kt"] });
+    const patch = "diff --git a/src/Main.kt b/src/Main.kt\n--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1 +1 @@\n-old()\n+new()\n";
+    await expect(runtime.applyPatch({ workspace, patch, allowedFiles: ["src/other.kt"] })).rejects.toThrow("未批准文件");
+    expect(fs.readFileSync(path.join(workspace.workspace, "src/Main.kt"), "utf8")).toBe("old()\n");
+    expect(git(workspace.workspace, ["status", "--porcelain"])).toBe("");
+  });
   it("只应用批准文件并生成真实 diff/stat/commit", async () => {
     const { root, repo } = repoFixture();
     const runtime = new GitRepairWorkspace(path.join(root, "workspaces"));

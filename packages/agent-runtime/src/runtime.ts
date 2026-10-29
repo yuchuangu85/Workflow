@@ -1,15 +1,36 @@
 import { EventEmitter } from "events";
+import { deepCloneAndFreeze } from "./context";
 
 export type AgentRuntimeSandboxMode = "read-only" | "workspace-write";
+
+export interface AgentRuntimeCapabilities {
+  streamGranularity: "none" | "items" | "text-delta";
+  resume: "none" | "thread";
+  steer: boolean;
+  permissionInteraction: "none" | "policy-only" | "interactive";
+  plan: boolean;
+  usage: boolean;
+  /** Tool enforcement, not proof of a hostile-process OS sandbox. */
+  toolIsolation: "unknown" | "runtime-native" | "gateway-only";
+}
 
 export interface WorkflowToolGateway {
   /** Stable task-scoped MCP server name. */
   id: string;
   command: string;
-  args: string[];
-  env?: Record<string, string>;
+  args: readonly string[];
+  env?: Readonly<Record<string, string>>;
   /** Host-enforced tool names; the gateway must enforce this list too. */
-  allowedTools: string[];
+  allowedTools: readonly string[];
+}
+
+/** Only the MCP child may receive this exact Electron host-launcher exception. */
+export function isWorkflowGatewayEnvEntry(key: string, value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    !value.includes("\0") &&
+    (/^WORKFLOW_[A-Z0-9_]+$/.test(key) || (key === "ELECTRON_RUN_AS_NODE" && value === "1"))
+  );
 }
 
 export interface AgentRuntimeRecovery {
@@ -30,6 +51,7 @@ export interface AgentRuntimeMetadata {
   sandboxMode: AgentRuntimeSandboxMode;
   workingDirectory?: string;
   configHash: string;
+  capabilities?: Readonly<AgentRuntimeCapabilities>;
 }
 
 export type AgentRuntimeEvent =
@@ -120,6 +142,8 @@ export interface AgentRuntimeProfileSnapshot {
 }
 
 export interface AgentRuntimeInput {
+  /** Host-selected boundary. Conversation entry points always force this value. */
+  purpose?: "task" | "conversation";
   taskId: string;
   runId: string;
   agentId: string;
@@ -148,9 +172,108 @@ export interface AgentRuntimeResult {
 
 export interface AgentRuntimeProvider {
   readonly id: string;
+  readonly capabilities?: Readonly<AgentRuntimeCapabilities>;
   execute(input: AgentRuntimeInput): Promise<AgentRuntimeResult>;
   cancel(runId: string): Promise<void>;
   resume?(input: AgentRuntimeInput, threadId: string): Promise<AgentRuntimeResult>;
+  steer?(runId: string, input: string): Promise<void>;
+}
+
+export const CONVERSATION_READ_TOOLS: readonly string[] = Object.freeze([
+  "source.read",
+  "source.search",
+  "source.list",
+  "jira.getIssue",
+  "jira.search",
+  "jira.getAttachment",
+]);
+
+/** Missing declarations and absent methods never manufacture Runtime capabilities. */
+export function getRuntimeCapabilities(
+  provider: AgentRuntimeProvider,
+): Readonly<AgentRuntimeCapabilities> {
+  const declared = provider.capabilities;
+  return Object.freeze({
+    streamGranularity:
+      declared?.streamGranularity === "items" || declared?.streamGranularity === "text-delta"
+        ? declared.streamGranularity
+        : "none",
+    resume:
+      declared?.resume === "thread" && typeof provider.resume === "function" ? "thread" : "none",
+    steer: declared?.steer === true && typeof provider.steer === "function",
+    permissionInteraction:
+      declared?.permissionInteraction === "policy-only" ||
+      declared?.permissionInteraction === "interactive"
+        ? declared.permissionInteraction
+        : "none",
+    plan: declared?.plan === true,
+    usage: declared?.usage === true,
+    toolIsolation:
+      declared?.toolIsolation === "gateway-only" || declared?.toolIsolation === "runtime-native"
+        ? declared.toolIsolation
+        : "unknown",
+  });
+}
+
+/** Capture policy before observers or SDK startup can mutate a host-supplied DTO. */
+export function prepareRuntimeInput(
+  provider: AgentRuntimeProvider,
+  input: AgentRuntimeInput,
+): AgentRuntimeInput {
+  if (input.purpose !== undefined && input.purpose !== "task" && input.purpose !== "conversation") {
+    throw new Error("E_AGENT_RUNTIME_INVALID_PURPOSE");
+  }
+  if (input.purpose !== "conversation") return input;
+  if (getRuntimeCapabilities(provider).toolIsolation !== "gateway-only") {
+    throw new Error("E_AGENT_RUNTIME_CONVERSATION_UNSUPPORTED");
+  }
+  const gateway = input.workflowGateway;
+  if (
+    (input.sandboxMode ?? "read-only") !== "read-only" ||
+    !gateway ||
+    !Array.isArray(gateway.allowedTools) ||
+    gateway.allowedTools.length === 0 ||
+    gateway.allowedTools.length > CONVERSATION_READ_TOOLS.length ||
+    gateway.allowedTools.some((tool) => !CONVERSATION_READ_TOOLS.includes(tool)) ||
+    new Set(gateway.allowedTools).size !== gateway.allowedTools.length
+  ) {
+    throw new Error("E_AGENT_RUNTIME_CONVERSATION_PERMISSION_DENIED");
+  }
+  if (
+    !/^[A-Za-z0-9._-]{1,128}$/.test(gateway.id) ||
+    typeof gateway.command !== "string" ||
+    !gateway.command.trim() ||
+    gateway.command.includes("\0") ||
+    !Array.isArray(gateway.args) ||
+    gateway.args.length > 64 ||
+    gateway.args.some((arg) => typeof arg !== "string" || arg.includes("\0")) ||
+    (gateway.env &&
+      Object.entries(gateway.env).some(
+        ([key, value]) => !isWorkflowGatewayEnvEntry(key, value),
+      ))
+  ) {
+    throw new Error("E_AGENT_RUNTIME_CONVERSATION_PERMISSION_DENIED");
+  }
+  return Object.freeze({
+    ...input,
+    purpose: "conversation",
+    sandboxMode: "read-only",
+    workflowGateway: Object.freeze({
+      ...gateway,
+      args: Object.freeze([...gateway.args]),
+      allowedTools: Object.freeze([...gateway.allowedTools]),
+      ...(gateway.env ? { env: Object.freeze({ ...gateway.env }) } : {}),
+    }),
+    ...(input.sourceRepository
+      ? { sourceRepository: Object.freeze({ ...input.sourceRepository }) }
+      : {}),
+    ...(input.providerProfileSnapshot
+      ? { providerProfileSnapshot: deepCloneAndFreeze(input.providerProfileSnapshot) }
+      : {}),
+    ...(input.outputSchema === undefined
+      ? {}
+      : { outputSchema: deepCloneAndFreeze(input.outputSchema) }),
+  });
 }
 
 /** Registry for host-approved Agent Runtime providers. */
@@ -182,5 +305,25 @@ export class AgentRuntimeRegistry extends EventEmitter {
 
   list(): string[] {
     return [...this.providers.keys()].sort();
+  }
+
+  capabilities(id: string): Readonly<AgentRuntimeCapabilities> {
+    return getRuntimeCapabilities(this.require(id));
+  }
+
+  /** Trusted host entry, never selected by model output or a caller's purpose flag. */
+  async executeConversation(
+    id: string,
+    input: Omit<AgentRuntimeInput, "purpose">,
+  ): Promise<AgentRuntimeResult> {
+    const provider = this.require(id);
+    const scoped = prepareRuntimeInput(provider, { ...input, purpose: "conversation" });
+    if (scoped.threadId) {
+      if (getRuntimeCapabilities(provider).resume !== "thread" || !provider.resume) {
+        throw new Error("E_AGENT_RUNTIME_CONVERSATION_UNSUPPORTED");
+      }
+      return provider.resume(scoped, scoped.threadId);
+    }
+    return provider.execute(scoped);
   }
 }

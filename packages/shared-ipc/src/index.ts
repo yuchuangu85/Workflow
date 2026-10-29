@@ -4,5 +4,7 @@ export * from "./errors";
 export * from "./filter";
 export * from "./jql";
 export * from "./application-skill";
+export * from "./application-skill-execution";
 export * from "./local-agent";
 export * from "./security";
+export * from "./task-execution";

@@ -1,5 +1,5 @@
 // main/preload 胶水测试（S21 覆盖率补充）：mock electron 验证装配路径。
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("electron", () => {
   const ipcHandlers = new Map<string, unknown>();
@@ -83,11 +83,35 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { CHANNELS, TOPICS } from "@jira/shared-ipc";
+import { claimApplicationHost, ExternalHostClient } from "../src/external-host";
+import { ExternalOperationRegistry } from "../src/external-operations";
 
 const mainHome = fs.mkdtempSync(path.join(os.tmpdir(), "mx-main-home-"));
 const origHome = process.env.MX_AGENT_HOME;
 
+function appListener(name: string): (...args: unknown[]) => void {
+  const on = electron.app.on as unknown as ReturnType<typeof vi.fn>;
+  return on.mock.calls.filter(([event]) => event === name).at(-1)![1];
+}
+
+async function stopMain(): Promise<void> {
+  const quit = electron.app.quit as unknown as ReturnType<typeof vi.fn>;
+  const before = quit.mock.calls.length;
+  const event = { preventDefault: vi.fn() };
+  appListener("before-quit")(event);
+  if (event.preventDefault.mock.calls.length > 0) {
+    await vi.waitFor(() => expect(quit.mock.calls.length).toBeGreaterThan(before));
+  }
+  appListener("will-quit")();
+}
+
 describe("main.ts 装配（S21）", () => {
+  afterAll(async () => {
+    await stopMain();
+    fs.rmSync(mainHome, { recursive: true, force: true });
+    if (origHome === undefined) delete process.env.MX_AGENT_HOME;
+    else process.env.MX_AGENT_HOME = origHome;
+  });
   it("whenReady 后注册 IPC handlers 并创建窗口", async () => {
     process.env.MX_AGENT_HOME = mainHome;
     const nativeCleanupReport = path.join(mainHome, "reports", "native-confirm", "report.md");
@@ -103,6 +127,7 @@ describe("main.ts 装配（S21）", () => {
     expect(map.size).toBeGreaterThan(20);
     expect(map.has("ticket.searchLocal")).toBe(true);
     expect(map.has("task.create")).toBe(true);
+    expect(map.has("task.takeOver")).toBe(true);
     for (const channel of [
       "task.moveToFront",
       "task.removeFromQueue",
@@ -252,6 +277,94 @@ describe("main.ts 装配（S21）", () => {
     expect(remoteEvent.preventDefault).toHaveBeenCalled();
     expect(hooks.shell.openExternal).toHaveBeenCalledWith("https://evil.example.com/");
   });
+
+  it("keeps the GUI owner alive after its last window closes until explicit application quit", async () => {
+    const quit = electron.app.quit as unknown as ReturnType<typeof vi.fn>;
+    const before = quit.mock.calls.length;
+    appListener("window-all-closed")();
+    expect(quit.mock.calls.length).toBe(before);
+    for (const actor of ["cli", "mcp", "desktop"] as const) {
+      await expect(new ExternalHostClient(mainHome, actor).status()).resolves.toMatchObject({ kind: "desktop", state: "ready" });
+    }
+  });
+});
+
+describe("main.ts shared host attachment", () => {
+  const owners: ReturnType<typeof claimApplicationHost>[] = [];
+  const homes: string[] = [];
+  afterEach(async () => {
+    await stopMain();
+    for (const owner of owners.splice(0)) await owner.release();
+    for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true });
+    if (origHome === undefined) delete process.env.MX_AGENT_HOME;
+    else process.env.MX_AGENT_HOME = origHome;
+  });
+
+  async function bootAttachedGui(legacy = false, kind: "headless" | "desktop" = "headless") {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "mx-gui-attachment-"));
+    homes.push(home);
+    process.env.MX_AGENT_HOME = home;
+    const owner = claimApplicationHost(home, kind, { desktop: ["control"] });
+    owners.push(owner);
+    const registry = new ExternalOperationRegistry();
+    const run = vi.fn(() => ({ id: "run-1", state: "running" }));
+    registry.handle("app.getState", () => ({ shared: true }));
+    registry.handle("applicationSkill.runTool", run);
+    await owner.listen(registry);
+    const descriptorFile = path.join(home, "runtime-host", "owner.json");
+    if (legacy) {
+      const descriptor = JSON.parse(fs.readFileSync(descriptorFile, "utf8"));
+      delete descriptor.tokens.desktop;
+      fs.writeFileSync(descriptorFile, JSON.stringify(descriptor));
+    }
+    const descriptor = fs.readFileSync(descriptorFile, "utf8");
+    vi.resetModules();
+    const handlers = (electron as unknown as { __ipcHandlers: Map<string, (event: unknown, request: unknown) => Promise<unknown>> }).__ipcHandlers;
+    handlers.clear();
+    (electron.dialog.showMessageBox as unknown as ReturnType<typeof vi.fn>).mockClear();
+    await import("../src/main");
+    return { home, owner, handlers, run, descriptor, descriptorFile };
+  }
+
+  it.each(["headless", "desktop"] as const)("attaches to %s without a second runtime, forwards Skill operations securely, and never closes the shared host", async (kind) => {
+    const f = await bootAttachedGui(false, kind);
+    const close = vi.spyOn(f.owner, "close");
+    await vi.waitFor(() => expect(f.handlers.has("applicationSkill.runTool")).toBe(true));
+    const event = { sender: { id: 7 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+    const request = {
+      kind: "req", channel: "applicationSkill.runTool", requestId: "gui-skill-1",
+      payload: { skillId: "builtin/offline-report", toolName: "build-report", commandId: "gui-command-1", input: { title: "Report" } },
+      meta: { ts: Date.now(), traceId: "gui-trace-1" },
+    };
+    await expect(f.handlers.get(request.channel)!(event, request)).resolves.toMatchObject({ kind: "res", requestId: "gui-skill-1", data: { id: "run-1" }, meta: { traceId: "gui-trace-1" } });
+    await expect(f.handlers.get(request.channel)!(undefined, request)).resolves.toMatchObject({ kind: "err", error: { code: "E_PERMISSION" } });
+    await expect(f.handlers.get(request.channel)!(event, request.payload)).resolves.toMatchObject({ kind: "err", error: { code: "E_VALIDATION" } });
+    await expect(f.handlers.get("applicationSkill.import")!(event, { ...request, channel: "applicationSkill.import", payload: { path: "/tmp/skill" } }))
+      .resolves.toMatchObject({ kind: "err", error: { code: "E_PERMISSION" } });
+    await expect(f.handlers.get("skill.importDirectory")!(event, { ...request, channel: "skill.importDirectory", payload: {} }))
+      .resolves.toMatchObject({ kind: "err", error: { code: "E_CHANNEL_UNKNOWN" } });
+    expect(f.run).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(path.join(f.home, "storage.db"))).toBe(false);
+    expect(fs.readFileSync(f.descriptorFile, "utf8")).toBe(f.descriptor);
+    appListener("window-all-closed")();
+    await stopMain();
+    expect(close).not.toHaveBeenCalled();
+    await expect(new ExternalHostClient(f.home, "cli").status()).resolves.toMatchObject({ state: "ready", kind });
+    close.mockRestore();
+  });
+
+  it("shows an actionable error for old hosts without borrowing their CLI/MCP tokens", async () => {
+    const f = await bootAttachedGui(true);
+    await vi.waitFor(() => expect(electron.dialog.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+      type: "error", message: expect.stringContaining("desktop"),
+    })));
+    expect(f.handlers.size).toBe(0);
+    expect(fs.existsSync(path.join(f.home, "storage.db"))).toBe(false);
+    expect(fs.readFileSync(f.descriptorFile, "utf8")).toBe(f.descriptor);
+    for (const source of ["cli", "mcp"] as const) {
+      await expect(new ExternalHostClient(f.home, source).status()).resolves.toMatchObject({ state: "ready" });
+    }
+  });
 });
 
 describe("preload.ts 桥（S21）", () => {
@@ -329,6 +442,42 @@ describe("preload.ts 桥（S21）", () => {
         .removeListener,
     ).toHaveBeenCalled();
     void listener;
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["applicationSkill.listProviders", {}],
+    ["applicationSkill.saveProvider", {
+      id: "sdk-profile", name: "SDK", runtime: "codex-sdk", enabled: true, credentialRef: "vault://existing-key",
+    }],
+    [CHANNELS.applicationSkill.import, { path: "/skills/package", name: "package" }],
+    [CHANNELS.applicationSkill.invoke, { skillId: "s", input: null, commandId: "caller-id", profileId: "sdk-profile" }],
+    [
+      CHANNELS.applicationSkill.runTool,
+      { skillId: "s", toolName: "convert", input: {}, commandId: "caller-id" },
+    ],
+    [CHANNELS.applicationSkill.listRuns, {}],
+    [CHANNELS.applicationSkill.getRun, { id: "run-1" }],
+    [CHANNELS.applicationSkill.runEvents, { id: "run-1", afterSequence: 0 }],
+    [CHANNELS.applicationSkill.cancelRun, { id: "run-1" }],
+  ])("preload forwards %s with its original application execution payload", async (channel, payload) => {
+    await import("../src/preload");
+    const exposed = (electron as unknown as {
+      __exposed: { mxBridge: { invoke: (channel: string, payload: unknown) => Promise<unknown> } };
+    }).__exposed;
+    const invoke = vi.mocked(electron.ipcRenderer.invoke);
+    const previousCalls = invoke.mock.calls.length;
+    await exposed.mxBridge.invoke(channel, payload);
+    expect(invoke).toHaveBeenCalledTimes(previousCalls + 1);
+    expect(invoke).toHaveBeenLastCalledWith(
+      channel,
+      expect.objectContaining({
+        kind: "req",
+        channel,
+        payload,
+        requestId: expect.any(String),
+        meta: expect.objectContaining({ correlationId: expect.any(String), traceId: expect.any(String) }),
+      }),
+    );
   });
 
   it("preload rejects undeclared channels and topics, and wraps requests in req envelopes", async () => {

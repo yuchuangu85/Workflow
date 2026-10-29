@@ -50,11 +50,15 @@ export interface RepairWorkspace {
     taskId: string;
     repository: RepairRepository;
     allowedFiles: string[];
+    branch?: string;
+    expectedBaseHead?: string;
+    authorize?: () => void;
   }): Promise<PreparedRepairWorkspace>;
   applyPatch(input: {
     workspace: PreparedRepairWorkspace;
     patch: string;
     allowedFiles: string[];
+    authorize?: () => void;
   }): Promise<RepairDiff>;
   diff(input: { workspace: PreparedRepairWorkspace }): Promise<RepairDiff>;
   commit(input: {
@@ -62,6 +66,8 @@ export interface RepairWorkspace {
     message: string;
     allowedFiles: string[];
     operationKey?: string;
+    expectedPatchSha256?: string;
+    authorize?: () => void;
   }): Promise<RepairCommit>;
   validateRecovery?(input: {
     workspace: PreparedRepairWorkspace;
@@ -78,6 +84,7 @@ export interface RepairWorkspace {
     remote: string;
     branch: string;
     commitHash: string;
+    authorize?: () => void;
   }): Promise<RepairPush>;
   reconcilePush?(input: {
     workspace: PreparedRepairWorkspace;
@@ -120,7 +127,7 @@ function runFile(
   cwd: string,
   command: string,
   args: string[],
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -131,6 +138,7 @@ function runFile(
         shell: false,
         timeout: options.timeoutMs ?? 120_000,
         maxBuffer: 16 * 1024 * 1024,
+        ...(options.env ? { env: options.env } : {}),
       },
       (error, stdout, stderr) => {
         if (!error) return resolve({ stdout, stderr, exitCode: 0 });
@@ -215,15 +223,20 @@ async function assertCurrentRemoteIdentity(workspace: PreparedRepairWorkspace, r
     throw new TypedError("E_TASK_STATE", "修复工作区缺少持久化 remote URL，拒绝访问远端");
   }
   let currentRemoteUrl: string;
+  let pushUrl: string;
   try {
-    currentRemoteUrl = await git(workspace.workspace, ["remote", "get-url", persistedRemote]);
+    currentRemoteUrl = await git(workspace.workspace, ["remote", "get-url", "--all", persistedRemote]);
+    pushUrl = await git(workspace.workspace, ["remote", "get-url", "--push", "--all", persistedRemote]);
   } catch {
     throw new TypedError("E_TASK_STATE", "无法读取修复工作区 remote URL，拒绝访问远端");
   }
   if (currentRemoteUrl !== persistedRemoteUrl) {
     throw new TypedError("E_TASK_STATE", "修复工作区 remote URL 与持久化身份不一致，拒绝访问远端");
   }
-  return persistedRemote;
+  if (pushUrl !== persistedRemoteUrl) {
+    throw new TypedError("E_TASK_STATE", "remote pushurl 与持久化身份不一致，拒绝访问远端");
+  }
+  return persistedRemoteUrl;
 }
 
 function commitMessageWithOperationKey(message: string, operationKey?: string): string {
@@ -319,6 +332,9 @@ export class GitRepairWorkspace implements RepairWorkspace {
     taskId: string;
     repository: RepairRepository;
     allowedFiles: string[];
+    branch?: string;
+    expectedBaseHead?: string;
+    authorize?: () => void;
   }): Promise<PreparedRepairWorkspace> {
     const requestedSourcePath = path.resolve(input.repository.path);
     if (!fs.existsSync(path.join(requestedSourcePath, ".git"))) {
@@ -330,9 +346,15 @@ export class GitRepairWorkspace implements RepairWorkspace {
     }
     allowedSet(input.allowedFiles);
     const baseHead = await git(sourcePath, ["rev-parse", "HEAD"]);
-    const branch = `fix/${input.taskId.replace(/[^A-Za-z0-9._-]/g, "-")}-${randomUUID().slice(0, 8)}`;
+    if (input.expectedBaseHead && baseHead !== input.expectedBaseHead) {
+      throw new TypedError("E_TASK_STATE", "源码 HEAD 与自动授权基线不一致，请重新创建任务");
+    }
+    const branch = input.branch
+      ? await validatedBranch(sourcePath, input.branch)
+      : `fix/${input.taskId.replace(/[^A-Za-z0-9._-]/g, "-")}-${randomUUID().slice(0, 8)}`;
     const workspace = path.join(path.resolve(this.root), `${input.taskId.replace(/[^A-Za-z0-9._-]/g, "-")}-${randomUUID()}`);
     fs.mkdirSync(path.dirname(workspace), { recursive: true });
+    input.authorize?.();
     await git(sourcePath, ["worktree", "add", "-b", branch, workspace, baseHead]);
     const remote = "origin";
     let remoteUrl: string | undefined;
@@ -416,6 +438,7 @@ export class GitRepairWorkspace implements RepairWorkspace {
     workspace: PreparedRepairWorkspace;
     patch: string;
     allowedFiles: string[];
+    authorize?: () => void;
   }): Promise<RepairDiff> {
     if (!input.patch.trim()) throw new TypedError("E_VALIDATION", "Agent 未返回可应用的真实 patch");
     const allowed = allowedSet(input.allowedFiles);
@@ -423,7 +446,16 @@ export class GitRepairWorkspace implements RepairWorkspace {
     const patchFile = path.join(tempDir, "change.diff");
     fs.writeFileSync(patchFile, input.patch, "utf8");
     try {
+      // Git parses paths in an isolated index before any working-tree file is changed.
+      const env = { ...process.env, GIT_INDEX_FILE: path.join(tempDir, "preview-index") };
+      await runFile(input.workspace.workspace, "git", ["read-tree", "HEAD"], { env });
+      await runFile(input.workspace.workspace, "git", ["apply", "--cached", "--whitespace=nowarn", patchFile], { env });
+      const preview = await runFile(input.workspace.workspace, "git", ["diff", "--cached", "--name-only", "--no-renames", "-z"], { env });
+      const changedFiles = preview.stdout.split("\0").filter(Boolean);
+      assertFilesAllowed(changedFiles, allowed);
+      assertNoSymlinkEscape(input.workspace.workspace, changedFiles);
       await git(input.workspace.workspace, ["apply", "--check", "--whitespace=nowarn", patchFile]);
+      input.authorize?.();
       await git(input.workspace.workspace, ["apply", "--whitespace=nowarn", patchFile]);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -444,14 +476,24 @@ export class GitRepairWorkspace implements RepairWorkspace {
     message: string;
     allowedFiles: string[];
     operationKey?: string;
+    expectedPatchSha256?: string;
+    authorize?: () => void;
   }): Promise<RepairCommit> {
     const allowed = allowedSet(input.allowedFiles);
     const message = commitMessageWithOperationKey(input.message, input.operationKey);
+    if (input.expectedPatchSha256) {
+      await this.validateRecovery({ workspace: input.workspace, expectedPatchSha256: input.expectedPatchSha256 });
+    }
     const diff = await readDiff(input.workspace);
+    if (input.expectedPatchSha256 && diff.sha256 !== input.expectedPatchSha256) {
+      throw new TypedError("E_TASK_STATE", "当前 diff 与通过验证的修复不一致");
+    }
     assertFilesAllowed(diff.files, allowed);
     assertNoSymlinkEscape(input.workspace.workspace, diff.files);
     if (!diff.files.length) throw new TypedError("E_VALIDATION", "没有可提交的真实 diff");
+    input.authorize?.();
     await git(input.workspace.workspace, ["add", "--", ...diff.files.map(safeRelativeFile)]);
+    input.authorize?.();
     await git(input.workspace.workspace, ["commit", "-m", message]);
     const hash = await git(input.workspace.workspace, ["rev-parse", "HEAD"]);
     validatedCommitHash(hash);
@@ -498,14 +540,16 @@ export class GitRepairWorkspace implements RepairWorkspace {
     remote: string;
     branch: string;
     commitHash: string;
+    authorize?: () => void;
   }): Promise<RepairPush> {
-    const remote = await assertCurrentRemoteIdentity(input.workspace, input.remote);
+    const remoteUrl = await assertCurrentRemoteIdentity(input.workspace, input.remote);
     const branch = await validatedBranch(input.workspace.workspace, input.branch);
     const commitHash = validatedCommitHash(input.commitHash);
     const current = await git(input.workspace.workspace, ["rev-parse", "HEAD"]);
     if (current !== commitHash) throw new TypedError("E_TASK_STATE", "待推送 commit 与当前工作区 HEAD 不一致");
-    await git(input.workspace.workspace, ["push", remote, `HEAD:refs/heads/${branch}`]);
-    const reconciled = await this.reconcilePush({ workspace: input.workspace, remote, branch, commitHash });
+    input.authorize?.();
+    await git(input.workspace.workspace, ["push", "--", remoteUrl, `${commitHash}:refs/heads/${branch}`]);
+    const reconciled = await this.reconcilePush({ workspace: input.workspace, remote: input.remote, branch, commitHash });
     if (!reconciled) throw new TypedError("E_TASK_STATE", "Git push 后远端分支未回读到预期 commit");
     return reconciled;
   }
@@ -516,18 +560,18 @@ export class GitRepairWorkspace implements RepairWorkspace {
     branch: string;
     commitHash: string;
   }): Promise<RepairPush | null> {
-    const remote = await assertCurrentRemoteIdentity(input.workspace, input.remote);
+    const remoteUrl = await assertCurrentRemoteIdentity(input.workspace, input.remote);
     const branch = await validatedBranch(input.workspace.workspace, input.branch);
     const commitHash = validatedCommitHash(input.commitHash);
     const ref = `refs/heads/${branch}`;
-    const readback = await git(input.workspace.workspace, ["ls-remote", "--heads", remote, ref]);
+    const readback = await git(input.workspace.workspace, ["ls-remote", "--heads", "--", remoteUrl, ref]);
     const matches = readback
       .split("\n")
       .filter(Boolean)
       .map((line) => line.split(/\s+/, 2))
       .filter(([hash, remoteRef]) => hash === commitHash && remoteRef === ref);
     if (matches.length !== 1) return null;
-    return { remote, branch, commitHash, pushedAt: new Date().toISOString() };
+    return { remote: input.remote, branch, commitHash, pushedAt: new Date().toISOString() };
   }
 }
 

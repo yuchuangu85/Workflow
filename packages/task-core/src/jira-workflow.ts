@@ -29,6 +29,8 @@ export interface WalkOrderRequest {
   signal?: AbortSignal;
   /** 单次走单闭环的超时预算；由 Jira REST 客户端执行。 */
   timeoutMs?: number;
+  /** Host-only revocable authority, rechecked after read-only preflight and before sending. */
+  beforeWrite?: () => void;
 }
 
 export interface WalkOrderResult {
@@ -206,6 +208,7 @@ export class JiraWorkflowService {
     }
 
     await this.preflightTransition(req);
+    req.beforeWrite?.();
     this.consumeGate(req);
     const active = this.inFlight.get(idemKey);
     if (active) {
@@ -309,6 +312,7 @@ export class JiraWorkflowService {
       idempotencyKey,
       signal: req.signal,
       timeoutMs: req.timeoutMs,
+      beforeWrite: req.beforeWrite,
     } as NonNullable<Parameters<JiraRestClient["transition"]>[3]> & {
       signal?: AbortSignal;
       timeoutMs?: number;

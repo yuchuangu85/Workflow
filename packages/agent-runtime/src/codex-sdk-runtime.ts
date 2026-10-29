@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import {
+  getRuntimeCapabilities,
+  isWorkflowGatewayEnvEntry,
+  prepareRuntimeInput,
+  type AgentRuntimeCapabilities,
+} from "./runtime";
 import type {
   AgentRuntimeEvent,
   AgentRuntimeInput,
@@ -68,7 +74,10 @@ function assertGateway(gateway: WorkflowToolGateway): void {
   if (gateway.allowedTools.length === 0) {
     throw new Error("E_WORKFLOW_GATEWAY_EMPTY_ALLOWLIST");
   }
-  if (gateway.env && Object.keys(gateway.env).some((key) => !/^WORKFLOW_[A-Z0-9_]+$/.test(key))) {
+  if (
+    gateway.env &&
+    Object.entries(gateway.env).some(([key, value]) => !isWorkflowGatewayEnvEntry(key, value))
+  ) {
     throw new Error("E_WORKFLOW_GATEWAY_ENV_DENIED");
   }
 }
@@ -164,6 +173,15 @@ function defaultGitHead(workingDirectory: string): string | undefined {
 
 export class CodexSdkRuntime implements AgentRuntimeProvider {
   readonly id = "codex-local";
+  readonly capabilities: Readonly<AgentRuntimeCapabilities> = Object.freeze({
+    streamGranularity: "none",
+    resume: "thread",
+    steer: false,
+    permissionInteraction: "none",
+    plan: false,
+    usage: true,
+    toolIsolation: "runtime-native",
+  });
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly now: () => string;
 
@@ -172,6 +190,7 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
   }
 
   async execute(input: AgentRuntimeInput): Promise<AgentRuntimeResult> {
+    input = prepareRuntimeInput(this, input);
     const existing = this.activeRuns.get(input.runId);
     if (existing) throw new Error("E_AGENT_RUNTIME_DUPLICATE_RUN");
     const controller = new AbortController();
@@ -327,6 +346,7 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
           ? { id: input.workflowGateway.id, allowedTools: input.workflowGateway.allowedTools }
           : undefined,
       }),
+      capabilities: getRuntimeCapabilities(this),
     };
   }
 

@@ -2,7 +2,14 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import type { HookCallback, HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import {
+  getRuntimeCapabilities,
+  CONVERSATION_READ_TOOLS,
+  isWorkflowGatewayEnvEntry,
+  prepareRuntimeInput,
+  type AgentRuntimeCapabilities,
+} from "./runtime";
 import type {
   AgentRuntimeEvent,
   AgentRuntimeInput,
@@ -72,7 +79,7 @@ interface ClaudeQueryOptions {
   settingSources: ClaudeSettingSource[];
   strictMcpConfig: true;
   mcpServers: Record<string, Record<string, unknown>>;
-  permissionMode: "dontAsk";
+  permissionMode: "dontAsk" | "default";
   permissionPrompts: "host";
   tools: string[];
   allowedTools?: string[];
@@ -158,6 +165,12 @@ const READ_ONLY_GATEWAY_TOOLS = new Set([
   "skill.catalog",
   "skill.read",
 ]);
+// These exact task routes still require the host's token, allowlist and capability gates.
+const TASK_GATEWAY_TOOLS = new Set([
+  ...READ_ONLY_GATEWAY_TOOLS,
+  "python.run",
+  "jira.downloadSkillLogs",
+]);
 
 const DISALLOWED_TOOLS = [
   "Bash",
@@ -219,7 +232,7 @@ function assertAuth(auth: ClaudeAgentSdkAuth | undefined): void {
   }
 }
 
-function assertGateway(gateway: WorkflowToolGateway): void {
+function assertGateway(gateway: WorkflowToolGateway, purpose: AgentRuntimeInput["purpose"]): void {
   if (!/^[A-Za-z0-9._-]+$/.test(gateway.id)) throw new Error("E_WORKFLOW_GATEWAY_INVALID_ID");
   if (!gateway.command.trim() || gateway.command.includes("\0")) {
     throw new Error("E_WORKFLOW_GATEWAY_INVALID_COMMAND");
@@ -227,19 +240,28 @@ function assertGateway(gateway: WorkflowToolGateway): void {
   if (gateway.args.some((arg) => arg.includes("\0")))
     throw new Error("E_WORKFLOW_GATEWAY_INVALID_ARGS");
   if (gateway.allowedTools.length === 0) throw new Error("E_WORKFLOW_GATEWAY_EMPTY_ALLOWLIST");
-  if (gateway.allowedTools.some((tool) => !READ_ONLY_GATEWAY_TOOLS.has(tool))) {
+  if (
+    gateway.allowedTools.some((tool) =>
+      purpose === "conversation"
+        ? !CONVERSATION_READ_TOOLS.includes(tool)
+        : !TASK_GATEWAY_TOOLS.has(tool),
+    )
+  ) {
     throw new Error("E_AGENT_RUNTIME_PERMISSION_DENIED");
   }
-  if (gateway.env && Object.keys(gateway.env).some((key) => !/^WORKFLOW_[A-Z0-9_]+$/.test(key))) {
+  if (
+    gateway.env &&
+    Object.entries(gateway.env).some(([key, value]) => !isWorkflowGatewayEnvEntry(key, value))
+  ) {
     throw new Error("E_WORKFLOW_GATEWAY_ENV_DENIED");
   }
 }
 
-function gatewayConfig(gateway: WorkflowToolGateway): {
+function gatewayConfig(gateway: WorkflowToolGateway, purpose: AgentRuntimeInput["purpose"]): {
   servers: Record<string, Record<string, unknown>>;
   tools: string[];
 } {
-  assertGateway(gateway);
+  assertGateway(gateway, purpose);
   const tools = gateway.allowedTools.map((tool) => `mcp__${gateway.id}__${tool}`);
   return {
     servers: {
@@ -331,9 +353,10 @@ function validateStartupContract(
     throw new Error("E_CLAUDE_AUTH_SOURCE_MISMATCH");
   }
   const expected = input.workflowGateway
-    ? gatewayConfig(input.workflowGateway)
+    ? gatewayConfig(input.workflowGateway, input.purpose)
     : { servers: {}, tools: [] };
-  if (message.permissionMode && message.permissionMode !== "dontAsk") {
+  const expectedPermissionMode = input.purpose === "conversation" ? "default" : "dontAsk";
+  if (message.permissionMode && message.permissionMode !== expectedPermissionMode) {
     throw new Error("E_CLAUDE_EFFECTIVE_CONFIG_DENIED");
   }
   if (message.plugins && message.plugins.length > 0)
@@ -443,6 +466,19 @@ function usageOf(message: ClaudeSdkMessage): AgentRuntimeUsage | undefined {
   return { inputTokens, outputTokens };
 }
 
+function hasHostExtensions(options: ClaudeAgentSdkRuntimeOptions): boolean {
+  return Object.keys(options.hostHooks ?? {}).length > 0 || (options.skills?.length ?? 0) > 0;
+}
+
+function assertConversationExtensions(
+  input: AgentRuntimeInput,
+  options: ClaudeAgentSdkRuntimeOptions,
+): void {
+  if (input.purpose === "conversation" && hasHostExtensions(options)) {
+    throw new Error("E_AGENT_RUNTIME_CONVERSATION_PERMISSION_DENIED");
+  }
+}
+
 export function buildClaudeQueryOptions(
   input: AgentRuntimeInput,
   options: ClaudeAgentSdkRuntimeOptions,
@@ -453,18 +489,21 @@ export function buildClaudeQueryOptions(
     behavior: "allow" | "deny",
   ) => Promise<void>,
 ): ClaudeQueryOptions {
+  const conversation = input.purpose === "conversation";
   assertAuth(options.auth);
-  const sources = [...(options.settingSources ?? ["project"])] as string[];
-  if (sources.some((source) => source !== "project"))
+  const configuredSources = [...(options.settingSources ?? ["project"])] as string[];
+  if (configuredSources.some((source) => source !== "project"))
     throw new Error("E_CLAUDE_SETTING_SOURCE_DENIED");
+  assertConversationExtensions(input, options);
+  const sources = conversation ? [] : configuredSources;
   if (input.sandboxMode === "workspace-write" && !options.allowWriteSandbox) {
     throw new Error("E_AGENT_RUNTIME_WRITE_SANDBOX_DENIED");
   }
   const configDirectory =
     options.configDirectory ?? path.join(os.tmpdir(), "workflow-claude-agent-sdk");
-  rejectUnsafeProjectSettings(input.workingDirectory);
+  if (!conversation) rejectUnsafeProjectSettings(input.workingDirectory);
   const gateway = input.workflowGateway
-    ? gatewayConfig(input.workflowGateway)
+    ? gatewayConfig(input.workflowGateway, input.purpose)
     : { servers: {}, tools: [] };
   const allowedTools = gateway.tools;
   const canUseTool = async (
@@ -472,12 +511,53 @@ export function buildClaudeQueryOptions(
     toolInput: Record<string, unknown>,
     permissionOptions: { signal: AbortSignal },
   ) => {
-    const allowed = allowedTools.includes(toolName);
-    await onPermission(toolName, toolInput, allowed ? "allow" : "deny");
-    if (allowed && !permissionOptions.signal.aborted) return { behavior: "allow" as const };
+    const allowed =
+      allowedTools.includes(toolName) &&
+      !permissionOptions.signal.aborted &&
+      !controller.signal.aborted;
+    try {
+      await onPermission(toolName, toolInput, allowed ? "allow" : "deny");
+    } catch (error) {
+      if (conversation) controller.abort(new Error("E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED"));
+      throw error;
+    }
+    if (allowed && !permissionOptions.signal.aborted && !controller.signal.aborted) {
+      return { behavior: "allow" as const };
+    }
     return {
       behavior: "deny" as const,
-      message: "Workflow 默认策略拒绝该工具；仅允许任务级只读 Gateway 工具。",
+      message: "Workflow 默认策略拒绝该工具；仅允许宿主明确提供的作用域内 Gateway 工具。",
+    };
+  };
+  // PreToolUse also runs for SDK-auto-approved reads that skip canUseTool.
+  const conversationToolGuard: HookCallback = async (hookInput, _toolUseId, hookOptions) => {
+    if (
+      hookInput.hook_event_name === "PreToolUse" &&
+      allowedTools.includes(hookInput.tool_name) &&
+      !hookOptions.signal.aborted &&
+      !controller.signal.aborted
+    )
+      return {};
+    const name = hookInput.hook_event_name === "PreToolUse" ? hookInput.tool_name : "unknown";
+    const value =
+      hookInput.hook_event_name === "PreToolUse" &&
+      hookInput.tool_input &&
+      typeof hookInput.tool_input === "object" &&
+      !Array.isArray(hookInput.tool_input)
+        ? (hookInput.tool_input as Record<string, unknown>)
+        : {};
+    try {
+      await onPermission(name, value, "deny");
+    } catch {
+      controller.abort(new Error("E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED"));
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason:
+          "Only host-scoped read Gateway tools are available to conversations.",
+      },
     };
   };
   return {
@@ -491,13 +571,18 @@ export function buildClaudeQueryOptions(
     settingSources: sources as ClaudeSettingSource[],
     strictMcpConfig: true,
     mcpServers: gateway.servers,
-    permissionMode: "dontAsk",
+    permissionMode: conversation ? "default" : "dontAsk",
     permissionPrompts: "host",
-    tools: gateway.tools,
+    tools: conversation ? [] : gateway.tools,
     ...(gateway.tools.length > 0 ? { allowedTools: [] } : {}),
-    disallowedTools: [...DISALLOWED_TOOLS],
+    disallowedTools: [
+      ...DISALLOWED_TOOLS,
+      ...(conversation ? ["Read", "Glob", "Grep", "LS", "NotebookRead", "Skill", "TodoWrite"] : []),
+    ],
     plugins: [],
-    hooks: assertHostHooks(options.hostHooks, options.allowHostHooks),
+    hooks: conversation
+      ? { PreToolUse: [{ hooks: [conversationToolGuard] }] }
+      : assertHostHooks(options.hostHooks, options.allowHostHooks),
     skills: options.skills ? [...options.skills] : [],
     persistSession: true,
     env: buildEnv(options.auth!, configDirectory),
@@ -507,16 +592,28 @@ export function buildClaudeQueryOptions(
 
 export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
   readonly id = "claude-agent-sdk";
+  readonly capabilities: Readonly<AgentRuntimeCapabilities>;
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly now: () => string;
   private readonly configDirectory: string;
 
   constructor(private readonly options: ClaudeAgentSdkRuntimeOptions = {}) {
+    this.capabilities = Object.freeze({
+      streamGranularity: "items",
+      resume: "thread",
+      steer: false,
+      permissionInteraction: "policy-only",
+      plan: false,
+      usage: true,
+      toolIsolation: hasHostExtensions(options) ? "unknown" : "gateway-only",
+    });
     this.now = options.now ?? (() => new Date().toISOString());
     this.configDirectory = createConfigDirectory(options.configDirectory);
   }
 
   async execute(input: AgentRuntimeInput): Promise<AgentRuntimeResult> {
+    assertConversationExtensions(input, this.options);
+    input = prepareRuntimeInput(this, input);
     if (this.activeRuns.has(input.runId)) throw new Error("E_AGENT_RUNTIME_DUPLICATE_RUN");
     const controller = new AbortController();
     const active: ActiveRun = { controller, cancelRequested: false };
@@ -669,6 +766,12 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
           }
         }
       }
+      if (
+        controller.signal.reason instanceof Error &&
+        controller.signal.reason.message === "E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED"
+      ) {
+        return this.failed(input, threadId, "E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED", sdkVersion);
+      }
       if (timedOut) return this.failed(input, threadId, "E_AGENT_RUNTIME_TIMEOUT", sdkVersion);
       if (!lastResult) {
         if (controller.signal.aborted && active.cancelRequested)
@@ -713,7 +816,11 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
       });
       return result;
     } catch (error) {
-      if (error instanceof Error && error.message === "E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED") {
+      if (
+        (error instanceof Error && error.message === "E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED") ||
+        (controller.signal.reason instanceof Error &&
+          controller.signal.reason.message === "E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED")
+      ) {
         return this.failed(input, threadId, "E_AGENT_RUNTIME_AUDIT_PERSIST_FAILED", sdkVersion);
       }
       if (controller.signal.aborted && active.cancelRequested)
@@ -751,15 +858,25 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
       sandboxMode: input.sandboxMode ?? "read-only",
       ...(input.workingDirectory ? { workingDirectory: input.workingDirectory } : {}),
       configHash: configHash({
+        ...(input.purpose === "conversation"
+          ? {
+              purpose: "conversation",
+              readPolicyVersion: 1,
+              providerProfileSnapshot: input.providerProfileSnapshot,
+              sourceRepository: input.sourceRepository,
+            }
+          : {}),
         auth: authKind(this.options.auth),
         model: this.options.model,
-        settingSources: this.options.settingSources ?? ["project"],
+        settingSources:
+          input.purpose === "conversation" ? [] : (this.options.settingSources ?? ["project"]),
         skills: this.options.skills ?? [],
         hooks: Object.keys(this.options.hostHooks ?? {}).sort(),
         workflowGateway: input.workflowGateway
           ? { id: input.workflowGateway.id, allowedTools: input.workflowGateway.allowedTools }
           : undefined,
       }),
+      capabilities: getRuntimeCapabilities(this),
     };
   }
 

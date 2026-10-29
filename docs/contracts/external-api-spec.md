@@ -433,6 +433,12 @@ picker cannot be the only way to finish a business workflow.
 
 ## Current Compatibility Gaps (Not Fixed by This Document)
 
+Application Skill executions now have their own implemented durable operations,
+separate from the generic activity migration below. See
+[Unified Application Skills](../architecture/unified-application-skills.md) for
+the exact import/invoke/run/get/events/cancel/artifact/Profile contract and grants.
+This does not close unrelated workflow/report/maintenance parity gaps.
+
 - **Report destination schema:** `handlers.ts` currently accepts optional `destDir`
   within the validated report root. The `report.export` schema in
   `external-operations.ts` declares only `taskId`, `format` and `fileName`, rejecting

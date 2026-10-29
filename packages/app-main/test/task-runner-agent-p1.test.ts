@@ -261,6 +261,11 @@ async function setup(mode: RevisionMode = "valid"): Promise<Fixture> {
   const agents = new AgentService(path.join(root, "agents"), path.join(root, "agents-state.json"), {
     llm: { chat: routeChat } as unknown as LlmClient,
     analyzer: analyzer(mode, analyzerCalls),
+    logAcquisitionProvider: { nextTurn: async ({ turn }) => {
+      if (turn === 1) return { assistantText: "List task logs", toolCalls: [{ callId: "log-list", name: "jira.listLogAttachments", input: {} }], finishReason: "tool_calls" };
+      if (turn === 2) return { assistantText: "Download device evidence", toolCalls: [{ callId: "log-download", name: "jira.downloadLogs", input: { attachmentIds: ["device-log"] } }], finishReason: "tool_calls" };
+      return { assistantText: "Log tool receipt received", toolCalls: [], finishReason: "stop" };
+    } },
   });
   agents.save(manifest(HIGH_CONFIDENCE_AGENT, { accepts: [], emits: [] }));
   agents.save(manifest(HANDOFF_AGENT, { accepts: [], emits: [RICH_EVIDENCE_AGENT] }));

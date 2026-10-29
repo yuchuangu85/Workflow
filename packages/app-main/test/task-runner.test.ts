@@ -94,6 +94,22 @@ const routePreferenceCommits = vi.fn();
 let configuredCaseRecallTopK: number | undefined;
 
 const testAgentExecution: AgentExecutionService = {
+  async acquireLogs(input, ports, options) {
+    const { runLogAcquisitionAgent } = await import("../src/log-acquisition-agent");
+    let step = 0;
+    return runLogAcquisitionAgent({
+      taskId: input.taskId, ticket: input.ticket, ports, signal: options?.signal,
+      provider: { nextTurn: async ({ toolResults }) => {
+        step++;
+        if (step === 1) return { assistantText: "List logs", toolCalls: [{ callId: "list", name: "jira.listLogAttachments", input: {} }], finishReason: "tool_calls" };
+        if (step === 2) {
+          const output = toolResults[0]?.output as { attachments?: Array<{ id: string }> } | undefined;
+          return { assistantText: "Download listed logs", toolCalls: [{ callId: "download", name: "jira.downloadLogs", input: { attachmentIds: output?.attachments?.map((item) => item.id) ?? [] } }], finishReason: "tool_calls" };
+        }
+        return { assistantText: "Finished", toolCalls: [], finishReason: "stop" };
+      } },
+    });
+  },
   async route() {
     return {
       primary: ["test-agent"],
@@ -796,7 +812,7 @@ describe("日志下载来源扫描", () => {
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
     await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
     expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
-    expect(downloadAttachment).toHaveBeenCalledWith("large-log");
+    expect(downloadAttachment).toHaveBeenCalledWith("large-log", expect.objectContaining({ signal: expect.any(AbortSignal), maxBytes: expect.any(Number) }));
   });
 
   it("N2 在确认预算命中 hard limit 时拒绝自动下载", async () => {

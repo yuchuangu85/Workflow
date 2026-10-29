@@ -403,7 +403,7 @@ describe("ClaudeAgentSdkRuntime", () => {
     expect(clientFactory).not.toHaveBeenCalled();
   });
 
-  it("rejects write-capable gateway tools, user/local setting sources and workspace writes by default", async () => {
+  it("rejects undeclared gateway tools, user/local setting sources and workspace writes by default", async () => {
     expect(() =>
       buildClaudeQueryOptions(
         input({
@@ -411,7 +411,7 @@ describe("ClaudeAgentSdkRuntime", () => {
             id: "workflow",
             command: "workflow-mcp",
             args: [],
-            allowedTools: ["python.run"],
+            allowedTools: ["python.exec"],
           },
         }),
         { auth },

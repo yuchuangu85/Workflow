@@ -16,6 +16,7 @@ import {
   makeResponse,
   safeMeta,
   toIpcError,
+  TypedError,
 } from "@jira/shared-ipc";
 import type { IpcEnvelope } from "@jira/shared-ipc";
 import { runWithTrace } from "@jira/shared-telemetry";
@@ -25,6 +26,27 @@ export interface IpcMainHandlePort {
     channel: string,
     listener: (event: unknown, payload: unknown) => unknown | Promise<unknown>,
   ): void;
+}
+
+/** Close admission before shutdown and retain every accepted business invocation until settled. */
+export function createDrainingIpcMain(ipcMain: IpcMainHandlePort): IpcMainHandlePort & { drain(): Promise<void> } {
+  const flights = new Set<Promise<unknown>>();
+  let closing = false;
+  return {
+    handle(channel, listener) {
+      ipcMain.handle(channel, (event, payload) => {
+        if (closing) throw new TypedError("E_TASK_STATE", "宿主正在关闭，不能接纳新操作");
+        const flight = Promise.resolve().then(() => listener(event, payload));
+        flights.add(flight);
+        void flight.then(() => flights.delete(flight), () => flights.delete(flight));
+        return flight;
+      });
+    },
+    async drain() {
+      closing = true;
+      await Promise.allSettled([...flights]);
+    },
+  };
 }
 
 export interface IpcInvocationRecord {

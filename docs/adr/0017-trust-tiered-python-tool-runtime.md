@@ -15,3 +15,12 @@ Workflow will never infer commands from `SKILL.md` or treat every script as exec
 ## Consequences
 
 Environment preparation is an explicit pre-run action, dependency installation is forbidden inside Agent Runs, permission expansion invalidates trust, and non-idempotent interrupted tools require human confirmation before replay.
+
+## Explicit Runtime Extension
+
+The unified Application Skill implementation adds explicitly declared Node and
+Shell adapters while preserving Python as the backward-compatible default.
+Non-Python execution requires configured interpreters and `externalProcess`
+authority; it does not infer commands from Markdown or silently install packages.
+The same snapshot, content-bound grant and recovery constraints apply. See
+[the current contract](../architecture/unified-application-skills.md).

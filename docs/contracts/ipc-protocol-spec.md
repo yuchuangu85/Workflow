@@ -122,7 +122,7 @@ interface IpcError {
 
 | channel            | 请求                                                                     | 响应             | 说明                                         |
 | ------------------ | ------------------------------------------------------------------------ | ---------------- | -------------------------------------------- |
-| task.create        | { key }                                                                  | { taskId }       | 开始分析                                     |
+| task.create        | { key, execution?: { mode: "manual" \| "automatic", ...authorization } }                         | { taskId }       | 开始分析；automatic 为单任务临时授权并绑定源码、范围、期限和写操作能力 |
 | task.queue         | { keys[] }                                                               | { queued[] }     | 批量入队                                     |
 | task.list          | { filter?: { group?, ticketKey? } }                                      | TaskView[]       | 任务中心                                     |
 | task.get           | { taskId }                                                               | TaskView         | 当前任务状态/节点                            |
@@ -134,7 +134,16 @@ interface IpcError {
 | task.retry         | { taskId, nodeId? }                                                      | { ok }           | 失败重试/指定节点                            |
 | task.approve       | { taskId, approvalId, decision: "approve" \| "reject", payload?, note? } | { ok }           | **G1~G4 统一审批**                           |
 | task.overrideRoute | { taskId, agentIds[] }                                                   | { ok }           | 人工改派                                     |
+| task.takeOver      | { taskId }                                                               | { ok }           | 撤销当前任务自动授权并转人工接管             |
 | task.queueCounts   | {}                                                                       | QueueCounts      | 顶栏角标首帧快照                             |
+
+`task.create.execution` 的类型以 `packages/shared-ipc/src/task-execution.ts` 为准。省略或 `{ mode: "manual" }` 保持逐项人工审批。自动模式要求明确的 `repositoryId`、新建 `fix/` 分支、`allowedPaths`、日志处理方式、最低置信度、1~240 分钟有效期，以及独立的 commit/push/Jira 授权。文件范围只接受精确相对文件或以 `/` 结尾的目录，不接受通配符、根路径、`.git` 或路径穿越。push 必须先授权 commit，并匹配唯一的 origin fetch/push 地址；含凭据的 URL 被拒绝。Jira 只允许指定的 transition 和字段，不推测缺失的必填信息。
+
+授权由主进程绑定任务、源码目录身份、有效期和验证命令快照。模型输出不能扩大授权。自动决定仍创建并消费 Gate 审批凭证；所有自动写入在最后的异步预检后再次检查授权。自动任务在 commit 前验证并核对 diff，失败不 push 或走单。普通节点暂停保留未过期授权；若暂停引起 N2 日志 Agent 中断，保守转人工确认产物或显式重试。`task.takeOver` 撤销自动授权并请求在安全边界暂停；已经发出的写操作不能撤回。中止、重试、应用重启不恢复原授权；未知写入结果继续按现有副作用协议阻止重发。
+
+`TaskView.output.automation` 提供执行模式、授权范围/期限、运行状态和转人工原因；私有授权身份不通过任务 IPC 暴露。遇到低置信度、超范围、缺少日志处理能力、额外下载确认或未授权写操作时，原人工门禁保留并显示原因。
+
+接管发生在验证/审批等写入前检查点时，任务可暂停后由人工审批续跑。若 Git/Jira 写入节点已经领取持久化副作用许可，再在异步预检期间撤销授权，写入会被阻止，但该许可不删除、不重新发放：保留工作区/检查点，标记为 `FAILED` + `recovery.state: manual_required`，禁用通用 resume/retry，要求人工核对后新建任务。这是已有“未知副作用不重发”协议的保守边界，不承诺写入阶段透明接管续跑。若原修复分支已经创建，新任务需要另选新分支，不能复用对话框中的默认分支名。
 
 ### 5.4.1 历史归档（archive）
 
@@ -368,7 +377,7 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.checkPython, applicationSkill.grantTrust, applicationSkill.list, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.testActivate, applicationSkill.testTool, index.build, index.clear, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save
+- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.cancelRun, applicationSkill.checkPython, applicationSkill.getRun, applicationSkill.grantTrust, applicationSkill.import, applicationSkill.invoke, applicationSkill.list, applicationSkill.listProviders, applicationSkill.listRuns, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readArtifact, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.runEvents, applicationSkill.runTool, applicationSkill.saveProvider, applicationSkill.testActivate, applicationSkill.testTool, index.build, index.clear, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save
 - 已注册但未进入 CHANNELS：无
 - TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, task.done
 - 已有生产发送点但未进入 TOPICS：无

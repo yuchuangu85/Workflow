@@ -3,6 +3,8 @@
 > 设计状态：已确认　实现状态：planned / 当前仅有实验性适配代码　基线日期：2026-09-03
 >
 > 本文定义 Workflow 如何从用户配置的本地路径发现、激活和调用 Application Skill。它不改变现有绑定 N2/N3/N8/N12/N16 的 Node Skill；领域术语见根目录 [`CONTEXT.md`](../../CONTEXT.md)。
+>
+> 后续实现已扩展统一 GUI/CLI/MCP 执行、完整目录导入及显式 Node/Shell Runtime；当前扩展契约见[统一 Application Skills](unified-application-skills.md)。下文 v1 非目标保留原始范围，不代表后续扩展仍未实现。
 
 ## 1. 目标与边界
 

@@ -8,8 +8,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { RepositoryWriteLocks } from "./repository-write-lock";
 import { TOPICS, TypedError } from "@jira/shared-ipc";
 import type { ProviderProfileSnapshot, ProviderProfileSnapshotService } from "@jira/core-config";
+import type { TaskAutomationView } from "@jira/shared-ipc";
 import { createLogger } from "@jira/shared-telemetry";
 import { DEFAULT_BUDGET_RULES, evaluateBudget } from "@jira/data-lifecycle";
+import { currentAuditActor } from "@jira/core-storage";
 import type {
   AuditWriter,
   CaseDao,
@@ -61,6 +63,14 @@ import type {
 
 import { TaskEffects } from "./task-effects";
 import type { RecoveryCheckpoint, TaskRecoveryValidator } from "./task-recovery";
+import { LOG_ACQUISITION_AGENT_ID, type LogAcquisitionPorts, type LogAcquisitionResult } from "./log-acquisition-agent";
+import {
+  automationFilesAllowed,
+  automationRepositoryCurrent,
+  captureTaskAutomation,
+  parseTaskExecution,
+  type TaskAutomationAuthorization,
+} from "./task-automation";
 
 const log = createLogger("app.task");
 
@@ -619,6 +629,7 @@ interface RestoredCheckpoint {
   output?: Record<string, unknown>;
   pending?: PendingApproval | null;
   queueState?: QueueState;
+  automation?: TaskAutomationAuthorization;
 }
 
 interface RouteConfirmationCheckpoint {
@@ -628,6 +639,7 @@ interface RouteConfirmationCheckpoint {
   note?: string;
   auditAction: "route.confirmed" | "route.overridden";
   auditPending: boolean;
+  actor?: "human" | "system";
 }
 
 const ROUTE_CONFIRM_NODE_INDEX = 3;
@@ -845,6 +857,8 @@ export class TaskRunner {
   /** Invalidates stale asynchronous recovery-preflight callbacks. */
   private recoveryValidationGeneration = 0;
   private runGeneration = 0;
+  private automationAuthorization?: TaskAutomationAuthorization;
+  private automaticDecisionFlight: Promise<void> | null = null;
   private lastPhase: string;
   private nodeStartPhase: string;
   private lastRecordedPhase: string;
@@ -1604,6 +1618,28 @@ export class TaskRunner {
     this.lastRecordedStatus = state.status;
     this.lastRecordedQueueState = this.queueState;
     Object.assign(this.output, checkpoint.output ?? {});
+    if (checkpoint.automation) {
+      this.automationAuthorization = structuredClone(checkpoint.automation);
+      this.output._automationAuthorization = structuredClone(checkpoint.automation);
+      this.output.sourceRepositoryId = checkpoint.automation.policy.repositoryId;
+      this.output.automation = {
+        mode: "automatic",
+        state: "running",
+        expiresAt: new Date(checkpoint.automation.expiresAt).toISOString(),
+        policy: structuredClone(checkpoint.automation.policy),
+      } satisfies TaskAutomationView;
+    } else if (checkpoint.restored && this.output._automationAuthorization) {
+      // Delegation never silently resumes across a host restart.
+      delete this.output._automationAuthorization;
+      this.output.automation = {
+        ...(this.output.automation as TaskAutomationView),
+        mode: "manual", state: "taken-over", reason: "应用已重启，请人工检查后继续；自动授权不跨重启恢复",
+      } satisfies TaskAutomationView;
+      if (state.phase !== "DONE" && state.phase !== "FAILED" && state.status !== "ABORTED") {
+        state.status = "PAUSED";
+        this.queueState = "PAUSED_BY_USER";
+      }
+    }
     if (!checkpoint.restored) {
       this.output.effectProtocolVersion = 1;
       this.output.effectAttempt = 0;
@@ -1668,7 +1704,17 @@ export class TaskRunner {
     this.fsm = new TaskFSM(state);
     this.pipeline = new Pipeline(this.fsm, {
       nodes: this.buildNodes(),
-      beforeNode: () => this.deps.beforeTaskNode?.(this) ?? true,
+      beforeNode: () => {
+        const issue = this.automationScopeIssue();
+        if (issue) {
+          this.handoffAutomation(issue, Date.now() >= (this.automationAuthorization?.expiresAt ?? Infinity) ? "expired" : "waiting-human");
+          this.fsm.pause();
+          this.queueState = "PAUSED_BY_USER";
+          this.persist();
+          return false;
+        }
+        return this.deps.beforeTaskNode?.(this) ?? true;
+      },
       isPaused: () => this.controlRequest === "pause",
       isAborted: () => this.controlRequest === "abort",
       events: {
@@ -1710,6 +1756,7 @@ export class TaskRunner {
           });
           if (this.pending)
             this.emit("task.waiting_human", { taskId: this.state.id, ...this.pending });
+          if (this.automationAuthorization) void this.runAutomaticDecision();
         },
       },
     });
@@ -1820,6 +1867,172 @@ export class TaskRunner {
     });
   }
 
+  private automationScopeIssue(): string | undefined {
+    const authorization = this.automationAuthorization;
+    if (!authorization) return undefined;
+    if (Date.now() >= authorization.expiresAt) return "自动执行授权已到期";
+    if (!automationRepositoryCurrent(authorization, this.deps.sourceRepositories?.() ?? [])) {
+      return "授权的源码仓库已变化或不可用";
+    }
+    return undefined;
+  }
+
+  private handoffAutomation(reason: string, state: "waiting-human" | "expired" | "taken-over" = "waiting-human"): void {
+    const authorization = this.automationAuthorization;
+    this.automationAuthorization = undefined;
+    delete this.output._automationAuthorization;
+    this.output.automation = {
+      ...(this.output.automation as TaskAutomationView), mode: "manual", state, reason,
+    } satisfies TaskAutomationView;
+    this.deps.audit.append({
+      actor: state === "taken-over" ? "human" : "system",
+      action: "automation.handoff", taskId: this.state.id,
+      payload: { authorizationId: authorization?.id, gate: this.pending?.gate, reason },
+    });
+    this.persist();
+  }
+
+  takeOver(): void {
+    this.requireRecoveryActionable("人工接管");
+    this.requireControllable();
+    if (!this.automationAuthorization) throw new TypedError("E_TASK_STATE", "当前任务不在自动执行模式");
+    this.handoffAutomation("已人工接管，后续节点需要人工确认", "taken-over");
+    this.pause();
+  }
+
+  private automaticDecision(): { payload?: unknown } | string {
+    const authorization = this.automationAuthorization;
+    const pending = this.pending;
+    if (!authorization || !pending) return "当前任务没有可用的自动授权";
+    const issue = this.automationScopeIssue();
+    if (issue) return issue;
+    const policy = authorization.policy;
+    const confidence = (value: unknown): boolean =>
+      typeof value === "number" && Number.isFinite(value) && value >= policy.minConfidence;
+    const scopedPlan = (): boolean => automationFilesAllowed(policy, (this.output.plan as { files?: unknown } | undefined)?.files);
+    if (pending.gate === "LOG_DOWNLOAD_DECISION") {
+      const admission = (pending.payload as { attachmentAdmission?: { requiresSecondConfirmation?: boolean } } | undefined)?.attachmentAdmission;
+      if (policy.logMode === "download" && admission?.requiresSecondConfirmation) return "日志附件超过自动下载确认阈值";
+      return { payload: { mode: policy.logMode } };
+    }
+    if (pending.gate === "LOG_ANALYSIS") return { payload: { mode: "analyze" } };
+    if (pending.gate === "ROUTE_CONFIRM") {
+      return confidence((this.output.route as { confidence?: unknown } | undefined)?.confidence)
+        ? {} : "Agent 路由置信度低于授权阈值";
+    }
+    if (pending.gate === "SOURCE_LOCATE_CONFIRM") {
+      return confidence((this.output.agentResult as { confidence?: unknown } | undefined)?.confidence)
+        ? {} : "源码定位置信度低于授权阈值";
+    }
+    if (pending.gate === "G1") {
+      const plan = this.output.plan as { patch?: unknown } | undefined;
+      if (!scopedPlan()) return "修复方案超出授权文件范围";
+      if (typeof plan?.patch !== "string" || !plan.patch.trim()) return "修复方案缺少可验证的 patch";
+      return { payload: { action: "confirm" } };
+    }
+    if (pending.gate === "G2") return policy.allowCommit && scopedPlan() && Boolean(this.deps.validationRunner) ? {} : "未授权自动提交、验证执行器不可用或修复范围已变化";
+    if (pending.gate === "G3") {
+      const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
+      return policy.allowPush && workspace?.branch === policy.branch && workspace.remoteUrl === policy.remoteUrl
+        ? {} : "未授权自动推送或分支、远程地址已变化";
+    }
+    if (pending.gate === "VERIFY") {
+      return (this.output.validation as { passed?: unknown } | undefined)?.passed === true
+        ? {} : "自动验证未通过";
+    }
+    if (pending.gate === "G4") {
+      if (!policy.jira) return "未授权自动 Jira 走单";
+      const transitions = (pending.payload as { transitions?: Array<{ id?: string; requiredFields?: string[] }> } | undefined)?.transitions;
+      const transition = transitions?.find((item) => item.id === policy.jira!.transitionId);
+      if (!transition) return "授权的 Jira transition 当前不可达";
+      for (const field of transition.requiredFields ?? []) {
+        if (field !== "resolution" && field !== "comment" && field !== "fixVersions") return "Jira transition 包含未授权的必填字段";
+        const value = policy.jira[field];
+        if (!value || (Array.isArray(value) && value.length === 0)) return "自动 Jira 走单缺少必填字段";
+      }
+      return { payload: policy.jira };
+    }
+    return "当前节点需要人工处理";
+  }
+
+  private assertAutomaticWriteScope(workspace?: PreparedRepairWorkspace, authorizationId?: string): void {
+    const authorization = this.automationAuthorization;
+    if (authorizationId && authorization?.id !== authorizationId) {
+      const error = new TypedError("E_GATE_REQUIRED", "自动写入授权已撤销；请核对保留的现场后新建任务，禁止直接重发");
+      // The write-ahead permit may already be claimed. Do not manufacture a replay permit.
+      if (this.controlRequest !== "abort") this.markRecoveryBlocked(error);
+      throw error;
+    }
+    if (!authorization) return;
+    if (this.controlRequest || this.state.status !== "RUNNING") {
+      throw new TypedError("E_GATE_REQUIRED", "自动写入已暂停或中止");
+    }
+    const issue = this.automationScopeIssue();
+    if (issue) {
+      const expired = Date.now() >= authorization.expiresAt;
+      this.handoffAutomation(issue, expired ? "expired" : "waiting-human");
+      const error = new TypedError("E_PERMISSION", issue);
+      if (authorizationId && this.controlRequest !== "abort") this.markRecoveryBlocked(error);
+      throw error;
+    }
+    if (!automationFilesAllowed(authorization.policy, (this.output.plan as { files?: unknown } | undefined)?.files)) {
+      throw new TypedError("E_PERMISSION", "修复文件超出自动授权范围");
+    }
+    if (workspace && (
+      workspace.repositoryId !== authorization.policy.repositoryId ||
+      workspace.sourcePath !== authorization.sourcePath ||
+      workspace.branch !== authorization.policy.branch ||
+      workspace.baseHead !== authorization.baseHead ||
+      (authorization.policy.allowPush && workspace.remoteUrl !== authorization.policy.remoteUrl)
+    )) throw new TypedError("E_PERMISSION", "隔离工作区与自动授权不匹配");
+  }
+
+  private approveGate(
+    approvalId: string,
+    note?: string,
+    binding?: Partial<ApprovalBinding> & { payload?: unknown },
+    source: "human" | "automation" = "human",
+  ) {
+    return this.deps.gate.approve(
+      approvalId, note, binding, source === "human" ? ((actor) => actor === "desktop" ? "human" : actor ?? source)(currentAuditActor()) : source,
+    );
+  }
+
+  private runAutomaticDecision(): Promise<void> {
+    if (this.automaticDecisionFlight) return this.automaticDecisionFlight;
+    const flight = this.applyAutomaticDecision().finally(() => {
+      if (this.automaticDecisionFlight === flight) this.automaticDecisionFlight = null;
+      if (this.automationAuthorization && this.pending && !this.isTerminal &&
+        this.state.status === "RUNNING" && this.queueState === "RUNNING" && !this.controlRequest) {
+        queueMicrotask(() => { void this.runAutomaticDecision(); });
+      }
+    });
+    this.automaticDecisionFlight = flight;
+    return flight;
+  }
+
+  continueAutomationAtCheckpoint(): void {
+    if (this.automationAuthorization) void this.runAutomaticDecision();
+  }
+
+  private async applyAutomaticDecision(): Promise<void> {
+    if (!this.automationAuthorization || !this.pending || this.isTerminal) return;
+    if (this.activeFlight) await this.activeFlight;
+    if (!this.automationAuthorization || !this.pending || this.isTerminal ||
+      this.state.status !== "RUNNING" || this.queueState !== "RUNNING" || this.controlRequest) return;
+    const decision = this.automaticDecision();
+    if (typeof decision === "string") {
+      this.handoffAutomation(decision, Date.now() >= (this.automationAuthorization?.expiresAt ?? Infinity) ? "expired" : "waiting-human");
+      return;
+    }
+    const approvalId = this.pending.approvalId;
+    try {
+      await this.applyDecision(approvalId, "approve", decision.payload, "自动执行授权", "automation");
+    } catch (error) {
+      if (this.automationAuthorization) this.handoffAutomation(error instanceof Error ? error.message : String(error), "waiting-human");
+    }
+  }
+
   private gateRequest(kind: GateKind, payload: unknown, bindingPayload?: unknown): PendingApproval {
     const rec = this.deps.gate.request(
       this.state.id,
@@ -1847,13 +2060,16 @@ export class TaskRunner {
     return pending;
   }
 
-  private rememberApprovedGate(kind: GateKind, approvalId: string, payloadHash: string): void {
+  private rememberApprovedGate(kind: GateKind, approvalId: string, payloadHash: string, source: "human" | "automation" = "human"): void {
     const previous = this.output.approvedGates;
     const approvedGates =
       previous && typeof previous === "object" && !Array.isArray(previous)
         ? (previous as Record<string, unknown>)
         : {};
-    this.output.approvedGates = { ...approvedGates, [kind]: { approvalId, payloadHash } };
+    this.output.approvedGates = {
+      ...approvedGates,
+      [kind]: { approvalId, payloadHash, ...(source === "automation" ? { authorizationId: this.automationAuthorization?.id } : {}) },
+    };
   }
 
   private consumeApprovedGate(kind: GateKind, payload: unknown): void {
@@ -1877,11 +2093,19 @@ export class TaskRunner {
       });
       throw new TypedError("E_GATE_REQUIRED", `缺少 ${kind} 审批凭证`);
     }
+    const authorizationId = (marker as { authorizationId?: string }).authorizationId;
+    this.assertAutomaticWriteScope(this.output.repairWorkspace as PreparedRepairWorkspace | undefined, authorizationId);
     this.deps.gate.consume(approvalId, {
       taskId: this.state.id,
       kind,
       payloadHash: approvalPayloadHash(payload),
     });
+  }
+
+  private approvedWriteGuard(kind: GateKind, workspace?: PreparedRepairWorkspace): () => void {
+    const markers = this.output.approvedGates as Record<string, { authorizationId?: string }> | undefined;
+    const authorizationId = markers?.[kind]?.authorizationId;
+    return () => this.assertAutomaticWriteScope(workspace, authorizationId);
   }
 
   private planApprovalPayload(): Record<string, unknown> {
@@ -1945,6 +2169,180 @@ export class TaskRunner {
       // 提交规则字段（commit skill rules 引用 subject）
       subject: "fix(" + key + "): " + summary,
     };
+  }
+
+  private completeAutomation(state: "completed" | "failed"): void {
+    if (!this.automationAuthorization) return;
+    this.output.automation = { ...(this.output.automation as TaskAutomationView), mode: "automatic", state };
+    delete this.automationAuthorization;
+    delete this.output._automationAuthorization;
+  }
+
+  private async runAutomaticPreCommitValidation(workspace: PreparedRepairWorkspace): Promise<void> {
+    const authorization = this.automationAuthorization;
+    if (!authorization) return;
+    const runner = this.deps.validationRunner;
+    if (!runner) throw new TypedError("E_AUTH", "未配置自动验证执行器");
+    const result = await runner.run({
+      taskId: this.state.id,
+      cwd: workspace.workspace,
+      commands: authorization.validationCommands,
+      logRoot: this.deps.validationLogRoot ?? this.downloadRoot(),
+    });
+    this.output.validation = result;
+    this.output.verify = {
+      verifier: "configured-command",
+      passed: result.passed,
+      commands: result.commands,
+      testResult: result.commands.map((command) => command.command + " exit=" + command.exitCode).join("; "),
+    };
+    this.deps.audit.append({
+      actor: "system",
+      action: "repair.validation.pre_commit_completed",
+      taskId: this.state.id,
+      payload: { passed: result.passed, commands: result.commands.map((command) => ({ command: command.command, args: command.args, exitCode: command.exitCode, durationMs: command.durationMs, logFile: command.logFile, passed: command.passed })) },
+    });
+    if (!result.passed) throw new TypedError("E_VALIDATION", "自动提交前验证命令失败");
+  }
+
+  private async acquireTaskLogs(
+    jira: JiraRestClient,
+    admission: LogDownloadAdmission,
+  ): Promise<{ nextPhase?: TaskPhase; waitingHuman?: boolean }> {
+    if (this.output._logArtifact || (this.output.logAgent as { status?: unknown } | undefined)?.status === "downloading") {
+      const reason = "日志下载 Agent 的上一轮执行已中断，请确认保留的日志或显式重新授权后重试";
+      this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "manual_required", reason };
+      if (this.automationAuthorization) this.handoffAutomation(reason);
+      this.gateRequest("LOG_DOWNLOAD", { title: "确认日志 Agent 恢复", reason, agentDownloaded: Boolean(this.output._logArtifact), agentRetry: true });
+      return { waitingHuman: true };
+    }
+    const service = this.deps.agentExecution;
+    const generation = this.runGeneration;
+    const signal = this.activeRunAbortController?.signal;
+    const marker = (this.output.approvedGates as Record<string, { approvalId?: string; payloadHash?: string; authorizationId?: string }> | undefined)?.LOG_DOWNLOAD_DECISION;
+    const authorize = (requestSignal?: AbortSignal): void => {
+      if (signal?.aborted || requestSignal?.aborted || this.controlRequest === "abort") throw new DOMException("Log acquisition cancelled", "AbortError");
+      if (this.controlRequest === "pause" || this.state.status !== "RUNNING" || generation !== this.runGeneration || this.state.nodeIndex !== 1) {
+        throw new TypedError("E_GATE_REQUIRED", "日志下载已暂停或任务上下文已变化");
+      }
+      const approval = marker?.approvalId ? this.deps.gate.get(marker.approvalId) : undefined;
+      if (!approval || approval.status !== "approved" || approval.taskId !== this.state.id ||
+        approval.kind !== "LOG_DOWNLOAD_DECISION" || approval.payloadHash !== marker?.payloadHash ||
+        this.output.logDownloadDecision !== "download") {
+        throw new TypedError("E_GATE_REQUIRED", "日志下载授权已失效，请重新确认");
+      }
+      if (marker?.authorizationId && this.automationAuthorization?.id !== marker.authorizationId) {
+        throw new TypedError("E_PERMISSION", "自动日志下载授权已撤销");
+      }
+      const issue = this.automationScopeIssue();
+      if (issue) throw new TypedError("E_PERMISSION", issue);
+    };
+    let inventoryChanged = false;
+    const currentAdmission = async (requestSignal?: AbortSignal): Promise<LogDownloadAdmission> => {
+      authorize(requestSignal);
+      const attachments = await jira.listAttachments(this.state.ticketKey, { signal: requestSignal ?? signal });
+      authorize(requestSignal);
+      const current = this.createLogDownloadAdmission(attachments);
+      if (!sameLogAttachmentInventory(current.inventory, admission.inventory)) {
+        inventoryChanged = true;
+        throw new TypedError("E_GATE_REQUIRED", "日志附件清单已变化，请重新确认");
+      }
+      const confirmed = logDownloadAdmissionFrom(this.output.logDownloadConfirmation);
+      if (current.requiresSecondConfirmation && (!confirmed || !sameLogAttachmentInventory(confirmed.inventory, current.inventory))) {
+        throw new TypedError("E_GATE_REQUIRED", "日志附件需要二次确认");
+      }
+      return current;
+    };
+    const ports: LogAcquisitionPorts = {
+      list: async (requestSignal) => {
+        authorize(requestSignal);
+        return { attachments: admission.inventory.map((item) => ({ id: item.attachmentId, filename: item.filename, sizeBytes: item.sizeBytes })) };
+      },
+      download: async (ids, requestSignal) => {
+        const current = await currentAdmission(requestSignal);
+        if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length || ids.some((id) => !current.inventory.some((item) => item.attachmentId === id))) {
+          throw new TypedError("E_PERMISSION", "日志下载 Agent 请求了未授权附件");
+        }
+        this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "downloading", attachmentCount: ids.length };
+        this.persist();
+        const files = await downloadLogs(this.state.ticketKey, [...ids], {
+          jira,
+          destRoot: this.downloadRoot(),
+          artifactRoot: this.deps.attachmentArtifactRoot,
+          attachmentFileNames: Object.fromEntries(current.inventory.map((item) => [item.attachmentId, item.filename])),
+          maxBytesPerSecond: this.deps.attachmentDownloadBytesPerSecond?.(),
+          signal: requestSignal ?? signal,
+          authorize: () => authorize(requestSignal),
+        });
+        const directory = files.length > 0 ? path.dirname(files[0]!) : undefined;
+        if (!directory || files.some((file) => path.dirname(file) !== directory)) throw new TypedError("E_VALIDATION", "日志 Agent 下载缺少一致的私有 artifact");
+        const artifact = describeLogArtifacts(directory);
+        this.output._logArtifact = artifact;
+        try {
+          authorize(requestSignal);
+          if (artifact.files.length !== files.length) throw new TypedError("E_VALIDATION", "日志 Agent 下载 artifact 不完整");
+          const logicalFiles = this.publicLogFiles(files, directory);
+          const receipt = `log-download-${randomUUID()}`;
+          this.output.logFiles = logicalFiles;
+          this.output.logDownloadMode = "automatic";
+          this.output.logDownloadReceipt = { receipt, attachmentIds: [...ids], files: logicalFiles };
+          this.persist();
+          this.deps.audit.append({ actor: "agent", action: "log.agent.downloaded", taskId: this.state.id, payload: { agentId: LOG_ACQUISITION_AGENT_ID, attachmentIds: [...ids], receipt, fileCount: logicalFiles.length } });
+          return { receipt, files: logicalFiles };
+        } catch (error) {
+          this.cleanupPrivateLogArtifacts("log_agent_cancelled");
+          throw error;
+        }
+      },
+    };
+    this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "running" };
+    this.persist();
+    let result: LogAcquisitionResult | undefined;
+    try {
+      authorize(signal);
+      if (!service?.acquireLogs) throw new TypedError("E_AUTH", "日志下载 Agent 未配置");
+      const input = this.agentInput();
+      result = await service.acquireLogs({
+        taskId: input.taskId, ticket: input.ticket, evidence: input.evidence,
+        providerProfileSnapshot: input.providerProfileSnapshot,
+        onRuntimeEvent: async (event) => {
+          this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), runtime: event };
+          this.persist();
+          this.deps.audit.append({ actor: "agent", action: event.type.startsWith("egress.") ? event.type : "log.agent.runtime", taskId: this.state.id, payload: event });
+        },
+        onToolLoopEvent: async (event) => {
+          this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), lastEvent: event };
+          this.persist();
+          this.deps.audit.append({ actor: "agent", action: "log.agent.tool", taskId: this.state.id, payload: event });
+        },
+      }, ports, { signal });
+      if (signal?.aborted) throw new DOMException("Log acquisition cancelled", "AbortError");
+      const receipt = this.output.logDownloadReceipt as { receipt?: unknown } | undefined;
+      if (result.status === "downloaded" && result.receipt && result.receipt === receipt?.receipt) {
+        this.privateLogArtifactOrThrow();
+        this.output.logAgent = { agentId: result.agentId, runId: result.runId, status: "completed", attachmentCount: result.attachmentIds.length };
+        this.persist();
+        return { nextPhase: "LOGS_DOWNLOADED" };
+      }
+    } catch (error) {
+      if (signal?.aborted || this.controlRequest === "abort") {
+        this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "cancelled", reason: "任务已中止，不会继续下载日志" };
+        this.persist();
+        throw error;
+      }
+      this.deps.audit.append({ actor: "system", action: "log.agent.failed", taskId: this.state.id, payload: { agentId: LOG_ACQUISITION_AGENT_ID, code: error instanceof TypedError ? error.code : "E_INTERNAL" } });
+    }
+    const reason = result?.reason ?? "日志下载 Agent 未完成，请重新确认授权或手动提供日志";
+    this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "manual_required", reason };
+    if (this.automationAuthorization) this.handoffAutomation("日志下载 Agent 需要人工处理");
+    if (inventoryChanged || !marker?.approvalId || this.deps.gate.get(marker.approvalId)?.status !== "approved") {
+      const scan = await this.scanLogDownloadSources();
+      this.gateRequest("LOG_DOWNLOAD_DECISION", this.logDownloadDecisionPayload({ ...scan, reason: "日志附件清单或下载授权已变化，请重新确认" }));
+    } else {
+      this.gateRequest("LOG_DOWNLOAD", { title: "日志下载 Agent 需要人工处理", reason, logLocation: `任务日志目录：${this.state.ticketKey}`, agentDownloaded: Boolean(this.output._logArtifact), agentRetry: true });
+    }
+    this.persist();
+    return { waitingHuman: true };
   }
 
   private buildNodes(): PipelineNode[] {
@@ -2061,39 +2459,7 @@ export class TaskRunner {
             );
             return { waitingHuman: true };
           }
-          const maxBytesPerSecond = this.deps.attachmentDownloadBytesPerSecond?.();
-          const files = await downloadLogs(key, logIds, {
-            jira: jira(),
-            destRoot: this.downloadRoot(),
-            ...(this.deps.attachmentArtifactRoot === undefined
-              ? {}
-              : { artifactRoot: this.deps.attachmentArtifactRoot }),
-            // N2 inventory is host-revalidated immediately before download. Preserve only its direct
-            // log extension so N3 can discover the file without trusting a renderer-provided path.
-            attachmentFileNames: Object.fromEntries(
-              attachmentAdmission.inventory.map((attachment) => [
-                attachment.attachmentId,
-                attachment.filename,
-              ]),
-            ),
-            ...(maxBytesPerSecond === undefined ? {} : { maxBytesPerSecond }),
-          });
-          const artifactDirectory = files.length > 0 ? path.dirname(files[0]!) : undefined;
-          if (
-            !artifactDirectory ||
-            files.some((file) => path.dirname(file) !== artifactDirectory)
-          ) {
-            throw new TypedError("E_INTERNAL", "自动下载日志缺少一致的私有 artifact 目录");
-          }
-          const artifact = describeLogArtifacts(artifactDirectory);
-          if (artifact.files.length !== files.length) {
-            throw new TypedError("E_VALIDATION", "自动下载日志 artifact 清单不完整");
-          }
-          this.output._logArtifact = artifact;
-          delete this.output._logArtifactDirectory;
-          this.output.logFiles = this.publicLogFiles(files, artifactDirectory);
-          this.output.logDownloadMode = "automatic";
-          return { nextPhase: "LOGS_DOWNLOADED" };
+          return this.acquireTaskLogs(jira(), attachmentAdmission);
         },
       },
       // N3 日志分析（LOGS_DOWNLOADED → ANALYZING）：有日志也必须由人工确认才分析。
@@ -2326,13 +2692,24 @@ export class TaskRunner {
             "repair-patch",
             { repository, files, patch },
             async () => {
+              const authorize = this.approvedWriteGuard("G1");
+              authorize();
               this.consumeApprovedGate("G1", this.planApprovalPayload());
               const workspace = await repair.prepare({
                 taskId: this.state.id,
                 repository,
                 allowedFiles: files,
+                ...(this.automationAuthorization ? {
+                  branch: this.automationAuthorization.policy.branch,
+                  expectedBaseHead: this.automationAuthorization.baseHead,
+                } : {}),
+                authorize,
               });
-              const diff = await repair.applyPatch({ workspace, patch, allowedFiles: files });
+              this.output.repairWorkspace = workspace;
+              this.persist();
+              authorize();
+              this.assertAutomaticWriteScope(workspace);
+              const diff = await repair.applyPatch({ workspace, patch, allowedFiles: files, authorize });
               return { workspace, diff };
             },
           );
@@ -2387,6 +2764,13 @@ export class TaskRunner {
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
           if (!diff?.patch || !diff.files.length || !workspace)
             throw new TypedError("E_VALIDATION", "没有可供 G2 审批的真实 diff");
+          if (this.automationAuthorization) {
+            await this.runAutomaticPreCommitValidation(workspace);
+            const current = await this.deps.repairWorkspace!.diff({ workspace });
+            if (current.sha256 !== diff.sha256) {
+              throw new TypedError("E_VALIDATION", "验证命令改变了修复 diff，不能自动提交");
+            }
+          }
           const bindingPayload = {
             gate: "G2",
             taskId: this.state.id,
@@ -2447,6 +2831,8 @@ export class TaskRunner {
                 : "修复";
             message = `fix(${key}): ${summary}`;
           }
+          const authorize = this.approvedWriteGuard("G2", workspace);
+          authorize();
           const currentDiff = this.output.patch as RepairDiff;
           const commit = await this.effect(
             "commit",
@@ -2462,7 +2848,10 @@ export class TaskRunner {
                 files: currentDiff.files,
                 patchSha256: currentDiff.sha256,
               });
-              return repair.commit({ workspace, message, allowedFiles: files, operationKey });
+              return repair.commit({
+                workspace, message, allowedFiles: files, operationKey, authorize,
+                ...(this.automationAuthorization ? { expectedPatchSha256: currentDiff.sha256 } : {}),
+              });
             },
             (operationKey) =>
               repair.reconcileCommit?.({ workspace, operationKey }) ?? Promise.resolve(null),
@@ -2512,6 +2901,8 @@ export class TaskRunner {
             throw new TypedError("E_VALIDATION", "缺少推送前置结果");
           if (!workspace.remoteUrl)
             throw new TypedError("E_VALIDATION", "隔离工作区缺少持久化 remote URL，不能推送");
+          const authorize = this.approvedWriteGuard("G3", workspace);
+          authorize();
           const request = {
             workspace,
             remote: workspace.remote,
@@ -2530,7 +2921,7 @@ export class TaskRunner {
                 remoteUrl: workspace.remoteUrl,
                 branch: workspace.branch,
               });
-              return repair.push(request);
+              return repair.push({ ...request, authorize });
             },
             () => repair.reconcilePush?.(request) ?? Promise.resolve(null),
           );
@@ -2551,7 +2942,7 @@ export class TaskRunner {
         run: async () => {
           const runner = this.deps.validationRunner;
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
-          const commands = this.deps.validationCommands?.() ?? [];
+          const commands = this.automationAuthorization?.validationCommands ?? this.deps.validationCommands?.() ?? [];
           if (!runner || !workspace) throw new TypedError("E_AUTH", "未配置验证执行器或隔离工作区");
           const result = await runner.run({
             taskId: this.state.id,
@@ -2653,6 +3044,8 @@ export class TaskRunner {
             throw new TypedError("E_GATE_REQUIRED", "走单前置条件未满足");
           }
           const order = this.walkOrder;
+          const authorize = this.approvedWriteGuard("G4", this.output.repairWorkspace as PreparedRepairWorkspace | undefined);
+          authorize();
           const signal = this.activeRunAbortController?.signal;
           const request = {
             key: order.key,
@@ -2669,6 +3062,7 @@ export class TaskRunner {
                 ...order,
                 idempotencyKey,
                 signal,
+                beforeWrite: authorize,
               });
               if (signal?.aborted || this.controlRequest === "abort") {
                 throw new DOMException("The operation was aborted", "AbortError");
@@ -2702,6 +3096,7 @@ export class TaskRunner {
         try {
           await this.pipeline.run();
           if (this.state.phase === "DONE") {
+            this.completeAutomation("completed");
             // Persist the terminal task state before any best-effort secondary side effect can
             // influence future routing or case recall.
             this.persist();
@@ -2717,6 +3112,10 @@ export class TaskRunner {
           if (this.state.status !== "RUNNING") this.queueState = "PAUSED_BY_USER";
           this.controlRequest = null;
           delete this.output.controlRequest;
+          if (this.state.phase === "FAILED") this.completeAutomation("failed");
+          if (this.state.status === "ABORTED" && this.automationAuthorization) {
+            this.handoffAutomation("任务已中止，自动执行授权已撤销", "taken-over");
+          }
           if (this.isTerminal) this.cleanupPrivateLogArtifacts("terminal_state");
           this.persist();
         }
@@ -2805,6 +3204,12 @@ export class TaskRunner {
     return this.activeFlight !== null;
   }
 
+  async settleForShutdown(): Promise<void> {
+    if (!this.isTerminalState && this.state.status !== "PAUSED" && this.controlRequest !== "abort") this.pause();
+    await this.activeFlight;
+    await this.automaticDecisionFlight;
+  }
+
   get isRecoveryChecking(): boolean {
     return this.recoveryState() === "checking";
   }
@@ -2883,7 +3288,7 @@ export class TaskRunner {
     };
     // The generation-bound override must be durable before its canonical human audit row.
     this.persist();
-    const approved = this.deps.gate.approve(pending.approvalId, reason);
+    const approved = this.approveGate(pending.approvalId, reason);
     this.reconcileApprovedRouteConfirmation(approved);
     this.persist();
     this.completeRouteConfirmationReconciliation();
@@ -2915,11 +3320,19 @@ export class TaskRunner {
     if (generation !== this.recoveryValidationGeneration || !this.isRecoveryChecking) return;
     if (this.isTerminal) return;
     this.state.status = "RUNNING";
+    const automation = this.output.automation as TaskAutomationView | undefined;
+    const requiresManualResume = automation?.state === "taken-over";
     const mustQueue =
       this.recoveryQueueState === "QUEUED" ||
       this.recoveryQueueState === "WAITING_LOCK" ||
       (this.pending !== null && this.state.nodeIndex >= 7 && this.state.nodeIndex <= 12);
-    this.queueState = mustQueue ? "QUEUED" : "RUNNING";
+    if (requiresManualResume) {
+      this.state.status = "PAUSED";
+      this.queueState = "PAUSED_BY_USER";
+    } else {
+      this.state.status = "RUNNING";
+      this.queueState = mustQueue ? "QUEUED" : "RUNNING";
+    }
     this.recoveryQueueState = null;
     delete this.output.recovery;
     this.persist();
@@ -2987,6 +3400,7 @@ export class TaskRunner {
 
   abort(reason: string): void {
     this.requireControllable();
+    if (this.automationAuthorization) this.handoffAutomation("任务已中止，自动执行授权已撤销", "taken-over");
     if (this.activeFlight) {
       this.controlRequest = "abort";
       this.abortReason = reason;
@@ -3020,6 +3434,16 @@ export class TaskRunner {
     payload?: unknown,
     note?: string,
   ): Promise<void> {
+    return this.applyDecision(approvalId, decision, payload, note, "human");
+  }
+
+  private async applyDecision(
+    approvalId: string,
+    decision: "approve" | "reject",
+    payload: unknown,
+    note: string | undefined,
+    source: "human" | "automation",
+  ): Promise<void> {
     this.requireRecoveryActionable("审批续跑");
     if (this.activeFlight && this.pending) await this.activeFlight;
     this.requireRecoveryActionable("审批续跑");
@@ -3038,6 +3462,20 @@ export class TaskRunner {
       });
       throw new TypedError("E_GATE_REQUIRED", "审批凭证不存在或已处理");
     }
+    const actor = source === "automation" ? "system" : "human";
+    if (source === "human" && this.automationAuthorization) {
+      this.handoffAutomation("已人工处理检查点，后续步骤转人工确认", "taken-over");
+    }
+    if (source === "automation") {
+      const automatic = this.automaticDecision();
+      if (typeof automatic === "string" || decision !== "approve") {
+        throw new TypedError("E_GATE_REQUIRED", typeof automatic === "string" ? automatic : "无效自动决定");
+      }
+      this.deps.audit.append({
+        actor: "system", action: "automation.gate.approved", taskId: this.state.id,
+        payload: { authorizationId: this.automationAuthorization?.id, approvalId, gate: pending.gate },
+      });
+    }
     if (pending.gate === "ROUTE_CONFIRM") {
       if (decision !== "approve") {
         throw new TypedError("E_VALIDATION", "请确认当前 Agent 路由，或使用人工改派后继续");
@@ -3046,8 +3484,8 @@ export class TaskRunner {
       if (route?.generation !== this.runGeneration) {
         throw new TypedError("E_TASK_STATE", "当前路由不属于本轮任务，不能确认");
       }
-      const approved = this.deps.gate.approve(approvalId, note);
-      this.reconcileApprovedRouteConfirmation(approved);
+      const approved = this.approveGate(approvalId, note, undefined, source);
+      this.reconcileApprovedRouteConfirmation(approved, actor);
       this.persist();
       this.completeRouteConfirmationReconciliation();
       await this.continuePipeline();
@@ -3057,9 +3495,9 @@ export class TaskRunner {
       if (decision !== "approve") {
         throw new TypedError("E_VALIDATION", "请确认源码定位结果后继续；如需人工处理可先暂停流程");
       }
-      this.deps.gate.approve(approvalId, note);
+      this.approveGate(approvalId, note, undefined, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "source_location.confirmed",
         taskId: this.state.id,
         payload: { approvalId, note },
@@ -3074,9 +3512,9 @@ export class TaskRunner {
       if (decision !== "approve" || (payload as { mode?: unknown } | undefined)?.mode !== "retry") {
         throw new TypedError("E_VALIDATION", "请先配置源码路径，再重新检测");
       }
-      this.deps.gate.approve(approvalId, note);
+      this.approveGate(approvalId, note, undefined, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "source_config.retry",
         taskId: this.state.id,
         payload: { approvalId },
@@ -3104,9 +3542,9 @@ export class TaskRunner {
       if (!repository) throw new TypedError("E_VALIDATION", "请选择有效的源码路径");
       this.output.sourceRepositoryId = repository.id;
       this.output.sourceRepository = repository;
-      this.deps.gate.approve(approvalId, note);
+      this.approveGate(approvalId, note, undefined, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "source_repository.selected",
         taskId: this.state.id,
         payload: { approvalId, repositoryId: repository.id },
@@ -3134,16 +3572,20 @@ export class TaskRunner {
         delete this.output.logDownloadConfirmation;
       } else {
         this.cleanupPrivateLogArtifacts("download_skipped");
+        delete this.output.logAgent;
         this.output.logFiles = [];
         this.output.logDownloadMode = "skip";
         this.output.logAnalysisMode = "skip";
-        this.output.logSkipReason = "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+        this.output.logSkipReason = source === "automation"
+          ? "按本任务授权跳过日志；根据测试步骤/描述直接进入源码定位"
+          : "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
         delete this.output.logDownloadAdmission;
         delete this.output.logDownloadConfirmation;
       }
-      this.deps.gate.approve(approvalId, note);
+      const approved = this.approveGate(approvalId, note, undefined, source);
+      this.rememberApprovedGate("LOG_DOWNLOAD_DECISION", approvalId, approved.payloadHash, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "log_download.decided",
         taskId: this.state.id,
         payload: { approvalId, mode },
@@ -3167,7 +3609,7 @@ export class TaskRunner {
         (pending.payload as { attachmentAdmission?: unknown } | undefined)?.attachmentAdmission,
       );
       if (!admission) throw new TypedError("E_TASK_STATE", "大附件确认缺少主进程附件清单");
-      this.deps.gate.approve(approvalId, note);
+      this.approveGate(approvalId, note, undefined, source);
       if (mode === "download") {
         this.output.logDownloadConfirmation = admission;
       } else {
@@ -3181,7 +3623,7 @@ export class TaskRunner {
         delete this.output.logDownloadConfirmation;
       }
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "log_download.confirmed",
         taskId: this.state.id,
         payload: {
@@ -3211,9 +3653,9 @@ export class TaskRunner {
       } else {
         delete this.output.logSkipReason;
       }
-      this.deps.gate.approve(approvalId, note);
+      this.approveGate(approvalId, note, undefined, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "log_analysis.decided",
         taskId: this.state.id,
         payload: { approvalId, mode },
@@ -3227,6 +3669,14 @@ export class TaskRunner {
         throw new TypedError("E_VALIDATION", "日志下载确认只能选择继续方式");
       }
       const mode = (payload as { mode?: unknown } | undefined)?.mode;
+      if (mode === "retry" && (pending.payload as { agentRetry?: unknown } | undefined)?.agentRetry === true) {
+        this.approveGate(approvalId, note, undefined, source);
+        this.cleanupPrivateLogArtifacts("log_agent_explicit_retry");
+        for (const key of ["logAgent", "logDownloadDecision", "logDownloadAdmission", "logDownloadConfirmation", "logDownloadReceipt", "logFiles"]) delete this.output[key];
+        this.pending = null;
+        await this.continuePipeline();
+        return;
+      }
       if (mode !== "manual" && mode !== "skip") {
         throw new TypedError(
           "E_VALIDATION",
@@ -3234,14 +3684,22 @@ export class TaskRunner {
         );
       }
       if (mode === "manual") {
-        const downloadDir = path.join(this.downloadRoot(), this.state.ticketKey);
-        const files = discoverManualLogFiles(downloadDir);
-        if (files.length === 0) {
-          throw new TypedError("E_VALIDATION", "未检测到可分析日志，请先下载日志后再继续");
+        if (this.output._logArtifact) {
+          const artifact = this.privateLogArtifactOrThrow();
+          this.output.logFiles = artifact.files.map((file) => file.relativePath);
+          this.output.logDownloadMode = "automatic";
+          this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), status: "completed", reason: "已人工确认 Agent 下载的日志产物" };
+        } else {
+          const downloadDir = path.join(this.downloadRoot(), this.state.ticketKey);
+          const files = discoverManualLogFiles(downloadDir);
+          if (files.length === 0) {
+            throw new TypedError("E_VALIDATION", "未检测到可分析日志，请先下载日志后再继续");
+          }
+          this.output.logFiles = this.publicLogFiles(files, downloadDir);
+          this.cleanupPrivateLogArtifacts("manual_log_selected");
+          this.output.logDownloadMode = "manual";
+          delete this.output.logAgent;
         }
-        this.output.logFiles = this.publicLogFiles(files, downloadDir);
-        this.cleanupPrivateLogArtifacts("manual_log_selected");
-        this.output.logDownloadMode = "manual";
         delete this.output.logSkipReason;
       } else {
         this.cleanupPrivateLogArtifacts("manual_download_skipped");
@@ -3250,10 +3708,11 @@ export class TaskRunner {
         this.output.logDownloadMode = "skip";
         this.output.logAnalysisMode = "skip";
         this.output.logSkipReason = "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+        delete this.output.logAgent;
       }
-      this.deps.gate.approve(approvalId, note);
+      this.approveGate(approvalId, note, undefined, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "log_download.resolved",
         taskId: this.state.id,
         payload: { approvalId, mode },
@@ -3337,7 +3796,7 @@ export class TaskRunner {
           ...conversation,
           { role: "assistant", content: response, revision, createdAt: new Date().toISOString() },
         ] satisfies PlanConversationMessage[];
-        this.deps.gate.approve(approvalId, note);
+        this.approveGate(approvalId, note, undefined, source);
         this.pending = null;
         const nextPending = this.requestPlanApproval();
         this.deps.audit.append({
@@ -3422,14 +3881,14 @@ export class TaskRunner {
           `G4 transition 包含当前客户端不支持的必填字段: ${unsupportedRequiredFields.join(", ")}`,
         );
       }
-      const approved = this.deps.gate.approve(approvalId, note, {
+      const approved = this.approveGate(approvalId, note, {
         taskId: this.state.id,
         kind: "G4",
         ticketKey: this.state.ticketKey,
         transitionId,
         payload: transitionPayload,
-      });
-      this.rememberApprovedGate("G4", approvalId, approved.payloadHash);
+      }, source);
+      this.rememberApprovedGate("G4", approvalId, approved.payloadHash, source);
       this.walkOrder = {
         taskId: this.state.id,
         ...transitionPayload,
@@ -3439,10 +3898,10 @@ export class TaskRunner {
       this.output.walkOrder = this.walkOrder;
     }
     if (decision === "approve" && pending.gate !== "VERIFY" && pending.gate !== "G4") {
-      const approved = this.deps.gate.approve(approvalId, note);
-      this.rememberApprovedGate(pending.gate, approvalId, approved.payloadHash);
+      const approved = this.approveGate(approvalId, note, undefined, source);
+      this.rememberApprovedGate(pending.gate, approvalId, approved.payloadHash, source);
       this.deps.audit.append({
-        actor: "human",
+        actor,
         action: "gate.approved",
         taskId: this.state.id,
         payload: { approvalId, gate: pending.gate },
@@ -3509,7 +3968,7 @@ export class TaskRunner {
     kind: GateKind;
     payloadHash: string;
     approverNote?: string;
-  }): void {
+  }, actor: "human" | "system" = "human"): void {
     const currentApproval = this.deps.gate.get(approval.approvalId);
     if (!currentApproval || currentApproval.status !== "approved") {
       throw new TypedError("E_GATE_REQUIRED", "路由确认审批未通过或已过期");
@@ -3542,6 +4001,7 @@ export class TaskRunner {
       auditAction:
         routeOverride?.generation === this.runGeneration ? "route.overridden" : "route.confirmed",
       auditPending: true,
+      actor,
     } satisfies RouteConfirmationCheckpoint;
     this.pending = null;
     this.state.nodeIndex = SOURCE_LOCATE_NODE_INDEX;
@@ -3573,7 +4033,7 @@ export class TaskRunner {
           }
         | undefined;
       this.deps.audit.append({
-        actor: "human",
+        actor: checkpoint.actor ?? "human",
         action: checkpoint.auditAction,
         taskId: this.state.id,
         payload:
@@ -3622,6 +4082,7 @@ export class TaskRunner {
     if (this.activeFlight) throw new TypedError("E_TASK_STATE", "节点仍在执行，不能重试");
     const retryable = this.state.phase === "FAILED" || this.state.status === "ABORTED";
     if (!retryable) throw new TypedError("E_TASK_STATE", "仅失败或已中止任务可重试");
+    if (this.output.automation) this.handoffAutomation("重试不继承自动执行授权，请人工检查后继续", "taken-over");
     this.cleanupPrivateLogArtifacts("retry");
 
     const previous = {
@@ -3761,7 +4222,10 @@ function normalizeMaxConcurrentTasks(value: number | undefined): number {
 }
 
 export class TaskRegistry {
+  private closing = false;
+  private readonly recoveryFlights = new Set<Promise<void>>();
   private readonly runners = new Map<string, TaskRunner>();
+  private readonly creatingTickets = new Set<string>();
   private readonly queuedIds: string[] = [];
   private readonly maxConcurrentTasks: number;
   private scheduling = false;
@@ -4060,7 +4524,7 @@ export class TaskRegistry {
   }
 
   private schedule(): void {
-    if (this.scheduling) return;
+    if (this.scheduling || this.closing) return;
     this.scheduling = true;
     try {
       for (const id of this.heldLocks.keys()) {
@@ -4088,7 +4552,10 @@ export class TaskRegistry {
             runner.persist();
             this.auditQueue("queue.schedule", taskId);
             // Lock-only admission preserves the existing human gate and never re-executes it.
-            if (runner.pending) continue;
+            if (runner.pending) {
+              queueMicrotask(() => runner.continueAutomationAtCheckpoint());
+              continue;
+            }
             active += 1;
             void runner.start().catch((err) => {
               log.error({ taskId, err }, "任务运行失败");
@@ -4169,7 +4636,7 @@ export class TaskRegistry {
         queueState: restoredQueueState,
       });
       this.runners.set(state.id, runner);
-      if (pending?.gate === "ROUTE_CONFIRM" && runner.pending === null) {
+      if (pending?.gate === "ROUTE_CONFIRM" && runner.pending === null && runner.state.status === "RUNNING") {
         runner.queueState = "QUEUED";
       }
       runner.persist();
@@ -4184,7 +4651,7 @@ export class TaskRegistry {
       if (requiresPreflight) {
         const recoveryGeneration = runner.beginRecoveryValidation();
         if (recoveryGeneration !== null)
-          void this.validateRecoveredRunner(runner, recoveryGeneration);
+          this.trackRecovery(this.validateRecoveredRunner(runner, recoveryGeneration));
       } else if (this.waiting(runner)) {
         this.enqueue(runner);
       }
@@ -4207,8 +4674,28 @@ export class TaskRegistry {
     }
   }
 
+  private trackRecovery(flight: Promise<void>): void {
+    this.recoveryFlights.add(flight);
+    void flight.then(() => this.recoveryFlights.delete(flight), () => this.recoveryFlights.delete(flight));
+  }
+
   // 创建任务前确保本地库已有该单（task_session 外键约束；缺失时远程兜底拉取）。
-  async create(ticketKey: string): Promise<TaskRunner> {
+  async create(ticketKey: string, execution?: unknown): Promise<TaskRunner> {
+    if (this.closing) throw new TypedError("E_TASK_STATE", "宿主正在安全关闭，不能创建任务");
+    if (typeof ticketKey !== "string" || !ticketKey.trim() || ticketKey.length > 256) {
+      throw new TypedError("E_VALIDATION", "无效工单 key");
+    }
+    if (this.creatingTickets.has(ticketKey)) throw new TypedError("E_CONFLICT", "工单任务正在创建，请勿重复启动");
+    this.creatingTickets.add(ticketKey);
+    try {
+      return await this.createTask(ticketKey, execution);
+    } finally {
+      this.creatingTickets.delete(ticketKey);
+    }
+  }
+
+  private async createTask(ticketKey: string, execution?: unknown): Promise<TaskRunner> {
+    const executionOptions = parseTaskExecution(execution);
     assertLocalAgentSourcesCurrent(this.runnerDeps, { ticketKey });
     if (!this.deps.tickets.get(ticketKey)) {
       // REST 实例优先；没配时退到 Jira MCP 取单，避免"只配了 MCP 就无法开始分析"。
@@ -4220,6 +4707,7 @@ export class TaskRegistry {
         );
       }
       const t = await source.getIssue(ticketKey);
+      if (this.closing) throw new TypedError("E_TASK_STATE", "宿主正在关闭，任务未创建");
       this.deps.upsertTicket(t);
     }
     const existing = this.byTicket(ticketKey);
@@ -4233,11 +4721,19 @@ export class TaskRegistry {
     }
     if (existing?.isRunning)
       throw new TypedError("E_CONFLICT", "旧任务仍在等待节点结束: " + existing.state.id);
-    if (existing) this.runners.delete(existing.state.id);
     const state = createTask(ticketKey);
+    const automation = executionOptions.mode === "automatic" ? await captureTaskAutomation(
+      state.id,
+      executionOptions,
+      this.runnerDeps.sourceRepositories?.() ?? [],
+      this.runnerDeps.validationCommands?.() ?? [],
+    ) : undefined;
+    if (this.closing) throw new TypedError("E_TASK_STATE", "宿主正在关闭，任务未创建");
+    if (existing) this.runners.delete(existing.state.id);
     const providerProfileSnapshot = this.runnerDeps.providerProfile?.capture();
     const runner = new TaskRunner(this.runnerDeps, state, {
       queueState: "QUEUED",
+      ...(automation ? { automation } : {}),
       ...(providerProfileSnapshot ? { output: { providerProfileSnapshot } } : {}),
     });
     this.runners.set(state.id, runner);
@@ -4264,6 +4760,12 @@ export class TaskRegistry {
       this.deps.onEvent(TOPICS.taskProviderProfileBoundary, auditPayload);
     }
     runner.persist();
+    if (automation) {
+      this.deps.audit.append({
+        actor: "human", action: "automation.authorized", taskId: state.id,
+        payload: { authorizationId: automation.id, policyHash: approvalPayloadHash(automation.policy), expiresAt: automation.expiresAt },
+      });
+    }
     this.enqueue(runner);
     this.schedule();
     return runner;
@@ -4282,6 +4784,15 @@ export class TaskRegistry {
 
   list(): TaskRunner[] {
     return [...this.runners.values()];
+  }
+
+  /** Stop admission first, then wait for in-flight nodes before releasing ownership. */
+  async close(): Promise<void> {
+    this.closing = true;
+    if (this.lockPoll) clearTimeout(this.lockPoll);
+    await Promise.all([...this.recoveryFlights]);
+    await Promise.all([...this.runners.values()].map((runner) => runner.settleForShutdown()));
+    for (const id of this.heldLocks.keys()) this.releaseLock(id);
   }
 }
 
