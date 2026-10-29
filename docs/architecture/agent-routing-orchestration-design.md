@@ -7,6 +7,8 @@
 > 实现校准：当前 `AgentResult` 已包含报告级 `evidenceRefs`，`Hypothesis` 包含逐假设引用；`Suspect` 当前仅有 `evidence: string`，没有 `evidenceRefs`。本文其余更完整的上下文、案例库 RAG、仲裁和恢复能力属于目标设计，不能据此推断已落地。
 >
 > **平台边界（2026-10-28）**：[Workflow 全流程平台架构](workflow-platform-architecture.md)定义外层持久流程与 GUI/CLI/MCP 应用契约。本文 Supervisor/Orchestrator 只组织定位/诊断能力内部的专家协作，作为一个节点或受控子流程返回类型化结果；不再拥有外层任务相位、执行游标、批准或 Git/Jira 写入。Conversation 是可选入口，不是 Supervisor 或外层引擎。新模块不能通过扩展本文黑板/全局 switch 修改其他业务模块。
+>
+> **业务-Agent 协作补充（2026-10-29）**：采用 GUI/业务/Agent 三大职责与共享能力边界，详见[平台 §2.1](workflow-platform-architecture.md#21-三大职责与横切能力目标)。通用 AgentPort/AgentRun、持久输入请求及父子运行是**待补充目标**，不是当前全部具备的接口；草案和差距分别见平台 §4.5、§8.3，本文 §19 补充 Agent 扩展对象的区别。
 
 ---
 
@@ -751,3 +753,28 @@ Node Skill 状态使用 `level:id`，默认项记录精确 `{id, level}`，UI/IP
 - 严格 conversation runtime 仍仅允许其只读 Gateway，不因为任务 Skill 支持脚本而放开 Bash、Skill 或写工具。
 
 实现来源：[独立执行服务](../../packages/app-main/src/application-skill-execution.ts)、[AgentService](../../packages/app-main/src/agent-service.ts)、[Profile factory](../../packages/app-main/src/application-skill-provider.ts)、[Workflow Gateway](../../packages/app-main/src/workflow-gateway-runtime.ts)。真实账号与平台验收仍按[验证基线](../quality/application-skill-runtime-validation.md)单独记录。
+
+## 19. 通用 Agent 协作与扩展对象（需要补充）
+
+**本节是目标设计，不修改现有 Agent/Skill manifest，也不新增可运行的 IPC/CLI 操作。** 当前业务专用 `AgentExecutionService` 可继续使用；其通用化应通过适配器保留旧 TaskRunner 的事件、结果校验和权限行为，不能将“支持 Agent Registry”当作已经具备通用 AgentRun。
+
+### 19.1 Agent、Skill 与 Runtime 分开管理
+
+| 对象 | 职责与来源 | 当前基础 | 需要补充 |
+| --- | --- | --- | --- |
+| AgentDefinition / 专家 Agent | 定义目标、指令、输入输出、模型和允许能力，可内置或导入；运行时有自己的任务上下文和结果 | 已有 AgentDescriptor、声明式导入、Registry/Router 与受信宿主插件入口 | 通用输入输出 Schema/version、可选能力契约、父子 run 关联及定义升级/在途运行兼容规则 |
+| 外部 Agent Runtime Adapter | 把外部 CLI、SDK、MCP 或远程 Agent 的实际协议适配为受控执行；接入方式本身不证明具备独立 Agent 能力 | 已有 Codex/Claude Runtime 与可选能力字段 | 外部实现的协议版本、事件/输入/取消/恢复能力核实、失败语义、进程/网络/文件隔离和专项验收 |
+| Skill Package | SKILL.md、资料和可选声明脚本，是 Agent 可用的能力资源，不是自动拥有自主控制权的子 Agent | 已有完整导入、快照、Trust、环境和 Runner；内置与导入包共享执行契约 | 继续按支持矩阵扩展，不把未支持脚本/依赖静默转换为 shell 命令，也不将包声明当作运行授权 |
+| Model / Tool Adapter | Model 提供推理或后端执行；Tool 提供被授权的可调用能力，可能由本地或远端服务实际执行 | 已有 Model Transport/SDK 分离与 Workflow Gateway | 在通用 AgentRun 中稳定映射能力、限制、回执和外部副作用，不让 SDK 会话状态取代业务状态 |
+
+来源统一是指通过同一注册、发现与受控调用边界使用，不表示内置和外部包自动获得相同信任，也不表示导入任意代码即可在宿主执行。`registerPlugin()` 当前是 trusted-host 入口，不是 renderer 任意安装插件的许可。
+
+### 19.2 调度、双向通信与返回条件
+
+主 Agent 优先采用 manager 方式调用 ANR/Crash 等专家并汇总；handoff 仅在明确需要转移一次智能任务的控制权时使用，不能转移 Jira 流程或审批所有权。父子上下文、允许工具与预算应继承后收窄；最大深度/并发、循环检测、部分失败和父取消传播需要统一 AgentRun 级契约与测试，不能只依赖提示词约定。
+
+业务可以在不同步骤多次调用 Agent，也可回应其 needs_input/needs_permission；必须用 commandId、agentRunId、输入请求 ID 和 revision 关联，而不是修改模型正在读取的共享对象。start/get/events/provideInput/cancel 的目标协议见[平台 §4.5](workflow-platform-architecture.md#45-业务与-agent-的通信待补充契约草案)。
+
+后端不能 steer/resume 时，明确返回能力不支持或约定安全边界，不伪造即时打断、实时进度或继续成功。当前 Codex Runtime 的 `steer: false`、独立 Skill run 无 resume 都属于实际限制；将来引入可选能力不能默认改写旧运行语义。
+
+Agent 交回结构化结论、证据、产物、限制和已确认工具回执；业务决定验证、审批、下一步骤和交付完成。子 Agent 的成功、模型 final prose 或工具已完成都不直接意味着工单完成。各项待补充范围、优先顺序和验收条件以[平台 §8.3](workflow-platform-architecture.md#83-三层协作需要补充的内容)为准。

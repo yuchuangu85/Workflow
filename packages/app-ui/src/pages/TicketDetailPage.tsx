@@ -7,6 +7,7 @@ import type { TicketDetail } from "../types";
 import { DuplicatePanel } from "../components/DuplicatePanel";
 import { RichText } from "../components/RichText";
 import { StatusBadge } from "../components/StatusBadge";
+import { TaskExecutionDialog } from "../components/TaskExecutionDialog";
 import { useTranslation } from "react-i18next";
 
 interface Props {
@@ -40,6 +41,7 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
   const [showDup, setShowDup] = useState(false);
   const [taskAction, setTaskAction] = useState<"create" | "retry" | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [showAutomatic, setShowAutomatic] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -259,6 +261,9 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
               >
                 {taskAction === "create" ? t("启动中…") : mainButton}
               </button>
+              <button disabled={taskAction !== null} onClick={() => setShowAutomatic(true)}>
+                {t("execution.automaticAction")}
+              </button>
             </>
           )}
           <p style={{ color: "#888", fontSize: 12 }}>状态驱动按钮与时间线缩略见流程页（S17）。</p>
@@ -272,6 +277,11 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
           baseKey={ticketKey}
           onClose={() => setShowDup(false)}
         />
+      )}
+      {showAutomatic && (
+        <TaskExecutionDialog key={ticketKey} bridge={bridge} ticketKey={ticketKey}
+          onClose={() => setShowAutomatic(false)}
+          onStarted={(taskId) => { setShowAutomatic(false); onOpenFlow(taskId); }} />
       )}
     </section>
   );

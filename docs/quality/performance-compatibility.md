@@ -2,7 +2,7 @@
 
 > 定义客户端支持的环境矩阵（OS/运行时/git/Jira/MCP 协议/LLM）与可量化的性能预算，含测量方法与 CI 基准门禁。
 >
-> 状态：目标矩阵 v1 / 未完成全矩阵验证；已新增 Node core 性能基准 gate。关联：development-plan S22、P1-9 资源预算、日志分册 §8.1 指标。
+> 状态：目标矩阵 v1 / 未完成全矩阵验证；已新增 Node core 性能基准 gate。关联：[开发依赖与验收 S22](../architecture/development-dependency-diagram.md)、P1-9 资源预算、日志分册 §8.1 指标。
 >
 > 验证边界（2026-09-16）：以下“支持范围”不是远端认证声明。P1-05 已有本地 transport/连接/安全/配额自动化覆盖；`benchmarks/performance` 已在 Ubuntu CI 对 Node core workload 执行 baseline/absolute-budget gate，但它不测 Electron UI、安装包、三平台、真实远端 MCP 或真实 Jira/LLM。对应验收项继续表述为 planned / 未验证。
 

@@ -281,9 +281,9 @@ export class ApplicationSkillImporter {
         warnings.push(
           "No executable Tool is available; skill.json must explicitly declare compatible tools. No commands were generated.",
         );
-      if (entry.tools.some((tool) => !tool.entry.endsWith(".py")))
+      if (entry.tools.length > 0)
         warnings.push(
-          "Only Python Tool execution is currently supported; other script languages require an adapter.",
+          "Python, Node and Shell adapters require explicitly declared tools, configured interpreters and prepared environments. Python dependencies use offline pinned requirements; Node tools with external dependencies are unsupported. Shell and container execution are unavailable on Windows; containers currently support Python only. Trusted-local execution runs trusted local code without OS-enforced file or network isolation. Adapter availability does not establish account, installer or cross-platform acceptance.",
         );
       if (fs.existsSync(path.join(staging, packageName, "requirements.txt")))
         warnings.push(

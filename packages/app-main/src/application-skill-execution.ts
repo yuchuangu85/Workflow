@@ -41,6 +41,7 @@ export interface ApplicationSkillExecutionOptions {
   importer: { import(input: ImportApplicationSkillDto): ImportedApplicationSkillDto };
   invoke(input: ApplicationSkillInvocationInput): Promise<ApplicationSkillInvocationResultDto>;
   maxConcurrent?: number;
+  settlementTimeoutMs?: number;
   artifactsRoot?: string;
   invocationCapabilities?(skillId: string): readonly ApplicationSkillCapability[];
   providers?(): ApplicationSkillProviderListDto;
@@ -121,11 +122,15 @@ export class ApplicationSkillExecutionService {
   private readonly commands = new Map<string, string>();
   private readonly pending = new Map<string, PendingRun>();
   private readonly maxConcurrent: number;
+  private readonly settlementTimeoutMs: number;
   private running = 0;
   private closing = false;
 
   constructor(private readonly options: ApplicationSkillExecutionOptions) {
     this.maxConcurrent = options.maxConcurrent ?? 4;
+    this.settlementTimeoutMs = options.settlementTimeoutMs ?? 5_000;
+    if (!Number.isSafeInteger(this.settlementTimeoutMs) || this.settlementTimeoutMs < 1)
+      throw new TypedError("E_VALIDATION", "Skill 终止结算期限无效");
     if (
       !Number.isInteger(this.maxConcurrent) ||
       this.maxConcurrent < 1 ||
@@ -281,8 +286,9 @@ export class ApplicationSkillExecutionService {
     if (TERMINAL.has(stored.run.status)) return this.get(id);
     const pending = this.pending.get(id);
     pending?.controller.abort();
-    if (pending?.flight) await pending.flight;
-    else {
+    if (pending?.flight) {
+      if (!(await this.awaitSettlement(pending.flight))) this.terminationUnconfirmed(stored);
+    } else {
       try {
         this.transition(stored, "cancelled");
       } catch {
@@ -309,8 +315,41 @@ export class ApplicationSkillExecutionService {
       pending.controller.abort();
       if (pending.flight) flights.push(pending.flight);
     }
-    await Promise.allSettled(flights);
+    if (!(await this.awaitSettlement(Promise.allSettled(flights)))) {
+      for (const [id, pending] of this.pending)
+        if (pending.flight) this.terminationUnconfirmed(this.stored(id));
+    }
     this.pending.clear();
+  }
+
+  private async awaitSettlement(flight: Promise<unknown>): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        flight.then(
+          () => true,
+          () => true,
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), this.settlementTimeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private terminationUnconfirmed(stored: StoredRun): void {
+    this.closing = true;
+    stored.run.error = {
+      code: "E_SKILL_TOOL_TERMINATION_UNCONFIRMED",
+      message: "无法确认运行已终止；保留现有回执，禁止自动重放，请检查宿主诊断",
+    };
+    try {
+      this.transition(stored, "interrupted");
+    } catch {
+      this.persistenceFailure(stored);
+    }
   }
 
   private accept(
@@ -486,6 +525,15 @@ export class ApplicationSkillExecutionService {
         this.transition(stored, "completed");
       }
     } catch (error) {
+      if (
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        error.code === "E_SKILL_TOOL_TERMINATION_UNCONFIRMED"
+      ) {
+        this.terminationUnconfirmed(stored);
+        return;
+      }
       if (TERMINAL.has(run.status)) return;
       if (pending.controller.signal.aborted) this.transition(stored, "cancelled");
       else {

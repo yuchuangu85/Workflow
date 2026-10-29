@@ -3,7 +3,7 @@
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-09-17
+- Last refreshed: 2026-10-28
 - Primary product surfaces: Electron desktop application; shared React Web renderer
 - Evidence reviewed: `docs/design/ui-design.md`, `packages/app-ui/src/App.tsx`, all files under `packages/app-ui/src/components` and `packages/app-ui/src/pages`
 
@@ -51,7 +51,10 @@
 
 - Existing components to reuse: AppLayout, GlobalSearch, StatusBadge, FilterPanel, DuplicatePanel
 - New/changed components: CSS token layer, macOS toolbar/sidebar, grouped tables, sheets/dialogs, empty states
+- Task execution: reuse the ticket detail/list and flow screens. Manual execution remains the default; a per-task authorization sheet selects automatic execution, repository, isolated branch, exact file/directory scopes, log handling, confidence threshold, expiry, and separate commit/push/Jira grants. Never remember or silently reuse write grants for another task.
+- Log acquisition: preserve the N2 node identity and standalone manual attachment controls. The flow shows the log Agent's running, downloading, completed, cancelled or manual-required state with a compact unframed status band. Confirming retained private artifacts and explicitly retrying the Agent are distinct actions; a retry returns to download consent rather than starting hidden I/O.
 - Variants and states: default, hover, active, focus-visible, disabled, primary, destructive, success/warning/error
+- Agent collaboration: the Agent screen reuses compact cards and tables for durable runs, structured results, artifacts and pending interactions. JSON input submission and explicit permission approval/refusal are separate actions; the host verifies schema, revision and human authority. Interrupted runs are not presented as resumed, and private host paths are redacted in displayed diagnostics.
 - Token/component ownership: `packages/app-ui/src/styles.css`; structural hooks live with React components
 
 ## Accessibility
@@ -76,6 +79,7 @@
 - Success: restrained green confirmation surface
 - Disabled: lower contrast without removing labels
 - Offline/slow network: show stale/error state rather than silently replacing data
+- Automatic tasks: show execution mode, authorization expiry, current gate and any handoff reason in the existing flow. Missing authority, low confidence, oversized attachments and unsupported Jira fields retain the human gate. Takeover revokes further automatic decisions and pauses at the next safe boundary. Failed tasks and application restarts require manual continuation; retries do not renew automatic authority.
 
 ## Content voice
 

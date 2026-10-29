@@ -1,4 +1,6 @@
 import Ajv from "ajv";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { AGENT_RUN_OPERATION_SCHEMAS } from "./agent-run-ipc";
 import { runWithAuditActor, type AuditWriter, type ExternalAuditActor } from "@jira/core-storage";
 import {
   assertIpcPayloadSchema,
@@ -19,6 +21,13 @@ export const EXTERNAL_GRANTS = [
   "maintenance",
 ] as const;
 export type ExternalGrant = (typeof EXTERNAL_GRANTS)[number];
+export interface ExternalOperationAuthority { actor: ExternalAuditActor; grants: readonly ExternalGrant[] }
+const externalOperationAuthority = new AsyncLocalStorage<ExternalOperationAuthority>();
+/** Available only within a trusted Registry.call; payload cannot set this authority. */
+export function currentExternalOperationAuthority(): ExternalOperationAuthority | undefined {
+  const authority = externalOperationAuthority.getStore();
+  return authority && { actor: authority.actor, grants: [...authority.grants] };
+}
 type Schema = Record<string, unknown>;
 export interface ExternalOperation extends ExternalMcpTool {
   grant: ExternalGrant;
@@ -46,6 +55,7 @@ const skillInvocation = {
 };
 const skillRun = object({ id: skillIdentifier }, ["id"]);
 const schemas: Record<string, Schema> = {
+  ...AGENT_RUN_OPERATION_SCHEMAS,
   "applicationSkill.list": object(),
   "applicationSkill.listProviders": object(),
   "applicationSkill.saveProvider": {
@@ -176,6 +186,12 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "read",
     operations: [
+      ["agentRun.catalog", "Read host-registered Agent adapter versions, schemas and proven capabilities."],
+      ["agentRun.list", "List the current principal's durable Agent runs without executing them."],
+      ["agentRun.get", "Read one authorized Agent run and terminal result; never replay execution."],
+      ["agentRun.events", "Read durable Agent run events after a cursor."],
+      ["agentRun.interactions", "Read pending Agent input and permission interactions."],
+      ["agentRun.readArtifact", "Read a bounded, authorized Agent artifact by opaque run-bound identity."],
       ["task.list", "List live and persisted workflow tasks."],
       ["task.get", "Get task state, pending approval, automation and recovery status."],
       [
@@ -246,6 +262,9 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "control",
     operations: [
+      ["agentRun.start", "Accept a versioned Agent command under host authorization and durable deduplication."],
+      ["agentRun.cancel", "Cancel one owned Agent run and wait for bounded settlement."],
+      ["agentRun.provideInput", "Respond to ordinary Agent input; this operation never grants permission approval."],
       [
         "task.create",
         "Create a workflow task. Default manual; automatic execution also requires the automatic grant and an exact per-task policy.",
@@ -293,6 +312,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "approve",
     operations: [
+      ["agentRun.respondPermission", "Respond to an exact Agent permission request; human-only decisions still require independent host attestation."],
       [
         "task.approve",
         "Decide one exact pending task approval using its approvalId. Node-specific payloads and all existing gates remain mandatory.",
@@ -482,7 +502,8 @@ export class ExternalOperationRegistry implements IpcMainHandlePort {
       payload: auditPayload,
     });
     try {
-      const result = await runWithAuditActor(actor, () => handler(undefined, input));
+      const result = await externalOperationAuthority.run({ actor, grants: [...grants] as ExternalGrant[] },
+        () => runWithAuditActor(actor, () => handler(undefined, input)));
       assertJsonSize(result, MAX_IPC_RESPONSE_BYTES, "外部响应");
       this.audit?.append({
         actor,

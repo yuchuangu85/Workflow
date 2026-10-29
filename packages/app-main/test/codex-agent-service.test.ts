@@ -2,8 +2,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
-import { AgentRuntimeRegistry, type AgentRuntimeProvider } from "@jira/agent-runtime";
+import { AgentRuntimeRegistry, loadDeclarative, type AgentRuntimeProvider } from "@jira/agent-runtime";
 import { AgentService } from "../src/agent-service";
+import { runtimeInvocationIdentity } from "../src/agent-runtime-checkpoint";
 
 function service(registry: AgentRuntimeRegistry): AgentService {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-codex-agent-service-"));
@@ -116,13 +117,16 @@ describe("AgentService Codex Runtime integration", () => {
     const agents = service(registry);
     agents.save(manifest);
 
-    await agents.analyze(
-      {
+    const input = {
         taskId: "task-resume",
         ticket: { key: "MX-2", title: "ANR" },
         evidence: { summary: "resume", keywords: ["ANR"] },
-        runtimeRecovery: { runId: "persisted-run", threadId: "persisted-thread", resumable: true },
-      },
+        runtimeExecutionId: "execution-resume",
+    };
+    const invocation = runtimeInvocationIdentity(input, loadDeclarative(manifest).descriptor, "codex-test");
+    await agents.analyze(
+      { ...input, runtimeRecoveries: [{ runId: "persisted-run", threadId: "persisted-thread",
+        taskId: input.taskId, status: "failed", invocation }] },
       [manifest.id],
     );
     expect(resume).toHaveBeenCalledWith(expect.objectContaining({ runId: "persisted-run", threadId: "persisted-thread" }), "persisted-thread");

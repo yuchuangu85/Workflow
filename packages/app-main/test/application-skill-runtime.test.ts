@@ -31,6 +31,7 @@ function fakePython(directory: string, name = "python"): string {
 
 interface FixtureOptions {
   failPip?: boolean;
+  onCommand?: (command: string, args: string[]) => void;
 }
 
 function fixture(options: FixtureOptions = {}) {
@@ -60,6 +61,7 @@ function fixture(options: FixtureOptions = {}) {
   const calls: Array<{ command: string; args: string[] }> = [];
   const runner: ApplicationSkillCommandRunner = (command, args) => {
     calls.push({ command, args: [...args] });
+    options.onCommand?.(command, args);
     if (args.join(" ") === "--version") return { status: 0, stdout: "Python 3.12.4\n", stderr: "" };
     if (args.join(" ") === "-m venv --help") return { status: 0, stdout: "venv help\n", stderr: "" };
     if (args[0] === "-m" && args[1] === "venv") {
@@ -104,6 +106,113 @@ const skillId = "workspace/log-analysis";
 const capabilities = ["python"] as const;
 
 describe("ApplicationSkillRuntimeService", () => {
+  it("invalidates the Grant and prepared environment when Python changes at the same path", () => {
+    const setup = fixture();
+    setup.service.grant({ skillId, capabilities });
+    const environment = setup.service.prepareEnvironment({ skillId });
+    const originalGrant = fs.readFileSync(setup.grants, "utf8");
+
+    fs.writeFileSync(setup.interpreter, "#!/bin/sh\n# replaced Python, same version\nexit 0\n");
+
+    expect(setup.service.review({ skillId, capabilities })).toMatchObject({
+      trustStatus: "invalid",
+      invalidReasons: expect.arrayContaining(["interpreter_changed"]),
+    });
+    expect(() => setup.service.preparedExecution({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_GRANT_INVALID" }),
+    );
+    expect(() => setup.service.prepareEnvironment({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_GRANT_INVALID" }),
+    );
+    expect(fs.readFileSync(setup.grants, "utf8")).toBe(originalGrant);
+    setup.service.grant({ skillId, capabilities });
+    expect(() => setup.service.preparedExecution({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_ENVIRONMENT_REQUIRED" }),
+    );
+    expect(setup.service.prepareEnvironment({ skillId })).toMatchObject({ cached: false });
+    expect(setup.service.prepareEnvironment({ skillId }).key).not.toBe(environment.key);
+  });
+
+  it("invalidates identical-content Python replacement by stable file identity", () => {
+    const setup = fixture();
+    setup.service.grant({ skillId, capabilities });
+    const replacement = fakePython(setup.directory, "replacement");
+    fs.renameSync(replacement, setup.interpreter);
+    expect(setup.service.review({ skillId, capabilities })).toMatchObject({
+      trustStatus: "invalid",
+      invalidReasons: expect.arrayContaining(["interpreter_changed"]),
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("invalidates Python path and symlink changes without renewing trust", () => {
+    const setup = fixture();
+    const configured = setup.store.list()[0]!;
+    const original = {
+      id: configured.id, path: configured.path, scope: configured.scope, enabled: configured.enabled,
+      priority: configured.priority, trustLevel: configured.trustLevel, runtime: configured.runtime,
+    };
+    setup.service.grant({ skillId, capabilities });
+    const alternate = fakePython(setup.directory, "alternate-python");
+    setup.store.save({ ...original, runtime: { ...original.runtime, python: alternate } });
+    expect(setup.service.review({ skillId, capabilities })).toMatchObject({
+      trustStatus: "invalid",
+      invalidReasons: expect.arrayContaining(["interpreter_changed"]),
+    });
+    setup.store.save(original);
+    fs.unlinkSync(setup.interpreter);
+    fs.symlinkSync(alternate, setup.interpreter);
+    expect(setup.service.review({ skillId, capabilities })).toMatchObject({
+      trustStatus: "invalid",
+      invalidReasons: expect.arrayContaining(["interpreter_changed"]),
+    });
+    expect(() => setup.service.preparedExecution({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_GRANT_INVALID" }),
+    );
+  });
+
+  it.each(["probe", "venv", "pip"])("does not publish a ready environment if Python drifts during %s", (phase) => {
+    const setup = fixture({
+      onCommand: (_command, args) => {
+        if ((phase === "probe" && args[0] === "--version") ||
+            (phase === "venv" && args[1] === "venv" && args[2] !== "--help") ||
+            (phase === "pip" && args.includes("pip"))) {
+          fs.writeFileSync(setup.interpreter, `#!/bin/sh\n# drift during ${phase}\nexit 0\n`);
+        }
+      },
+    });
+    setup.service.grant({ skillId, capabilities });
+    expect(() => setup.service.prepareEnvironment({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_GRANT_INVALID" }),
+    );
+    const published = fs.existsSync(setup.environments)
+      ? fs.readdirSync(setup.environments).filter((entry) => !entry.startsWith("."))
+      : [];
+    expect(published).toEqual([]);
+    expect(setup.service.review({ skillId, capabilities }).trustStatus).toBe("invalid");
+  });
+
+  it("rechecks Python identity after execution-time probes and rejects a replaced venv interpreter", () => {
+    let drift = false;
+    const setup = fixture({ onCommand: (_command, args) => {
+      if (drift && args[0] === "--version") {
+        fs.writeFileSync(setup.interpreter, "#!/bin/sh\n# execution-time drift\nexit 0\n");
+      }
+    } });
+    setup.service.grant({ skillId, capabilities });
+    setup.service.prepareEnvironment({ skillId });
+    const binding = setup.service.preparedExecution({ skillId });
+    if (binding.runtime !== "python" || binding.backend !== "trusted-local") throw new Error("expected Python");
+    fs.writeFileSync(binding.python, "#!/bin/sh\n# replaced environment interpreter\nexit 0\n");
+    expect(() => setup.service.preparedExecution({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_ENVIRONMENT_REQUIRED" }),
+    );
+    setup.service.prepareEnvironment({ skillId });
+    drift = true;
+    expect(() => setup.service.preparedExecution({ skillId })).toThrow(
+      expect.objectContaining({ code: "E_SKILL_GRANT_INVALID" }),
+    );
+  });
+
   it("将 Grant 绑定实际 Root、Bundle、能力和 Runtime，并在关键输入变化后 fail closed", () => {
     const setup = fixture();
 

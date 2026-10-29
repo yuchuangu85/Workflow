@@ -2,7 +2,7 @@
 
 > 定义三大质量指标的量化评测：路由准确率、幻觉率（evidenceRefs 真实性）、仲裁一致性；以及评测集三层结构、执行流程、CI 门禁阈值与数据治理。评测离线可重复，与内置 Agent match 规则（P2-10）共用样本。
 >
-> 状态：本地确定性评测已实现；真实 Provider / Hosted 发布证据仍为 planned / 未实现　关联：Agent 分册 §5/§6.3/§9、builtin-agents-prompts.md、development-plan S21
+> 状态：本地确定性评测已实现；真实 Provider / Hosted 发布证据仍为 planned / 未实现　关联：Agent 分册 §5/§6.3/§9、builtin-agents-prompts.md、[开发依赖与验收 S21](../architecture/development-dependency-diagram.md)
 >
 > 当前仓库包含版本化 L1/L2/L3 fixture、`scripts/eval-run.sh` 四套件 CLI、JSON/HTML 报告、历史趋势和 CI gate。内置 fixture 证明的是评测管线与确定性门禁，不替代真实 Provider、线上样本或 Hosted CI 资格。
 

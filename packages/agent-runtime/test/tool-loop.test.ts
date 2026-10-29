@@ -43,6 +43,26 @@ function executor(
 }
 
 describe("provider-neutral Tool Loop", () => {
+  it("persists unknown script termination as interrupted and never automatically retries or continues the model", async () => {
+    const events: ToolLoopEvent[] = [];
+    const privateEvents: ToolLoopPrivateEvent[] = [];
+    const failure = Object.assign(new Error("termination unconfirmed"), { code: "E_SKILL_TOOL_TERMINATION_UNCONFIRMED" });
+    let calls = 0;
+    await expect(runToolLoop({
+      runId: "unknown-termination",
+      provider: { nextTurn: async () => {
+        calls++;
+        return { assistantText: "run", toolCalls: [call("unknown-call", "run_skill_script")], finishReason: "tool_calls" };
+      } },
+      executor: { describeCall: () => ({ kind: "script", idempotent: true }), execute: async () => { throw failure; } },
+      persistence: { append: async (event, privateEvent) => { events.push(event); if (privateEvent) privateEvents.push(privateEvent); } },
+    })).rejects.toBe(failure);
+    expect(calls).toBe(1);
+    expect(events.at(-1)).toMatchObject({ type: "tool-call", status: "interrupted", idempotent: false, pendingAction: "abandon" });
+    const recovery = recoverToolLoop({ runId: "unknown-termination", events, privateEvents });
+    expect(recovery.pendingTurn?.calls[0]).toMatchObject({ idempotent: false, status: "interrupted" });
+  });
+
   it("keeps call IDs exact and persists a turn and its result before the next provider turn", async () => {
     const events: ToolLoopEvent[] = [];
     const observedEventCounts: number[] = [];

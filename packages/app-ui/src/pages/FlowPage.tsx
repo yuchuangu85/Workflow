@@ -1,11 +1,13 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import type { TaskAutomationView } from "@jira/shared-ipc";
 import type { IpcBridge, TaskRecordView, TaskTimelinePage } from "../bridge";
 import { useTranslation } from "react-i18next";
 import { appApi, reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import type { BadgeTone } from "../components/StatusBadge";
 import { RichText } from "../components/RichText";
 import { looksLikeHtml } from "../rich-text";
 import { toolLoopStatusBadge } from "../task-status";
@@ -49,6 +51,15 @@ const NODE_TONES: Record<NodeState, string> = {
   failed: "red",
   paused: "yellow",
   aborted: "red",
+};
+
+const AUTOMATION_STATES: Record<TaskAutomationView["state"], BadgeTone> = {
+  running: "blue",
+  "waiting-human": "orange",
+  "taken-over": "gray",
+  expired: "yellow",
+  completed: "green",
+  failed: "red",
 };
 
 const AGENT_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/i;
@@ -152,6 +163,36 @@ function InspectorValue({ value, path, bridge }: { value: unknown; path: string;
   return <span className="inspector-text">{String(value)}</span>;
 }
 
+function LogAgentFeedback({ output }: { output: TaskView["output"] }): JSX.Element | null {
+  const { t } = useTranslation();
+  const agent = output.logAgent;
+  if (!isRecord(agent) || agent.agentId !== "log-download-agent") return null;
+  const status = agent.status;
+  if (
+    status !== "running" &&
+    status !== "downloading" &&
+    status !== "completed" &&
+    status !== "manual_required" &&
+    status !== "cancelled"
+  ) {
+    return null;
+  }
+  const tone = status === "cancelled" ? "gray" : status === "completed" ? "green" : status === "manual_required" ? "orange" : "blue";
+
+  return (
+    <section className="flow-log-agent" role="status" aria-label={t("flow.logAgent.title")}>
+      <strong>{t("flow.logAgent.title")}</strong>
+      <StatusBadge text={t(`flow.logAgent.status.${status}`)} tone={tone} />
+      {typeof agent.attachmentCount === "number" && Number.isSafeInteger(agent.attachmentCount) && agent.attachmentCount >= 0 && (
+        <span>{t("flow.logAgent.attachmentCount", { count: agent.attachmentCount })}</span>
+      )}
+      {typeof agent.reason === "string" && agent.reason && (
+        <p className="flow-log-agent-reason">{t("flow.logAgent.reason", { reason: agent.reason })}</p>
+      )}
+    </section>
+  );
+}
+
 export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props): JSX.Element {
   const { t } = useTranslation();
   const tasks = useMemo(() => taskApi(bridge), [bridge]);
@@ -168,6 +209,8 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const [exportResult, setExportResult] = useState("");
   const [exportedReportPath, setExportedReportPath] = useState("");
   const [copied, setCopied] = useState(false);
+  const [takingOver, setTakingOver] = useState(false);
+  const takeoverPending = useRef(false);
   /** Highest durable audit_event.id already merged into the record stream. */
   const timelineCursor = useRef(0);
 
@@ -316,6 +359,8 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const flowStatusTone =
     isQueued ? "purple" : view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue";
   const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
+  const automation = view.output.automation;
+  const policy = automation?.policy;
   const taskRecoveryState = recoveryState(view.output);
   const toolLoopStatus = toolLoopStatusBadge(view.output);
   const recoveryActionsBlocked = taskRecoveryState !== null;
@@ -333,6 +378,18 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     typeof (view.pending.payload as { title?: unknown }).title === "string"
       ? String((view.pending.payload as { title: string }).title)
       : view.pending?.gate;
+
+  const takeOver = async (): Promise<void> => {
+    if (takeoverPending.current) return;
+    takeoverPending.current = true;
+    setTakingOver(true);
+    try {
+      await runTaskAction(() => tasks.takeOver(taskId));
+    } finally {
+      takeoverPending.current = false;
+      setTakingOver(false);
+    }
+  };
 
   const doExport = async (): Promise<void> => {
     try {
@@ -435,6 +492,39 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         </span>
       </div>
       {error && <p className="error-message">{error}</p>}
+      <section className="task-automation" aria-label={t("execution.mode")}>
+        <div className="task-automation-heading">
+          <strong>{t("execution.mode")}</strong>
+          <StatusBadge text={t(automation?.mode === "automatic" ? "execution.automatic" : "execution.manual")} tone={automation?.mode === "automatic" ? "blue" : "gray"} />
+          {automation && <StatusBadge text={t(`execution.state.${automation.state}`)} tone={AUTOMATION_STATES[automation.state]} />}
+          {view.pending && <span>{t("execution.gate")}: {view.pending.gate}</span>}
+          {view.live && !taskFinished && !recoveryActionsBlocked && automation?.mode === "automatic" &&
+            (automation.state === "running" || automation.state === "waiting-human") && (
+            <button disabled={takingOver} onClick={() => void takeOver()}>
+              {t(takingOver ? "execution.takingOver" : "execution.takeOver")}
+            </button>
+          )}
+        </div>
+        {automation?.expiresAt && <p>{t("execution.expiresAt")}: <time dateTime={automation.expiresAt}>{automation.expiresAt}</time></p>}
+        {automation?.reason && <p role="status">{t("execution.handoffReason")}: {automation.reason}</p>}
+        {policy && <dl className="task-automation-policy">
+          <dt>{t("execution.repository")}</dt><dd>{policy.repositoryId}</dd>
+          <dt>{t("execution.branch")}</dt><dd><code>{policy.branch}</code></dd>
+          <dt>{t("execution.scope")}</dt><dd>{policy.allowedPaths.map((path) => <code className="task-automation-path" key={path}>{path}</code>)}</dd>
+          <dt>{t("execution.logMode")}</dt><dd>{t(policy.logMode === "download" ? "execution.download" : "execution.skip")}</dd>
+          <dt>{t("execution.confidence")}</dt><dd>{policy.minConfidence}</dd>
+          <dt>{t("execution.duration")}</dt><dd>{policy.maxDurationMinutes}</dd>
+          <dt>{t("execution.allowCommit")}</dt><dd>{t(policy.allowCommit ? "execution.granted" : "execution.notGranted")}</dd>
+          <dt>{t("execution.allowPush")}</dt><dd>{t(policy.allowPush ? "execution.granted" : "execution.notGranted")}{policy.allowPush && policy.remoteUrl ? ` (${policy.remoteUrl})` : ""}</dd>
+          <dt>{t("execution.allowJira")}</dt><dd>{policy.jira ? <>
+            {t("execution.transitionId")}: {policy.jira.transitionId}
+            {policy.jira.resolution && <div>{t("execution.resolution")}: {policy.jira.resolution}</div>}
+            {policy.jira.comment && <div>{t("execution.comment")}: {policy.jira.comment}</div>}
+            {policy.jira.fixVersions?.length ? <div>{t("execution.fixVersions")}: {policy.jira.fixVersions.join(", ")}</div> : null}
+          </> : t("execution.notGranted")}</dd>
+        </dl>}
+      </section>
+      <LogAgentFeedback output={view.output} />
       {taskRecoveryState === "checking" && (
         <p role="status" className="muted">
           正在核对任务恢复状态，暂不可继续或审批
@@ -885,6 +975,7 @@ function FlowConfirmationCard(props: {
   onDone: () => void;
   onConfigureSources?: () => void;
 }): JSX.Element {
+  const { t } = useTranslation();
   const tasks = taskApi(props.bridge);
   const p = props.pending.payload as {
     title?: string;
@@ -893,6 +984,8 @@ function FlowConfirmationCard(props: {
     prefill?: { targetStatus?: string; resolution?: string; comment?: string };
     reason?: string;
     downloadDir?: string;
+    agentDownloaded?: boolean;
+    agentRetry?: boolean;
     plan?: string;
     revision?: number;
     conversation?: Array<{ role?: string; content?: string; revision?: number }>;
@@ -917,6 +1010,7 @@ function FlowConfirmationCard(props: {
     route?: { agents?: string[]; basis?: string };
     [k: string]: unknown;
   };
+  const agentDownloaded = p.agentDownloaded === true;
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
   const prefillTransitionId =
     p.transitions?.find((t) => t.name === p.prefill?.targetStatus)?.id ?? "";
@@ -1065,19 +1159,30 @@ function FlowConfirmationCard(props: {
           </div>
         ) : props.pending.gate === "LOG_DOWNLOAD" ? (
           <div>
-            <p>{p.reason ?? "未检测到可分析日志。"}</p>
-            <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
-            {p.downloadDir && (
-              <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
+            {agentDownloaded ? (
+              <>
+                {p.reason && <p>{p.reason}</p>}
+                <p className="muted">{t("flow.logAgent.privateArtifactsReady")}</p>
+              </>
+            ) : (
+              <>
+                <p>{p.reason ?? "未检测到可分析日志。"}</p>
+                <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
+                {p.downloadDir && (
+                  <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
+                )}
+              </>
             )}
             <LogDownloadSources
               bridge={props.bridge}
               sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
               attachmentScanWarning={p.attachmentScanWarning}
             />
-            <p style={{ color: "#666", fontSize: 12 }}>
-              系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
-            </p>
+            {!agentDownloaded && (
+              <p style={{ color: "#666", fontSize: 12 }}>
+                系统会校验目录中是否存在 .log、.txt 或 .gz 文件；未下载日志时可明确选择无需日志继续。
+              </p>
+            )}
           </div>
         ) : props.pending.gate === "ROUTE_CONFIRM" ? (
           <div>
@@ -1306,12 +1411,21 @@ function FlowConfirmationCard(props: {
             </>
           ) : props.pending.gate === "LOG_DOWNLOAD" ? (
             <>
+              {p.agentRetry === true && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void decide("approve", { mode: "retry" })}
+                >
+                  {t("flow.logAgent.retry")}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "manual" })}
               >
-                已处理，继续下一步
+                {agentDownloaded ? t("flow.logAgent.useDownloadedLogs") : "已处理，继续下一步"}
               </button>
               <button
                 type="button"

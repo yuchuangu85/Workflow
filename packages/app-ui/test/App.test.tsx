@@ -26,7 +26,7 @@ describe("App 壳（S15/S16）", () => {
   it("从侧边栏进入设置，并在通用页面展示外观设置", async () => {
     render(<App />);
     await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: /设置/ }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /设置/ })); });
     expect(screen.getByRole("heading", { name: "设置" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /外观/ })).toBeNull();
@@ -141,7 +141,7 @@ describe("App 壳（S15/S16）", () => {
     render(<App />);
     // 工单列表常驻挂载，先等它的 jiraMcp.getConfig 落地，避免后续断言期间发生游离的状态更新。
     await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: /设置/ }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /设置/ })); });
     fireEvent.change(screen.getByLabelText("应用语言"), { target: { value: "en" } });
 
     expect(screen.getByRole("heading", { name: "Settings" })).toBeTruthy();
@@ -159,7 +159,7 @@ describe("App 壳（S15/S16）", () => {
     fireEvent.click(screen.getByRole("button", { name: /^MCP$/ }));
     expect(screen.getByRole("heading", { name: "MCP Management" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Settings/ })); });
 
     fireEvent.change(screen.getByLabelText("Application language"), {
       target: { value: "zh-CN" },

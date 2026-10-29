@@ -49,8 +49,10 @@ import type {
 import { renderAndValidate, renderCommentTemplate } from "@jira/skill-engine";
 import type { RenderContext, SkillStore } from "@jira/skill-engine";
 import { validateAgentResult } from "@jira/agent-runtime";
-import type { AgentResult, AgentRuntimeEvent, EvidenceBundle } from "@jira/agent-runtime";
+import type { AgentResult, EvidenceBundle } from "@jira/agent-runtime";
 import type { AgentExecutionInput, AgentExecutionService } from "./agent-service";
+import { mergeRuntimeCheckpoint, runtimeIdentityHash, type BoundAgentRuntimeEvent,
+  type RuntimeCheckpoint } from "./agent-runtime-checkpoint";
 import type { JiraTicketSource } from "./jira-mcp-source";
 import type {
   PreparedRepairWorkspace,
@@ -1551,18 +1553,6 @@ export class TaskRunner {
       ...baseEvidence,
       summary: `${baseEvidence.summary ?? ""}${memorySummary}`.slice(0, 8_000),
     };
-    const runtimeCheckpoint = this.output.agentRuntime as
-      { runId?: unknown; threadId?: unknown; status?: unknown } | undefined;
-    const runtimeRecovery =
-      typeof runtimeCheckpoint?.runId === "string" &&
-      typeof runtimeCheckpoint.threadId === "string" &&
-      (runtimeCheckpoint.status === "failed" || runtimeCheckpoint.status === "cancelled")
-        ? {
-            runId: runtimeCheckpoint.runId,
-            threadId: runtimeCheckpoint.threadId,
-            resumable: true as const,
-          }
-        : undefined;
     return {
       taskId: this.state.id,
       ticket: {
@@ -1575,26 +1565,22 @@ export class TaskRunner {
       evidence,
       sourceRepository,
       history,
-      ...(runtimeRecovery ? { runtimeRecovery } : {}),
+      runtimeRecoveries: Object.values((this.output.agentRuntimeCheckpoints ?? {}) as Record<string, RuntimeCheckpoint>),
       ...(this.output.providerProfileSnapshot
         ? {
             providerProfileSnapshot: this.output.providerProfileSnapshot as ProviderProfileSnapshot,
           }
         : {}),
-      onRuntimeEvent: async (event: AgentRuntimeEvent) => {
-        const previous = (this.output.agentRuntime as Record<string, unknown> | undefined) ?? {};
-        this.output.agentRuntime = {
-          ...previous,
-          ...event,
-          status:
-            event.type === "completed"
-              ? "completed"
-              : event.type === "failed"
-                ? "failed"
-                : event.type === "cancelled"
-                  ? "cancelled"
-                  : previous.status,
-        };
+      onRuntimeEvent: async (event: BoundAgentRuntimeEvent) => {
+        if (event.taskId !== this.state.id)
+          throw new TypedError("E_VALIDATION", "Agent Runtime 事件 task 身份不匹配");
+        const checkpoints = (this.output.agentRuntimeCheckpoints ?? {}) as Record<string, RuntimeCheckpoint>;
+        const key = event.invocation?.callId ?? `legacy:${event.runId}`;
+        const previous = checkpoints[key] ?? this.output.agentRuntime as RuntimeCheckpoint | undefined;
+        const next = mergeRuntimeCheckpoint(previous, event);
+        this.output.agentRuntime = next;
+        // Legacy projections remain visible but cannot authorize a thread resume.
+        if (event.invocation) this.output.agentRuntimeCheckpoints = { ...checkpoints, [key]: next };
         this.persist();
         this.deps.audit.append({
           actor: "system",
@@ -1604,6 +1590,29 @@ export class TaskRunner {
         });
       },
     };
+  }
+
+  private async analyzeAgents(input: AgentExecutionInput, agentIds: string[]): Promise<AgentResult[]> {
+    if (!this.deps.agentExecution) throw new TypedError("E_AUTH", "未配置 Agent 分析服务");
+    const requestHash = runtimeIdentityHash({ taskId: input.taskId, generation: this.runGeneration,
+      phase: this.state.phase, nodeIndex: this.state.nodeIndex, ticket: input.ticket, evidence: input.evidence,
+      sourceRepository: input.sourceRepository, history: input.history?.map(({ actor, note }) => ({ actor, note })),
+      providerProfileSnapshot: input.providerProfileSnapshot, agentIds });
+    const prior = this.output.agentAnalysis as { requestHash?: string; executionId?: string; status?: string } | undefined;
+    const executionId = prior?.requestHash === requestHash && prior.status !== "completed" && prior.executionId
+      ? prior.executionId : randomUUID();
+    this.output.agentAnalysis = { requestHash, executionId, status: "running" };
+    this.persist();
+    try {
+      const results = await this.deps.agentExecution.analyze({ ...input, runtimeExecutionId: executionId }, agentIds);
+      this.output.agentAnalysis = { requestHash, executionId, status: "completed" };
+      this.persist();
+      return results;
+    } catch (error) {
+      this.output.agentAnalysis = { requestHash, executionId, status: "interrupted" };
+      this.persist();
+      throw error;
+    }
   }
 
   constructor(
@@ -2587,7 +2596,7 @@ export class TaskRunner {
           const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
           const agentIds = [...(route?.agents ?? []), ...(route?.parallel ?? [])];
           if (!agentIds.length) throw new TypedError("E_VALIDATION", "路由未返回 Agent");
-          const results = await this.deps.agentExecution.analyze(
+          const results = await this.analyzeAgents(
             this.agentInput(sourceRepository),
             [...new Set(agentIds)],
           );
@@ -3746,7 +3755,7 @@ export class TaskRunner {
         if (this.deps.agentExecution) {
           const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
           const agentIds = [...(route?.agents ?? ["general"]), ...(route?.parallel ?? [])];
-          const results = await this.deps.agentExecution.analyze(
+          const results = await this.analyzeAgents(
             this.agentInput(
               sourceRepository,
               conversation.map((message) => ({
@@ -4157,6 +4166,8 @@ export class TaskRunner {
     this.walkOrder = null;
     // Retry starts a new execution generation; never resume a previous provider Thread.
     delete this.output.agentRuntime;
+    delete this.output.agentRuntimeCheckpoints;
+    delete this.output.agentAnalysis;
     if (providerProfileSnapshot) this.output.providerProfileSnapshot = providerProfileSnapshot;
     this.runGeneration += 1;
     this.output.runGeneration = this.runGeneration;

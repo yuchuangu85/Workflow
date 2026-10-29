@@ -8,6 +8,7 @@ const workspaceSource = (packageName: string) =>
 export default defineConfig({
   resolve: {
     alias: {
+      "@jira/agent-runtime": workspaceSource("agent-runtime"),
       "@jira/core-config": workspaceSource("core-config"),
       "@jira/task-core": workspaceSource("task-core"),
       "@jira/core-storage": workspaceSource("core-storage"),
@@ -17,6 +18,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Main tests spawn real SDK/Skill/Git fixtures; avoid unbounded process/memory fan-out.
+    maxWorkers: 4,
     // Real Python/Git acceptance tests run slower under V8 coverage instrumentation.
     testTimeout: 15_000,
     coverage: {

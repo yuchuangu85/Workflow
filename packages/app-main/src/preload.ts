@@ -4,6 +4,16 @@ import { contextBridge, ipcRenderer } from "electron";
 
 const CHANNELS = new Set([
   "protocol.version",
+  "agentRun.catalog",
+  "agentRun.list",
+  "agentRun.start",
+  "agentRun.get",
+  "agentRun.events",
+  "agentRun.cancel",
+  "agentRun.interactions",
+  "agentRun.provideInput",
+  "agentRun.respondPermission",
+  "agentRun.readArtifact",
   "app.getState",
   "app.openPath",
   "app.notify",

@@ -32,6 +32,27 @@ function auditFixture() {
 }
 
 describe("external operation grants and catalog", () => {
+  it("publishes strict AgentPort schemas with separate ordinary-input and permission grants", async () => {
+    const registry = new ExternalOperationRegistry();
+    const grants: Record<string, ExternalGrant> = {
+      "agentRun.catalog": "read", "agentRun.list": "read", "agentRun.get": "read",
+      "agentRun.events": "read", "agentRun.interactions": "read", "agentRun.readArtifact": "read",
+      "agentRun.start": "control", "agentRun.cancel": "control", "agentRun.provideInput": "control",
+      "agentRun.respondPermission": "approve",
+    };
+    for (const [name, grant] of Object.entries(grants)) {
+      const operation = EXTERNAL_OPERATIONS.find((candidate) => candidate.name === name)!;
+      expect(operation.grant).toBe(grant);
+      expect(operation.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
+      registry.handle(name, () => ({}));
+    }
+    expect(registry.list(["read"]).filter((operation) => operation.name.startsWith("agentRun.")).map((operation) => operation.name).sort())
+      .toEqual(Object.keys(grants).filter((name) => grants[name] === "read").sort());
+    const reply = { agentRunId: "run", commandId: "command", requestId: "request", revision: 1, value: true };
+    await expect(registry.call("agentRun.respondPermission", reply, "mcp", ["read", "control"])).rejects.toMatchObject({ code: "E_PERMISSION" });
+    await expect(registry.call("agentRun.provideInput", reply, "cli", ["read", "approve"])).rejects.toMatchObject({ code: "E_PERMISSION" });
+  });
+
   it("defaults to read, normalizes explicit grants, and never invents model authority", () => {
     expect(parseExternalGrants()).toEqual(["read"]);
     expect(parseExternalGrants([])).toEqual(["read"]);

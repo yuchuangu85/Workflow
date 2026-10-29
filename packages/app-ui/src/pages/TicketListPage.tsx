@@ -8,6 +8,7 @@ import type { PullResult, PullStats, SearchResult } from "../types";
 import { DuplicatePanel } from "../components/DuplicatePanel";
 import { FilterPanel } from "../components/FilterPanel";
 import { StatusBadge } from "../components/StatusBadge";
+import { TaskExecutionDialog } from "../components/TaskExecutionDialog";
 import type { BadgeTone } from "../components/StatusBadge";
 import { localStatusBadge } from "../task-status";
 import {
@@ -119,6 +120,7 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
   const [showPromptHints, setShowPromptHints] = useState(false);
   const [jiraMcpConfigured, setJiraMcpConfigured] = useState<boolean | null>(null);
   const [starting, setStarting] = useState("");
+  const [automaticKey, setAutomaticKey] = useState<string | null>(null);
   const naturalLanguageInput = useRef<HTMLInputElement | null>(null);
 
   // 开始分析：创建任务后跳流程页。失败必须显式报错——原来 .then 没有 .catch，
@@ -695,6 +697,9 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
                 >
                   {starting === r.key ? t("启动中…") : t("开始")}
                 </button>
+                <button disabled={starting === r.key} onClick={() => setAutomaticKey(r.key)}>
+                  {t("execution.automaticAction")}
+                </button>
               </td>
             </tr>
           ))}
@@ -734,6 +739,11 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
           onClose={() => setShowDup(false)}
           onOpenTicket={onOpen}
         />
+      )}
+      {automaticKey && (
+        <TaskExecutionDialog key={automaticKey} bridge={bridge} ticketKey={automaticKey}
+          onClose={() => setAutomaticKey(null)}
+          onStarted={(taskId) => { setAutomaticKey(null); onStartTask(taskId); }} />
       )}
 
       {showPromptHints && (

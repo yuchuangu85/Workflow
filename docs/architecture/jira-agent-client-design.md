@@ -9,6 +9,8 @@
 > **当前实现状态（2026-10-29）**：`51400f7` 已提交共享 owner host、GUI/CLI/MCP 适配器、统一 Application Skill、声明式 Python/Node/Shell 执行、应用 SDK Profile/Vault、运行回执和产物读取。现有工单执行仍使用固定 `TaskRunner` + FSM/Pipeline，并有队列、仓库锁、Scheduler 与副作用门禁。MCP Client 支持 stdio、Streamable HTTP 和 legacy SSE，协议范围见模块契约；这些不再统一标为“尚未实现”。工作区另有未提交的任务自动化界面扩展。真实外部账号、完整三平台安装/容器与签名验收仍独立，不由本机测试或文档状态推定通过。
 >
 > **阅读路线**：[项目功能流程](project-functional-flows.md)说明当前操作顺序；[分析状态图](analysis-flow-state-diagram.md)解释旧节点/相位；[统一 Application Skills](unified-application-skills.md)定义已实现的 Skill 契约；[平台架构](workflow-platform-architecture.md)区分当前宿主与未来通用引擎。
+>
+> **三层职责与补充项**：GUI 负责呈现和交互；业务层负责 Jira 领域规则、流程、审批与交付；Agent 层负责一次智能任务、专家协作和模型调用。通过统一应用接口与受控能力服务协作，不按目录/进程数量判定分层完成。通用 AgentPort/AgentRun 与双向输入协议仍需补充，详见[平台职责图](workflow-platform-architecture.md#21-三大职责与横切能力目标)、[通信草案](workflow-platform-architecture.md#45-业务与-agent-的通信待补充契约草案)及[差距清单](workflow-platform-architecture.md#83-三层协作需要补充的内容)。
 
 ---
 

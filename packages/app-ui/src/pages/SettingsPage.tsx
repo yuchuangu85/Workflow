@@ -661,20 +661,22 @@ export function SettingsPage({
     const generation = ++caseLibraryRequestGeneration.current;
     setCaseLibraryLoading(true);
     setCaseLibraryError("");
-    const result = await bridge.invoke("case.library.metrics", {});
-    if (generation !== caseLibraryRequestGeneration.current) return;
-    if (result.ok) {
-      try {
+    try {
+      const result = await bridge.invoke("case.library.metrics", {});
+      if (generation !== caseLibraryRequestGeneration.current) return;
+      if (result.ok) {
         setCaseLibraryMetrics(projectCaseLibraryMetrics(result.data));
-      } catch (error) {
+      } else {
         setCaseLibraryMetrics(null);
-        setCaseLibraryError(error instanceof Error ? error.message : "案例库指标响应无效");
+        setCaseLibraryError(result.error?.message ?? "读取案例库指标失败");
       }
-    } else {
+    } catch (error) {
+      if (generation !== caseLibraryRequestGeneration.current) return;
       setCaseLibraryMetrics(null);
-      setCaseLibraryError(result.error?.message ?? "读取案例库指标失败");
+      setCaseLibraryError(error instanceof Error ? error.message : "案例库指标响应无效");
+    } finally {
+      if (generation === caseLibraryRequestGeneration.current) setCaseLibraryLoading(false);
     }
-    setCaseLibraryLoading(false);
   };
 
   const refreshStorageSummary = async (): Promise<void> => {

@@ -20,11 +20,11 @@ If either location does not exist, proceed silently. Domain documents are create
 │   ├── README.md       # 文档总览与分类索引
 │   ├── adr/            # 架构决策记录
 │   ├── agents/         # Agent / 贡献协作约定
-│   ├── architecture/   # 系统架构与运行时设计
+│   ├── architecture/   # 系统架构、流程图与历史开发依赖图
 │   ├── contracts/      # IPC、配置、错误码与外部接口契约
 │   ├── design/         # 产品、任务、可观测性与生命周期设计
 │   ├── governance/     # 领域与案例治理
-│   ├── planning/       # 实施计划、TODO 与 backlog
+│   ├── planning/       # 未完成需求 TODO 与补充 backlog
 │   ├── quality/        # 验证、测试、评测与兼容性
 │   └── security/       # 威胁模型与安全边界
 └── packages/

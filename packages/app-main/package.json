@@ -21,6 +21,7 @@
     "dist:win": "pnpm -r --if-present build && electron-builder --win --config electron-builder.yml",
     "dist:linux": "pnpm -r --if-present build && electron-builder --linux --config electron-builder.yml",
     "test:electron-smoke": "tsx e2e/electron-smoke.ts",
+    "test:automation-smoke": "tsx e2e/task-automation-smoke.ts",
     "test:external-smoke": "tsx e2e/external-api-smoke.ts",
     "test:skill-smoke": "tsx e2e/application-skill-smoke.ts"
   },

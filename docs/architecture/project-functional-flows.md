@@ -14,6 +14,8 @@ Node Skill 是绑定固定流水线节点的模板/校验策略，例如提交�
 
 本文的“当前”以实际源码为边界。[平台架构](workflow-platform-architecture.md)及 [ADR-020](../adr/0020-modular-workflow-platform.md) 中的通用 Workflow Engine、Interaction、Activity、统一 Artifact 和跨模块迁移仍是目标，不能据此调用未实现的新 API。
 
+GUI/业务/Agent 三大职责与 AgentPort 双向通信的新设计见[平台 §2.1](workflow-platform-architecture.md#21-三大职责与横切能力目标)、[§4.5](workflow-platform-architecture.md#45-业务与-agent-的通信待补充契约草案)和[待补充项](workflow-platform-architecture.md#83-三层协作需要补充的内容)。这些是目标协议，不改变本文当前的 `task.*` / `applicationSkill.*` 命令；尤其不能把 provideInput、steer、通用 AgentRun 恢复当作现成能力。
+
 ## 2. 启动、连接与宿主生命周期
 
 ```mermaid

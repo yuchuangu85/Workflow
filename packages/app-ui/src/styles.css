@@ -739,6 +739,24 @@ button.sidebar-item.active {
   gap: 16px;
 }
 
+.flow-log-agent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-bottom: 16px;
+  padding-block: 8px;
+  border-block: 1px solid var(--mac-separator-soft);
+  overflow-wrap: anywhere;
+}
+
+.flow-log-agent-reason {
+  flex-basis: 100%;
+  min-width: 0;
+  margin: 0;
+  white-space: pre-wrap;
+}
+
 /* 流程页下方双栏共用可视高度：记录流与节点详情始终对齐，内容各自在栏内滚动。 */
 .flow-split-grid {
   --flow-panel-height: min(56vh, 520px);
@@ -1210,6 +1228,103 @@ td button + button,
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+}
+
+.task-execution-sheet {
+  width: min(640px, 100%);
+}
+
+.task-execution-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.task-execution-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.task-execution-fields label {
+  display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-execution-fields input:not([type="checkbox"]),
+.task-execution-fields select,
+.task-execution-fields textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: 4px;
+}
+
+.task-execution-wide {
+  grid-column: 1 / -1;
+}
+
+.task-execution-grants {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+  padding-block: 16px;
+  border-block: 1px solid var(--mac-separator-soft);
+}
+
+.task-execution-confirmation {
+  margin-top: 16px;
+}
+
+.task-automation {
+  margin-bottom: 16px;
+  padding-block: 12px;
+  border-block: 1px solid var(--mac-separator-soft);
+  overflow-wrap: anywhere;
+}
+
+.task-automation-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.task-automation p {
+  margin-block: 8px 0;
+}
+
+.task-automation-policy {
+  display: grid;
+  grid-template-columns: minmax(140px, 200px) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin-block: 12px 0;
+}
+
+.task-automation-policy dt {
+  color: var(--mac-text-secondary);
+}
+
+.task-automation-policy dd {
+  min-width: 0;
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.task-automation-path {
+  display: block;
+}
+
+@media (max-width: 600px) {
+  .task-execution-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .task-automation-policy {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .empty-state {

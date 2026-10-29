@@ -2,6 +2,12 @@
 
 export const CHANNELS = {
   protocol: { version: "protocol.version" },
+  agentRun: {
+    catalog: "agentRun.catalog", list: "agentRun.list", start: "agentRun.start",
+    get: "agentRun.get", events: "agentRun.events", cancel: "agentRun.cancel",
+    interactions: "agentRun.interactions", provideInput: "agentRun.provideInput",
+    respondPermission: "agentRun.respondPermission", readArtifact: "agentRun.readArtifact",
+  },
   app: {
     getState: "app.getState",
     openPath: "app.openPath",

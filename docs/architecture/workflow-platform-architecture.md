@@ -1,12 +1,14 @@
 # Workflow 全流程平台架构
 
-> 版本：v0.3（当前落地与目标契约分层）　更新：2026-10-29　状态：共享宿主与统一 Skill 已实现，通用工作流引擎仍待迁移
+> 版本：v0.5（三大职责与 AgentPort 本机实现）　更新：2026-10-30　状态：共享宿主、统一 Skill 与通用 AgentPort/AgentRun 已实现；业务公共审批关联、通用图引擎与外部验收仍有缺口
 >
 > 本文同时记录当前落地边界（§1.3-1.4）和全流程平台的目标契约（§2-9）。统一 Application Skill 已经使用共享宿主、持久回执与跨入口调用；这不代表固定 `TaskRunner` 已迁移成通用图引擎，也不代表所有业务操作已有统一 Interaction/Activity/Artifact 契约。
 >
 > 关联：[产品与现有设计基线](jira-agent-client-design.md)、[对话子系统](conversation-agent-architecture.md)、[Agent 路由](agent-routing-orchestration-design.md)、[外部 API 与 CLI](../contracts/external-api-spec.md)、[IPC](../contracts/ipc-protocol-spec.md)、[暂停与恢复](../design/task-pause-abort-resume.md)、[队列与资源锁](../design/task-queue-concurrency.md)。
 >
 > 当前使用顺序见[项目功能流程](project-functional-flows.md)；Skill 的已实现接口、脚本与安装契约见[统一 Application Skills](unified-application-skills.md)。
+>
+> **本轮设计结论与待补充项**：采用“三大职责 + 统一应用接口 + 共享能力”的模块化单体，见 §2.1；业务/Agent 通过命令、事件、输入请求及结果协作，见 §4.5。§8.3 按当前本机实现与未完成范围标注边界和验收条件；已实现 API 不等于发布认证。
 
 ## 1. 目标、约束与当前差距
 
@@ -27,7 +29,7 @@
 
 ### 1.3 当前实现与目标的区别
 
-以下快照同步到 2026-10-29。共享宿主、日志 Agent、运行时接线和统一 Skill 已在 `51400f7` 中提交；工作区中的独立任务自动化界面与文档整理仍有未提交改动。本文说明代码边界，不把文档更新、提交或本机打包等同于正式发布。
+以下保留 2026-10-29 的平台差距快照；2026-10-30 的 AgentPort 增量见下段与 §8.3。共享宿主、日志 Agent、运行时接线和统一 Skill 已在 `51400f7` 中提交；工作区中的独立任务自动化界面与文档整理仍有未提交改动。本文说明代码边界，不把文档更新、提交或本机打包等同于正式发布。
 
 | 当前事实 | 目标变化 | 不能据此宣称 |
 | --- | --- | --- |
@@ -39,6 +41,8 @@
 | 日志获取 Agent 已使用受控附件 ID 和宿主 ports | 将获取、解析等提升为完整能力模块 | 所有流程都已模块化，或每步都需要 LLM |
 | 自动任务在 N10 做前置验证，通用 N14 验证位于 push 后 | 所有模式统一推送前本地质量检查；发布后验收独立 | 人工路径已有相同前置验证 |
 | ConversationStore、ChatPage、本文新平台契约尚未实现 | 会话作为可选自然语言入口与投影 | 本次文档更新交付了新 API、迁移或 GUI |
+
+2026-10-30 增量：[AgentPort 当前契约](../contracts/agent-port-spec.md)已实现持久 AgentRun、Interaction、manager、能力回执和三入口查询；兼容 Agent 查询通过宿主私有 task/attempt 绑定读取四类 TaskEffects。该增量不交付通用图引擎、ConversationStore 或全平台审批迁移，F02/A06/A08 的剩余边界见[修复验收](../quality/agent-architecture-repair-validation.md)。
 
 源码依据：[TaskRunner](../../packages/app-main/src/task-runner.ts)、[Pipeline](../../packages/task-core/src/pipeline.ts)、[FSM](../../packages/task-core/src/fsm.ts)、[TaskEffects](../../packages/app-main/src/task-effects.ts)、[外部操作目录](../../packages/app-main/src/external-operations.ts)、[Skill 执行服务](../../packages/app-main/src/application-skill-execution.ts)、[日志获取 Agent](../../packages/app-main/src/log-acquisition-agent.ts)。
 
@@ -81,6 +85,45 @@ flowchart TD
 
 以下是迁移目标，不是上述当前模块已经完全满足的依赖图。
 
+### 2.1 三大职责与横切能力（目标）
+
+**设计判断：GUI、业务、Agent 的职责划分合理，但不能仅按三个目录拆分。** 保留三个主要责任区；统一应用接口与共享能力提供边界，不要求引入微服务、消息中间件或额外进程。Electron 主进程是宿主位置，不等于 GUI 层，也不能据进程位置判定业务归属。
+
+```mermaid
+flowchart TD
+    UI["接入层 / GUI、CLI、MCP"] --> API["统一应用接口 / 命令、查询、事件"]
+    API --> BUSINESS["业务层 / Jira 领域服务与流程编排"]
+    API --> DIRECT["独立 Agent 或 Skill 执行入口"]
+    BUSINESS -->|启动、补充输入、取消| PORT["AgentPort / 版本化协作契约"]
+    PORT --> AGENT["Agent 服务 / Coordinator 与 AgentRun"]
+    AGENT -->|事件、输入请求、结构化结果| PORT
+    PORT -->|公开投影| BUSINESS
+    DIRECT --> AGENT
+    DIRECT -->|无模型 runTool| CAP["共享能力网关 / 授权与实际执行"]
+    AGENT --> EXPERT["内置或外部专家 Agent / ANR、Crash 等"]
+    AGENT --> MODEL["Model / Runtime Adapter"]
+    AGENT --> CAP
+    BUSINESS --> CAP
+    CAP --> TOOLS["Jira、Git、Skill Runner、文件与验证工具"]
+    API --> STATE["运行状态、事件、审计和产物服务"]
+    BUSINESS --> STATE
+    AGENT --> STATE
+```
+
+三大责任区分别遵循以下约束：
+
+- **GUI/接入层**：显示业务与 Agent 的公开状态，提交用户输入、配置和审批决定；不直接拥有业务相位、审批有效性或 Agent 执行对象。CLI/MCP 是同级适配器，关闭连接不等于撤销已接纳工作。
+- **业务层**：内部区分 Jira 领域服务与流程编排。领域服务封装工单、附件、评论、流转等规则；流程编排决定何时调用 Agent、何时需要审批、如何验证和交付。Agent 的 completed 不是工单已解决，模型置信度也不能代替业务验收。
+- **Agent 层**：组织一次有范围的智能任务，选择专家、组合上下文、调用模型和申请工具；不拥有外层 Jira 流程、Git/Jira 写入批准或其他业务模块的表。它可以在一个业务流程的多个步骤被反复调用，也可被独立执行入口调用。
+
+业务和 Agent 都通过受控能力接口工作。业务不应为了执行确定性 Jira 读取或既定验证而强制经过模型；Agent 请求脚本、Jira 写入、commit/push 时，仍由宿主或工具服务校验权限、执行并返回回执。外部 MCP Server 可实际执行自己的工具；共享网关负责调用授权，不意味着所有外部工具都在同一个宿主进程执行。
+
+**两级编排不能争夺控制权：**业务负责“为什么做、何时做、何时交付完成”，Agent 负责“如何完成本次智能任务”。优先采用主 Agent 调用专家并收回结果的 manager 模式；只有任务确需转移控制时才使用受控 handoff。不是每一步都需要多 Agent，也不允许专家无限互调。
+
+**当前边界：通用协议已落地，旧业务 DTO 通过兼容层转换。** `AgentExecutionService` 继续把 route/analyze/日志获取提供给 TaskRunner，其 Jira ticket、Gate 与恢复信息保留在宿主兼容层；公开 AgentPort 使用传输/领域无关的版本化请求。持久 AgentRun 委托现有 AgentService/Runtime，Skill 和 Gateway 不另建第二套执行器。全部业务公共协议迁移和通用图引擎仍未完成。源码：[AgentExecutionService](../../packages/app-main/src/agent-service.ts)、[TaskRunner](../../packages/app-main/src/task-runner.ts)。具体补充项见 §8.3。
+
+### 2.2 目标模块与依赖规则
+
 ```text
 GUI / IPC Adapter       CLI Adapter       MCP Adapter
         |                    |                  |
@@ -117,6 +160,7 @@ Host / Composition -> 组装模块与平台适配器，不承载业务规则
 | 所有者 | 拥有的状态 | 不拥有的状态 |
 | --- | --- | --- |
 | Workflow Service / Engine | run、固定版本、节点执行、依赖、等待原因、检查点、资源租约、运行投影 | 业务模块内部数据与模型会话 |
+| AgentRun Service（待补充通用契约） | 单次智能任务状态、父子运行关联、候选/输入请求、预算和 Agent 结果 | Jira 工单相位、业务审批、已交付判定和共享能力的授权根 |
 | 命令接收方 | command receipt、载荷哈希、接纳决定、结果引用 | 调用方聊天记录、外部系统真实结果 |
 | Interaction / Policy | 输入请求、决定权限、revision、绑定摘要、有效期、消费记录 | 会话/UI 状态或任意 Runtime 权限提升 |
 | Effect Journal | 发送许可、精确请求、完成结果、未知结果、对账记录 | 宣称不支持幂等键的外部系统 exactly-once |
@@ -228,6 +272,54 @@ GUI 显示表单/对话框；CLI 可 prompt 或提交结构化响应；MCP 返�
 传输取消只结束当前等待/响应；业务取消是有权限的命令，可能停在安全边界，并不撤回已发送写操作。业务终态、交付结果和管理状态分开记录，例如“代码已推送，Jira 回写待处理”；不能把部分成功压成一个无解释的 DONE/FAILED。
 
 ArtifactRef 包含不可变 ID、type/schemaVersion、digest、size、producerExecutionRef、provenanceRefs、classification。提供有界 `list/get/read` 和授权 `import/export`；验证来源、资源所有权、实际路径与 symlink、内容类型和预算。能力之间通过引用与明确数据契约交接，不传任意宿主路径或整个共享 JSON。外部系统不支持幂等/内容寻址时，不能由本地 artifact ID 推导外部写完成。
+
+### 4.5 业务与 Agent 的通信（待补充契约草案）
+
+> 2026-10-30 增量：通用 AgentPort、持久 AgentRun/Interaction、manager、受控 Skill 能力回执及三入口已按 [当前实现契约](../contracts/agent-port-spec.md) 落地；下面保留完整目标，不能将其余平台服务/通用图引擎或真实外部验收视为已完成。旧 Jira/Git 全量公共回执关联仍属 A06。
+
+**状态：目标，不是当前 IPC、CLI 或 SDK 已实现的通用 API。** “业务随时调用和通信”指能够发送受支持的命令并观察其接收/执行结果，不保证任何后端都能即时插入模型上下文、暂停进程或自动恢复。
+
+建议用一次调用一个 Agent Run 的协作边界，而不是双方直接互调内部对象或共享可变任务状态：
+
+| 协作操作 | 目标语义 | 仍需补充的关键约束 |
+| --- | --- | --- |
+| `AgentPort.start(request)` | 持久接收并返回 agentRunId/回执，再调度执行 | commandId 去重、输入版本、业务步骤关联、宿主固定的权限与预算；接纳不等于完成 |
+| `AgentPort.get(runId)` | 返回当前公开状态、结果/错误、待办与产物引用 | 不读取 Agent/TaskRunner 私有对象，不将模型 thread ID 当业务 run ID |
+| `AgentPort.events(runId, cursor)` | 有界补拉状态、工具回执、输入请求与完成事件 | 事件身份、顺序、游标、重连补拉、终态与快照一致；不伪造百分比或输出内部推理全文 |
+| `AgentPort.provideInput(reply)` | 回应明确的输入请求，在允许的状态继续执行 | runId/requestId/revision、响应 Schema、期限、一次消费；普通输入不授予写权限 |
+| `AgentPort.cancel(command)` | 接收取消请求，执行结算后发布终态 | 幂等、父子运行传播、在途工具 drain 和未知外部写保护；不能撤销已发生效果 |
+| 可选 `steer` / `resume` | 仅对能力已证明的后端提供改变后续决策或恢复的操作 | 支持声明与测试、可生效边界、失败结果和权限复核；不能用普通 sendMessage 冒充 |
+
+通用请求至少定义目标、结构化输入或 ArtifactRef、输入 Schema/version、业务 run/step 关联、Agent 选择条件、所选 Profile/定义版本、预算和授权引用。业务适配器把 Jira 数据装配为上下文，不要求通用 Agent 内核依赖 Jira API DTO、G1-G4 名字或 TaskRunner nodeIndex。权限引用必须由宿主验证，模型/GUI 自报的 allowed-tools、confirmed 或 capabilities 不能提升权限。
+
+Agent 结果应有版本化输出 Schema，区分结论/候选、证据引用、置信度及其来源、产物、限制、错误和已确认工具回执。模型 usage 缺失时保持未知；文字总结不能替代工具成功证据。业务层校验结果并决定下一步或结束任务，不能由 Agent 直接把业务状态写成 DONE。
+
+建议的 AgentRun 生命周期为 queued/running/waiting_input/waiting_permission/cancelling 及 completed/failed/cancelled/interrupted；它与业务 TaskPhase、SDK thread 和工具 invocation 是不同状态维度。外部副作用的 outcome_unknown 继续由 Effect Journal/业务对账管理，不因 Agent 已失败或取消而变成“没有发生”。这些状态是待实现设计，不是当前枚举清单。
+
+输入和权限请求通过业务的持久 Interaction 对外呈现。Agent 不直接引用 GUI 对话框，也不靠对话文本绕过审批；权限回复由可信授权路径生成精确执行证明，再交能力服务复核。父子 Agent 和工具调用使用独立身份关联到同一业务步骤；事件回放只重建投影，不再次执行模型或脚本。
+
+```mermaid
+sequenceDiagram
+    participant B as 业务流程
+    participant A as AgentPort / AgentRun
+    participant E as 专家 Agent / 模型
+    participant T as 受控工具服务
+    B->>A: start / commandId + 目标 + 证据引用
+    A-->>B: 持久接收回执 / agentRunId
+    A->>E: 固定上下文、能力、预算和定义版本
+    E-->>A: needs_input / requestId + Schema
+    A-->>B: 持久输入请求 / 公开事件
+    B->>A: provideInput / requestId + revision
+    A->>E: 通过校验的补充输入
+    E->>T: 请求声明工具 / 受限参数
+    T-->>A: 经过授权校验的执行回执与产物
+    A-->>E: 工具结果
+    E-->>A: 结构化结果 / 证据 / 限制
+    A-->>B: completed / resultRef
+    Note over B: 业务验证、审批并决定下一步，不自动等同工单完成
+```
+
+**已有基础不能被夸大：**当前 `AgentRuntimeProvider` 的 resume/steer 是可选方法，Codex 适配器声明 `steer: false`，通用等待输入与持久交互还未实现；独立 Skill run 重启后为 interrupted，没有 resume。可复用现有事件、取消、Profile 与 Skill 回执，但不能将它们写成上述通用通信已经交付。源码：[Runtime 契约](../../packages/agent-runtime/src/runtime.ts)、[Codex 能力](../../packages/agent-runtime/src/codex-sdk-runtime.ts)、[Skill 执行服务](../../packages/app-main/src/application-skill-execution.ts)。
 
 ## 5. WorkflowDefinition 与节点契约
 
@@ -423,6 +515,25 @@ Effect identity 至少绑定 runId、nodeExecutionId、logicalEffectId 和规范
 - IPC/外部 API：现有通道及目标应用契约的传输映射；新增操作实现并注册之前明确标为目标，不添加虚假的可运行命令。
 - 项目功能流程：当前用户从启动、配置到任务/Skill 执行、取消与结果读取的操作顺序；不另建完成状态清单。
 - 统一 Application Skills：已实现的 Skill 包、Profile、运行时、回执、权限与产物契约；不替代全平台的目标 Activity/Artifact 设计。
+
+### 8.3 三层协作需要补充的内容
+
+本节是架构差距与验收条件，不是第二份完成统计。`ARCH-A*` 是本文定位 ID，不是已创建的 GitHub Issue；实施跟踪已登记在[实现 TODO §6](../planning/implementation-todo.md#6-gui业务agent-架构审查补充2026-10-29)，后续按[Issue 约定](../agents/issue-tracker.md)关联，不因文档已补充而勾选实现完成。
+
+| ID / 优先级 | 当前依据与状态 | 需要补充的内容 | 验收条件 |
+| --- | --- | --- | --- |
+| ARCH-A01 / 优先 | **本机契约完成**：通用 AgentPort 与 Jira 兼容适配器接通，旧 DTO/门禁/恢复保留在宿主私有层 | 定义通用 AgentPort；业务内分离 Jira 领域操作与流程编排，使用适配器转换旧 DTO，保持已有行为 | 不依赖 Electron/Jira DTO 的 Agent 契约测试可运行；替换 Agent 后端不修改 Jira 规则，旧任务回归不退化 |
+| ARCH-A02 / 优先 | **本机契约完成**：AgentRunService 持久运行、命令去重与输入/定义/Profile 绑定，不用 SDK thread 充当业务 run | 版本化 AgentRequest/AgentResult、独立 agentRunId、命令回执、输入/定义/Profile 绑定及 query/events | 同一业务步骤可多次调用不同 Agent；重复命令不重复执行，重连/崩溃不丢失接收和终态事实 |
+| ARCH-A03 / 优先 | **本机契约完成**：持久输入/权限待办、Schema/revision/期限/一次消费与人类证明复核；不支持的 resume/steer 拒绝 | AgentRun 状态、needs_input/needs_permission、持久 Interaction、provideInput 及支持度感知的取消/steer/resume | 重复、过期、旧 revision 回复拒绝；普通输入不授予权限；不支持的 steer/resume 明确拒绝，不能假成功 |
+| ARCH-A04 / 后续 | **本机契约完成**：独立 workflow-manager 提供 all/settled、父子身份/预算、并发/排他与取消；legacy analyze 仍串行 | 主 Agent/专家的职责、独立父子 run、上下文/结果映射、继承预算、最大深度/并发、父取消传播与部分失败策略 | ANR/Crash 专家可受控并行或顺序执行；无循环失控、越权或预算升级，单个专家失败有确定处理结果 |
+| ARCH-A05 / 后续 | **本机契约完成**：纯数据 Definition、宿主 Adapter 与 Skill 分离；generic adapter 需显式 Profile，只读 gateway-only；未支持的外部后端拒绝 | 分离 AgentDefinition、外部 Agent Runtime Adapter 和 Skill Package；定义导入校验、版本、协议/能力声明及执行信任边界 | 非法定义和不支持后端可解释拒绝；外部执行代码不因导入即获得宿主权限；可独立替换后端并验证取消/事件能力 |
+| ARCH-A06 / 优先 | **部分实现**：公共能力/回执、Skill 链与未知写屏障已接入；精确 task/attempt 的 TaskEffects 只读投影已有，Gate 证明与全部历史路径关联仍缺 | 把模型“请求调用”和能力“批准并执行”固定为共同协议，完善业务写意图/审批/回执关联 | Skill manifest、模型文本和子 Agent 不能提升权限；Jira/Git 写前重新核验精确授权，未知写不自动重发 |
+| ARCH-A07 / 后续 | **本机契约完成**：独立 AgentRun 事件/游标、产物权限/到期/脱敏及三入口查询；不转移 Task/Skill/SDK 状态权威 | 明确业务、Agent、工具、SDK 会话各自状态所有权；持久事件/游标、ArtifactRef、结果保留及脱敏 | GUI/CLI/MCP 观察同一运行的状态与结果一致；事件重放不触发执行，不泄露凭证、任意路径或模型内部推理 |
+| ARCH-A08 / 全程 | **部分验收**：本机契约/进程/编译 Electron/CLI/MCP 已覆盖；真实模型/Jira/容器、目标平台与发布证据未补齐 | 增加业务-通用 AgentPort、父子执行、等待输入/审批、取消竞争、重启/未知写和后端替换的契约矩阵 | 从工单证据到 ANR 专家/Skill/结果/业务决定的同一场景跨入口验证；fixture、真实 SDK/账号、平台与发布证据分开记录 |
+
+建议先固定 ARCH-A01-A03 的协作协议，并保持 ARCH-A06 的执行安全边界；以兼容适配器逐步迁移现有 TaskRunner/AgentService，再完善父子协作与外部适配。不是先替换整个持久引擎，也不是先拆微服务。完成标准是职责和测试边界稳定，而非目录或服务数量增加。
+
+现有代码依据：[AgentExecutionInput/Service](../../packages/app-main/src/agent-service.ts)、[TaskRunner](../../packages/app-main/src/task-runner.ts)、[AgentDescriptor](../../packages/agent-runtime/src/types.ts)、[Runtime 能力](../../packages/agent-runtime/src/runtime.ts)、[Skill Runner](../../packages/app-main/src/application-skill-tool-runner.ts)。当前增量的命令和证据见[修复验收](../quality/agent-architecture-repair-validation.md)，不把本机契约认定为外部账号/目标平台/发布验收。
 
 ## 9. 架构验收
 

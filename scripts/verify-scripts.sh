@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
+node --test scripts/validate-docs.test.mjs
 node --test scripts/validate-application-skill-acceptance.test.mjs
 node scripts/validate-application-skill-acceptance.mjs
 

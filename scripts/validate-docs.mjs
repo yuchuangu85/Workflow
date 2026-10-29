@@ -8,10 +8,10 @@ const docsDir = path.join(root, "docs");
 const failures = [];
 
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
-function listMarkdownFiles(directory) {
+function listMarkdownFiles(directory, recursive = true) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const entryPath = path.join(directory, entry.name);
-    if (entry.isDirectory()) return listMarkdownFiles(entryPath);
+    if (entry.isDirectory() && recursive) return listMarkdownFiles(entryPath);
     return entry.isFile() && entry.name.endsWith(".md") ? [entryPath] : [];
   });
 }
@@ -19,7 +19,17 @@ function listMarkdownFiles(directory) {
 const docsFiles = listMarkdownFiles(docsDir)
   .map((file) => path.relative(root, file).replaceAll(path.sep, "/"))
   .sort();
-const markdownFiles = ["README.md", ...docsFiles];
+const packageMarkdownFiles = fs
+  .readdirSync(path.join(root, "packages"), { withFileTypes: true })
+  .filter(
+    (entry) =>
+      entry.isDirectory() && !["node_modules", "dist", "release", "resources"].includes(entry.name),
+  )
+  .flatMap((entry) => listMarkdownFiles(path.join(root, "packages", entry.name), false));
+const markdownFiles = [...listMarkdownFiles(root, false), ...packageMarkdownFiles]
+  .map((file) => path.relative(root, file).replaceAll(path.sep, "/"))
+  .concat(docsFiles)
+  .sort();
 const docsIndex = "docs/README.md";
 
 function fail(file, line, message) {
@@ -170,6 +180,17 @@ const handlerSource = read("packages/app-main/src/handlers.ts");
 const registeredHandlers = new Set(
   [...handlerSource.matchAll(/ipcMain\.handle\("([^"]+)"/g)].map((match) => match[1]),
 );
+// AgentRun has a strict shared operation registry installed by the composition root.
+// Count actual register() calls, not arbitrary schema names or documentation text.
+if (handlerSource.includes("registerAgentRunHandlers(ipcMain,")) {
+  const agentRunHandlerSource = read("packages/app-main/src/agent-run-ipc.ts");
+  const agentRunChannelBlock = channelSource.split("agentRun:", 2)[1]?.split("},", 1)[0] ?? "";
+  const names = new Map([...agentRunChannelBlock.matchAll(/(\w+):\s*"([^"]+)"/g)].map((match) => [match[1], match[2]]));
+  for (const match of agentRunHandlerSource.matchAll(/register\(channels\.(\w+),/g)) {
+    const name = names.get(match[1]);
+    if (name) registeredHandlers.add(name);
+  }
+}
 const appMainSource = fs
   .readdirSync(path.join(root, "packages/app-main/src"))
   .filter((file) => file.endsWith(".ts"))

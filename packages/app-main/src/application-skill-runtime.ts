@@ -183,38 +183,56 @@ function capabilitiesHash(capabilities: readonly ApplicationSkillCapability[]): 
   return hash(["application-skill-capabilities-v1", ...capabilities]);
 }
 
-function interpreterHash(interpreter: string | undefined): string {
-  return hash(["application-skill-interpreter-v1", interpreter ?? ""]);
+function sameInterpreterFile(left: fs.Stats, right: fs.Stats): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode &&
+    left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs;
 }
 
-/** New interpreter grants bind file contents as well as their configured identity. */
+/** Hash one stable file read. A venv may link to Python; configured host interpreters may not. */
+function interpreterFileIdentity(interpreter: string, venv = false): string {
+  const before = fs.lstatSync(interpreter);
+  if ((!before.isFile() && !(venv && before.isSymbolicLink())) || !path.isAbsolute(interpreter)) {
+    throw new Error("unsafe interpreter");
+  }
+  const resolved = fs.realpathSync(interpreter);
+  const link = before.isSymbolicLink() ? fs.readlinkSync(interpreter) : "";
+  const descriptor = fs.openSync(interpreter, fs.constants.O_RDONLY | (venv ? 0 : fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fs.fstatSync(descriptor);
+    if (!opened.isFile() || (!venv && !sameInterpreterFile(before, opened))) throw new Error("interpreter changed");
+    const digest = createHash("sha256");
+    const chunk = Buffer.alloc(64 * 1024);
+    let bytes: number;
+    while ((bytes = fs.readSync(descriptor, chunk, 0, chunk.length, null)) > 0) {
+      digest.update(chunk.subarray(0, bytes));
+    }
+    if (!sameInterpreterFile(opened, fs.fstatSync(descriptor)) ||
+        !sameInterpreterFile(before, fs.lstatSync(interpreter)) ||
+        resolved !== fs.realpathSync(interpreter)) throw new Error("interpreter changed");
+    // A prepared venv is atomically renamed after hashing; its location is bound by the cache key.
+    return hash(["application-skill-interpreter-file-v2", ...(venv ? [link] : [interpreter, resolved]),
+      String(before.dev), String(before.ino), String(before.mode), String(before.size),
+      String(before.mtimeMs), String(before.ctimeMs), String(opened.dev), String(opened.ino),
+      digest.digest("hex")]);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+/** Existing path-only grants deliberately expire instead of silently acquiring stronger trust. */
 function scriptInterpreterHash(runtime: SkillRootView["runtime"]): string {
-  if (runtime.node === undefined && runtime.shell === undefined) return interpreterHash(runtime.python);
-  const identities = [interpreterHash(runtime.python)];
-  for (const name of ["node", "shell"] as const) {
+  const identities: string[] = [];
+  for (const name of ["python", "node", "shell"] as const) {
     const interpreter = runtime[name];
     identities.push(name, interpreter ?? "");
     if (!interpreter) continue;
     try {
-      const stat = fs.lstatSync(interpreter);
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("unsafe interpreter");
-      const digest = createHash("sha256");
-      const descriptor = fs.openSync(interpreter, "r");
-      try {
-        const chunk = Buffer.alloc(64 * 1024);
-        let bytes: number;
-        while ((bytes = fs.readSync(descriptor, chunk, 0, chunk.length, null)) > 0) {
-          digest.update(chunk.subarray(0, bytes));
-        }
-      } finally {
-        fs.closeSync(descriptor);
-      }
-      identities.push(fs.realpathSync(interpreter), digest.digest("hex"));
+      identities.push(interpreterFileIdentity(interpreter));
     } catch {
       identities.push("unavailable");
     }
   }
-  return hash(["application-skill-interpreters-v1", ...identities]);
+  return hash(["application-skill-interpreters-v2", ...identities]);
 }
 
 function runtimeConfigHash(runtime: SkillRootView["runtime"]): string {
@@ -450,7 +468,7 @@ export class ApplicationSkillRuntimeService {
         interpreter,
       };
     }
-    const python = this.requirePython(binding.interpreter);
+    const python = this.requirePython(binding.interpreter, binding);
     const requirements = this.requirements(binding.activation!);
     const key = this.environmentKey(binding, python.version, requirements.hash);
     const directory = path.join(this.environmentsRoot, key);
@@ -507,10 +525,12 @@ export class ApplicationSkillRuntimeService {
       progress.push(
         runtime === "python" ? "checking_python" : runtime === "node" ? "checking_node" : "checking_shell",
       );
-      const python = runtime === "python" ? this.requirePython(binding.interpreter) : undefined;
+      const python = runtime === "python" ? this.requirePython(binding.interpreter, binding) : undefined;
       const requirements = runtime === "python" ? this.requirements(binding.activation!) : undefined;
       if (runtime !== "python") {
+        this.assertInterpreterUnchanged(binding);
         this.requireScriptInterpreter(binding, runtime, true);
+        this.assertInterpreterUnchanged(binding);
         this.checkScriptDependencies(binding, runtime);
       }
       key = runtime === "python"
@@ -545,6 +565,7 @@ export class ApplicationSkillRuntimeService {
         const environment = path.join(staging, "venv");
         progress.push("creating_venv");
         this.command(binding.interpreter!, ["-m", "venv", environment], "创建 Python venv 失败", "E_SKILL_ENVIRONMENT_FAILED");
+        this.assertInterpreterUnchanged(binding);
         if (!fs.existsSync(environmentPython(environment))) {
           throw new ApplicationSkillRuntimeError("E_SKILL_ENVIRONMENT_FAILED", "Python venv 未生成可执行解释器");
         }
@@ -559,6 +580,7 @@ export class ApplicationSkillRuntimeService {
             "离线安装固定 requirements 失败",
             "E_SKILL_ENVIRONMENT_FAILED",
           );
+          this.assertInterpreterUnchanged(binding);
         }
       }
 
@@ -570,11 +592,13 @@ export class ApplicationSkillRuntimeService {
         rootId: binding.root.id,
         bundleHash: binding.bundleHash,
         ...(runtime === "python"
-          ? { requirementsHash: requirements!.hash, pythonVersion: python!.version }
+          ? { requirementsHash: requirements!.hash, pythonVersion: python!.version,
+              environmentInterpreterHash: interpreterFileIdentity(environmentPython(path.join(staging, "venv")), true) }
           : { runtime }),
         runtimeBackend: binding.root.runtime.backend,
         interpreterHash: binding.interpreterHash,
       };
+      this.assertInterpreterUnchanged(binding);
       fs.writeFileSync(path.join(staging, "environment.json"), `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
       fs.renameSync(staging, finalDirectory);
       staging = "";
@@ -647,6 +671,12 @@ export class ApplicationSkillRuntimeService {
       throw new ApplicationSkillRuntimeError("E_SKILL_RUNTIME_UNAVAILABLE", "请求的 Runtime 与 Tool 声明不一致或不受支持");
     }
     return runtime;
+  }
+
+  private assertInterpreterUnchanged(binding: SkillBinding): void {
+    if (scriptInterpreterHash(binding.root.runtime) !== binding.interpreterHash) {
+      throw new ApplicationSkillRuntimeError("E_SKILL_GRANT_INVALID", "解释器身份已变化，Trust Grant 与准备环境失效，需重新授权并准备环境");
+    }
   }
 
   private requireCapability(grant: StoredTrustGrant, runtime: ApplicationSkillToolRuntime): void {
@@ -780,7 +810,7 @@ export class ApplicationSkillRuntimeService {
     };
   }
 
-  private probePython(interpreter: string | undefined): PythonProbe {
+  private probePython(interpreter: string | undefined, binding?: SkillBinding): PythonProbe {
     if (!interpreter) {
       return { configured: false, executable: false, venvSupported: false, errorCode: "E_SKILL_PYTHON_NOT_CONFIGURED" };
     }
@@ -791,10 +821,13 @@ export class ApplicationSkillRuntimeService {
     } catch {
       return { configured: true, executable: false, venvSupported: false, errorCode: "E_SKILL_PYTHON_INVALID" };
     }
+    if (binding) this.assertInterpreterUnchanged(binding);
     const versionCheck = this.runCommand(interpreter, ["--version"], { env: restrictedEnvironment() });
+    if (binding) this.assertInterpreterUnchanged(binding);
     const version = versionCheck.status === 0 ? outputVersion(versionCheck.stdout, versionCheck.stderr) : undefined;
     if (!version) return { configured: true, executable: false, venvSupported: false, errorCode: "E_SKILL_PYTHON_INVALID" };
     const venvCheck = this.runCommand(interpreter, ["-m", "venv", "--help"], { env: restrictedEnvironment() });
+    if (binding) this.assertInterpreterUnchanged(binding);
     return {
       configured: true,
       executable: true,
@@ -804,8 +837,8 @@ export class ApplicationSkillRuntimeService {
     };
   }
 
-  private requirePython(interpreter: string | undefined): { version: string } {
-    const probe = this.probePython(interpreter);
+  private requirePython(interpreter: string | undefined, binding?: SkillBinding): { version: string } {
+    const probe = this.probePython(interpreter, binding);
     if (!probe.configured) {
       throw new ApplicationSkillRuntimeError("E_SKILL_PYTHON_NOT_CONFIGURED", "Skill Root 未配置 Python Interpreter");
     }
@@ -866,6 +899,7 @@ export class ApplicationSkillRuntimeService {
         raw.requirementsHash === requirementsHash &&
         raw.runtimeBackend === binding.root.runtime.backend &&
         raw.interpreterHash === binding.interpreterHash &&
+        raw.environmentInterpreterHash === interpreterFileIdentity(environmentPython(path.join(directory, "venv")), true) &&
         raw.pythonVersion === pythonVersion &&
         fs.existsSync(environmentPython(path.join(directory, "venv")))
       );

@@ -1,32 +1,22 @@
 # 代码实现 TODO 清单
 
-> 状态：持续维护　基线日期：2026-09-18
+> 状态：持续维护　验收基线日期：2026-09-18　文档整理：2026-10-29
 >
 > 本清单根据当前文档、生产代码调用关系和仓库内验证结果整理，只跟踪“代码实现与验收是否完成”。`[x]` 必须同时满足实现、自动化测试和对应验收证据，不得仅因设计文档已经产出而勾选。
+>
+> 2026-10-29 补入 GUI/业务/Agent 架构审查发现的缺陷、安全加固与目标契约缺口，见 §6；历史验证记录保留，不因文档更新而重新认定功能完成。各项证据的有效范围和日期以条目正文为准。
 
-## 当前剩余（2026-09-18）
+## 未完成需求统计
 
-- 原始审计识别出 56 条未完成需求；经过本轮实现与验收，当前仍有 22 条未完成复选项，其中 16 条为功能/验收项，另有 6 条属于 P3-06 明确延期能力。
-- 6 条 P3-06 能力不纳入 v1 验收；因此 **v1 范围内剩余 10 条功能/验收项**，另有 6 条最终收口规则需在所有功能与证据完成后统一确认。
-- “完成判定规则”的 6 个总体验收复选框用于最终收口，不重复计入上述功能需求数量。
+- 按本文现存复选框统计，共 **25 条未勾选项**：原 v1 功能/验收 10 条、P3-06 延期能力 6 条、本轮架构审查 3 条、最终收口规则 6 条。统计日期为 2026-10-30；已声明支持范围的本机证据与真实外部验收分别记录。
+- v1 的 10 条按章节分布：P1-04 Jira 真实契约 1 条；P1-10 Application Skill 验收 1 条；P1-11 Agent SDK 真实 Tool/MCP 1 条；P2-02 生产备份恢复 1 条；P2-05 生命周期与资源预算 1 条；P3-03 自动化测试/CI 2 条；P3-04 分发、兼容和性能 3 条。
+- 本轮新增 13 条：F01/F03/F04/D01 与 A01~A05/A07 共 10 条按本机实现/契约范围关闭；F02 脱离进程树的终止边界、A06 旧业务公共协议完整关联与 A08 外部专项验收 3 条仍未完成。所有支持限制详见 §6.6，不将拒绝不支持能力当成真实后端验收通过。
+- P3-06 的 6 条不纳入 v1 验收；6 条最终收口规则不重复计入功能需求数量。
+- [细化 Backlog](refinement-backlog.md)另保留 2 条未完成治理/验收项：S-6 签名校验和外部验证矩阵。其中外部矩阵与本文部分重叠，不能将两份清单直接相加。
+- 以上只是复选框数量，不是独立功能数或完成率；`A08` 引用的外部验收仍由原条目维护，不重复宣称通过。P3-06 的非 Python Runtime 条目已收窄到未交付范围，不能据旧描述认定 Node/Shell 尚未实现。
+- 设计文档中的目标、待评审决定和专项验收仍保留在[文档总索引](../README.md)对应条目；§6 对应[平台架构 §8.3](../architecture/workflow-platform-architecture.md#83-三层协作需要补充的内容)，但不宣称覆盖所有未来架构目标。
 
-## 最近完成
-
-- [x] 新增应用级简体中文 / English 切换与本地持久化；已切换至 `i18next` + `react-i18next` 独立 JSON 资源，主要导航、设置和核心业务页面可即时切换语言，并以资源键一致性测试防止语言缺项。
-- [x] Jira 状态筛选预置 14 个工作流状态，使用复选下拉支持单条件多选、全选、清除和已选数量提示，并可重复添加独立状态条件。
-- [x] 工单查询与增量拉取界面将“项目名称 / 项目 Key”统一改为“模块名称”，内部 Jira 项目范围参数保持兼容。
-- [x] 收藏筛选器保存增加处理中、成功和失败反馈；成功后清空名称，失败时保留输入以便重试。
-- [x] 修复工单详情误用 React 保留 `key` 导致 IPC 缺少工单号，并在详情返回时保留列表查询状态。
-- [x] MCP 管理列表为 `FAILED` 服务器提供手动重连，重连时清理失败连接并重新协商工具清单。
-- [x] 工单增量拉取支持安全停止；已返回分页与游标逐页持久化，后续拉取从已保存进度继续。
-- [x] MCP 管理页改为从本地选择 JSON 文件并只读预览后导入；表单配置使用“保存并添加”，成功后清空输入。
-- [x] 工单中心使用独立、必填的 Jira MCP 配置；搜索、拉取、导入和状态刷新不再通过 Jira REST 读取。
-- [x] MCP 管理页新增 Jira MCP 配置，仅选择服务器即可；搜索/单条读取能力与参数由 `list_tools`、`inputSchema` 自动识别，并可测试连接。
-- [x] 工单列表查询和增量拉取强制输入模块名称，渲染层与主进程双重校验并将其作为 Jira 项目标识固定写入 JQL。
-
-## 最近完成
-
-- [x] P2-01 Toolbox 统一工具层已完成：注册 16 个只读 Jira / Source / Logs / Git / Memory 工具，统一参数与结果 Schema、超时/取消、截断、错误映射、权限矩阵、调用审计和大结果引用；app-main 已接入生产工具端口和 Agent Tool Loop。验证：`@jira/toolbox` 7 项测试、Toolbox/app-main 集成测试 12 项、Toolbox 与 app-main typecheck 均通过（2026-09-15）。
+保留下方按需求分组的实现与验收记录，不再单独维护“最近完成”流水账。
 
 ## 1. 完成判定规则
 
@@ -53,7 +43,7 @@
 
 **完成条件：** 已通过等价隔离的 Jira/Agent/Git/Jira 回写闭环 E2E，以及真实本地 Git worktree/argv 验证契约测试；失败节点不得继续走单。生产试用仍需配置真实 Agent Provider、源码仓库、验证命令和 Git remote。
 
-**关联：** `jira-agent-client-design.md`、`development-plan.md`、`agent-routing-orchestration-design.md`
+**关联：** [主设计](../architecture/jira-agent-client-design.md)、[开发依赖与验收](../architecture/development-dependency-diagram.md)、[Agent 路由](../architecture/agent-routing-orchestration-design.md)
 
 ### TODO-P0-02 修复审批门禁和写操作授权
 
@@ -448,7 +438,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [ ] 完成 macOS、Windows、Linux，以及目标 Git/Jira/MCP/LLM 版本矩阵。
 - [ ] 完整发版性能门禁仍未完成。Node core 性能 gate 已在当前工作树本地通过（5,000 tickets 条件筛选、5 MiB 日志分析、400 TS files/16,400 symbols 索引、1,000 候选配置校验、100-event Markdown 报告渲染），无论成功或失败都写 JSON evidence；尚无 hosted run，且未覆盖 Electron UI、安装包或三平台发布路径。
 
-**关联：** `performance-compatibility.md`、`development-plan.md`
+**关联：** [性能与兼容性](../quality/performance-compatibility.md)、[开发依赖与验收](../architecture/development-dependency-diagram.md)
 
 ### TODO-P3-05 完成扩展平台集成
 
@@ -461,10 +451,10 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ### TODO-P3-06 Application Skill Runtime v1 延期项
 
-以下能力不属于 v1 验收；进入实现前必须重新评估安全、分发和兼容成本：
+以下按尚未交付的延期范围维护，不属于原 v1 验收；新增能力前必须重新评估安全、分发和兼容成本。2026-10-29 已有显式 Python/Node/Shell 适配器与本机回归，因此原“Python 之外的 Runtime 均未实现”描述不再适用；这不代表其依赖、隔离与跨平台支持全部完成。
 
 - [ ] Skill Marketplace、Git 自动同步和远程安装。
-- [ ] Bash、PowerShell、JavaScript、原生可执行文件等 Python 之外的 Script Runtime。
+- [ ] 完善已实现 Node/Shell 的运行时支持矩阵及仍未支持的扩展：Node 第三方依赖、Windows Shell/PowerShell、非 Python 容器、原生可执行文件等仍未交付。支持范围外明确拒绝，不将包中任意脚本推断成 shell 命令，也不静默降级为本机执行。
 - [ ] 内置 Python Runtime 和完全离线的依赖分发。
 - [ ] `uv.lock`、Conda 等额外 Python 环境管理器。
 - [ ] Windows Container Sandbox Backend；v1 缺少强隔离 Backend 时保持 fail closed。
@@ -483,7 +473,103 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ---
 
-## 6. 推荐执行顺序
+## 6. GUI/业务/Agent 架构审查补充（2026-10-29）
+
+**结论：方向合理，实际实现仅部分满足完整要求。** 保留 GUI/接入、Jira 业务、Agent 三大职责与共享能力的模块化单体，采用兼容适配器渐进演进；不先拆微服务，不重建第二套执行器，也不把通用图引擎迁移作为本节修复与 AgentPort 交付的前置大改。
+
+本节是实现主清单的一部分。`TODO-ARCH-*` 仅为本地跟踪 ID，不表示已创建 GitHub Issue；实施时按[Issue 约定](../agents/issue-tracker.md)关联。历史 `[x]` 只说明原条目范围内的实现与证据，不能覆盖本次发现的反例；以下条目按 2026-10-30 实现与证据更新；未完成的公共迁移/外部验收仍保留复选框。详见[修复验收](../quality/agent-architecture-repair-validation.md)与[AgentPort 当前契约](../contracts/agent-port-spec.md)。
+
+### 6.1 已有基础与真实限制
+
+- **三入口基础已有：**GUI/CLI/MCP 共享 owner host 与处理器，分别校验入口权限；不是三个独立执行引擎。见 [GUI owner/附着](../../packages/app-main/src/main.ts)、[headless 装配](../../packages/app-main/src/external-runtime.ts)。
+- **业务流程已有：**TaskRunner、Gate、队列/仓库锁、Git 修复/验证/交付、持久检查点和未知写保护存在；仍为固定节点/FSM，不是通用图引擎。见 [TaskRunner](../../packages/app-main/src/task-runner.ts)、[TaskEffects](../../packages/app-main/src/task-effects.ts)。
+- **Agent 基础已有：**7 个内置专家、声明式定义导入、Registry/Router、Codex/Claude Runtime 与结构化结果；生产 `analyze()` 当前串行执行，`parallelizable` 声明不是 manager 并行调度已经交付的证明。见 [AgentService](../../packages/app-main/src/agent-service.ts)。
+- **Skill 主链已有：**内置资源、完整目录导入、快照、Trust Grant、Python/Node/Shell、持久命令回执/事件和产物读取；脚本须显式声明入口和准备环境，不能承诺任意包零配置执行。见 [统一 Skill 契约](../architecture/unified-application-skills.md)。
+- **恢复与隔离边界：**独立 Skill run 重启后为 `interrupted`，没有 resume；trusted-local 是受信本机代码执行，不是文件/网络强隔离沙箱。当前产品是 Electron 桌面客户端，不是 Android APK。
+
+### 6.2 现有缺陷与安全加固
+
+#### TODO-ARCH-F01 / P1：修复 Agent 恢复身份与 checkpoint 合并
+
+- [x] 按 task、agent、provider/Profile、执行代次/调用身份保存和校验 checkpoint；新运行开始时不得继承旧 threadId 或终态，只有匹配的调用可以恢复。
+
+**初始依据（2026-10-29）：**[TaskRunner](../../packages/app-main/src/task-runner.ts) 从单槽 `output.agentRuntime` 提取恢复材料，没有匹配专家；新事件直接合并旧对象。[AgentService](../../packages/app-main/src/agent-service.ts) 将同一 recovery 应用于选择的专家；[Codex 适配器](../../packages/agent-runtime/src/codex-sdk-runtime.ts) 直接 resumeThread。内存探针执行生产 `agentInput` 回调，复现 `new-run-A + thread-B + failed` 并再次选为可恢复材料。
+
+**验收：**覆盖 A/B 多专家、handoff、Provider/Profile 漂移、新 run 尚未产生 thread 时退出、取消后恢复和崩溃重启；不匹配材料拒绝，不能混用专家线程。普通 retry 已清除旧 checkpoint，[Claude 适配器](../../packages/agent-runtime/src/claude-agent-sdk-runtime.ts)已有 session binding 校验，不将该问题描述为所有重试或后端必然串会话。真实账号的会话历史污染尚未验收。
+
+#### TODO-ARCH-F02 / P1：补齐脚本超时与取消的有界终止
+
+- [ ] 在精确拥有的进程范围内增加 TERM 宽限期、强制终止和进程树结算；Windows 提供等价进程树/Job Object 能力，不能只结束直接 child 或提前宣布取消成功。
+
+**初始依据（2026-10-29）：**[Script Runner](../../packages/app-main/src/application-skill-tool-runner.ts) 当前仅发送 SIGTERM，结果等待 close；[Skill cancel/close](../../packages/app-main/src/application-skill-execution.ts) 等待执行结束。生产 Runner 配合测试 Runtime 装配及真实 Node 探针：400ms 超时后，1200ms 时忽略 SIGTERM 的进程仍存活、Promise 未结算；仅在清理该探针拥有的进程后返回 `E_SKILL_TOOL_TIMEOUT`。
+
+**验收：**将忽略信号、带子孙进程、输出超限、取消/超时竞争和关闭宿主加入自动化回归；在有界时间内收敛且不误杀其他运行。容器执行需独立证明终止实际工作负载，不能只杀客户端。无法结算时保留明确状态与诊断，不删除回执或重放未知副作用。
+
+#### TODO-ARCH-F03 / P2：修正内置 handoff 双向声明
+
+- [x] 按产品期望修正 `anr -> crash`、`perf -> memory`、`perf -> network` 的 emits/accepts 不匹配，并对全部内置移交边建立一致性回归。
+
+**初始依据（2026-10-29）：**生产 [BUILTIN_SPECS](../../packages/agent-runtime/src/builtin/prompts.ts) 与 [HandoffController](../../packages/task-core/src/handoff.ts) 探针检查 8 条 emits 边，上述 3 条因目标缺少 accepts 被拒绝。
+
+**验收：**允许的边可通过实际 AgentService 执行；不允许的边移除或明确拒绝；循环和链长限制继续生效，不通过放宽控制器绕过双向授权。
+
+#### TODO-ARCH-F04 / P2：增强 Python 解释器信任身份
+
+- [x] 将 Python 解释器内容/稳定文件身份纳入 Trust Grant 与 Prepared Environment 绑定；解释器发生不兼容替换后，旧授权与环境明确失效。
+
+**初始依据（2026-10-29）：**[Runtime 身份计算](../../packages/app-main/src/application-skill-runtime.ts) 的 Python interpreterHash 仅绑定配置路径；Node/Shell 额外绑定文件内容。该项来自静态检查，未做解释器替换的动态复现。
+
+**验收：**增加同路径内容替换、路径/symlink 变化及准备与执行之间身份漂移测试；旧 Grant/环境不能继续被认定有效，错误可解释且不自动重授权。
+
+### 6.3 目标契约与架构缺口
+
+以下 8 项与平台架构 `ARCH-A01`~`ARCH-A08` 一一对应，不另建一套完成统计。
+
+- [x] **TODO-ARCH-A01 / 优先：通用 AgentPort 与职责拆分。** 将 Jira 领域操作与业务编排分开，通过适配器把现有 ticket/Gate/TaskRunner DTO 转换为通用请求；保留旧调用与门禁行为。验收：Agent 契约测试不依赖 Electron/Jira DTO，替换后端不修改 Jira 规则，Agent completed 不直接把工单置为完成。
+- [x] **TODO-ARCH-A02 / 优先：持久 AgentRun 与版本化输入输出。** 定义独立 agentRunId、AgentRequest/AgentResult、命令去重回执、Profile/定义版本绑定及 start/get/events/cancel；SDK thread 和工具 invocation 不充当业务 run。验收：同一步骤可多次调用不同 Agent，重复命令不重复执行，重连/崩溃后接纳与终态可查询；已有 Skill JSON run 不算通用服务完成。
+- [x] **TODO-ARCH-A03 / 优先：持久双向输入与权限交互。** 实现 needs_input/needs_permission、Interaction 与 provideInput，回应绑定 run/request/revision、Schema、有效期和一次消费；将目前依赖原生确认的上游 MCP 工具审批接入同一交互。验收：同等授权下 GUI/CLI/MCP 均可查询/回应；无原生 callback 的 headless 不再只能拒绝且无待办；普通输入不授予权限，人类专属决定不因入口来源而自动获得。steer/resume 仅对能力已证明的后端开放，不伪造继续成功。
+- [x] **TODO-ARCH-A04 / 后续：完整 manager/子 Agent 管理。** 建立独立父子调用身份、上下文/结果映射、有界并行、预算继承收窄、深度/并发/循环限制、父取消传播和部分失败策略；执行缓存不能仅按 agentId 混用不同委派输入。验收：ANR/Crash 可按声明串行或并行，同一专家接收不同输入不复用错误结果，预算不升级且取消确定收敛；当前串行 analyze 与 handoff 不等于已完成 manager。
+- [x] **TODO-ARCH-A05 / 后续：外部扩展契约。** 分开管理 AgentDefinition、外部 CLI/SDK/MCP/远端 Agent Runtime Adapter 与 Skill Package，明确导入、版本、能力、兼容、失败和执行信任边界。验收：非法/不支持扩展可解释拒绝，导入代码不自动获得宿主权限，后端可替换并验证事件/取消/恢复能力；保留 Skill 显式脚本入口及 P3-06 支持矩阵，不承诺任意包零配置运行。
+- [ ] **TODO-ARCH-A06 / 优先：统一能力授权与执行回执。** 保留现有 Trust/Gateway/Gate 基础，将模型请求、业务写意图、审批、执行和回执关联为公共协议。验收：模型文本、Skill manifest、子 Agent 不能提权；Jira/Git 写前精确复核，未知写不自动重发；trusted-local 明确为受信代码，能力 allowlist 不能冒充 OS 强隔离。
+- [x] **TODO-ARCH-A07 / 后续：状态所有权、投影与产物。** 明确业务、AgentRun、工具和 SDK 会话各自拥有的状态，建立持久事件/游标、ArtifactRef、访问/保留与脱敏；兼容任务 SQLite 和 Skill run，不能把多份投影变成多个执行权威。验收：同等授权下三入口看到同一运行的状态/结果，重放不再次执行模型/脚本，不暴露凭证、任意宿主路径或内部推理全文；Skill 无 resume 等限制可发现。
+- [ ] **TODO-ARCH-A08 / 全程：新协作协议的专项验收。** 增加 AgentPort、父子运行、输入/权限、取消竞争、重启/未知写和后端替换的契约矩阵，并以工单证据 -> ANR 专家 -> Skill -> 结构化结果 -> 业务验证/交付的同一场景跨入口验证。验收：分别记录 fixture、本机进程、真实 SDK/账号、GUI/安装包与目标平台证据；真实 Jira、完整 E2E、三平台安装/签名/公证、hosted 与发布验收继续引用 P1-04/P1-10/P1-11/P3-03/P3-04，不因现有 Skill 测试通过而关闭此项。
+
+**关联：**[平台职责](../architecture/workflow-platform-architecture.md#21-三大职责与横切能力目标)、[AgentPort 草案](../architecture/workflow-platform-architecture.md#45-业务与-agent-的通信待补充契约草案)、[差距与验收](../architecture/workflow-platform-architecture.md#83-三层协作需要补充的内容)、[Agent 扩展对象](../architecture/agent-routing-orchestration-design.md#19-通用-agent-协作与扩展对象需要补充)。
+
+### 6.4 状态与提示一致性
+
+- [x] **TODO-ARCH-D01 / 配套修正：** 修复 [Skill 导入提示](../../packages/app-main/src/application-skill-import.ts)仍写“Only Python”的过时描述；按真实运行时、依赖、平台与隔离支持度显示限制，并检查相关文档/界面状态不再混淆“已实现适配器”“待支持范围”与“尚未验收”。
+
+2026-10-30 已同步修正导入提示并加入回归，因此 D01 在代码/本机支持矩阵范围完成；真实跨平台验收仍单列。此项是状态一致性工作，不新增一个 Runtime 功能；不能把部分实现的 Node/Shell 整体改成全部完成。
+
+### 6.5 初始审查证据（2026-10-29，历史）与修复边界
+
+- 本次架构核查执行 app-main 全包：106 个文件通过，1617 passed、1 skipped；Agent Runtime 聚焦验证 2 个文件、5 passed，另外 15 项因名称过滤未执行，使用注入 SDK client/query。
+- 三个独立探针分别证明：生产 TaskRunner 回调产生新旧 checkpoint 混合、生产 Script Runner 遇到忽略 SIGTERM 的真实进程不能按时结算、内置 8 条 handoff 中 3 条被控制器拒绝。它们不是完整真实账号/重启/跨平台 E2E，也尚未作为持久回归测试提交。
+- 代码回归通过不能消除探针揭示的未覆盖反例。本次未重新执行全仓 lint/typecheck/build、真实 GUI/安装包 smoke、真实模型/Jira/Docker/Podman、三平台签名/公证及 hosted 发布验收；历史记录见[Skill 验收基线](../quality/application-skill-runtime-validation.md#7-unified-skill-runtime-本机验收2026-10-29)。
+- 上述是 2026-10-29 初始审查记录，不覆盖 2026-10-30 已实现的修复；当前结果见下方。
+
+
+### 6.6 修复与增量验收（2026-10-30）
+
+- F01：`agent-runtime-checkpoint.test.ts`、`codex-agent-service.test.ts` 覆盖 task/专家/Provider/Profile/代次/输入绑定、多专家、handoff、取消/崩溃与新 run 清槽。旧无身份材料被拒绝。通用 AgentPort 重启只提供 interrupted 查询、不自动重放；该限制不等于原 SDK checkpoint 的身份检查被省略。
+- F02：`application-skill-termination.test.ts` 覆盖真实 macOS 进程树、已观测 detached 后代与无关进程保全、TERM/KILL、超时/取消/输出竞争、宿主关闭；`application-skill-process-tree.test.ts` 覆盖 PID 复用、归属缺失、权限/快照失败、预算与轮询释放。已观测逃逸即使已清理也保留 TERMINATION_UNCONFIRMED；**瞬时未采样 double-fork 仍可能漏检，Darwin 秒级 birth identity 与 POSIX check→signal 非原子窗口未消除，F02 保持未完成**。Windows 和容器控制为 fixture，真实目标平台未验收。
+- F03/F04/D01：`builtin-handoff.test.ts`、`application-skill-runtime.test.ts`、`application-skill-import.test.ts` 验证全部 8 条内置边、解释器/venv 身份替换和准备/执行漂移、真实提示矩阵；旧授权不自动迁移。
+- A01/A02：共享 `agent-run.ts`、`AgentRunService`、`legacy-agent-port.ts` 和生产组合根已接通；持久命令/独立运行/事件/查询/取消，兼容路径不复制执行器、不用 Agent completed 推进工单。旧 handoff 仍在兼容服务内部，不伪造新父子身份。
+- A03：持久输入/权限、Schema、revision、期限、一次消费与当前权限复核；MCP 原生确认也先登记持久交互。GUI/CLI/MCP 同等授权下可查询/回应；humanOnly 需宿主证明，无 native 的 headless 保留待办，不假批准。SDK 本身没有证明的双向输入/resume/steer 继续明确不支持。
+- A04：生产 `workflow-manager`、独立子身份/上下文、all/settled、祖先预算、并发/排他、父取消均有对抗回归。定义为 false 的专家不被请求参数改成并行，同专家不同输入不复用错误结果；不宣称自动模型委派策略已经覆盖任意外部后端。
+- A05：宿主注册 Adapter、纯数据 Definition 与 Skill 分离；两个可替换后端及现有 Claude 注入 SDK client 通过契约。生产 `generic-*` 明确 Profile/定义版本、只读工具与失败能力。Codex gateway-only 不满足新严格适配器时解释拒绝并保留 legacy，未支持的 CLI/MCP/remote Adapter 不因导入而执行代码。
+- A06：公共 CapabilityIntent/ExecutionReceipt、实际 Skill Tool 链、跨 run 未知写持久屏障与三入口回执查询已实现；兼容 Agent 的宿主私有关联将精确 task/attempt 下的四类 TaskEffects 投影为公共回执，重启后仍可查。请求 correlation 不授予读取关联，pending 保持 outcome_unknown，只有原账本对账完成才更新；不伪造 approvalRef/执行时间。**旧 Gate 审批证明与所有历史/无 Agent 业务路径尚未完整纳入公共协议，故不勾选**。原 TaskEffects/Gate/未知写保护不回退。
+- A07：单 owner 持久事件/游标、ArtifactRef/所有权/大小/期限/脱敏、公共 receipts、终态/重启查询，兼容 Task 和 Skill 状态而不制造第二权威；产物逻辑过期不等于数据库已物理删除，新 run 库不宣称已纳入旧完整备份。
+- A08：真实本机 Node Skill + TaskRunner 业务门禁跨入口契约通过；真实编译 Electron/CLI/MCP 的权限待办、无证明拒绝、取消和去重通过。真实模型账号/Jira/Windows/Linux/容器、签名/公证/hosted/发布矩阵仍缺，**保持未完成**。
+
+统一验收命令、环境、测试文件和结果：[2026-10-30 修复验收](../quality/agent-architecture-repair-validation.md)。复选框仅表示上述已声明支持范围的代码/本机契约，不扩大为发布认证。
+
+---
+
+## 7. 推荐执行顺序
+
+本轮增量优先顺序：先完成 `TODO-ARCH-F01`~`F03`，配套 `F04`、`D01`；再固定 `A01`~`A03` 并保持 `A06` 的安全边界，逐步完成 `A04/A05/A07`，`A08` 贯穿实现。优先修现有缺陷，再演进通用能力；不先推倒 TaskRunner 或拆微服务。以下保留原 P0-P3 的依赖顺序，不表示仍需重做已完成条目：
 
 1. `TODO-P0-02`、`TODO-P0-03`、`TODO-P0-04`：先封闭审批、文件和 IPC 安全边界。
 2. `TODO-P0-05`：消除并发重入和重复副作用。
@@ -495,7 +581,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 
 ---
 
-## 7. 当前验证基线
+## 8. 历史验证基线与验收边界
 
 - 2026-09-15 的提交 `4357941` 已通过 `pnpm docs:check`、`pnpm scripts:check`、`pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm -r --if-present test:coverage` 和 `pnpm -r --if-present build`；evaluation fixture、独立 typecheck、lint、17 项测试及 route/hallucination/arbitration/e2e 本地 gate 也已通过。该历史基线不替代后续工作树验证。
 - 当前测试不等于真实 Electron/Jira/MCP/LLM/Git E2E；本地 evaluation 使用 builtin fixture，不替代真实 Provider 或外部服务契约。

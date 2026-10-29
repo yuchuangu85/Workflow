@@ -551,6 +551,7 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
         summary: `Application Skill script ${run.toolName} completed with ${run.artifacts.length} artifact${run.artifacts.length === 1 ? "" : "s"}`,
       };
     } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "E_SKILL_TOOL_TERMINATION_UNCONFIRMED") throw error;
       const result = executionError(call, error);
       return result.ok
         ? result

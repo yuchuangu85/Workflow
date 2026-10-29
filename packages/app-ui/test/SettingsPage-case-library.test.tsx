@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { CaseLibraryMetrics } from "@jira/shared-ipc";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IpcBridge } from "../src/bridge";
@@ -79,22 +79,28 @@ describe("设置 > 案例库", () => {
 
   it("离开并重新进入模块后忽略旧请求的迟到响应", async () => {
     let resolveOld: ((value: { ok: true; data: CaseLibraryMetrics }) => void) | undefined;
-    const invoke = vi
+    const metricsInvoke = vi
       .fn()
       .mockImplementationOnce(
         () => new Promise((resolve) => { resolveOld = resolve; }),
       )
       .mockResolvedValueOnce({ ok: true, data: { ...metrics, totalHitCount: 99 } });
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "case.library.metrics") return metricsInvoke();
+      if (channel === "config.get") return { ok: false, error: { code: "E_NOT_FOUND", message: "尚未配置" } };
+      throw new Error(`Unexpected IPC channel: ${channel}`);
+    });
     renderCaseLibrary(invoke);
 
     fireEvent.click(screen.getByRole("button", { name: /通用/ }));
     fireEvent.click(screen.getByRole("button", { name: /案例库/ }));
     expect(await screen.findByText("累计命中 99 次 · 最近 30 天命中过 3 个案例")).toBeTruthy();
 
-    resolveOld?.({ ok: true, data: { ...metrics, totalHitCount: 1 } });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await act(async () => { resolveOld?.({ ok: true, data: { ...metrics, totalHitCount: 1 } }); });
     expect(screen.queryByText("累计命中 1 次 · 最近 30 天命中过 3 个案例")).toBeNull();
     expect(screen.getByText("累计命中 99 次 · 最近 30 天命中过 3 个案例")).toBeTruthy();
+    expect(metricsInvoke).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls.filter(([channel]) => channel === "config.get")).toHaveLength(2);
   });
 
   it("支持手动刷新并展示刷新状态", async () => {
@@ -110,7 +116,7 @@ describe("设置 > 案例库", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "刷新指标" }));
     expect((screen.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(true);
-    resolveRefresh?.({ ok: true, data: { ...metrics, totalHitCount: 18 } });
+    await act(async () => { resolveRefresh?.({ ok: true, data: { ...metrics, totalHitCount: 18 } }); });
     expect(await screen.findByText("累计命中 18 次 · 最近 30 天命中过 3 个案例")).toBeTruthy();
     expect(invoke).toHaveBeenCalledTimes(2);
   });
@@ -126,5 +132,46 @@ describe("设置 > 案例库", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新指标" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(await screen.findByText("内置 2 · 非内置 4")).toBeTruthy();
+  });
+
+  it("传输 Promise 拒绝后结束加载并允许重试", async () => {
+    const invoke = vi.fn()
+      .mockRejectedValueOnce(new Error("IPC disconnected"))
+      .mockResolvedValueOnce({ ok: true, data: metrics });
+    renderCaseLibrary(invoke);
+    expect((await screen.findByRole("alert")).textContent).toContain("IPC disconnected");
+    expect((screen.getByRole("button", { name: "刷新指标" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "刷新指标" }));
+    expect(await screen.findByText("内置 2 · 非内置 4")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("离开并重新进入模块后忽略旧请求的迟到传输错误", async () => {
+    let rejectOld!: (error: Error) => void;
+    const metricsInvoke = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }))
+      .mockResolvedValueOnce({ ok: true, data: { ...metrics, totalHitCount: 99 } });
+    const invoke: IpcBridge["invoke"] = async channel => channel === "case.library.metrics" ? metricsInvoke()
+      : { ok: false, error: { code: "E_NOT_FOUND", message: "尚未配置" } };
+    renderCaseLibrary(invoke);
+    fireEvent.click(screen.getByRole("button", { name: /通用/ }));
+    fireEvent.click(screen.getByRole("button", { name: /案例库/ }));
+    expect(await screen.findByText("累计命中 99 次 · 最近 30 天命中过 3 个案例")).toBeTruthy();
+    await act(async () => { rejectOld(new Error("obsolete transport failure")); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("累计命中 99 次 · 最近 30 天命中过 3 个案例")).toBeTruthy();
+  });
+
+  it("桥切换后旧身份的响应不能覆盖新桥的指标", async () => {
+    let resolveOld!: (value: { ok: true; data: CaseLibraryMetrics }) => void;
+    const oldBridge: IpcBridge = { invoke: vi.fn(() => new Promise<{ ok: true; data: CaseLibraryMetrics }>(resolve => { resolveOld = resolve; })), on: () => () => {} };
+    const newBridge: IpcBridge = { invoke: vi.fn(async () => ({ ok: true, data: { ...metrics, totalHitCount: 88 } })), on: () => () => {} };
+    const { rerender } = render(<SettingsPage bridge={oldBridge} initialModule="case-library" />);
+    rerender(<SettingsPage bridge={newBridge} initialModule="case-library" />);
+    expect(await screen.findByText("累计命中 88 次 · 最近 30 天命中过 3 个案例")).toBeTruthy();
+    await act(async () => { resolveOld({ ok: true, data: metrics }); });
+    expect(screen.queryByText("累计命中 17 次 · 最近 30 天命中过 3 个案例")).toBeNull();
+    expect(oldBridge.invoke).toHaveBeenCalledTimes(1);
+    expect(newBridge.invoke).toHaveBeenCalledTimes(1);
   });
 });

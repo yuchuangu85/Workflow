@@ -445,6 +445,16 @@ describe("preload.ts 桥（S21）", () => {
   });
 
   it.each<[string, Record<string, unknown>]>([
+    [CHANNELS.agentRun.catalog, {}],
+    [CHANNELS.agentRun.list, {}],
+    [CHANNELS.agentRun.start, { schemaVersion: 1, commandId: "agent-command", goal: "Analyze" }],
+    [CHANNELS.agentRun.get, { agentRunId: "agent-run-1" }],
+    [CHANNELS.agentRun.events, { agentRunId: "agent-run-1", cursor: 0 }],
+    [CHANNELS.agentRun.cancel, { agentRunId: "agent-run-1" }],
+    [CHANNELS.agentRun.interactions, {}],
+    [CHANNELS.agentRun.provideInput, { agentRunId: "agent-run-1", requestId: "input-1", revision: 1, commandId: "answer-1", value: "input" }],
+    [CHANNELS.agentRun.respondPermission, { agentRunId: "agent-run-1", requestId: "permission-1", revision: 1, commandId: "answer-2", value: true }],
+    [CHANNELS.agentRun.readArtifact, { agentRunId: "agent-run-1", artifactId: "artifact-1" }],
     ["applicationSkill.listProviders", {}],
     ["applicationSkill.saveProvider", {
       id: "sdk-profile", name: "SDK", runtime: "codex-sdk", enabled: true, credentialRef: "vault://existing-key",

@@ -541,3 +541,7 @@ MCP 与 CLI 即使获得 `approve` 也不自动成为 `human`，GUI payload 同�
 - **非任务异步失败/pending 区分缺失**：部分 job 仅返回 jobId，失败仅走瞬时 `task.progress`。例如重复查找只将成功结果放入内存，`ticket.duplicate.result` 的 `null` 不能区分等待、失败、未知或重启丢失。§8 的长任务/幂等描述是既有契约意向，不证明所有列出的操作都返回 jobId、可持久补查失败、可取消或具有通用 receipt；现有报告导出实际同步完成。当前 task timeline 和已 awaited 的 `mcp.test` 不能填补全部非任务缺口。
 - **native confirmation 仍待迁移**：升级/清理以及部分导入导出仍依赖主机原生确认或 picker callback，外部入口目前排除或不可用。保留 fail-closed 和 exact-plan/digest 校验；在可信、限 scope 的非 GUI Interaction/transfer 路径实现前，不以 grant 或布尔确认替代，不宣称业务审批已实现三入口对等。
 - **清单与注册分离**：§5/§6 清单、§11.1 四项差异声明及已有未完成验收全部保留；它们分别表达契约条目、静态源码扫描与验证状态，不是目标 operation 的自动注册。§11.1 的直接 `handlers.ts` 扫描和域摘要也不能替代各独立注册模块的运行时覆盖核验。新增 OperationDefinition、CommandReceipt、Interaction、Activity、ArtifactRef 及相应 adapter 均需实现、注册和独立验证，本次没有交付这些能力。
+
+## AgentRun v1 增量（2026-10-30）
+
+实际注册的 10 个 `agentRun.*` 操作、权限区分、Schema 和状态详见 [AgentPort 当前契约](agent-port-spec.md)。安全 preload 白名单、外部 CLI/MCP 目录和 GUI 使用同一注册协议。普通输入与权限回应是不同授权操作，入口来源不构成人类证明。

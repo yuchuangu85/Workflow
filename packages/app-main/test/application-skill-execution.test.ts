@@ -178,6 +178,28 @@ describe("persistent application Skill execution", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it("retains an interrupted receipt when cancellation cannot be confirmed", async () => {
+    const failure = Object.assign(new Error("unknown termination"), { code: "E_SKILL_TOOL_TERMINATION_UNCONFIRMED" });
+    let reject!: (error: Error) => void;
+    const { service, directory, options } = setup({ runner: { start: () => ({ runId: "owned", cancel: () => reject(failure), result: new Promise((_resolve, failed) => { reject = failed; }) }) } });
+    const run = service.runTool({ ...request, toolName: "analyze" });
+    await vi.waitFor(() => expect(service.get(run.id).status).toBe("running"));
+    expect(await service.cancel(run.id)).toMatchObject({ status: "interrupted", error: { code: failure.code } });
+    expect(fs.readFileSync(path.join(directory, `${run.id}.json`), "utf8")).toContain(failure.code);
+    const restored = new ApplicationSkillExecutionService(options);
+    services.push(restored);
+    expect(restored.runTool({ ...request, toolName: "analyze" })).toMatchObject({ id: run.id, status: "interrupted" });
+  });
+
+  it.each(["cancel", "close"] as const)("bounds host %s when a backend ignores abort, without claiming cancellation", async (operation) => {
+    const { service } = setup({ settlementTimeoutMs: 20, invoke: async () => new Promise(() => undefined) });
+    const run = service.invoke(request);
+    await vi.waitFor(() => expect(service.get(run.id).status).toBe("running"));
+    if (operation === "cancel") await service.cancel(run.id);
+    else await service.close();
+    expect(service.get(run.id)).toMatchObject({ status: "interrupted", error: { code: "E_SKILL_TOOL_TERMINATION_UNCONFIRMED" } });
+  });
+
   it("records safe errors without leaking subprocess paths or stderr", async () => {
     const { service } = setup({
       invoke: async () => {

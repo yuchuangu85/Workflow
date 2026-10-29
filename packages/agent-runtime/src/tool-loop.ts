@@ -768,7 +768,11 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
     let execution: AgentToolExecution;
     try {
       execution = await options.executor.execute(call, context);
-    } catch {
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "E_SKILL_TOOL_TERMINATION_UNCONFIRMED") {
+        await appendLifecycle(turn, call, { ...policy, idempotent: false }, "interrupted", attempts, { pendingAction: "abandon" });
+        throw error;
+      }
       execution = failedExecution(call, policy.kind, "本地 Tool Executor 失败");
     }
     if (cancelled()) {
@@ -782,7 +786,11 @@ export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoop
       await appendLifecycle(turn, call, policy, "running", attempts);
       try {
         execution = await options.executor.execute(call, context);
-      } catch {
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "E_SKILL_TOOL_TERMINATION_UNCONFIRMED") {
+          await appendLifecycle(turn, call, { ...policy, idempotent: false }, "interrupted", attempts, { pendingAction: "abandon" });
+          throw error;
+        }
         execution = failedExecution(call, policy.kind, "本地 Script Tool Executor 重试失败");
       }
       if (cancelled()) {

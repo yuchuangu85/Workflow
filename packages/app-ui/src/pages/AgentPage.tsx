@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { agentApi } from "../bridge";
 import { applicationSkillActivationApi } from "../application-skill-activation-api";
 import type { AgentEntryView, IpcBridge } from "../bridge";
+import { AgentRunPanel } from "../components/AgentRunPanel";
 
 interface Props {
   bridge: IpcBridge;
@@ -89,6 +90,7 @@ export function AgentPage({ bridge }: Props): JSX.Element {
         已启用 Agent 会在分析流程中按日志/工单证据路由；源码目录确认后，系统以只读方式调用对应 Agent，结果进入修复方案的人工确认流程。
       </p>
       {message && <p className="error-message" role="status">{message}</p>}
+      <AgentRunPanel bridge={bridge} />
 
       <table style={{ width: "100%", borderCollapse: "collapse" }}>
         <thead>

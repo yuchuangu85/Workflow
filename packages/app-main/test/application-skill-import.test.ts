@@ -48,6 +48,26 @@ function expectUnpublished(setup: ReturnType<typeof fixture>) {
 }
 
 describe("ApplicationSkillImporter", () => {
+  it.each(["python", "node", "shell"])("describes the supported %s adapter and its limits without promising automatic execution", (runtime) => {
+    const setup = fixture();
+    const extension = runtime === "python" ? "py" : runtime === "node" ? "js" : "sh";
+    const entry = `scripts/example.${extension}`;
+    file(setup.source, entry, "# never executed\n");
+    file(setup.source, "skill.json", JSON.stringify({ schemaVersion: 1, tools: [{
+      name: "example", description: "Declared runtime", entry, runtime,
+      inputSchema: { type: "object" }, outputSchema: { type: "object" },
+    }] }));
+    const result = setup.importer.import({ path: setup.source });
+    expect(result.tools).toBe(1);
+    const warnings = result.warnings.join(" ");
+    expect(warnings).not.toContain("Only Python");
+    expect(warnings).toContain("Python, Node and Shell");
+    expect(warnings).toContain("Windows");
+    expect(warnings).toContain("dependencies");
+    expect(warnings).toContain("trusted local code");
+    expect(warnings).toContain("Trust Grant");
+  });
+
   it("preserves a complete package byte-for-byte, registers a read-only Root, and never executes scripts", () => {
     const setup = fixture();
     const marker = path.join(setup.directory, "must-not-run");

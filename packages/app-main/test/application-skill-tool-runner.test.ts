@@ -494,6 +494,7 @@ describe("ApplicationSkillToolRunner sandboxed Container backend", () => {
     const timedOut = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
       timeoutMs: 5,
       containerProbe: () => undefined,
+      containerStop: async () => undefined,
       spawn: spawnWith(() => undefined),
     });
     await expect(timedOut.run({ taskId: "task-timeout", skillId, toolName: "analyze-log", input: { query: "x" } })).rejects.toMatchObject({ code: "E_SKILL_TOOL_TIMEOUT" });
@@ -501,6 +502,7 @@ describe("ApplicationSkillToolRunner sandboxed Container backend", () => {
     let terminated = false;
     const cancellable = new ApplicationSkillToolRunner(setup.runtime, setup.artifacts, {
       containerProbe: () => undefined,
+      containerStop: async () => undefined,
       spawn: spawnWith(() => undefined),
       processTree: {
         terminate: (child) => {

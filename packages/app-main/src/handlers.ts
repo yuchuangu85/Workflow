@@ -170,6 +170,13 @@ import {
   type JiraTicketSource,
 } from "./jira-mcp-source";
 import { AgentService } from "./agent-service";
+import { AgentRunService, type AgentAdapter } from "./agent-run-service";
+import { registerAgentRunHandlers } from "./agent-run-ipc";
+import { createLegacyAgentPort } from "./legacy-agent-port";
+import { projectTaskEffectReceipts } from "./legacy-effect-receipts";
+import { createProductionAgentAdapters } from "./production-agent-adapters";
+import { createManagerAgentAdapter, createProductionToolAgent } from "./production-tool-agent";
+import { currentExternalOperationAuthority } from "./external-operations";
 import {
   AgentSkillLoaderMcpProvider,
   LocalFirstSkillCatalogProvider,
@@ -3996,6 +4003,29 @@ export function registerIpcHandlers(
   const mcpVault = new FileVault(paths.vaultDir, { keyProtector: options.vaultKeyProtector });
   const allowStdio = readAllowMcpStdio(paths.userConfigFile);
   const audit = new AuditWriter(db);
+  const agentRunHost: { service?: AgentRunService } = {};
+  const mcpApprovalAdapter: AgentAdapter = {
+    id: "workflow-mcp-permission", version: "1",
+    capabilities: { cancel: true, input: true, permission: true, resume: false, steer: false },
+    inputSchema: { type: "object", required: ["serverId", "tool", "argumentsJson", "payloadHash"], additionalProperties: false,
+      properties: { serverId: { type: "string" }, tool: { type: "string" }, argumentsJson: { type: "string" }, payloadHash: { type: "string" } } },
+    outputSchema: { type: "object", required: ["approved"], additionalProperties: false, properties: { approved: { type: "boolean" } } },
+    execute: async (request, context) => {
+      const input = request.input as { serverId: string; tool: string; argumentsJson: string; payloadHash: string };
+      const pending = context.requestInput({ kind: "permission", humanOnly: true,
+        prompt: `MCP ${input.serverId} / ${input.tool}\n${input.argumentsJson}`, schema: { type: "boolean" }, intentHash: input.payloadHash });
+      if (options.confirmMcpTool && agentRunHost.service) {
+        const responder = { id: "workflow-local-user", capabilities: ["read", "approve"], human: true };
+        const interaction = agentRunHost.service.interactions(responder).find((item) => item.agentRunId === context.agentRunId);
+        if (interaction) void options.confirmMcpTool(input).then((approved) => {
+          agentRunHost.service!.provideInput({ agentRunId: context.agentRunId, requestId: interaction.id,
+            revision: interaction.revision, commandId: `native-${interaction.id}`, value: approved }, responder);
+        }).catch(() => undefined); // A closed/consumed dialog never grants permission or replays the call.
+      }
+      const approved = await pending;
+      return { approved: approved === true };
+    },
+  };
   options.onAuditReady?.(audit);
   const config = createConfigHandlers({
     configFile: paths.userConfigFile,
@@ -4013,7 +4043,18 @@ export function registerIpcHandlers(
     quotaStore: new SqliteMcpQuotaStore(db),
     onEgress: (event) =>
       audit.append({ actor: "system", action: event.type, payload: event }),
-    authorizeToolCall: createMcpToolAuthorizer(options.confirmMcpTool, ({ action, record }) => {
+    authorizeToolCall: createMcpToolAuthorizer(async (request) => {
+      const durableAgents = agentRunHost.service;
+      if (!durableAgents) return false;
+      const actor = { id: "workflow-local-user", capabilities: ["read", "control"], human: false };
+      const run = durableAgents.start({ schemaVersion: 1, commandId: `mcp-permission-${randomUUID()}`,
+        goal: "Approve the exact upstream MCP invocation", definition: { id: mcpApprovalAdapter.id, version: "1" },
+        profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" },
+        inputSchemaVersion: 1, outputSchemaVersion: 1, input: request,
+        budget: { maxCalls: 1, maxDepth: 0, maxParallel: 1, timeoutMs: 300_000 } }, actor);
+      const result = await durableAgents.wait(run.agentRunId, actor);
+      return result.status === "completed" && (result.result as { approved?: boolean })?.approved === true;
+    }, ({ action, record }) => {
       audit.append({
         actor:
           action === "approval.approved" || action === "approval.rejected" ? "human" : "system",
@@ -4334,6 +4375,88 @@ export function registerIpcHandlers(
     ...(configuredToolLoop ? { toolLoop: configuredToolLoop } : {}),
     workflowGatewayRuntime,
   });
+  const taskDao = new TaskDao(db);
+  const legacyAgents = createLegacyAgentPort({
+    execution: options.agentExecution ?? agents,
+    descriptors: () => agents.list(),
+    businessEffectAttempt: (input) => {
+      const task = taskDao.get(input.taskId);
+      if (!task?.output_json) return undefined;
+      const output = JSON.parse(task.output_json) as Record<string, unknown>;
+      if (output.effectProtocolVersion !== 1) return undefined;
+      const attempt = output.effectAttempt ?? 0;
+      if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 0)
+        throw new TypedError("E_TASK_STATE", "副作用轮次检查点无效");
+      return attempt;
+    },
+    profile: (input) => input.providerProfileSnapshot
+      ? { id: input.providerProfileSnapshot.profileId, revision: input.providerProfileSnapshot.profileRevision,
+          configHash: input.providerProfileSnapshot.configHash }
+      : { id: "legacy-host", revision: 1, configHash: "legacy-host-bound" },
+  });
+  const resolveAgentProfile = (id: string) => {
+    const store = applicationSkillProviderStore(path.join(paths.root, "provider-profiles.json"), readAppConfig(configFile).llm);
+    const profile = store.get(id);
+    if (!profile?.enabled) throw new TypedError("E_PERMISSION", "Explicit Agent Profile is unavailable");
+    return { profile, snapshot: store.createSnapshot(id, { permissions: ["read"],
+      mcpTools: ["jira.getIssue", "jira.search", "jira.getAttachment"], skillIds: [],
+      externalDataBoundary: { jira: true, logs: false, source: false, network: false },
+      fallback: { enabled: false, providerIds: [], requireExplicitApproval: true } }) };
+  };
+  const productionAdapters = createProductionAgentAdapters({ agents: () => agents.list(), resolveProfile: resolveAgentProfile,
+    createProvider: (profile, snapshot) => createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root), workflowGatewayRuntime });
+  const skillToolAgent = createProductionToolAgent(applicationSkills);
+  const durableAgents = new AgentRunService({
+    file: path.join(paths.root, "agent-runs.sqlite"),
+    adapters: [mcpApprovalAdapter, skillToolAgent.adapter, createManagerAgentAdapter(), ...legacyAgents.adapters, ...productionAdapters],
+    capabilityHandlers: skillToolAgent.handlers,
+    businessReceipts: ({ agentRunId, businessRunId, attempt }) => projectTaskEffectReceipts({
+      agentRunId, businessTaskId: businessRunId, effects: taskDao.effects(businessRunId, attempt),
+    }),
+    authorizeCapability: (intent) => skillToolAgent.authorize(intent),
+    authorize: (request) => {
+      // Neither the request's goal nor its input supplies execution authority.
+      // The legacy adapter separately requires an exact, live host-only binding.
+      if (request.definition.id === mcpApprovalAdapter.id && request.profile.id === "host-policy")
+        return { profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" }, capabilities: ["read"] };
+      if (request.profile.id === "legacy-host")
+        return { profile: { id: "legacy-host", revision: 1, configHash: "legacy-host-bound" }, capabilities: ["read"] };
+      if (request.definition.id === skillToolAgent.adapter.id && request.profile.id === "host-skill-policy")
+        return { profile: { id: "host-skill-policy", revision: 1, configHash: "declared-skill-v1" }, capabilities: ["read", "skill.runTool"] };
+      const snapshot = resolveAgentProfile(request.profile.id).snapshot;
+      if (!snapshot) throw new TypedError("E_PERMISSION", "No host-approved Agent Profile");
+      return { profile: { id: snapshot.profileId, revision: snapshot.profileRevision, configHash: snapshot.configHash }, capabilities: ["read"] };
+    },
+  });
+  agentRunHost.service = durableAgents;
+  const productionDefinitions = new Set(productionAdapters.map((adapter) => `${adapter.id}@${adapter.version}`));
+  const refreshProductionAgents = () => {
+    for (const adapter of createProductionAgentAdapters({ agents: () => agents.list(), resolveProfile: resolveAgentProfile,
+      createProvider: (profile, snapshot) => createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root), workflowGatewayRuntime })) {
+      const key = `${adapter.id}@${adapter.version}`;
+      if (!productionDefinitions.has(key)) { durableAgents.registerAdapter(adapter); productionDefinitions.add(key); }
+    }
+  };
+  registerAgentRunHandlers(ipcMain, {
+    catalog: () => { refreshProductionAgents(); return durableAgents.catalog(); },
+    start: (request, actor) => { refreshProductionAgents(); return durableAgents.start(request, actor); },
+    list: (actor) => durableAgents.list(actor), get: (id, actor) => durableAgents.get(id, actor),
+    events: (id, cursor, actor) => durableAgents.events(id, cursor, actor), cancel: (id, actor) => durableAgents.cancel(id, actor),
+    interactions: (actor) => durableAgents.interactions(actor), provideInput: (reply, actor) => durableAgents.provideInput(reply, actor),
+    artifact: (id, handle, actor) => durableAgents.artifact(id, handle, actor),
+  }, {
+    actor: () => {
+      const external = currentExternalOperationAuthority();
+      return { id: "workflow-local-user", capabilities: external?.grants ?? ["read", "control", "approve"],
+        human: false };
+    },
+    ...(options.confirmMcpTool ? { confirmPermission: async (interaction, reply) => options.confirmMcpTool!({
+      serverId: "workflow-agent", tool: interaction.id,
+      argumentsJson: JSON.stringify({ prompt: interaction.prompt, response: reply.value, runId: interaction.agentRunId }),
+      payloadHash: interaction.intentHash,
+    }) } : {}),
+  });
+  const taskAgentExecution = options.agentExecution ?? legacyAgents.wrap(durableAgents);
   const skillExecutions = new ApplicationSkillExecutionService({
     directory: path.join(paths.root, "application-skill-runs"),
     runtime: applicationSkills.runtime,
@@ -4362,7 +4485,6 @@ export function registerIpcHandlers(
   registerApplicationSkillExecutionHandlers(ipcMain, skillExecutions);
 
   // S17 任务运行时：TaskRegistry（18 相位流水线 + G1~G4 门禁 + 事件推送）。
-  const taskDao = new TaskDao(db);
   const dataBackup = createDataBackupHandlers({
     workspaceRoot: paths.root,
     backupsRoot: paths.backups,
@@ -4632,7 +4754,7 @@ export function registerIpcHandlers(
         logLines: dataLifecycle.budgetLimits("logLines"),
       }),
       sourceRepositories: () => readConfiguredSourceRepositories(configFile),
-      agentExecution: options.agentExecution ?? agents,
+      agentExecution: taskAgentExecution,
       repairWorkspace,
       validationCommands:
         options.validationCommands ?? (() => readConfiguredValidationCommands(configFile)),
@@ -5050,6 +5172,7 @@ export function registerIpcHandlers(
     resume: () => scheduler.resume(),
     close: async () => {
       logs.close();
+      await durableAgents?.close();
       await skillExecutions.close();
       await scheduler.stop();
       await registry.close();

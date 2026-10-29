@@ -65,6 +65,13 @@ async function cli(args: string[]): Promise<Json> {
   return object(JSON.parse(stdout));
 }
 
+async function cliCall(operation: string, payload: Json): Promise<unknown> {
+  const { stdout } = await promisify(execFile)(process.execPath, [cliEntry, "call", operation, "--params", JSON.stringify(payload)], {
+    env, cwd: home, timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
+  });
+  return JSON.parse(stdout) as unknown;
+}
+
 async function ipc(page: Page, channel: string, payload: unknown): Promise<unknown> {
   return page.evaluate(
     async ({ channel, payload }) => {
@@ -84,6 +91,15 @@ async function ipc(page: Page, channel: string, payload: unknown): Promise<unkno
     },
     { channel, payload },
   );
+}
+
+async function ipcDenied(page: Page, channel: string, payload: unknown): Promise<void> {
+  const result = await page.evaluate(async ({ channel, payload }) => {
+    const bridge = (globalThis as unknown as { mxBridge: { invoke(channel: string, payload: unknown): Promise<{ ok: boolean; error?: { code?: string } }> } }).mxBridge;
+    return bridge.invoke(channel, payload);
+  }, { channel, payload });
+  assert.equal(result.ok, false, "Unattested permission response must not succeed");
+  assert.equal(result.error?.code, "E_PERMISSION");
 }
 
 async function closeApplication(application: ElectronApplication): Promise<void> {
@@ -157,7 +173,7 @@ async function mcp() {
     call: async (name: string, input: Json) => {
       const result = await rpc("tools/call", { name, arguments: input });
       assert.notEqual(result.isError, true, JSON.stringify(result));
-      return object(JSON.parse(String(object((result.content as unknown[])[0]).text)));
+      return JSON.parse(String(object((result.content as unknown[])[0]).text)) as unknown;
     },
     close: async () => {
       child.stdin.end();
@@ -376,13 +392,13 @@ async function run() {
     }, "GUI -> real Python -> CLI result");
     assert.equal(object(object(scriptRun.result).result).title, "GUI real script");
     transport = await mcp();
-    const observed = await transport.call("applicationSkill.getRun", { id: scriptRun.id });
+    const observed = object(await transport.call("applicationSkill.getRun", { id: scriptRun.id }));
     assert.equal(observed.status, "completed");
     const artifact = object((object(scriptRun.result).artifacts as unknown[])[0]);
-    const bytes = await transport.call("applicationSkill.readArtifact", {
+    const bytes = object(await transport.call("applicationSkill.readArtifact", {
       id: scriptRun.id,
       handle: artifact.handle,
-    });
+    }));
     assert.match(Buffer.from(String(bytes.content), "base64").toString("utf8"), /GUI real script/);
     await page.getByLabel("JSON 输入").fill(JSON.stringify({ title: "GUI full invocation" }));
     await page.getByRole("button", { name: "指令调用", exact: true }).click();
@@ -474,6 +490,76 @@ async function run() {
     const attached = object(await ipc(page, "applicationSkill.getRun", { id: invocation.id }));
     assert.equal(attached.status, "completed");
     assert.equal((await cli(["host", "status"])).kind, "headless");
+    // A standalone Skill receipt is not a generic AgentRun. Exercise the actual
+    // new owner protocol through three real transports without fabricating a
+    // human confirmation in a headless host.
+    const trust = object(await ipc(page, "applicationSkill.reviewTrust", { skillId: imported.id, capabilities: ["python"] }));
+    assert.equal(trust.trustStatus, "active");
+    assert.equal(typeof trust.bundleHash, "string");
+    const capabilityRequest = {
+      schemaVersion: 1, commandId: "agent-skill-smoke-permission", goal: "Build an offline report through the declared Skill capability",
+      definition: { id: "workflow-skill-tool", version: "1" },
+      profile: { id: "host-skill-policy", revision: 1, configHash: "declared-skill-v1" },
+      inputSchemaVersion: 1, outputSchemaVersion: 1,
+      input: { skillId: imported.id, toolName: "build-report", bundleHash: trust.bundleHash, input: { title: "Unapproved Agent Skill execution" } },
+      budget: { maxCalls: 1, maxDepth: 0, maxParallel: 1, timeoutMs: 60_000 },
+    };
+    const capabilityRun = object(await cliCall("agentRun.start", capabilityRequest));
+    const agentRunId = String(capabilityRun.agentRunId);
+    assert.match(agentRunId, /^agent-run-/);
+    transport = await mcp();
+    const capabilityPending = await until(async () => {
+      const run = object(await ipc(page, "agentRun.get", { agentRunId }));
+      assert.notEqual(run.status, "failed", JSON.stringify(run));
+      return run.status === "needs_permission" ? run : undefined;
+    }, "AgentRun awaiting durable exact Skill permission");
+    const mcpCapability = object(await transport.call("agentRun.get", { agentRunId }));
+    assert.equal(mcpCapability.status, "needs_permission");
+    assert.equal(object(await cliCall("agentRun.get", { agentRunId })).status, "needs_permission");
+    const mcpInteractions = await transport.call("agentRun.interactions", {}) as Json[];
+    assert.ok(Array.isArray(mcpInteractions));
+    assert.ok(mcpInteractions.some((candidate) => candidate.agentRunId === agentRunId));
+    const interactions = await ipc(page, "agentRun.interactions", {}) as Json[];
+    const permission = interactions.find((candidate) => candidate.agentRunId === agentRunId);
+    assert.ok(permission, "GUI cannot discover the headless permission interaction");
+    assert.equal(permission.kind, "permission"); assert.equal(permission.humanOnly, true);
+    const answer = { commandId: "unattested-smoke-response", agentRunId, requestId: permission.id, revision: permission.revision, value: true };
+    await ipcDenied(page, "agentRun.respondPermission", answer);
+    assert.equal(object(await cliCall("agentRun.get", { agentRunId })).status, "needs_permission");
+    const receiptsBefore = capabilityPending.receipts as Json[];
+    assert.ok(receiptsBefore?.some((receipt) => receipt.status === "needs_permission"));
+    assert.ok(!receiptsBefore.some((receipt) => receipt.status === "executing" || receipt.status === "completed"), "A permission-pending Skill must not execute");
+    await page.getByRole("navigation").getByRole("button", { name: /Agent/ }).click();
+    const agentPanel = page.getByRole("region", { name: "Agent 运行与待办", exact: true });
+    await agentPanel.getByRole("button", { name: "刷新运行", exact: true }).click();
+    await agentPanel.getByText(agentRunId, { exact: true }).first().waitFor();
+    await agentPanel.getByRole("region", { name: `权限待办 ${String(permission.id)}`, exact: true }).waitFor();
+    const agentRow = agentPanel.getByRole("row").filter({ hasText: agentRunId });
+    await agentRow.getByRole("button", { name: "查看运行", exact: true }).click();
+    await agentPanel.getByRole("region", { name: "Agent 运行详情", exact: true }).waitFor();
+    for (const width of [1440, 820]) {
+      await application.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 900), width);
+      await agentPanel.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(evidence, `agent-runs-permission-${width}.png`) });
+    }
+    const eventPage = object(await transport.call("agentRun.events", { agentRunId, cursor: 0 }));
+    assert.ok((eventPage.events as Json[]).some((event) => event.status === "needs_permission"));
+    const cancelledCapability = object(await transport.call("agentRun.cancel", { agentRunId }));
+    assert.equal(cancelledCapability.status, "cancelled");
+    assert.equal(object(await ipc(page, "agentRun.get", { agentRunId })).status, "cancelled");
+    assert.equal(object(await cliCall("agentRun.get", { agentRunId })).status, "cancelled");
+    assert.equal(object(await cliCall("agentRun.start", capabilityRequest)).agentRunId, agentRunId);
+    assert.equal(object(await cliCall("agentRun.get", { agentRunId })).status, "cancelled");
+    await transport.close(); transport = undefined;
+    await agentPanel.getByRole("button", { name: "刷新运行", exact: true }).click();
+    await agentRow.getByText("已取消", { exact: true }).waitFor();
+    await page.screenshot({ path: path.join(evidence, "agent-runs-cancelled.png") });
+    fs.writeFileSync(path.join(evidence, "agent-run-acceptance.json"), JSON.stringify({
+      agentRunId, definition: capabilityRequest.definition, gui: true, cli: true, mcp: true,
+      pendingPermissionVisible: true, unattestedApprovalDenied: true, pendingToolNotExecuted: true,
+      cancellationConfirmed: true, duplicateCommandNotReplayed: true,
+      evidenceBoundary: "Real compiled Electron/CLI/MCP owner transports; real prepared Python fixture. Agent capability is deliberately not approved or executed; no real model/Jira/Windows/container/release evidence.",
+    }, null, 2));
     await closeApplication(application);
     application = undefined;
     assert.equal(

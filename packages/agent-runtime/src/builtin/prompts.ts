@@ -37,7 +37,7 @@ export const BUILTIN_SPECS: BuiltinAgentSpec[] = [
         ],
       },
       parallelizable: true,
-      handoff: { accepts: [], emits: ["network", "memory", "business"] },
+      handoff: { accepts: ["anr"], emits: ["network", "memory", "business"] },
       model: { temperature: 0.1 },
     },
     prompt:
@@ -80,7 +80,7 @@ export const BUILTIN_SPECS: BuiltinAgentSpec[] = [
       },
       tools: { allow: ["source.locate", "logs.query", "git.blame"] },
       parallelizable: true,
-      handoff: { accepts: ["crash"], emits: [] },
+      handoff: { accepts: ["crash", "perf"], emits: [] },
       model: { temperature: 0.1 },
     },
     prompt:
@@ -114,7 +114,7 @@ export const BUILTIN_SPECS: BuiltinAgentSpec[] = [
       },
       tools: { allow: ["jira.getIssue", "jira.search", "logs.query", "source.locate"] },
       parallelizable: true,
-      handoff: { accepts: ["crash", "anr"], emits: ["business"] },
+      handoff: { accepts: ["crash", "anr", "perf"], emits: ["business"] },
       model: { temperature: 0.1 },
     },
     prompt:

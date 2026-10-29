@@ -4,6 +4,8 @@ import * as path from "path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { checkpointMatches, runtimeIdentityHash, runtimeInvocationIdentity,
+  type BoundAgentRuntimeEvent, type RuntimeCheckpoint } from "./agent-runtime-checkpoint";
 import { TypedError, type ApplicationSkillCapability, type ApplicationSkillInvocationInput,
   type ApplicationSkillInvocationResultDto, type ApplicationSkillToolRunDto } from "@jira/shared-ipc";
 import type { ProviderProfileSnapshot } from "@jira/core-config";
@@ -154,10 +156,14 @@ export interface AgentExecutionInput {
   toolLoopRecovery?: ToolLoopRecoveryPlan;
   /** Persisted only for an actual Application Skill activation attempt. */
   onSkillActivation?: (event: AgentSkillActivationEvent) => void | Promise<void>;
-  /** Optional host checkpoint used to resume a Codex thread after restart. */
+  /** @deprecated Unbound legacy material is accepted for compatibility but never resumed. */
   runtimeRecovery?: AgentRuntimeRecovery;
+  /** Persisted host analysis generation; a new request must use a new identity. */
+  runtimeExecutionId?: string;
+  /** Private, host-bound checkpoints. Legacy unbound runtimeRecovery is never resumed. */
+  runtimeRecoveries?: readonly RuntimeCheckpoint[];
   /** Runtime events are emitted for UI/audit/checkpoint integration. */
-  onRuntimeEvent?: (event: AgentRuntimeEvent) => void | Promise<void>;
+  onRuntimeEvent?: (event: BoundAgentRuntimeEvent) => void | Promise<void>;
   /** Immutable Provider/Profile identity captured by TaskRunner before execution. */
   providerProfileSnapshot?: ProviderProfileSnapshot;
 }
@@ -1113,7 +1119,7 @@ export class AgentService implements AgentExecutionService {
 
   private async emitRuntimeEvent(
     input: AgentExecutionInput,
-    event: AgentRuntimeEvent,
+    event: BoundAgentRuntimeEvent,
   ): Promise<void> {
     await Promise.all([this.options.onRuntimeEvent?.(event), input.onRuntimeEvent?.(event)]);
   }
@@ -1130,7 +1136,9 @@ export class AgentService implements AgentExecutionService {
       throw new TypedError("E_NOT_FOUND", `Agent Runtime 不可用: ${runtimeConfig.provider}`);
     }
     const runtimeProfileSnapshot = this.runtimeProfileSnapshot(input, provider.id);
-    const recovery = input.runtimeRecovery;
+    const invocation = runtimeInvocationIdentity(input, agent.descriptor, provider.id);
+    const recovery = provider.resume && provider.capabilities?.resume !== "none"
+      ? (input.runtimeRecoveries ?? []).find(checkpoint => checkpointMatches(checkpoint, invocation)) : undefined;
     const runId = recovery?.runId ?? `agent-${input.taskId}-${agent.descriptor.id}-${randomUUID()}`;
     const openedGateway = await this.openRuntimeGateway(input, agent, runId);
     const workflowGateway = openedGateway.gateway;
@@ -1168,7 +1176,12 @@ export class AgentService implements AgentExecutionService {
             },
           }
         : {}),
-      onEvent: (event: AgentRuntimeEvent) => this.emitRuntimeEvent(input, event),
+      onEvent: (event: AgentRuntimeEvent) => {
+        if (event.taskId !== input.taskId || event.runId !== runId ||
+          (event.type === "started" && event.agentId !== agent.descriptor.id))
+          throw new TypedError("E_VALIDATION", "Agent Runtime 事件身份不匹配");
+        return this.emitRuntimeEvent(input, { ...event, invocation });
+      },
     };
     const controls = this.activeRuntimes.get(input.taskId) ?? new Set();
     const control = { provider, runId };
@@ -1185,6 +1198,7 @@ export class AgentService implements AgentExecutionService {
       taskId: input.taskId,
       runId,
       providerId: provider.id,
+      invocation,
       ...(runtimeProfileSnapshot
         ? {
             profileId: runtimeProfileSnapshot.profileId,
@@ -1214,8 +1228,10 @@ export class AgentService implements AgentExecutionService {
       });
       result =
         recovery && provider.resume
-          ? await provider.resume(runtimeInput, recovery.threadId)
+          ? await provider.resume(runtimeInput, recovery.threadId!)
           : await provider.execute(runtimeInput);
+      if (!result || result.runId !== runId)
+        throw new TypedError("E_VALIDATION", "Agent Runtime 结果身份不匹配");
       await this.emitRuntimeEvent(input, {
         type: "egress.completed",
         ...egressBase,
@@ -1880,7 +1896,11 @@ export class AgentService implements AgentExecutionService {
       const results = new Map<string, AgentResult>();
       const executed = new Map<string, Promise<AgentResult>>();
       const run = (agent: Agent, chainInput: AgentExecutionInput): Promise<AgentResult> => {
-        const cached = executed.get(agent.descriptor.id);
+        const invocationKey = runtimeIdentityHash({
+          invocation: runtimeInvocationIdentity(chainInput, agent.descriptor, agent.descriptor.runtime?.provider ?? "analyzer"),
+          skillBinding: this.bindingFor(agent.descriptor.id),
+        });
+        const cached = executed.get(invocationKey);
         if (cached) return cached;
         const flight = Promise.resolve().then(async () => {
           const context = buildContext({
@@ -1931,7 +1951,7 @@ export class AgentService implements AgentExecutionService {
             throw error;
           }
         });
-        executed.set(agent.descriptor.id, flight);
+        executed.set(invocationKey, flight);
         return flight;
       };
       // Serial orchestration honors non-parallelizable manifests and deterministic handoff order.

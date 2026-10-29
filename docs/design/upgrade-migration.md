@@ -2,7 +2,7 @@
 
 > 定义客户端升级、SQLite schema 迁移、配置文件迁移、工作区兼容与回滚的全流程。核心原则：**先备份、事务迁移、失败回滚、未知版本不猜测**。
 >
-> 状态：目标契约 v1（部分实现）　关联：config-schema 契约 §7、主设计 §16 升级、development-plan S22
+> 状态：目标契约 v1（部分实现）　关联：config-schema 契约 §7、主设计 §16 升级、[开发依赖与验收 S22](../architecture/development-dependency-diagram.md)
 >
 > **当前实现状态（截至 2026-08-24）**：`core-storage` 已通过 `PRAGMA user_version` 顺序执行 v1/v2 SQLite 前向迁移，并在单个事务中失败回滚；已有幂等打开测试。升级前快照、最近三版备份、破坏性迁移 dry-run、逐版本 rollback 函数、配置迁移、自动更新失败回滚和队列/锁恢复尚未实现。以下未特别标注的内容是目标契约。
 

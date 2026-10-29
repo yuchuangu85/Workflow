@@ -1,7 +1,8 @@
 // 流程可视化页组件测试（S17：管道渲染/审批弹窗/approve 调用）。
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { BridgeInvokeResult, IpcBridge, TaskView } from "../src/bridge";
+import { changeAppLanguage } from "../src/i18n";
 import { FlowPage } from "../src/pages/FlowPage";
 
 function makeBridge(
@@ -50,6 +51,53 @@ describe("FlowPage（S17）", () => {
     expect(screen.getByText("N16 同步走单")).toBeTruthy();
     expect(screen.getByText("获取")).toBeTruthy();
     expect(screen.getByText("验证走单")).toBeTruthy();
+    expect(screen.queryByRole("status", { name: "日志下载 Agent" })).toBeNull();
+  });
+
+  it("展示自动执行状态、范围、到期时间和转人工原因，并支持接管", async () => {
+    let current: TaskView = {
+      ...baseView,
+      pending: null,
+      output: {
+        automation: {
+          mode: "automatic" as const,
+          state: "waiting-human" as const,
+          reason: "置信度不足",
+          expiresAt: "2026-10-27T12:00:00.000Z",
+          policy: {
+            mode: "automatic" as const,
+            repositoryId: "repo-1",
+            branch: "fix/MX-1",
+            allowedPaths: ["src/main.ts", "src/components/"],
+            logMode: "download" as const,
+            minConfidence: 0.8,
+            maxDurationMinutes: 60,
+            allowCommit: false,
+            allowPush: false,
+          },
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(baseView, (channel) => {
+      if (channel === "task.get") return { ok: true, data: current };
+      if (channel === "task.takeOver") {
+        current = {
+          ...current,
+          output: { automation: { ...current.output.automation!, state: "taken-over" } },
+        };
+        return { ok: true, data: { ok: true } };
+      }
+      return undefined;
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    expect(await screen.findByText("等待人工决定")).toBeTruthy();
+    expect(screen.getByText("src/components/")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("置信度不足");
+    fireEvent.click(screen.getByRole("button", { name: "接管并暂停" }));
+
+    await waitFor(() => expect(calls).toContainEqual({ channel: "task.takeOver", payload: { taskId: "t1" } }));
+    expect(await screen.findByText("已由人工接管")).toBeTruthy();
   });
 
   it("节点详情使用独立滚动内容区，超长输出不会撑高流程页", async () => {
@@ -529,7 +577,7 @@ describe("FlowPage（S17）", () => {
     });
   });
 
-  it("无法自动下载时提供手动下载或直接源码定位", async () => {
+  it.each([undefined, false] as const)("无法自动下载时保留手动下载或直接源码定位（agentDownloaded: %s）", async (agentDownloaded) => {
     const view: TaskView = {
       ...baseView,
       phase: "FETCHED",
@@ -541,6 +589,7 @@ describe("FlowPage（S17）", () => {
           title: "日志下载确认",
           reason: "未配置 Jira 实例，未能自动下载日志附件。",
           downloadDir: "/tmp/downloads/MX-1",
+          agentDownloaded,
         },
       },
     };
@@ -549,6 +598,9 @@ describe("FlowPage（S17）", () => {
 
     expect(await screen.findByRole("heading", { name: "日志下载确认（LOG_DOWNLOAD）" })).toBeTruthy();
     expect(screen.getByText("/tmp/downloads/MX-1")).toBeTruthy();
+    expect(screen.getByText("请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "使用 Agent 已下载日志" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试日志 Agent" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "已处理，继续下一步" }));
     await vi.waitFor(() => {
       expect(calls).toContainEqual({
@@ -1143,5 +1195,205 @@ describe("FlowPage Agent Tool Loop 状态", () => {
     const next = makeBridge(partial);
     rendered.rerender(<FlowPage bridge={next.bridge} taskId="t1" onBack={vi.fn()} />);
     expect(await screen.findByText("Skill 部分完成：达到 8 Turn 上限")).toBeTruthy();
+  });
+});
+
+describe.each(["zh-CN", "en"] as const)("FlowPage log-download Agent (%s)", (language) => {
+  const copy = language === "zh-CN" ? {
+    title: "日志下载 Agent",
+    statuses: {
+      running: "Agent 正在运行",
+      downloading: "正在下载日志",
+      completed: "下载完成",
+      manual_required: "需要人工处理",
+      cancelled: "已取消",
+    },
+    attachments: "附件数：2",
+    zeroAttachments: "附件数：0",
+    reason: "原因：Download authorization expired.",
+    ready: "Agent 已下载的日志保存在主机私有目录中，可继续分析。",
+    useLogs: "使用 Agent 已下载日志",
+    retry: "重试日志 Agent",
+  } : {
+    title: "Log-download Agent",
+    statuses: {
+      running: "Agent running",
+      downloading: "Downloading logs",
+      completed: "Download completed",
+      manual_required: "Manual handling required",
+      cancelled: "Cancelled",
+    },
+    attachments: "Attachments: 2",
+    zeroAttachments: "Attachments: 0",
+    reason: "Reason: Download authorization expired.",
+    ready: "Agent-downloaded logs are stored privately on the host and are ready for analysis.",
+    useLogs: "Use Agent-downloaded logs",
+    retry: "Retry log Agent",
+  };
+
+  it.each(["running", "downloading", "completed", "manual_required"] as const)("renders %s in an unframed status band", async (status) => {
+    await changeAppLanguage(language);
+    const manualRequired = status === "manual_required";
+    const { bridge } = makeBridge({
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: null,
+      output: {
+        logAgent: {
+          agentId: "log-download-agent",
+          status,
+          attachmentCount: status === "running" ? undefined : manualRequired ? 0 : 2,
+          reason: manualRequired ? "Download authorization expired." : undefined,
+        },
+      },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const band = await screen.findByRole("status", { name: copy.title });
+    expect(band.classList.contains("card")).toBe(false);
+    const badge = within(band).getByText(copy.statuses[status]);
+    expect(badge.classList.contains(`tone-${manualRequired ? "orange" : status === "completed" ? "green" : "blue"}`)).toBe(true);
+    expect(screen.getByRole("button", { name: /running N2 下载日志/ })).toBeTruthy();
+    if (status === "running") {
+      expect(within(band).queryByText(copy.attachments)).toBeNull();
+      expect(within(band).queryByText(copy.zeroAttachments)).toBeNull();
+    } else {
+      expect(within(band).getByText(manualRequired ? copy.zeroAttachments : copy.attachments)).toBeTruthy();
+    }
+    if (manualRequired) expect(within(band).getByText(copy.reason)).toBeTruthy();
+    else expect(within(band).queryByText(copy.reason)).toBeNull();
+  });
+
+  it("replaces downloading with a gray cancelled badge and reason after task abort", async () => {
+    await changeAppLanguage(language);
+    let current: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: null,
+      output: { logAgent: { agentId: "log-download-agent", status: "downloading" } },
+    };
+    const { bridge } = makeBridge(current, (channel) =>
+      channel === "task.get" ? { ok: true, data: current } : undefined,
+    );
+    let stateChanged: ((payload: unknown) => void) | undefined;
+    bridge.on = (topic, handler) => {
+      if (topic === "task.state_changed") stateChanged = handler;
+      return () => undefined;
+    };
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const band = await screen.findByRole("status", { name: copy.title });
+    expect(within(band).getByText(copy.statuses.downloading)).toBeTruthy();
+    const reason = "Task aborted during download.";
+    current = {
+      ...current,
+      status: "ABORTED",
+      output: { logAgent: { agentId: "log-download-agent", status: "cancelled", reason } },
+    };
+    await act(async () => stateChanged?.({ taskId: "t1" }));
+
+    const badge = await within(band).findByText(copy.statuses.cancelled);
+    expect(badge.classList.contains("tone-gray")).toBe(true);
+    expect(band.textContent).toContain(reason);
+    expect(within(band).queryByText(copy.statuses.downloading)).toBeNull();
+    expect(screen.getByRole("button", { name: /aborted N2 下载日志/ })).toBeTruthy();
+  });
+
+  it.each(["manual", "skip"] as const)("confirms host-private artifacts with mode %s without a new download", async (mode) => {
+    await changeAppLanguage(language);
+    const reason = mode === "manual" ? "Agent needs confirmation." : undefined;
+    const { bridge, calls } = makeBridge({
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-agent-logs",
+        gate: "LOG_DOWNLOAD",
+        payload: {
+          title: "日志下载确认",
+          agentDownloaded: true,
+          reason,
+          downloadDir: "/host-private/log-artifacts",
+        },
+      },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const useLogs = await screen.findByRole("button", { name: copy.useLogs });
+    expect(screen.queryByRole("button", { name: copy.retry })).toBeNull();
+    expect(screen.getByText(copy.ready)).toBeTruthy();
+    if (reason) expect(screen.getByText(reason)).toBeTruthy();
+    expect(screen.queryByText("未检测到可分析日志。")).toBeNull();
+    expect(screen.queryByText("/host-private/log-artifacts")).toBeNull();
+    expect(screen.queryByText("请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：")).toBeNull();
+    expect(screen.queryByText(/系统会校验目录中是否存在/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "已处理，继续下一步" })).toBeNull();
+    fireEvent.click(mode === "manual" ? useLogs : screen.getByRole("button", { name: "不需要日志，直接源码定位" }));
+
+    await waitFor(() => expect(calls).toContainEqual({
+      channel: "task.approve",
+      payload: {
+        taskId: "t1",
+        approvalId: "ap-agent-logs",
+        decision: "approve",
+        payload: { mode },
+      },
+    }));
+    expect(calls.some(({ channel }) => channel === "download.start")).toBe(false);
+  });
+
+  it.each([false, true])("retries only through approval and awaits fresh authorization (agentDownloaded: %s)", async (agentDownloaded) => {
+    await changeAppLanguage(language);
+    let current: TaskView = {
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "ap-agent-retry",
+        gate: "LOG_DOWNLOAD",
+        payload: {
+          title: "日志下载确认",
+          agentDownloaded,
+          agentRetry: true,
+        },
+      },
+    };
+    const { bridge, calls } = makeBridge(current, (channel) => {
+      if (channel === "task.get") return { ok: true, data: current };
+      if (channel === "task.approve") {
+        current = {
+          ...current,
+          pending: {
+            approvalId: "ap-fresh-log-decision",
+            gate: "LOG_DOWNLOAD_DECISION",
+            payload: { title: "是否下载日志" },
+          },
+        };
+        return { ok: true, data: {} };
+      }
+      return undefined;
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const retry = await screen.findByRole("button", { name: copy.retry });
+    expect(screen.getByRole("button", { name: agentDownloaded ? copy.useLogs : "已处理，继续下一步" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "不需要日志，直接源码定位" })).toBeTruthy();
+    fireEvent.click(retry);
+
+    expect(await screen.findByRole("heading", { name: "是否下载日志（LOG_DOWNLOAD_DECISION）" })).toBeTruthy();
+    expect(calls.filter(({ channel }) => channel === "task.approve")).toEqual([{
+      channel: "task.approve",
+      payload: {
+        taskId: "t1",
+        approvalId: "ap-agent-retry",
+        decision: "approve",
+        payload: { mode: "retry" },
+      },
+    }]);
+    expect(screen.getByRole("button", { name: "下载日志并分析" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: copy.retry })).toBeNull();
+    expect(calls.some(({ channel }) => channel === "download.start")).toBe(false);
   });
 });

@@ -1,6 +1,12 @@
 // 类型化 IPC 桥（S15/S16）：ticket / filter 域封装（IPC 契约 §5.3/§5.5）。
 import { isIpcEnvelope } from "@jira/shared-ipc";
-import type { TaskQueueResponse, TaskQueueSnapshot, TaskQueueState } from "@jira/shared-ipc";
+import type {
+  TaskAutomationView,
+  TaskExecutionOptions,
+  TaskQueueResponse,
+  TaskQueueSnapshot,
+  TaskQueueState,
+} from "@jira/shared-ipc";
 import type {
   FilterCondition,
   FilterLogic,
@@ -152,7 +158,7 @@ export interface TaskView {
   nodeIndex: number;
   updatedAt: string;
   lastError?: string;
-  output: Record<string, unknown>;
+  output: Record<string, unknown> & { automation?: TaskAutomationView };
   pending: { approvalId: string; gate: string; payload: unknown } | null;
   group: TaskGroup;
   /** false = 只剩归档行（主进程重启后），仅可查看，不能暂停/恢复/中止/审批。 */
@@ -183,7 +189,8 @@ export interface TaskTimelinePage {
 }
 
 export interface TaskApi {
-  create(key: string): Promise<{ taskId: string }>;
+  create(key: string, execution?: TaskExecutionOptions): Promise<{ taskId: string }>;
+  takeOver(taskId: string): Promise<{ ok: true }>;
   queue(keys: string[]): Promise<TaskQueueResponse>;
   moveToFront(taskId: string): Promise<{ ok: true }>;
   removeFromQueue(taskId: string): Promise<{ ok: true }>;
@@ -212,7 +219,9 @@ export interface TaskApi {
 
 export function taskApi(bridge: IpcBridge): TaskApi {
   return {
-    create: (key) => unwrap(bridge.invoke("task.create", { key })),
+    create: (key, execution) =>
+      unwrap(bridge.invoke("task.create", { key, ...(execution ? { execution } : {}) })),
+    takeOver: (taskId) => unwrap(bridge.invoke("task.takeOver", { taskId })),
     queue: (keys) => unwrap(bridge.invoke("task.queue", { keys })),
     moveToFront: (taskId) => unwrap(bridge.invoke("task.moveToFront", { taskId })),
     removeFromQueue: (taskId) => unwrap(bridge.invoke("task.removeFromQueue", { taskId })),
@@ -234,6 +243,20 @@ export function taskApi(bridge: IpcBridge): TaskApi {
     overrideRoute: (taskId, agentIds) =>
       unwrap(bridge.invoke("task.overrideRoute", { taskId, agentIds })),
   };
+}
+
+export interface RepositoryView {
+  id: string;
+  name?: string;
+  kind?: "local" | "remote";
+  path?: string;
+  url?: string;
+  branch?: string;
+  enabled: boolean;
+}
+
+export function repoApi(bridge: IpcBridge): { list(): Promise<RepositoryView[]> } {
+  return { list: () => unwrap(bridge.invoke("repo.list", {})) };
 }
 
 export interface SkillEntryView {
