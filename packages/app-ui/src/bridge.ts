@@ -6,6 +6,9 @@ import type {
   TaskQueueResponse,
   TaskQueueSnapshot,
   TaskQueueState,
+  WorkflowReceiptPage,
+  ExecutionReceipt,
+  BusinessCapabilityIntent,
 } from "@jira/shared-ipc";
 import type {
   FilterCondition,
@@ -113,6 +116,7 @@ export interface TicketApi {
     conditions?: { text?: string };
   }): Promise<SearchResult[]>;
   get(key: string): Promise<TicketDetail>;
+  receipt(idempotencyKey: string): Promise<ExecutionReceipt<BusinessCapabilityIntent> | null>;
   pull(payload: {
     projectName: string;
     jql?: string;
@@ -201,6 +205,7 @@ export interface TaskApi {
   list(filter?: { group?: string; ticketKey?: string }): Promise<TaskView[]>;
   queueCounts(): Promise<QueueCounts>;
   get(taskId: string): Promise<TaskView>;
+  receipts(taskId: string, options?: { cursor?: number; limit?: number }): Promise<WorkflowReceiptPage>;
   records(taskId: string): Promise<TaskRecordView[]>;
   timeline(taskId: string, options?: { afterId?: number; limit?: number }): Promise<TaskTimelinePage>;
   pause(taskId: string): Promise<{ ok: true }>;
@@ -232,6 +237,7 @@ export function taskApi(bridge: IpcBridge): TaskApi {
     list: (filter) => unwrap(bridge.invoke("task.list", filter ? { filter } : {})),
     queueCounts: () => unwrap(bridge.invoke("task.queueCounts", {})),
     get: (taskId) => unwrap(bridge.invoke("task.get", { taskId })),
+    receipts: (taskId, options) => unwrap(bridge.invoke("task.receipts", { taskId, ...options })),
     records: (taskId) => unwrap(bridge.invoke("task.records", { taskId })),
     timeline: (taskId, options) =>
       unwrap(bridge.invoke("task.timeline.get", { taskId, ...(options ?? {}) })),
@@ -519,6 +525,7 @@ export interface FilterApi {
 
 export function ticketApi(bridge: IpcBridge): TicketApi {
   return {
+    receipt: (idempotencyKey) => unwrap(bridge.invoke("ticket.receipt", { idempotencyKey })),
     searchLocal: (payload) => unwrap(bridge.invoke("ticket.searchLocal", payload)),
     searchNaturalLanguage: (payload) =>
       unwrap(bridge.invoke("ticket.searchNaturalLanguage", payload)),

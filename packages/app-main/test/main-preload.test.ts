@@ -445,6 +445,8 @@ describe("preload.ts 桥（S21）", () => {
   });
 
   it.each<[string, Record<string, unknown>]>([
+    [CHANNELS.task.receipts, { taskId: "task-1", cursor: 0, limit: 50 }],
+    [CHANNELS.ticket.receipt, { idempotencyKey: "comment-command-1" }],
     [CHANNELS.agentRun.catalog, {}],
     [CHANNELS.agentRun.list, {}],
     [CHANNELS.agentRun.start, { schemaVersion: 1, commandId: "agent-command", goal: "Analyze" }],

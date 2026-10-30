@@ -159,6 +159,24 @@ describe("隔离修复工作区", () => {
     await expect(runtime.validateRecovery({ workspace: prepared, expectedCommitHash: prepared.baseHead })).rejects.toThrow("持久化 commit 不一致");
   });
 
+  it("rejects a manual G2-approved diff that changed before commit without staging or committing it", async () => {
+    const { root, repo } = repoFixture();
+    try {
+      const runtime = new GitRepairWorkspace(path.join(root, "workspaces"));
+      const workspace = await runtime.prepare({ taskId: "a06-manual-g2", repository: { id: "repo", path: repo }, allowedFiles: ["src/Main.kt"] });
+      const file = path.join(workspace.workspace, "src", "Main.kt");
+      fs.writeFileSync(file, "approved()\n");
+      const approved = await runtime.diff({ workspace });
+      const head = git(workspace.workspace, ["rev-parse", "HEAD"]);
+      fs.writeFileSync(file, "unapproved-change()\n");
+      await expect(runtime.commit({ workspace, message: "fix: manual approval", allowedFiles: ["src/Main.kt"],
+        expectedPatchSha256: approved.sha256 })).rejects.toThrow("持久化 SHA-256 不一致");
+      expect(git(workspace.workspace, ["rev-parse", "HEAD"])).toBe(head);
+      expect(git(workspace.workspace, ["diff", "--cached", "--name-only"])).toBe("");
+      expect(fs.readFileSync(file, "utf8")).toBe("unapproved-change()\n");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("从唯一 operation trailer 恢复已提交但响应丢失的 commit", async () => {
     const { root, repo } = repoFixture();
     const runtime = new GitRepairWorkspace(path.join(root, "workspaces"));

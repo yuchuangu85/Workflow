@@ -2343,3 +2343,59 @@ describe("TaskRunner Agent 分析集成", () => {
     });
   });
 });
+
+describe("A06 exact repair approval identity", () => {
+  function a06Registry() {
+    // Earlier suites intentionally retain writers at approval checkpoints. Use a
+    // separate source identity so this slice exercises Gate binding, not their lock.
+    const sourceRoot = fs.mkdtempSync(path.join(dir, "a06-source-"));
+    for (const file of ["Main.kt", "CheckoutViewModel.kt"])
+      fs.copyFileSync(path.join(dir, file), path.join(sourceRoot, file));
+    return new TaskRegistry({ tickets, tasks, audit, gate, jira: fakeJira, workflow,
+      downloadRoot: path.join(dir, "a06-downloads"),
+      sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: sourceRoot }],
+      repositoryLockRoot: path.join(sourceRoot, ".repository-locks"),
+      agentExecution: testAgentExecution, repairWorkspace: testRepairWorkspace,
+      validationCommands: () => [{ command: "test" }], validationRunner: testValidationRunner,
+      onEvent: () => undefined,
+      upsertTicket: t => tickets.upsert({ ...t, components: "[]", labels: "[]", fix_versions: "[]", affects_versions: "[]",
+        description_md: t.descriptionMd, created_at: t.createdAt, updated_at: t.updatedAt }),
+    });
+  }
+  it.each(["patch", "files", "repository"])("rejects %s drift from the G1 request before preparing a worktree", async field => {
+    const runner = await a06Registry().create(`MX-A06-G1-${field}`);
+    await skipLogsForSourceLocation(runner);
+    await waitFor(() => runner.pending?.gate === "G1");
+    const approvalId = runner.pending!.approvalId;
+    const prepare = vi.spyOn(testRepairWorkspace, "prepare");
+    try {
+      if (field === "repository") runner.output.sourceRepository = { id: "other", name: "other", path: dir };
+      else (runner.output.plan as Record<string, unknown>)[field] = field === "patch" ? "different exact patch" : ["CheckoutViewModel.kt"];
+      await runner.decide(approvalId, "approve");
+      await waitFor(() => runner.state.phase === "FAILED");
+      expect(prepare).not.toHaveBeenCalled();
+      expect(gate.get(approvalId)?.status).toBe("approved");
+      expect(tasks.effect(runner.state.id, "repair-patch")?.status).toBe("pending");
+    } finally { prepare.mockRestore(); }
+  });
+  it("pins the exact approved patch digest for manual commits too and records G1/G2 consumed proof", async () => {
+    const runner = await a06Registry().create("MX-A06-MANUAL-COMMIT");
+    await skipLogsForSourceLocation(runner);
+    await waitFor(() => runner.pending?.gate === "G1");
+    await runner.decide(runner.pending!.approvalId, "approve");
+    await waitFor(() => runner.pending?.gate === "G2");
+    const commit = vi.spyOn(testRepairWorkspace, "commit");
+    try {
+      await runner.decide(runner.pending!.approvalId, "approve");
+      await waitFor(() => runner.pending?.gate === "G3");
+      expect(commit).toHaveBeenCalledWith(expect.objectContaining({ expectedPatchSha256: "b".repeat(64) }));
+      for (const [kind, expectedGate] of [["repair-patch", "G1"], ["commit", "G2"]]) {
+        const row = tasks.effect(runner.state.id, kind)!;
+        const proof = JSON.parse(row.approval_json!);
+        expect(proof).toMatchObject({ gate: expectedGate, businessRunId: runner.state.id, attempt: 0,
+          effectRequestHash: approvalPayloadHash(JSON.parse(row.request_json)) });
+        expect(gate.get(proof.approvalRef)?.status).toBe("consumed");
+      }
+    } finally { commit.mockRestore(); runner.abort("A06 proof assertion complete"); }
+  });
+});

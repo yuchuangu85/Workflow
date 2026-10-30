@@ -445,6 +445,34 @@ async function run(): Promise<void> {
     );
     await control.finish();
 
+    // Seed original ledger history for a terminal no-Agent task, never a live sender.
+    const receiptDb = openDatabase(path.join(home, "storage.db"));
+    try {
+      const tasks = new TaskDao(receiptDb);
+      for (const attempt of [0, 1]) tasks.claimEffect({ task_id: secondId, attempt, kind: "commit",
+        operation_key: `${secondId}:${attempt}:commit`, request_json: JSON.stringify({ workspace: "/private/fixture", token: "fixture-secret" }),
+        checkpoint_json: "{}" });
+      tasks.completeEffect(secondId, "commit", JSON.stringify({ hash: "a".repeat(40) }), 1);
+    } finally { receiptDb.close(); }
+    const receiptParams = { taskId: secondId, limit: 1 };
+    const receiptPage = object(await cli(["call", "task.receipts", "--params", JSON.stringify(receiptParams)]));
+    assert.equal(receiptPage.hasMore, true);
+    assert.equal(object((receiptPage.receipts as unknown[])[0]).status, "outcome_unknown");
+    assert.equal(object(object((receiptPage.receipts as unknown[])[0]).intent).agentRunId, undefined);
+    assert.doesNotMatch(JSON.stringify(receiptPage), /private|fixture-secret/);
+    const receiptFacade = await facade();
+    assert.ok(receiptFacade.names.includes("task.receipts") && receiptFacade.names.includes("ticket.receipt"));
+    assert.deepEqual(tool(await receiptFacade.rpc("tools/call", { name: "task.receipts", arguments: receiptParams })), receiptPage);
+    const lastPage = tool(await receiptFacade.rpc("tools/call", { name: "task.receipts",
+      arguments: { ...receiptParams, cursor: receiptPage.nextCursor } }));
+    assert.equal(lastPage.hasMore, false);
+    assert.equal(object((lastPage.receipts as unknown[])[0]).status, "completed");
+    const forged = await receiptFacade.rpc("tools/call", { name: "task.receipts", arguments: { ...receiptParams, approvalRef: "forged" } });
+    const rejected = object(forged.result);
+    assert.equal(rejected.isError, true);
+    assert.match(String(object((rejected.content as unknown[])[0]).text), /additional properties/);
+    await receiptFacade.finish();
+
     const nodeInput = path.join(home, "skip.json");
     writeFileSync(nodeInput, JSON.stringify({ mode: "skip" }));
     await cli([
@@ -513,9 +541,11 @@ async function run(): Promise<void> {
       );
       assert.equal(
         Number(db.prepare("SELECT COUNT(*) AS count FROM task_effect").get()!.count),
-        0,
+        2,
         "Unexpected write-effect permit",
       );
+      assert.equal(tasks.effects(taskId).length, 0, "Read-only smoke created a live task write permit");
+      assert.equal(tasks.effect(secondId, "commit", 0)?.status, "pending", "Receipt query reconciled an unknown write");
     } finally {
       db.close();
     }
@@ -537,6 +567,7 @@ async function run(): Promise<void> {
         report: "exported",
         mcp: "read-only default, explicit control, fragmented Chinese UTF-8, pure JSONRPC",
         audit: "cli and mcp",
+        receipts: "same paginated no-Agent history via compiled CLI/MCP, unknown preserved, no replay",
         fixtureCalls: requests.length,
         admittedReadDrained: true,
         ownerReleased: true,

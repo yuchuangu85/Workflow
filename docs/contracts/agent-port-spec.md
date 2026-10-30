@@ -46,7 +46,15 @@ Interaction 绑定 run、requestId、revision、响应 Schema、intentHash、期
 
 write 异常、执行中取消或崩溃为 outcome_unknown，不因 Agent 失败/取消而抹除。未知写的 requestHash 屏障和回执同事务持久化；换 command、run、tool invocation 或重新授权不能重发同一 capability/scope/input。没有自动清除或假核销接口。只读显式重试必须由宿主声明 safeRetry，并使用新 command 和 retryOfReceiptId。
 
-`agentRun.get` 返回持久 receipts，终态没有 artifact 时仍能查询未知写。事件/回执/产物回放不执行模型或脚本。Jira 兼容适配器在执行前通过宿主私有 API 持久绑定 task/TaskEffects attempt；仅有请求 correlation 不会获得业务回执。get 从该精确轮次的原账本只读投影 repair-patch、commit、push、jira-transition，owner=workflow；pending 为 outcome_unknown，对账后沿用同一回执 ID 更新。原表没有时间与可核验的公共审批证明，因此 timestamps 明确标注 projection（默认 epoch），不伪造 approvalRef。Gate/TaskEffects 保留原审批、发送与对账权威，投影不能授权重发。**旧 Gate 审批证明、历史及无 Agent 路径尚未全量关联**，不宣称 Jira/Git 全量迁移完成（TODO-ARCH-A06 保持未完成）。
+`agentRun.get` 返回持久 receipts，终态没有 artifact 时仍能查询未知写。事件/回执/产物回放不执行模型或脚本。Jira 兼容适配器在执行前通过宿主私有 API 持久绑定 task/TaskEffects attempt；仅有请求 correlation 不会获得业务回执。get 从该精确轮次的原账本只读投影 repair-patch、commit、push、jira-transition，owner=workflow；pending 为 outcome_unknown，对账后沿用同一回执 ID 更新。Gate/TaskEffects 保留原审批、发送与对账权威，公共回执不是可执行凭证。
+
+业务副作用不要求先有 Agent：`BusinessCapabilityIntent` 使用真实 businessRunId，可选 agentRunId，绝不伪造 AgentRun。GUI 流程页、CLI `call task.receipts` 与同名 MCP 工具使用相同只读查询；参数仅 taskId、cursor、limit（默认 50，最多 100），按原账本 rowid 分页，包含全部修复轮次、历史和从未调用 Agent 的任务。只读 `read` 权限不能消费 Gate、对账、发送或重发。分页游标用于读取新增记录；旧记录结果变化需从 cursor=0 刷新，不是变更订阅游标。
+
+新 TaskEffects 行在发送许可、审批关联和完成时记录真实 UTC 时间。G1–G4 在原 Gate 精确消费后、写调用前同步保存不可替换的 `WorkflowEffectApproval`：approvalRef、businessRunId、attempt、gate、payloadHash、effectRequestHash、consumedAt，以及可用的 authorizationId/proposalRef。同一审批不能关联第二任务、轮次或副作用；持久化失败不执行 sender，保留 pending 未知屏障。G1 绑定仓库/文件/patch 摘要，手动与自动 G2 均复核批准的 diff，G3/G4 保留精确写意图与撤销复核。模型 proposalRef 只是来源引用，不是授权。
+
+历史行的新增列保持 NULL，不回填审批或伪造执行时间。公共投影标记 `approvalStatus:legacy_unavailable`、`timestamps:projection`（默认 epoch）；有证明但格式、绑定或账本时间区间无效时标记 invalid 并隐藏 approvalRef。新行仅在精确请求绑定与时间区间均可核对时标记 verified。审批是否有效与写结果是否确定分别呈现，已消费审批也可能对应 outcome_unknown。
+
+独立 Jira 评论、编辑、创建/克隆、链接和走单的原 mutation journal 通过 `ticket.receipt({idempotencyKey})` 精确查询；按 Jira namespace/key 隔离，不枚举、不访问网络或凭证、不公开原始意图/返回正文/宿主路径。新增元数据仅含宿主动作 allowlist、摘要与时间；旧 v1 journal 仍可读并明确标记未知元数据。`approvalAuthority:host-operation` 不伪装成 Gate 证明，`approvalStatus:legacy_unavailable` 表示该 journal 未保存可核验的公共审批关联，不推断审批。此接口只投影已有持久许可，无 journal/记录返回 null 不代表允许重发。它不是所有应用命令的通用 CommandReceipt，也不将本地记录当成 Jira 远端因果凭证。
 
 trusted-local 是受信本机代码执行，不是 OS 文件/网络隔离沙箱；工具 allowlist 不是强隔离证明。
 

@@ -3,6 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDatabase, TaskDao, type TaskEffectRow } from "@jira/core-storage";
+import { approvalPayloadHash } from "@jira/task-core";
+import type { WorkflowEffectApproval } from "@jira/shared-ipc";
 import { projectTaskEffectReceipts } from "../src/legacy-effect-receipts";
 import { TaskEffects } from "../src/task-effects";
 
@@ -32,6 +34,13 @@ function effect(kind = "commit", overrides: Partial<TaskEffectRow> = {}): TaskEf
     request_json: JSON.stringify({ workspace: "/Users/private/workspace", patch: "exact patch" }),
     checkpoint_json: JSON.stringify({ phase: "COMMITTED", nodeIndex: 10 }),
     status: "completed", result_json: JSON.stringify({ ...productionResults[kind], stdout: "password=topsecret", privatePath: "/private/worktree" }), ...overrides };
+}
+function approval(source: TaskEffectRow, overrides: Record<string, unknown> = {}): WorkflowEffectApproval {
+  const gates: Record<string, string> = { "repair-patch": "G1", commit: "G2", push: "G3", "jira-transition": "G4" };
+  return { schemaVersion: 1, approvalRef: `ap_${gates[source.kind]}_fixture`, businessRunId: source.task_id,
+    gate: gates[source.kind], attempt: source.attempt, payloadHash: "c".repeat(64),
+    effectRequestHash: approvalPayloadHash(JSON.parse(source.request_json)), consumedAt: now,
+    ...overrides } as WorkflowEffectApproval;
 }
 const project = (effects: TaskEffectRow[]) => projectTaskEffectReceipts({ agentRunId: "agent-1", businessTaskId: "task-1", effects, now });
 
@@ -99,6 +108,109 @@ describe("workflow TaskEffects to public receipt read-only projection", () => {
     // A completed call is not successful business delivery: the explicit negative outcome remains visible.
     expect(receipt).toMatchObject({ status: "completed", result: { previousStatus, status: "Open", applied: false } });
     expect(receipt).not.toHaveProperty("error");
+  });
+
+  it.each([undefined, null])("projects historical business effects without inventing an Agent run or approval proof (%j)", approval_json => {
+    const source = effect("commit", { approval_json });
+    const receipt = projectTaskEffectReceipts({ businessTaskId: "task-1", effects: [source] })[0]!;
+    expect(receipt).toMatchObject({ owner: "workflow", businessRunId: "task-1", status: "completed",
+      provenance: { approvalStatus: "legacy_unavailable", timestamps: "projection" },
+      intent: { businessRunId: "task-1" } });
+    expect(receipt.intent).not.toHaveProperty("agentRunId");
+    expect(receipt.intent).not.toHaveProperty("approvalRef");
+    expect(receipt).not.toHaveProperty("approval");
+    const agentReceipt = project([source])[0]!;
+    expect(agentReceipt.id).toBe(receipt.id);
+    expect(agentReceipt.intent.requestHash).toBe(receipt.intent.requestHash);
+    expect(projectTaskEffectReceipts({ businessTaskId: "task-1", agentRunId: "../fake", effects: [source] })).toEqual([]);
+  });
+
+  it.each(["repair-patch", "commit", "push", "jira-transition"])("projects an immutable consumed %s approval association and actual recorded times", kind => {
+    const source = effect(kind, { created_at: "2026-10-29T23:59:59.000Z", updated_at: "2026-10-30T00:00:01.000Z" });
+    const proof = approval(source, { authorizationId: "automation_fixture", proposalRef: "agent-run-proposal" });
+    source.approval_json = JSON.stringify(proof);
+    const receipt = project([source])[0]!;
+    expect(receipt).toMatchObject({ status: "completed", createdAt: source.created_at, updatedAt: source.updated_at,
+      provenance: { approvalStatus: "verified", timestamps: "recorded" }, approval: proof,
+      intent: { businessRunId: "task-1", agentRunId: "agent-1", approvalRef: proof.approvalRef } });
+    expect(JSON.stringify(receipt)).not.toMatch(/Users|private|exact patch|password|stdout/);
+    expect(source.approval_json).toBe(JSON.stringify(proof));
+  });
+
+  it.each([
+    { created_at: null, updated_at: null },
+    { created_at: "invalid", updated_at: now },
+    { created_at: now, updated_at: "invalid" },
+    { created_at: "2026-10-30T00:00:01.000Z", updated_at: now },
+  ])("does not verify an approval without a valid ledger time interval: %j", dates => {
+    const source = effect("commit", dates);
+    source.approval_json = JSON.stringify(approval(source));
+    const receipt = project([source])[0]!;
+    expect(receipt.provenance).toMatchObject({ approvalStatus: "invalid", timestamps: "projection" });
+    expect(receipt).not.toHaveProperty("approval");
+    expect(receipt.intent).not.toHaveProperty("approvalRef");
+  });
+
+  it.each<Record<string, unknown>>([
+    { schemaVersion: 2 }, { businessRunId: "task-2" }, { attempt: 1 }, { attempt: undefined }, { attempt: 2.5 },
+    { gate: "G1" }, { effectRequestHash: "d".repeat(64) }, { payloadHash: "invalid" },
+    { approvalRef: "/Users/private/approval" }, { approvalRef: "approve\npassword=secret" },
+    { authorizationId: "../approval" }, { proposalRef: "file:///private/proposal" },
+    { consumedAt: "invalid" }, { consumedAt: "2026-02-30T00:00:00.000Z" },
+    { consumedAt: "2026-10-29T23:59:58.000Z" }, { consumedAt: "2026-10-30T00:00:02.000Z" },
+    { hidden: "password=secret" },
+  ])("does not expose references from malformed or wrong-bound approval evidence: %j", invalid => {
+    const source = effect("commit", { created_at: "2026-10-29T23:59:59.000Z", updated_at: "2026-10-30T00:00:01.000Z" });
+    source.approval_json = JSON.stringify(approval(source, invalid));
+    const receipt = project([source])[0]!;
+    expect(receipt.status).toBe("completed");
+    expect(receipt.provenance?.approvalStatus).toBe("invalid");
+    expect(receipt).not.toHaveProperty("approval");
+    expect(receipt.intent).not.toHaveProperty("approvalRef");
+    expect(JSON.stringify(receipt)).not.toMatch(/approve|secret|file:\/\/\//);
+  });
+
+  it("binds approval to the exact request including key ordering semantics, without changing the public hash dialect", () => {
+    const source = effect("commit", { request_json: '{"z":1,"Ä":2,"a":3}', created_at: now, updated_at: now });
+    const proof = approval(source);
+    source.approval_json = JSON.stringify(proof);
+    expect(project([source])[0]!.provenance?.approvalStatus).toBe("verified");
+    const reordered = { ...source, request_json: '{"a":3,"Ä":2,"z":1}' };
+    expect(project([reordered])[0]!.approval).toEqual(proof);
+    expect(project([reordered])[0]!.intent.requestHash).toBe(project([source])[0]!.intent.requestHash);
+    const changed = project([{ ...source, request_json: '{"a":4,"Ä":2,"z":1}' }])[0]!;
+    expect(changed.provenance?.approvalStatus).toBe("invalid");
+    expect(changed).not.toHaveProperty("approval");
+    const invalid = project([{ ...source, request_json: "{broken" }])[0]!;
+    expect(invalid).toMatchObject({ status: "outcome_unknown", provenance: { approvalStatus: "invalid" } });
+    expect(invalid.intent).not.toHaveProperty("approvalRef");
+  });
+
+  it("keeps a consumed approval association separate from an unknown send outcome", () => {
+    const source = effect("push", { status: "pending", result_json: null, created_at: now, updated_at: now });
+    source.approval_json = JSON.stringify(approval(source));
+    expect(project([source])[0]).toMatchObject({ status: "outcome_unknown",
+      provenance: { approvalStatus: "verified" }, approval: { gate: "G3" } });
+  });
+
+  it.each(["", "{broken", "null", "true", JSON.stringify({ ...approval(effect()), payload: "x".repeat(20_000) })])(
+    "bounds and rejects present invalid approval data without changing a definite effect result", approval_json => {
+      const receipt = project([effect("commit", { approval_json, created_at: now, updated_at: now })])[0]!;
+      expect(receipt).toMatchObject({ status: "completed", provenance: { approvalStatus: "invalid" } });
+      expect(receipt).not.toHaveProperty("approval");
+      expect(receipt.intent).not.toHaveProperty("approvalRef");
+      expect(JSON.stringify(receipt).length).toBeLessThan(3000);
+    });
+
+  it.each([
+    { created_at: null, updated_at: null },
+    { created_at: now, updated_at: null },
+    { created_at: "1", updated_at: now },
+    { created_at: "2026-02-30T00:00:00.000Z", updated_at: now },
+    { created_at: "2026-10-30T00:00:01.000Z", updated_at: now },
+  ])("uses explicit projection dates rather than fabricating absent/invalid ledger timestamps: %j", times => {
+    const receipt = project([effect("commit", times)])[0]!;
+    expect(receipt).toMatchObject({ createdAt: now, updatedAt: now, provenance: { timestamps: "projection" } });
   });
 
   it("keeps pending send permits as unknown even when a result or success-looking stdout exists", () => {

@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import { appApi, reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import { WorkflowReceipts } from "../components/WorkflowReceipts";
 import type { BadgeTone } from "../components/StatusBadge";
 import { RichText } from "../components/RichText";
 import { looksLikeHtml } from "../rich-text";
@@ -492,6 +493,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         </span>
       </div>
       {error && <p className="error-message">{error}</p>}
+      <WorkflowReceipts bridge={bridge} taskId={taskId} />
       <section className="task-automation" aria-label={t("execution.mode")}>
         <div className="task-automation-heading">
           <strong>{t("execution.mode")}</strong>

@@ -8,9 +8,9 @@
 
 ## 未完成需求统计
 
-- 按本文现存复选框统计，共 **25 条未勾选项**：原 v1 功能/验收 10 条、P3-06 延期能力 6 条、本轮架构审查 3 条、最终收口规则 6 条。统计日期为 2026-10-30；已声明支持范围的本机证据与真实外部验收分别记录。
+- 按本文现存复选框统计，共 **24 条未勾选项**：原 v1 功能/验收 10 条、P3-06 延期能力 6 条、本轮架构审查 2 条、最终收口规则 6 条。统计日期为 2026-10-30；已声明支持范围的本机证据与真实外部验收分别记录。
 - v1 的 10 条按章节分布：P1-04 Jira 真实契约 1 条；P1-10 Application Skill 验收 1 条；P1-11 Agent SDK 真实 Tool/MCP 1 条；P2-02 生产备份恢复 1 条；P2-05 生命周期与资源预算 1 条；P3-03 自动化测试/CI 2 条；P3-04 分发、兼容和性能 3 条。
-- 本轮新增 13 条：F01/F03/F04/D01 与 A01~A05/A07 共 10 条按本机实现/契约范围关闭；F02 脱离进程树的终止边界、A06 旧业务公共协议完整关联与 A08 外部专项验收 3 条仍未完成。所有支持限制详见 §6.6，不将拒绝不支持能力当成真实后端验收通过。
+- 本轮新增 13 条：F01/F03/F04/D01 与 A01~A07 共 11 条按本机实现/契约范围关闭；F02 脱离进程树的终止边界与 A08 外部专项验收 2 条仍未完成。所有支持限制详见 §6.6，不将拒绝不支持能力当成真实后端验收通过。
 - P3-06 的 6 条不纳入 v1 验收；6 条最终收口规则不重复计入功能需求数量。
 - [细化 Backlog](refinement-backlog.md)另保留 2 条未完成治理/验收项：S-6 签名校验和外部验证矩阵。其中外部矩阵与本文部分重叠，不能将两份清单直接相加。
 - 以上只是复选框数量，不是独立功能数或完成率；`A08` 引用的外部验收仍由原条目维护，不重复宣称通过。P3-06 的非 Python Runtime 条目已收窄到未交付范围，不能据旧描述认定 Node/Shell 尚未实现。
@@ -530,7 +530,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - [x] **TODO-ARCH-A03 / 优先：持久双向输入与权限交互。** 实现 needs_input/needs_permission、Interaction 与 provideInput，回应绑定 run/request/revision、Schema、有效期和一次消费；将目前依赖原生确认的上游 MCP 工具审批接入同一交互。验收：同等授权下 GUI/CLI/MCP 均可查询/回应；无原生 callback 的 headless 不再只能拒绝且无待办；普通输入不授予权限，人类专属决定不因入口来源而自动获得。steer/resume 仅对能力已证明的后端开放，不伪造继续成功。
 - [x] **TODO-ARCH-A04 / 后续：完整 manager/子 Agent 管理。** 建立独立父子调用身份、上下文/结果映射、有界并行、预算继承收窄、深度/并发/循环限制、父取消传播和部分失败策略；执行缓存不能仅按 agentId 混用不同委派输入。验收：ANR/Crash 可按声明串行或并行，同一专家接收不同输入不复用错误结果，预算不升级且取消确定收敛；当前串行 analyze 与 handoff 不等于已完成 manager。
 - [x] **TODO-ARCH-A05 / 后续：外部扩展契约。** 分开管理 AgentDefinition、外部 CLI/SDK/MCP/远端 Agent Runtime Adapter 与 Skill Package，明确导入、版本、能力、兼容、失败和执行信任边界。验收：非法/不支持扩展可解释拒绝，导入代码不自动获得宿主权限，后端可替换并验证事件/取消/恢复能力；保留 Skill 显式脚本入口及 P3-06 支持矩阵，不承诺任意包零配置运行。
-- [ ] **TODO-ARCH-A06 / 优先：统一能力授权与执行回执。** 保留现有 Trust/Gateway/Gate 基础，将模型请求、业务写意图、审批、执行和回执关联为公共协议。验收：模型文本、Skill manifest、子 Agent 不能提权；Jira/Git 写前精确复核，未知写不自动重发；trusted-local 明确为受信代码，能力 allowlist 不能冒充 OS 强隔离。
+- [x] **TODO-ARCH-A06 / 优先：统一能力授权与执行回执。** 保留现有 Trust/Gateway/Gate 基础，将模型请求、业务写意图、审批、执行和回执关联为公共协议。验收：模型文本、Skill manifest、子 Agent 不能提权；Jira/Git 写前精确复核，未知写不自动重发；trusted-local 明确为受信代码，能力 allowlist 不能冒充 OS 强隔离。2026-10-30 本地支持范围已验证：四类 TaskEffects 保存精确已消费 Gate 关联，跨轮次/历史/无 Agent 任务和独立 Jira journal 可通过同一只读协议查询。历史缺失仍标记 unavailable/projection，不回填伪证；真实账号/目标平台与发布证据归 A08，不随此项关闭。
 - [x] **TODO-ARCH-A07 / 后续：状态所有权、投影与产物。** 明确业务、AgentRun、工具和 SDK 会话各自拥有的状态，建立持久事件/游标、ArtifactRef、访问/保留与脱敏；兼容任务 SQLite 和 Skill run，不能把多份投影变成多个执行权威。验收：同等授权下三入口看到同一运行的状态/结果，重放不再次执行模型/脚本，不暴露凭证、任意宿主路径或内部推理全文；Skill 无 resume 等限制可发现。
 - [ ] **TODO-ARCH-A08 / 全程：新协作协议的专项验收。** 增加 AgentPort、父子运行、输入/权限、取消竞争、重启/未知写和后端替换的契约矩阵，并以工单证据 -> ANR 专家 -> Skill -> 结构化结果 -> 业务验证/交付的同一场景跨入口验证。验收：分别记录 fixture、本机进程、真实 SDK/账号、GUI/安装包与目标平台证据；真实 Jira、完整 E2E、三平台安装/签名/公证、hosted 与发布验收继续引用 P1-04/P1-10/P1-11/P3-03/P3-04，不因现有 Skill 测试通过而关闭此项。
 
@@ -559,7 +559,7 @@ Python Artifact；这不替代真实外部 Provider、三平台打包 UI 或 Con
 - A03：持久输入/权限、Schema、revision、期限、一次消费与当前权限复核；MCP 原生确认也先登记持久交互。GUI/CLI/MCP 同等授权下可查询/回应；humanOnly 需宿主证明，无 native 的 headless 保留待办，不假批准。SDK 本身没有证明的双向输入/resume/steer 继续明确不支持。
 - A04：生产 `workflow-manager`、独立子身份/上下文、all/settled、祖先预算、并发/排他、父取消均有对抗回归。定义为 false 的专家不被请求参数改成并行，同专家不同输入不复用错误结果；不宣称自动模型委派策略已经覆盖任意外部后端。
 - A05：宿主注册 Adapter、纯数据 Definition 与 Skill 分离；两个可替换后端及现有 Claude 注入 SDK client 通过契约。生产 `generic-*` 明确 Profile/定义版本、只读工具与失败能力。Codex gateway-only 不满足新严格适配器时解释拒绝并保留 legacy，未支持的 CLI/MCP/remote Adapter 不因导入而执行代码。
-- A06：公共 CapabilityIntent/ExecutionReceipt、实际 Skill Tool 链、跨 run 未知写持久屏障与三入口回执查询已实现；兼容 Agent 的宿主私有关联将精确 task/attempt 下的四类 TaskEffects 投影为公共回执，重启后仍可查。请求 correlation 不授予读取关联，pending 保持 outcome_unknown，只有原账本对账完成才更新；不伪造 approvalRef/执行时间。**旧 Gate 审批证明与所有历史/无 Agent 业务路径尚未完整纳入公共协议，故不勾选**。原 TaskEffects/Gate/未知写保护不回退。
+- A06：公共 CapabilityIntent/BusinessCapabilityIntent/ExecutionReceipt、实际 Skill Tool 链与跨 run 未知写屏障保留。四类 TaskEffects 在写前保存精确 consumed Gate 的不可变关联，审批不可跨任务/轮次/种类复用，持久化失败不调用 sender；G1 绑定仓库/文件/patch，手动和自动 G2 均锁定已批准 diff。`task.receipts` 按 cursor 覆盖全部轮次、历史及无 Agent 任务，`ticket.receipt` 只读独立 Jira mutation journal；GUI/编译 CLI/MCP 共用查询，重启保持同一回执。历史审批/时间不伪造，损坏或时间区间不可核对的证明标记 invalid，pending 仍为 outcome_unknown；模型 proposalRef 不授予权限。生产 TaskEffects/Gate/原账本继续持有执行、审批和对账权威，未新建执行器或依赖。两路独立审查无确定阻塞；详见验收 §5，**本地已声明支持范围关闭**，不代表任意外部后端、真实 Jira 或发布验收。
 - A07：单 owner 持久事件/游标、ArtifactRef/所有权/大小/期限/脱敏、公共 receipts、终态/重启查询，兼容 Task 和 Skill 状态而不制造第二权威；产物逻辑过期不等于数据库已物理删除，新 run 库不宣称已纳入旧完整备份。
 - A08：真实本机 Node Skill + TaskRunner 业务门禁跨入口契约通过；真实编译 Electron/CLI/MCP 的权限待办、无证明拒绝、取消和去重通过。真实模型账号/Jira/Windows/Linux/容器、签名/公证/hosted/发布矩阵仍缺，**保持未完成**。
 

@@ -349,6 +349,9 @@ export interface TaskEffectRow {
   checkpoint_json: string;
   status: "pending" | "completed";
   result_json: string | null;
+  approval_json?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface TaskQueueMetadata {
@@ -482,13 +485,19 @@ export class TaskDao {
   }
 
   /** Atomic insert is the send permit, not the mutable task checkpoint. Never delete on retry. */
-  claimEffect(row: Omit<TaskEffectRow, "status" | "result_json">): boolean {
+  claimEffect(
+    row: Omit<
+      TaskEffectRow,
+      "status" | "result_json" | "approval_json" | "created_at" | "updated_at"
+    >,
+  ): boolean {
+    const now = new Date().toISOString();
     return (
       this.db
         .prepare(
           `INSERT INTO task_effect
-      (task_id, attempt, kind, operation_key, request_json, checkpoint_json, status)
-      VALUES (?, ?, ?, ?, ?, ?, 'pending') ON CONFLICT(task_id, attempt, kind) DO NOTHING`,
+      (task_id, attempt, kind, operation_key, request_json, checkpoint_json, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(task_id, attempt, kind) DO NOTHING`,
         )
         .run(
           row.task_id,
@@ -497,6 +506,8 @@ export class TaskDao {
           row.operation_key,
           row.request_json,
           row.checkpoint_json,
+          now,
+          now,
         ).changes === 1
     );
   }
@@ -513,12 +524,74 @@ export class TaskDao {
       .all(taskId, attempt) as unknown as TaskEffectRow[];
   }
 
+  /** Bind only caller-validated proof; exact bytes and scope cannot be replaced. */
+  bindEffectApproval(
+    taskId: string,
+    kind: string,
+    attempt: number,
+    requestJson: string,
+    approvalJson: string,
+  ): boolean {
+    // The unique index also prevents reuse of an approvalRef by another effect.
+    // OR IGNORE rejects that conflict without mutating either existing receipt.
+    return (
+      this.db
+        .prepare(
+          `UPDATE OR IGNORE task_effect SET approval_json = ?, updated_at = ?
+       WHERE task_id = ? AND attempt = ? AND kind = ? AND status = 'pending'
+         AND request_json = ? AND (approval_json IS NULL OR approval_json = ?)`,
+        )
+        .run(
+          approvalJson,
+          new Date().toISOString(),
+          taskId,
+          attempt,
+          kind,
+          requestJson,
+          approvalJson,
+        ).changes === 1
+    );
+  }
+
+  /** Rowid keyset spans all attempts; page reads never claim or execute effects. */
+  effectPage(
+    taskId: string,
+    cursor = 0,
+    limit = 50,
+  ): {
+    effects: TaskEffectRow[];
+    nextCursor: number;
+    hasMore: boolean;
+  } {
+    if (!Number.isSafeInteger(cursor) || cursor < 0)
+      throw new RangeError("Effect cursor must be a nonnegative safe integer");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new RangeError("Effect page limit must be an integer from 1 to 100");
+    const rows = this.db
+      .prepare(
+        "SELECT rowid AS effect_cursor, * FROM task_effect WHERE task_id = ? AND rowid > ? ORDER BY rowid LIMIT ?",
+      )
+      .all(taskId, cursor, limit + 1) as unknown as Array<
+      TaskEffectRow & { effect_cursor: number }
+    >;
+    const selected = rows.slice(0, limit);
+    return {
+      effects: selected.map((row) => {
+        const effect = { ...row } as TaskEffectRow & { effect_cursor?: number };
+        delete effect.effect_cursor;
+        return effect;
+      }),
+      nextCursor: selected.at(-1)?.effect_cursor ?? cursor,
+      hasMore: rows.length > limit,
+    };
+  }
+
   completeEffect(taskId: string, kind: string, resultJson: string, attempt = 0): void {
     this.db
       .prepare(
-        "UPDATE task_effect SET status = 'completed', result_json = ? WHERE task_id = ? AND attempt = ? AND kind = ? AND status = 'pending'",
+        "UPDATE task_effect SET status = 'completed', result_json = ?, updated_at = ? WHERE task_id = ? AND attempt = ? AND kind = ? AND status = 'pending'",
       )
-      .run(resultJson, taskId, attempt, kind);
+      .run(resultJson, new Date().toISOString(), taskId, attempt, kind);
   }
 
   latestByTicket(key: string): TaskSessionRow | undefined {

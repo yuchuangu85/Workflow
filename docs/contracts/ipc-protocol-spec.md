@@ -109,6 +109,7 @@ interface IpcError {
 | ticket.searchJira          | { mode: "simple" \| "jql", projectName?, conditions? \| jql? } | items                                  | 工单列表的 jql 模式要求 projectName；顶部 simple 搜索保持全局搜索                                                                                          |
 | ticket.import              | { keys[] }                                                     | { imported, failed[] }                 | 通过 Jira MCP 读取并导入本地                                                                                                                               |
 | ticket.get                 | { key }                                                        | TicketDetail                           | 详情（含附件元数据/评论）                                                                                                                                  |
+| ticket.receipt             | { idempotencyKey }                                              | ExecutionReceipt 或 null               | 按 namespace/key 只读原 Jira mutation journal；脱敏、无网络、无审批/重放；不存在不授予重发权                                                                |
 | ticket.refreshStatus       | { key }                                                        | { jiraStatus }                         | 通过 Jira MCP 刷新 Jira 状态                                                                                                                               |
 | ticket.attachment.download | { key, attachmentId }                                          | { jobId }                              | 长任务（进度事件）。主进程只接受 canonical Jira key 与该 key 当前 attachment inventory 中的 ID；aria2 或内置流式路径均写入 0600 job staging，重验受信任根与符号链接边界后原子发布。内置流式路径要求 `downloadAttachmentStream()`、独立执行 2 GiB 上限并不回退 Buffer API。 |
 | ticket.transition          | { key, transitionId, fields, approvalId, idempotencyKey }      | { newStatus }                          | **G4 门禁**                                                                                                                                                |
@@ -126,6 +127,7 @@ interface IpcError {
 | task.queue         | { keys[] }                                                               | { queued[] }     | 批量入队                                     |
 | task.list          | { filter?: { group?, ticketKey? } }                                      | TaskView[]       | 任务中心                                     |
 | task.get           | { taskId }                                                               | TaskView         | 当前任务状态/节点                            |
+| task.receipts      | { taskId, cursor?: 非负安全整数, limit?: 1..100 }                         | WorkflowReceiptPage | 跨全部轮次、历史及无 Agent 任务的只读业务回执；默认 50，返回 receipts/nextCursor/hasMore；不审批、对账或重发 |
 | task.records       | { taskId }                                                               | TaskRecordView[] | 兼容读取：从持久化审计恢复记录流             |
 | task.timeline.get  | { taskId, afterId?, limit?: 1..500 }                                     | TaskTimelinePage | 首次高水位读取或按 `audit_event.id` 定向补发 |
 | task.pause         | { taskId }                                                               | { ok }           | 暂停（可暂停节点）                           |
@@ -142,6 +144,8 @@ interface IpcError {
 授权由主进程绑定任务、源码目录身份、有效期和验证命令快照。模型输出不能扩大授权。自动决定仍创建并消费 Gate 审批凭证；所有自动写入在最后的异步预检后再次检查授权。自动任务在 commit 前验证并核对 diff，失败不 push 或走单。普通节点暂停保留未过期授权；若暂停引起 N2 日志 Agent 中断，保守转人工确认产物或显式重试。`task.takeOver` 撤销自动授权并请求在安全边界暂停；已经发出的写操作不能撤回。中止、重试、应用重启不恢复原授权；未知写入结果继续按现有副作用协议阻止重发。
 
 `TaskView.output.automation` 提供执行模式、授权范围/期限、运行状态和转人工原因；私有授权身份不通过任务 IPC 暴露。遇到低置信度、超范围、缺少日志处理能力、额外下载确认或未授权写操作时，原人工门禁保留并显示原因。
+
+`task.receipts`/`ticket.receipt` 为 GUI/CLI/MCP 共享的 `read` 操作，拒绝额外 actor、approvalRef 或执行字段。回执归业务账本所有，不要求或合成 AgentRun；原审批关联只作诊断而非 bearer grant。新增行记录 Gate 消费证明与账本时间，历史缺失明确标为 unavailable/projection。pending 保持 outcome_unknown，确定的 completed 不等于业务成功（例如 Jira applied:false）；详见 [AgentPort 能力与未知副作用](agent-port-spec.md#4-能力与未知副作用)。
 
 接管发生在验证/审批等写入前检查点时，任务可暂停后由人工审批续跑。若 Git/Jira 写入节点已经领取持久化副作用许可，再在异步预检期间撤销授权，写入会被阻止，但该许可不删除、不重新发放：保留工作区/检查点，标记为 `FAILED` + `recovery.state: manual_required`，禁用通用 resume/retry，要求人工核对后新建任务。这是已有“未知副作用不重发”协议的保守边界，不承诺写入阶段透明接管续跑。若原修复分支已经创建，新任务需要另选新分支，不能复用对话框中的默认分支名。
 

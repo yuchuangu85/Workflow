@@ -265,4 +265,13 @@ export const MIGRATIONS: string[] = [
     "  completed_at TEXT NOT NULL",
     ");",
   ].join("\n"),
+  // v13: immutable task effect approval references and nullable legacy timestamps.
+  [
+    "ALTER TABLE task_effect ADD COLUMN approval_json TEXT;",
+    "ALTER TABLE task_effect ADD COLUMN created_at TEXT;",
+    "ALTER TABLE task_effect ADD COLUMN updated_at TEXT;",
+    "CREATE UNIQUE INDEX idx_task_effect_approval_ref",
+    "ON task_effect(json_extract(approval_json, '$.approvalRef'))",
+    "WHERE approval_json IS NOT NULL AND json_valid(approval_json);",
+  ].join("\n"),
 ];

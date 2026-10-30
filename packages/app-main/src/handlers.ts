@@ -84,6 +84,9 @@ import type {
   FilterLogic,
   TaskQueueResponse,
   TaskQueueSnapshot,
+  WorkflowReceiptPage,
+  ExecutionReceipt,
+  BusinessCapabilityIntent,
 } from "@jira/shared-ipc";
 import { createTransferThrottle, GateManager, JiraWorkflowService } from "@jira/task-core";
 import type {
@@ -1165,6 +1168,15 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
     return deps.workflow;
   };
   return {
+    receipt(payload: unknown): ExecutionReceipt<BusinessCapabilityIntent> | null {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload))
+        throw new TypedError("E_VALIDATION", "Jira 回执查询载荷必须是对象");
+      const p = payload as Record<string, unknown>;
+      if (Object.keys(p).some(key => key !== "idempotencyKey") || typeof p.idempotencyKey !== "string" ||
+          !p.idempotencyKey.trim() || p.idempotencyKey.length > 1024)
+        throw new TypedError("E_VALIDATION", "Jira 回执查询只接受有效 idempotencyKey");
+      return requireWorkflow().operationReceipt(p.idempotencyKey);
+    },
     async imageFetch(payload: unknown): Promise<{ mimeType: string; dataUri: string }> {
       const p = (payload ?? {}) as { url?: unknown };
       if (typeof p.url !== "string" || !p.url.trim()) {
@@ -2051,6 +2063,21 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       const row = deps.tasks.get(p.taskId);
       if (!row) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
       return rowToView(row, deps.tickets);
+    },
+    /** Read-only public projection, including tasks that never called an Agent. */
+    receipts(payload: unknown): WorkflowReceiptPage {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload))
+        throw new TypedError("E_VALIDATION", "回执查询载荷必须是对象");
+      const p = payload as Record<string, unknown>;
+      if (Object.keys(p).some(key => !["taskId", "cursor", "limit"].includes(key)) ||
+          typeof p.taskId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(p.taskId) ||
+          (p.cursor !== undefined && (!Number.isSafeInteger(p.cursor) || (p.cursor as number) < 0)) ||
+          (p.limit !== undefined && (!Number.isInteger(p.limit) || (p.limit as number) < 1 || (p.limit as number) > 100)))
+        throw new TypedError("E_VALIDATION", "回执查询只接受有效任务 id、非负安全整数 cursor 与 1 到 100 的 limit");
+      if (!deps.tasks.get(p.taskId)) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
+      const page = deps.tasks.effectPage(p.taskId, p.cursor as number | undefined, p.limit as number | undefined);
+      return { receipts: projectTaskEffectReceipts({ businessTaskId: p.taskId, effects: page.effects }),
+        nextCursor: page.nextCursor, hasMore: page.hasMore };
     },
     /** 兼容记录流：新页面应使用带 durable cursor 的 timeline。 */
     records(payload: unknown): TaskRecordView[] {
@@ -4897,6 +4924,7 @@ export function registerIpcHandlers(
     handlers.searchNaturalLanguage(payload),
   );
   ipcMain.handle("ticket.get", (_e, payload: unknown) => ticket.get(payload));
+  ipcMain.handle("ticket.receipt", (_e, payload: unknown) => ticket.receipt(payload));
   ipcMain.handle("ticket.pull", (_e, payload: unknown) => ticket.pull(payload));
   ipcMain.handle("ticket.import", (_e, payload: unknown) => ticket.import(payload));
   ipcMain.handle("ticket.attachment.download", (_e, payload: unknown) =>
@@ -4925,6 +4953,7 @@ export function registerIpcHandlers(
   ipcMain.handle("task.queueSnapshot", () => task.queueSnapshot());
   ipcMain.handle("task.list", (_e, payload: unknown) => task.list(payload));
   ipcMain.handle("task.get", (_e, payload: unknown) => task.get(payload));
+  ipcMain.handle("task.receipts", (_e, payload: unknown) => task.receipts(payload));
   ipcMain.handle("task.records", (_e, payload: unknown) => task.records(payload));
   ipcMain.handle("task.timeline.get", (_e, payload: unknown) => task.timeline(payload));
   ipcMain.handle("task.pause", (_e, payload: unknown) => task.pause(payload));

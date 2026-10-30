@@ -114,6 +114,8 @@ management and upstream MCP management, is also callable through the generic com
 jira-agent call config.get --params '{"scope":"user"}'
 jira-agent call config.set --input config-update.json
 jira-agent call task.approve --input approval.json
+jira-agent call task.receipts --params '{"taskId":"TASK_ID","cursor":0,"limit":50}'
+jira-agent call ticket.receipt --params '{"idempotencyKey":"JIRA_MUTATION_KEY"}'
 jira-agent call vault.set --input -
 ```
 
@@ -121,6 +123,17 @@ jira-agent call vault.set --input -
 existing [IPC contract](ipc-protocol-spec.md); core workflow schemas are also included
 in operation discovery. Unknown flags, malformed JSON and invalid core payloads fail
 before the business handler executes.
+
+`task.receipts` and `ticket.receipt` are implemented compatibility reads (2026-10-30),
+also exposed as same-name MCP tools and secure GUI IPC. The former paginates the
+original workflow ledger across attempts, including historical and no-Agent tasks;
+the latter reads the original Jira mutation journal by exact namespace/key without
+network or credential access. Results omit raw requests, private results and paths.
+Consumed Gate proof is diagnostic, never a bearer grant. Historical approval/time
+gaps stay explicit, pending remains `outcome_unknown`, and reads never authorize,
+reconcile or resend a write. A missing journal record is not permission to retry.
+See [AgentPort receipt contracts](agent-port-spec.md#4-能力与未知副作用). These reads
+are not the target general-purpose `CommandReceipt` service described below.
 
 `mcp list` and `skill list` retain an offline catalog fallback without starting a task
 runtime. Mutating commands and report/diagnostic exports require a host. Upstream

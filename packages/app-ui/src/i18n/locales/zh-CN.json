@@ -457,5 +457,20 @@
   "flow.logAgent.reason": "原因：{{reason}}",
   "flow.logAgent.privateArtifactsReady": "Agent 已下载的日志保存在主机私有目录中，可继续分析。",
   "flow.logAgent.useDownloadedLogs": "使用 Agent 已下载日志",
-  "flow.logAgent.retry": "重试日志 Agent"
+  "flow.logAgent.retry": "重试日志 Agent",
+  "flow.receipts.title": "业务执行回执",
+  "flow.receipts.query": "查询执行回执",
+  "flow.receipts.refresh": "刷新回执",
+  "flow.receipts.more": "更多回执",
+  "flow.receipts.empty": "尚无持久业务副作用记录。",
+  "flow.receipts.attempt": "执行代次",
+  "flow.receipts.proof": "审批证明",
+  "flow.receipts.gate": "业务门禁",
+  "flow.receipts.approval": "原审批标识",
+  "flow.receipts.identity": "回执标识",
+  "flow.receipts.proof.verified": "已核对原 Gate 审批",
+  "flow.receipts.proof.legacy_unavailable": "历史审批证明不可用",
+  "flow.receipts.proof.invalid": "审批证明无效，需人工核对",
+  "flow.receipts.status.completed": "执行账本已完成",
+  "flow.receipts.status.outcome_unknown": "结果未知，禁止自动重发"
 }

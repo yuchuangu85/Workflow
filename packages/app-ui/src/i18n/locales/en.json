@@ -457,5 +457,20 @@
   "flow.logAgent.reason": "Reason: {{reason}}",
   "flow.logAgent.privateArtifactsReady": "Agent-downloaded logs are stored privately on the host and are ready for analysis.",
   "flow.logAgent.useDownloadedLogs": "Use Agent-downloaded logs",
-  "flow.logAgent.retry": "Retry log Agent"
+  "flow.logAgent.retry": "Retry log Agent",
+  "flow.receipts.title": "Workflow execution receipts",
+  "flow.receipts.query": "Query execution receipts",
+  "flow.receipts.refresh": "Refresh receipts",
+  "flow.receipts.more": "More receipts",
+  "flow.receipts.empty": "No durable business effect records.",
+  "flow.receipts.attempt": "Attempt",
+  "flow.receipts.proof": "Approval evidence",
+  "flow.receipts.gate": "Business Gate",
+  "flow.receipts.approval": "Original approval ID",
+  "flow.receipts.identity": "Receipt ID",
+  "flow.receipts.proof.verified": "Original Gate approval verified",
+  "flow.receipts.proof.legacy_unavailable": "Historical approval evidence unavailable",
+  "flow.receipts.proof.invalid": "Invalid approval evidence; manual review required",
+  "flow.receipts.status.completed": "Execution ledger completed",
+  "flow.receipts.status.outcome_unknown": "Outcome unknown; automatic resend forbidden"
 }

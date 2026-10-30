@@ -45,7 +45,7 @@ export interface AgentRun {
   artifacts: AgentArtifactRef[];
   limitations: string[];
   /** Public effect diagnostics; replaying a projection never repeats the effect. */
-  receipts?: ExecutionReceipt[];
+  receipts?: ExecutionReceipt<CapabilityIntent | BusinessCapabilityIntent>[];
 }
 export interface AgentRunEvent {
   agentRunId: string;
@@ -105,12 +105,28 @@ export interface CapabilityIntent {
   approvalRef?: string;
   retryOfReceiptId?: string;
 }
+/** Business-owned effects can exist without any Agent invocation. Never invent an AgentRun ID. */
+export type BusinessCapabilityIntent = Omit<CapabilityIntent, "agentRunId"> & { businessRunId: string; agentRunId?: string };
+/** Diagnostic evidence, not a bearer grant. Only the original Gate can authorize execution. */
+export interface WorkflowEffectApproval {
+  schemaVersion: 1;
+  approvalRef: string;
+  businessRunId: string;
+  attempt: number;
+  gate: "G1" | "G2" | "G3" | "G4";
+  payloadHash: string;
+  effectRequestHash: string;
+  consumedAt: string;
+  authorizationId?: string;
+  proposalRef?: string;
+}
+export interface WorkflowReceiptPage { receipts: ExecutionReceipt<CapabilityIntent | BusinessCapabilityIntent>[]; nextCursor: number; hasMore: boolean }
 export type ExecutionReceiptStatus = "accepted" | "needs_permission" | "executing" |
   "completed" | "rejected" | "cancelled" | "failed" | "outcome_unknown";
-export interface ExecutionReceipt {
+export interface ExecutionReceipt<TIntent extends CapabilityIntent | BusinessCapabilityIntent = CapabilityIntent> {
   schemaVersion: 1;
   id: string;
-  intent: CapabilityIntent;
+  intent: TIntent;
   status: ExecutionReceiptStatus;
   revision: number;
   createdAt: string;
@@ -120,12 +136,14 @@ export interface ExecutionReceipt {
   /** A projection never transfers execution ownership from its source ledger. */
   owner?: "agent" | "workflow";
   businessRunId?: string;
+  approval?: WorkflowEffectApproval;
   provenance?: {
-    source: "workflow-task-effects";
+    source: "workflow-task-effects" | "jira-mutation-journal";
     operationKeyHash: string;
     attempt: number;
     kind: string;
-    approvalAuthority: "workflow-gate";
-    timestamps: "projection";
+    approvalAuthority: "workflow-gate" | "host-operation";
+    timestamps: "projection" | "recorded";
+    approvalStatus?: "verified" | "legacy_unavailable" | "invalid";
   };
 }

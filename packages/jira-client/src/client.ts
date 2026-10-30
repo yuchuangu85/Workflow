@@ -2,7 +2,7 @@
 import { adfToText, toAdf, type JiraRichText } from "./adf";
 import { JiraTransport, type JiraTransportOptions, type JiraRequestOptions } from "./transport";
 import { JiraMutationJournal } from "./mutations";
-import { TypedError } from "@jira/shared-ipc";
+import { TypedError, type BusinessCapabilityIntent, type ExecutionReceipt } from "@jira/shared-ipc";
 import { createLogger } from "@jira/shared-telemetry";
 import type {
   CloneIssueOverrides,
@@ -141,6 +141,10 @@ export class JiraRestClient {
     this.options = { ...options, baseUrl: options.baseUrl.replace(/\/$/, ""), deployment: options.deployment ?? "cloud" };
     this.transport = new JiraTransport(this.options);
     this.mutations = new JiraMutationJournal(this.options.baseUrl, options.idempotencyDir);
+  }
+  /** Read the original durable send ledger locally; this never invokes Jira or a credential provider. */
+  operationReceipt(idempotencyKey: string): ExecutionReceipt<BusinessCapabilityIntent> | null {
+    return this.mutations.getReceipt(idempotencyKey);
   }
   private request<T>(method: string, path: string, body?: unknown, options?: JiraRequestOptions): Promise<T> {
     return this.transport.request<T>(method, path, body, options);

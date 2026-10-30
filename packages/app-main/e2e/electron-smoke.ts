@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
+import { approvalPayloadHash, GateManager } from "@jira/task-core";
+import type { WorkflowReceiptPage } from "@jira/shared-ipc";
 import { _electron as electron, type ElectronApplication } from "playwright";
 
 const repoRoot = path.resolve(process.cwd(), "../..");
@@ -35,7 +37,8 @@ interface PreloadBridge {
       | "skill.list"
       | "skill.testRender"
       | "skill.delete"
-      | "skill.restore",
+      | "skill.restore"
+      | "task.receipts",
     payload: unknown,
   ): Promise<unknown>;
 }
@@ -130,7 +133,8 @@ function seedReportTask(home: string): void {
     created_at: "2026-09-22T00:00:00.000Z",
     updated_at: "2026-09-22T00:00:00.000Z",
   });
-  new TaskDao(db).upsert({
+  const tasks = new TaskDao(db);
+  tasks.upsert({
     id: "e2e-report-task",
     ticket_key: "MX-E2E-REPORT",
     phase: "FAILED",
@@ -152,6 +156,20 @@ function seedReportTask(home: string): void {
     created_at: "2026-09-22T00:00:00.000Z",
     updated_at: "2026-09-22T00:00:00.000Z",
   });
+  const request = { patchSha256: "b".repeat(64), workspace: "/private/fixture-worktree" };
+  for (const attempt of [0, 1]) tasks.claimEffect({ task_id: "e2e-report-task", attempt, kind: "commit",
+    operation_key: `e2e-report-task:${attempt}:commit`, request_json: JSON.stringify(request), checkpoint_json: "{}" });
+  // Historical rows cannot acquire proof or execution times through migration or a query.
+  db.prepare("UPDATE task_effect SET created_at = NULL, updated_at = NULL WHERE attempt = 0").run();
+  const gate = new GateManager();
+  const approval = gate.request("e2e-report-task", "G2", request);
+  gate.approve(approval.approvalId);
+  const consumed = gate.consume(approval.approvalId, { taskId: "e2e-report-task", kind: "G2", payloadHash: approvalPayloadHash(request) });
+  assert.ok(tasks.bindEffectApproval("e2e-report-task", "commit", 1, JSON.stringify(request), JSON.stringify({
+    schemaVersion: 1, approvalRef: consumed.approvalId, businessRunId: "e2e-report-task", attempt: 1, gate: "G2",
+    payloadHash: consumed.payloadHash, effectRequestHash: approvalPayloadHash(request), consumedAt: new Date(consumed.consumedAt!).toISOString(),
+  })));
+  tasks.completeEffect("e2e-report-task", "commit", JSON.stringify({ hash: "a".repeat(40) }), 1);
   db.close();
 }
 
@@ -198,6 +216,14 @@ async function run(): Promise<void> {
     const sharedTask = externalCli("task", "get", "e2e-report-task");
     assert.equal(sharedTask.status, 0, sharedTask.stderr);
     assert.equal(JSON.parse(sharedTask.stdout).ticketKey, "MX-E2E-REPORT");
+    const receiptArgs = ["call", "task.receipts", "--params", JSON.stringify({ taskId: "e2e-report-task" })];
+    const receiptRead = externalCli(...receiptArgs);
+    assert.equal(receiptRead.status, 0, receiptRead.stderr);
+    const receipts = JSON.parse(receiptRead.stdout) as WorkflowReceiptPage;
+    assert.deepEqual(receipts.receipts.map(receipt => [receipt.status, receipt.provenance?.approvalStatus]),
+      [["outcome_unknown", "legacy_unavailable"], ["completed", "verified"]]);
+    assert.ok(receipts.receipts.every(receipt => receipt.intent.agentRunId === undefined));
+    assert.doesNotMatch(receiptRead.stdout, /private|fixture-worktree/);
     const deniedControl = externalCli("task", "create", "MX-E2E-REPORT");
     assert.notEqual(deniedControl.status, 0);
     assert.match(deniedControl.stderr, /control/);
@@ -367,6 +393,12 @@ async function run(): Promise<void> {
         await page.getByRole("heading", { name: /MX-E2E-REPORT.*分析流程/ }).waitFor({ state: "visible" });
         const logAgent = page.getByRole("status", { name: "日志下载 Agent", exact: true });
         await logAgent.waitFor({ state: "visible" });
+        const receiptPanel = page.getByRole("region", { name: "业务执行回执", exact: true });
+        await receiptPanel.getByRole("button", { name: "查询执行回执", exact: true }).click();
+        await receiptPanel.getByText("已核对原 Gate 审批", { exact: true }).waitFor({ state: "visible" });
+        await receiptPanel.getByText("历史审批证明不可用", { exact: true }).waitFor({ state: "visible" });
+        assert.equal(await receiptPanel.getByText("git.commit", { exact: true }).count(), 2);
+        assert.equal(await receiptPanel.getByRole("button").count(), 1, "Receipt view gained a write action");
         for (const width of [1280, 820]) {
           await application.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(size, 900), width);
           await page.waitForFunction((expected) => innerWidth === expected, width);
@@ -378,6 +410,12 @@ async function run(): Promise<void> {
           assert.ok(layout.pageWidth <= layout.viewport + 1, "log Agent flow page overflows horizontally");
           assert.ok(layout.scroll <= layout.client + 1, "log Agent status overflows its container");
           await page.screenshot({ path: path.join(logAgentEvidence, `log-agent-${width}.png`) });
+          await receiptPanel.scrollIntoViewIfNeeded();
+          const receiptOverflow = await receiptPanel.evaluate(element =>
+            element.scrollWidth > element.clientWidth + 1 || Array.from(element.querySelectorAll("dt, dd"))
+              .some(item => item.scrollWidth > item.clientWidth + 1));
+          assert.equal(receiptOverflow, false, "Receipt metadata overflows its container");
+          await page.screenshot({ path: path.join(logAgentEvidence, `workflow-receipts-${width}.png`) });
         }
         await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 900));
         await page.getByRole("button", { name: /导出报告/ }).click();
@@ -404,6 +442,20 @@ async function run(): Promise<void> {
     await page.getByRole("button", { name: "任务中心", exact: true }).click();
     await page.getByRole("heading", { name: "任务中心", exact: true }).waitFor({ state: "visible" });
     await page.locator("tr").filter({ hasText: "MX-E2E-REPORT" }).waitFor({ state: "visible" });
+    const restarted = externalCli(...receiptArgs);
+    assert.equal(restarted.status, 0, restarted.stderr);
+    assert.deepEqual(JSON.parse(restarted.stdout), receipts, "Restart changed the immutable receipt projection");
+    const guiReceipts = await page.evaluate(async (): Promise<unknown> => {
+      const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
+      return bridge!.invoke("task.receipts", { taskId: "e2e-report-task" });
+    }) as { ok: boolean; data: WorkflowReceiptPage };
+    assert.equal(guiReceipts.ok, true);
+    assert.deepEqual(guiReceipts.data, receipts, "GUI and compiled CLI read different receipts");
+    const db = openDatabase(path.join(home, "agent-home/storage.db"));
+    try {
+      assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM task_effect").get()!.n), 2);
+      assert.equal(new TaskDao(db).effect("e2e-report-task", "commit", 0)?.status, "pending");
+    } finally { db.close(); }
 
     console.log(`Log Agent GUI evidence: ${logAgentEvidence}`);
     console.log("Electron production renderer smoke passed");

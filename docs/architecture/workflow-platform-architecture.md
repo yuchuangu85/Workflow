@@ -42,7 +42,7 @@
 | 自动任务在 N10 做前置验证，通用 N14 验证位于 push 后 | 所有模式统一推送前本地质量检查；发布后验收独立 | 人工路径已有相同前置验证 |
 | ConversationStore、ChatPage、本文新平台契约尚未实现 | 会话作为可选自然语言入口与投影 | 本次文档更新交付了新 API、迁移或 GUI |
 
-2026-10-30 增量：[AgentPort 当前契约](../contracts/agent-port-spec.md)已实现持久 AgentRun、Interaction、manager、能力回执和三入口查询；兼容 Agent 查询通过宿主私有 task/attempt 绑定读取四类 TaskEffects。该增量不交付通用图引擎、ConversationStore 或全平台审批迁移，F02/A06/A08 的剩余边界见[修复验收](../quality/agent-architecture-repair-validation.md)。
+2026-10-30 增量：[AgentPort 当前契约](../contracts/agent-port-spec.md)已实现持久 AgentRun、Interaction、manager、能力回执和三入口查询；四类 TaskEffects 已关联精确 consumed Gate，历史/无 Agent 任务与独立 Jira journal 均有只读查询。A06 在本地已声明范围关闭，不伪造历史证明。该增量不交付通用图引擎、ConversationStore 或全平台审批迁移，F02/A08 的剩余边界见[修复验收](../quality/agent-architecture-repair-validation.md)。
 
 源码依据：[TaskRunner](../../packages/app-main/src/task-runner.ts)、[Pipeline](../../packages/task-core/src/pipeline.ts)、[FSM](../../packages/task-core/src/fsm.ts)、[TaskEffects](../../packages/app-main/src/task-effects.ts)、[外部操作目录](../../packages/app-main/src/external-operations.ts)、[Skill 执行服务](../../packages/app-main/src/application-skill-execution.ts)、[日志获取 Agent](../../packages/app-main/src/log-acquisition-agent.ts)。
 
@@ -275,7 +275,7 @@ ArtifactRef 包含不可变 ID、type/schemaVersion、digest、size、producerEx
 
 ### 4.5 业务与 Agent 的通信（待补充契约草案）
 
-> 2026-10-30 增量：通用 AgentPort、持久 AgentRun/Interaction、manager、受控 Skill 能力回执及三入口已按 [当前实现契约](../contracts/agent-port-spec.md) 落地；下面保留完整目标，不能将其余平台服务/通用图引擎或真实外部验收视为已完成。旧 Jira/Git 全量公共回执关联仍属 A06。
+> 2026-10-30 增量：通用 AgentPort、持久 AgentRun/Interaction、manager、受控 Skill 能力回执及三入口已按 [当前实现契约](../contracts/agent-port-spec.md) 落地；四类 TaskEffects 的 Gate 关联、全部轮次/历史/无 Agent 任务与独立 Jira journal 只读回执已纳入 A06 本地支持范围。下面保留完整目标，不能将其余平台服务/通用图引擎或真实外部验收视为已完成。
 
 **状态：目标，不是当前 IPC、CLI 或 SDK 已实现的通用 API。** “业务随时调用和通信”指能够发送受支持的命令并观察其接收/执行结果，不保证任何后端都能即时插入模型上下文、暂停进程或自动恢复。
 
@@ -527,7 +527,7 @@ Effect identity 至少绑定 runId、nodeExecutionId、logicalEffectId 和规范
 | ARCH-A03 / 优先 | **本机契约完成**：持久输入/权限待办、Schema/revision/期限/一次消费与人类证明复核；不支持的 resume/steer 拒绝 | AgentRun 状态、needs_input/needs_permission、持久 Interaction、provideInput 及支持度感知的取消/steer/resume | 重复、过期、旧 revision 回复拒绝；普通输入不授予权限；不支持的 steer/resume 明确拒绝，不能假成功 |
 | ARCH-A04 / 后续 | **本机契约完成**：独立 workflow-manager 提供 all/settled、父子身份/预算、并发/排他与取消；legacy analyze 仍串行 | 主 Agent/专家的职责、独立父子 run、上下文/结果映射、继承预算、最大深度/并发、父取消传播与部分失败策略 | ANR/Crash 专家可受控并行或顺序执行；无循环失控、越权或预算升级，单个专家失败有确定处理结果 |
 | ARCH-A05 / 后续 | **本机契约完成**：纯数据 Definition、宿主 Adapter 与 Skill 分离；generic adapter 需显式 Profile，只读 gateway-only；未支持的外部后端拒绝 | 分离 AgentDefinition、外部 Agent Runtime Adapter 和 Skill Package；定义导入校验、版本、协议/能力声明及执行信任边界 | 非法定义和不支持后端可解释拒绝；外部执行代码不因导入即获得宿主权限；可独立替换后端并验证取消/事件能力 |
-| ARCH-A06 / 优先 | **部分实现**：公共能力/回执、Skill 链与未知写屏障已接入；精确 task/attempt 的 TaskEffects 只读投影已有，Gate 证明与全部历史路径关联仍缺 | 把模型“请求调用”和能力“批准并执行”固定为共同协议，完善业务写意图/审批/回执关联 | Skill manifest、模型文本和子 Agent 不能提升权限；Jira/Git 写前重新核验精确授权，未知写不自动重发 |
+| ARCH-A06 / 优先 | **本地支持范围已实现并验证**：公共能力/回执、Skill 链与未知写屏障；四类 TaskEffects 的精确 consumed Gate 关联，全部轮次/历史/无 Agent 任务与独立 Jira journal 只读查询；历史证明不伪造 | 把模型“请求调用”和能力“批准并执行”固定为共同协议，保留原执行器/Gate/账本权威；真实账号/平台证据归 A08 | Skill manifest、模型文本和子 Agent 不能提升权限；Jira/Git 写前重新核验精确授权，未知写不自动重发 |
 | ARCH-A07 / 后续 | **本机契约完成**：独立 AgentRun 事件/游标、产物权限/到期/脱敏及三入口查询；不转移 Task/Skill/SDK 状态权威 | 明确业务、Agent、工具、SDK 会话各自状态所有权；持久事件/游标、ArtifactRef、结果保留及脱敏 | GUI/CLI/MCP 观察同一运行的状态与结果一致；事件重放不触发执行，不泄露凭证、任意路径或模型内部推理 |
 | ARCH-A08 / 全程 | **部分验收**：本机契约/进程/编译 Electron/CLI/MCP 已覆盖；真实模型/Jira/容器、目标平台与发布证据未补齐 | 增加业务-通用 AgentPort、父子执行、等待输入/审批、取消竞争、重启/未知写和后端替换的契约矩阵 | 从工单证据到 ANR 专家/Skill/结果/业务决定的同一场景跨入口验证；fixture、真实 SDK/账号、平台与发布证据分开记录 |
 

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillRootStore } from "@jira/core-config";
 import { AuditWriter, openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import type { JiraRestClient, JiraTicket } from "@jira/jira-client";
-import { GateManager, type JiraWorkflowService } from "@jira/task-core";
+import { GateManager, JiraWorkflowService } from "@jira/task-core";
 import { CHANNELS, type AgentRequest, type AgentRun, type AgentInteraction } from "@jira/shared-ipc";
 import { AgentRunService, type AgentActor, type AgentAdapter } from "../src/agent-run-service";
 import { registerAgentRunHandlers } from "../src/agent-run-ipc";
@@ -15,6 +15,7 @@ import { ApplicationSkillToolRunner } from "../src/application-skill-tool-runner
 import { TaskRegistry, type TaskRunner } from "../src/task-runner";
 import type { AgentExecutionService } from "../src/agent-service";
 import type { RepairWorkspace, ValidationRunner } from "../src/repair-runtime";
+import { projectTaskEffectReceipts } from "../src/legacy-effect-receipts";
 
 // Evidence class: real local Node process + production Skill/IPC/Gate/TaskRunner;
 // Agent decisions, Jira service, Git workspace and validation commands remain explicit fixtures.
@@ -136,16 +137,19 @@ function businessFixture(directory: string, analysis: AgentRun) {
   };
   const validate = vi.fn<ValidationRunner["run"]>(async ({ cwd, logRoot }) => ({ passed: true, commands: [{ command: "test", args: [], cwd,
     exitCode: 0, durationMs: 1, stdout: "fixture verified", stderr: "", logFile: path.join(logRoot, "test.log"), passed: true }] }));
-  const registry = new TaskRegistry({ tickets, tasks: new TaskDao(db), audit: new AuditWriter(db), gate: new GateManager(),
-    jira: { getIssue: async () => ticket, listAttachments: async () => [], getTransitions: async () => [{ id: "21", name: "Resolve" }] } as unknown as JiraRestClient,
-    workflow: { transition } as unknown as JiraWorkflowService, downloadRoot: path.join(directory, "downloads"),
+  const tasks = new TaskDao(db);
+  const gate = new GateManager();
+  const jira = { getIssue: async () => ticket, listAttachments: async () => [],
+    getTransitions: async () => [{ id: "21", name: "Resolve", requiredFields: [] }], transition } as unknown as JiraRestClient;
+  const registry = new TaskRegistry({ tickets, tasks, audit: new AuditWriter(db), gate,
+    jira, workflow: new JiraWorkflowService({ jira, gate }), downloadRoot: path.join(directory, "downloads"),
     sourceRepositories: () => [{ id: "source", name: "fixture", path: directory }], agentExecution: execution,
     repairWorkspace: repair, validationCommands: () => [{ command: "test" }], validationRunner: { run: validate }, onEvent: () => undefined,
     upsertTicket: (value) => tickets.upsert({ ...value, components: "[]", labels: "[]", fix_versions: "[]", affects_versions: "[]",
       description_md: value.descriptionMd, created_at: value.createdAt, updated_at: value.updatedAt }),
   });
   cleanup.push(() => registry.close());
-  return { registry, transition, validate, tickets };
+  return { registry, transition, validate, tickets, tasks, gate };
 }
 async function decide(runner: TaskRunner, gate: string, payload?: unknown) {
   await until(() => runner.pending?.gate === gate || runner.state.phase === "FAILED");
@@ -205,6 +209,15 @@ describe("Agent collaboration cross-entry acceptance (fixture + real local Node,
     await decide(task, "G4", { transitionId: "21", resolution: "Fixed", comment: "Verified fixture ANR repair" });
     await until(() => task.state.phase === "DONE");
     expect(business.transition).toHaveBeenCalledTimes(1);
+    const workflowReceipts = projectTaskEffectReceipts({ businessTaskId: task.state.id,
+      effects: business.tasks.effectPage(task.state.id).effects });
+    expect(workflowReceipts).toHaveLength(4);
+    expect(workflowReceipts.every(receipt => receipt.status === "completed" && receipt.provenance?.approvalStatus === "verified")).toBe(true);
+    expect(workflowReceipts.map(receipt => receipt.approval?.gate)).toEqual(["G1", "G2", "G3", "G4"]);
+    for (const receipt of workflowReceipts) {
+      expect(business.gate.get(receipt.intent.approvalRef!)?.status).toBe("consumed");
+      expect(receipt.intent.agentRunId).toBeUndefined();
+    }
 
     await f.service.close();
     const restored = f.open();

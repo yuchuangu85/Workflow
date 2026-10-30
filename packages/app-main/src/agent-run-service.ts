@@ -49,7 +49,7 @@ export interface AgentRunServiceOptions {
   capabilityHandlers?: AgentCapabilityHandler[];
   authorizeCapability?(intent: CapabilityIntent, run: AgentRun, actor: AgentActor): AgentCapabilityAuthorization;
   /** Host-owned read-only projection. Request correlation alone never grants this association. */
-  businessReceipts?(binding: { agentRunId: string; businessRunId: string; attempt: number }): ExecutionReceipt[];
+  businessReceipts?(binding: { agentRunId: string; businessRunId: string; attempt: number }): NonNullable<AgentRun["receipts"]>;
 }
 interface Stored { owner: string; rootId: string; depth: number; hash: string; request: AgentRequest; run: AgentRun }
 interface Flight { controller: AbortController; done: Promise<void>; occupying: boolean; timeout?: ReturnType<typeof setTimeout> }
@@ -222,7 +222,7 @@ export class AgentRunService {
   }
   get(id: string, actor: AgentActor): AgentRun {
     const run = json(this.read(id, actor).run);
-    const receipts = this.capabilities.list(id);
+    const receipts: NonNullable<AgentRun["receipts"]> = this.capabilities.list(id);
     const binding = this.db.prepare("SELECT business_run_id, attempt FROM agent_business_binding WHERE run_id=?")
       .get(id) as { business_run_id: string; attempt: number } | undefined;
     if (binding && this.options.businessReceipts) receipts.push(...this.options.businessReceipts({ agentRunId: id,

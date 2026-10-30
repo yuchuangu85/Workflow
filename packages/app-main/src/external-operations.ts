@@ -112,6 +112,11 @@ const schemas: Record<string, Schema> = {
   "task.queue": object({ keys: strings }, ["keys"]),
   "task.list": object({ filter: object({ group: string, ticketKey: string }) }),
   "task.get": task,
+  "task.receipts": object({
+    taskId: { type: "string", minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
+    cursor: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+    limit: { type: "integer", minimum: 1, maximum: 100 },
+  }, ["taskId"]),
   "task.records": task,
   "task.timeline.get": object(
     {
@@ -134,6 +139,7 @@ const schemas: Record<string, Schema> = {
   ),
   "task.overrideRoute": object({ ...taskId, agentIds: strings }, ["taskId", "agentIds"]),
   "ticket.get": object({ key: string }, ["key"]),
+  "ticket.receipt": object({ idempotencyKey: { type: "string", minLength: 1, maxLength: 1024, pattern: "\\S" } }, ["idempotencyKey"]),
   "ticket.searchLocal": object(
     {
       query: { type: "string" },
@@ -194,6 +200,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
       ["agentRun.readArtifact", "Read a bounded, authorized Agent artifact by opaque run-bound identity."],
       ["task.list", "List live and persisted workflow tasks."],
       ["task.get", "Get task state, pending approval, automation and recovery status."],
+      ["task.receipts", "Read workflow-owned capability receipts across task attempts; never approve, execute or resend effects."],
       [
         "task.timeline.get",
         "Read durable task events after an audit cursor; poll to follow progress.",
@@ -208,6 +215,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
         "Translate a natural-language query through the configured search service.",
       ],
       ["ticket.get", "Get a Jira ticket and attachment metadata."],
+      ["ticket.receipt", "Read the sanitized durable receipt for a Jira mutation key without network calls or replay."],
       ["ticket.duplicate.result", "Read a duplicate-search job result."],
       ["repo.list", "List configured source repositories and index status."],
       ["index.status", "Read source index status."],

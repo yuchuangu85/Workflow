@@ -9,7 +9,7 @@ import type {
   TransitionOutcome,
 } from "@jira/jira-client";
 import { approvalPayloadHash } from "./gate";
-import type { ApprovalBinding, GateManager } from "./gate";
+import type { ApprovalBinding, ApprovalRecord, GateManager } from "./gate";
 
 const log = createLogger("task.jira");
 
@@ -31,6 +31,8 @@ export interface WalkOrderRequest {
   timeoutMs?: number;
   /** Host-only revocable authority, rechecked after read-only preflight and before sending. */
   beforeWrite?: () => void;
+  /** Host-only observer; failure aborts before any send. Never exposed as model input. */
+  onApprovalConsumed?: (approval: ApprovalRecord, binding: ApprovalBinding) => void;
 }
 
 export interface WalkOrderResult {
@@ -81,6 +83,11 @@ export class JiraWorkflowService {
 
   constructor(private readonly deps: JiraWorkflowDeps) {}
 
+  /** Read only the original Jira write ledger; does not authorize, send or reconcile. */
+  operationReceipt(idempotencyKey: string) {
+    return this.deps.jira.operationReceipt(idempotencyKey);
+  }
+
   private audit(event: string, payload: Record<string, unknown>): void {
     try {
       this.deps.audit?.(event, payload);
@@ -123,7 +130,8 @@ export class JiraWorkflowService {
     if (!this.deps.gate) return;
     const { approvalId, expected } = this.gateBinding(req);
     // 必须在 Jira 写请求前同步消费；并发/重放请求会在此处失败，不会触发写操作。
-    this.deps.gate.consume(approvalId, expected);
+    const approval = this.deps.gate.consume(approvalId, expected);
+    req.onApprovalConsumed?.(approval, expected);
   }
 
   private authorizeCompletedReplay(req: WalkOrderRequest): void {

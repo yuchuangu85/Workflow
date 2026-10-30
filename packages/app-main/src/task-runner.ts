@@ -63,7 +63,7 @@ import type {
   ValidationRunner,
 } from "./repair-runtime";
 
-import { TaskEffects } from "./task-effects";
+import { TaskEffects, type RecordTaskEffectApproval } from "./task-effects";
 import type { RecoveryCheckpoint, TaskRecoveryValidator } from "./task-recovery";
 import { LOG_ACQUISITION_AGENT_ID, type LogAcquisitionPorts, type LogAcquisitionResult } from "./log-acquisition-agent";
 import {
@@ -1855,7 +1855,7 @@ export class TaskRunner {
   private effect<T>(
     kind: string,
     request: unknown,
-    execute: (key: string) => Promise<T>,
+    execute: (key: string, recordApproval: RecordTaskEffectApproval) => Promise<T>,
     reconcile?: (key: string) => Promise<T | null>,
   ): Promise<T> {
     if (this.output.effectProtocolVersion !== 1) {
@@ -1867,7 +1867,10 @@ export class TaskRunner {
       );
     }
     this.persist();
-    return new TaskEffects(this.deps.tasks, this.state.id, this.effectAttempt).run({
+    const analysis = this.output.agentAnalysis as { executionId?: string } | undefined;
+    return new TaskEffects(this.deps.tasks, this.state.id, this.effectAttempt, {
+      approvalRecord: id => this.deps.gate.get(id), proposalRef: analysis?.executionId,
+    }).run({
       kind,
       request,
       execute,
@@ -2081,7 +2084,7 @@ export class TaskRunner {
     };
   }
 
-  private consumeApprovedGate(kind: GateKind, payload: unknown): void {
+  private consumeApprovedGate(kind: GateKind, payload: unknown, recordApproval?: RecordTaskEffectApproval): void {
     const approvedGates = this.output.approvedGates;
     const marker =
       approvedGates && typeof approvedGates === "object" && !Array.isArray(approvedGates)
@@ -2104,11 +2107,13 @@ export class TaskRunner {
     }
     const authorizationId = (marker as { authorizationId?: string }).authorizationId;
     this.assertAutomaticWriteScope(this.output.repairWorkspace as PreparedRepairWorkspace | undefined, authorizationId);
-    this.deps.gate.consume(approvalId, {
+    const binding = {
       taskId: this.state.id,
       kind,
       payloadHash: approvalPayloadHash(payload),
-    });
+    };
+    this.deps.gate.consume(approvalId, binding);
+    recordApproval?.(approvalId, binding, authorizationId);
   }
 
   private approvedWriteGuard(kind: GateKind, workspace?: PreparedRepairWorkspace): () => void {
@@ -2127,6 +2132,9 @@ export class TaskRunner {
       plan: typeof plan?.summary === "string" ? plan.summary : "待生成修复方案",
       revision: typeof plan?.revision === "number" ? plan.revision : 1,
       conversation: this.planConversation(),
+      // Bind the actual write, not merely its human-readable summary.
+      repairIntent: { repository: this.output.sourceRepository, files: plan?.files,
+        patchSha256: typeof plan?.patch === "string" ? createHash("sha256").update(plan.patch).digest("hex") : null },
     };
   }
 
@@ -2700,10 +2708,10 @@ export class TaskRunner {
           const { workspace, diff } = await this.effect(
             "repair-patch",
             { repository, files, patch },
-            async () => {
+            async (_operationKey, recordApproval) => {
               const authorize = this.approvedWriteGuard("G1");
               authorize();
-              this.consumeApprovedGate("G1", this.planApprovalPayload());
+              this.consumeApprovedGate("G1", this.planApprovalPayload(), recordApproval);
               const workspace = await repair.prepare({
                 taskId: this.state.id,
                 repository,
@@ -2846,7 +2854,7 @@ export class TaskRunner {
           const commit = await this.effect(
             "commit",
             { workspace, message, files, patchSha256: currentDiff.sha256 },
-            async (operationKey) => {
+            async (operationKey, recordApproval) => {
               this.consumeApprovedGate("G2", {
                 gate: "G2",
                 taskId: this.state.id,
@@ -2856,10 +2864,10 @@ export class TaskRunner {
                 branch: workspace.branch,
                 files: currentDiff.files,
                 patchSha256: currentDiff.sha256,
-              });
+              }, recordApproval);
               return repair.commit({
                 workspace, message, allowedFiles: files, operationKey, authorize,
-                ...(this.automationAuthorization ? { expectedPatchSha256: currentDiff.sha256 } : {}),
+                expectedPatchSha256: currentDiff.sha256,
               });
             },
             (operationKey) =>
@@ -2921,7 +2929,7 @@ export class TaskRunner {
           const pushed = await this.effect(
             "push",
             request,
-            async () => {
+            async (_operationKey, recordApproval) => {
               this.consumeApprovedGate("G3", {
                 gate: "G3",
                 taskId: this.state.id,
@@ -2929,7 +2937,7 @@ export class TaskRunner {
                 remote: workspace.remote,
                 remoteUrl: workspace.remoteUrl,
                 branch: workspace.branch,
-              });
+              }, recordApproval);
               return repair.push({ ...request, authorize });
             },
             () => repair.reconcilePush?.(request) ?? Promise.resolve(null),
@@ -3066,12 +3074,16 @@ export class TaskRunner {
           const result = await this.effect(
             "jira-transition",
             request,
-            async (idempotencyKey) => {
+            async (idempotencyKey, recordApproval) => {
               const transitioned = await this.deps.workflow!.transition({
                 ...order,
                 idempotencyKey,
                 signal,
                 beforeWrite: authorize,
+                onApprovalConsumed: (approval, binding) => {
+                  const marker = (this.output.approvedGates as Record<string, { authorizationId?: string }> | undefined)?.G4;
+                  recordApproval(approval.approvalId, binding, marker?.authorizationId);
+                },
               });
               if (signal?.aborted || this.controlRequest === "abort") {
                 throw new DOMException("The operation was aborted", "AbortError");

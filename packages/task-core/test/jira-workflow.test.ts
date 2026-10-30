@@ -766,3 +766,26 @@ describe("JiraWorkflowService G4 重放防护（P0-02）", () => {
     expect(gate.get(rec.approvalId)?.status).toBe("consumed");
   });
 });
+
+describe("A06 consumed G4 effect association", () => {
+  it("records the exact consumed binding before sending and aborts the write when persistence fails", async () => {
+    const { jira, calls } = makeFakeJira();
+    const gate = new GateManager();
+    const payload = { key: "MX-1", transitionId: "21" };
+    const rec = gate.request("a06-task", "G4", payload);
+    gate.approve(rec.approvalId, undefined, { taskId: "a06-task", kind: "G4", ticketKey: "MX-1", transitionId: "21", payload });
+    const service = new JiraWorkflowService({ jira, gate });
+    await expect(service.transition({ ...payload, taskId: "a06-task", approvalId: rec.approvalId,
+      onApprovalConsumed: (approval, binding) => {
+        expect(approval.status).toBe("consumed");
+        expect(binding).toMatchObject({ taskId: "a06-task", kind: "G4", ticketKey: "MX-1", transitionId: "21", payloadHash: approval.payloadHash });
+        expect(calls.transition).toBe(0);
+        throw new Error("proof persistence failed");
+      },
+    })).rejects.toThrow("proof persistence failed");
+    expect(calls.transition).toBe(0);
+    expect(gate.get(rec.approvalId)?.status).toBe("consumed");
+    await expect(service.transition({ ...payload, taskId: "a06-task", approvalId: rec.approvalId })).rejects.toThrow();
+    expect(calls.transition).toBe(0);
+  });
+});
