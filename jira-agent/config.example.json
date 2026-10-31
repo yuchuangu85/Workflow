@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "downloadRoot": "download",
+  "worktreeRoot": ".worktrees",
+  "sourceRoot": null,
+  "claudeCommand": "claude",
+  "videoPreprocessing": { "ffmpeg": "ffmpeg", "intervalSeconds": 5, "maxFrames": 24 },
+  "limits": {
+    "maxFileBytes": 1073741824,
+    "maxTotalBytes": 4294967296,
+    "timeoutMs": 300000
+  },
+  "skills": {
+    "download": {
+      "path": "skills/jira-download/SKILL.md",
+      "command": "node",
+      "args": ["{agentRoot}/skills/jira-download/download.mjs"]
+    },
+    "inspect": { "path": "prompts/inspect.md" },
+    "crash": { "path": "prompts/crash.md" },
+    "anr": { "path": "prompts/anr.md" },
+    "general": { "path": "prompts/general.md" },
+    "video": { "path": "prompts/video.md" },
+    "reconstruct": { "path": "prompts/reconstruct.md" },
+    "repair": { "path": "prompts/repair.md" },
+    "bugfix": { "path": "prompts/bugfix.md" }
+  },
+  "verification": []
+}

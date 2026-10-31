@@ -1,0 +1,3 @@
+[submodule "jira-agent/skills/llm-anr"]
+	path = jira-agent/skills/llm-anr
+	url = https://github.com/yuchuangu85/llm-anr.git

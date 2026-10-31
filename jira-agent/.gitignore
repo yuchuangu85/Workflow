@@ -1,0 +1,4 @@
+config.json
+download/
+.worktrees/
+node_modules/

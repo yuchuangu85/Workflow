@@ -1,0 +1,13 @@
+{
+  "name": "@workflow/independent-jira-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.5" },
+  "bin": { "jira-fix-agent": "bin/jira-agent.mjs" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "lint": "eslint bin src skills test",
+    "check": "node --check bin/jira-agent.mjs && node --test test/*.test.mjs"
+  }
+}
