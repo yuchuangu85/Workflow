@@ -8,3 +8,7 @@
 - `remainingRisks` 列出尚未验证的设备/UI/真实服务场景、版本/源码对应缺口、视频或解密局限以及可能回归。只有全部所需证据确实具备时才返回空数组。
 
 Bugfix 输出不授权走单。即使代码测试通过，也不能据此声称 Jira 已解决、真实用户场景已验证或生产发布完成。
+
+走单需求交给独立的 `skills/jira-ready-to-release/SKILL.md`，包括 `Defect_new` 到 `READY TO RELEASE` 和普通 `Defect` 链；本阶段只准备资料，不执行该 Skill，也不因导入指令获得 commit/push 或 Jira 写权限。
+
+代码提交另由 `skills/git-commit/SKILL.md` 在用户明确要求提交时处理，仅依据本地 Git 差异提交本次任务范围内的源码、测试及必要构建/依赖配置，不查询或写入 Jira、不推送。本阶段不调用该技能，它不是新增自动执行阶段；仍只输出上述四字段 JSON 资料，不执行提交或任何 Jira 写入。

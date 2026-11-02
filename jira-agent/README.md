@@ -41,7 +41,13 @@ node jira-agent/bin/jira-agent.mjs run LAUNCHER-123
 node jira-agent/bin/jira-agent.mjs run LAUNCHER-123 --analyze-only
 ```
 
-默认的下载器下载同源 Jira REST 附件中的 `.log/.txt/.gz/.zip/.7z/.tar/.tgz` 和 `.mp4/.mov/.mkv/.webm/.avi/.m4v`。保留原档，不自动解包。工单中的网盘/外部日志链接、评论链接需要你的现有下载 Skill；遇到外链或下载失败会保留已下载文件并阻塞，不会把部分成功冒充全部成功。非日志/视频格式作为明确排除项列在 `unavailable`，不会单独阻塞。
+日志与视频下载统一使用 [skills/jira-download/SKILL.md](skills/jira-download/SKILL.md)，只有一个 Skill 入口。保留 `jira-download` 名称，因为默认 Node 适配器本来就支持日志和视频，名称准确且不改变 `config.example.json` 及本机 `config.json` 的默认路径。`skills.download` 仍由 `skills/jira-download/download.mjs` 执行，沿用 `download` 角色名和 `jira-agent.skill.v1` 单 JSON 协议，不自动改绑。
+
+默认 Node 下载器下载 HTTPS 同源 Jira REST 附件中的 `.log/.txt/.gz/.zip/.7z/.tar/.tgz` 和 `.mp4/.mov/.mkv/.webm/.avi/.m4v`，拒绝重定向，执行单文件/总量的流式大小预算，不覆盖文件、不跟随符号链接。保留原档，不解压原始归档。网盘、描述或评论中的外链在 `unavailable` 中报告，按宿主原逻辑阻塞并保留已下载文件，不自动回退 Python，也不把部分成功冒充全部成功。非日志/视频格式作为明确排除项列在 `unavailable`，不会单独阻塞。
+
+同一技能包的可选 Python CLI 为 [skills/jira-download/scripts/jira_log_downloader.py](skills/jira-download/scripts/jira_log_downloader.py)，说明见 [references/python-downloader.md](skills/jira-download/references/python-downloader.md)。它用于已授权的描述/最新评论外链、`pan.tcl` 网盘及自动解压，读取目标项目 `local.properties` 或显式凭据；控制台输出不是单 JSON。其默认关闭 SSL 证书校验并自动解压，不具备 Node 相同的流式预算和原始证据保护，仅可在可信代码和明确授权下独立运行。派生产物不能覆盖 Agent `raw/`，不自动接到宿主 `download` 阶段。
+
+Node 和 Python 脚本内容不变，仅归并资源；原 `log_filter.py`、`log_filter.bat` 一同迁入 `skills/jira-download/scripts/`。本次只合并独立 `jira-agent` 的技能入口，不重命名主应用内置 Application Skill `jira-log-downloader` 的 ID、绑定或门禁。
 
 ## 2. 输出目录
 
@@ -70,7 +76,17 @@ node jira-agent/bin/jira-agent.mjs status /absolute/path/to/run-directory
 
 ## 3. 绑定你已有的 Skill
 
-**已将 `llm-anr` 作为 Git submodule 放入 `skills/llm-anr/`，其余私有 Skill 的路径和适配器仍待提供，mapping/解密/走单不会被假装成已接通。** ANR 子模块的入口、初始化及集成边界见 [Skill 目录说明](skills/README.md)。当前 `skills.anr` 仍使用原阶段提示，不能将上游 CLI 直接当作本 Agent 的单 JSON 适配器。Crash/ANR/general/video、inspect、reconstruct、repair、bugfix 的内置文件是明确的阶段提示，不等于你私有的同名 Skill。
+**仓库包含 `skills/llm-anr/` 子模块、纯代码 Git 提交及 Jira 下载、修复、工单正文和独立走单等技能源码；源码存在不等于所有执行阶段已接通，mapping、解密与走单仍需真实适配器。** 完整目录、ANR 子模块入口及集成边界见[技能目录说明](skills/README.md)。当前 `skills.anr` 仍使用原阶段提示，不能将上游 CLI 直接当作本 Agent 的单 JSON 适配器。Crash/ANR/general/video、inspect、reconstruct、repair、bugfix 的内置文件是明确的阶段提示，不等于你私有的同名 Skill。
+
+本地提交与 Jira 指令 Skill 按职责分离：
+
+- [skills/git-commit/SKILL.md](skills/git-commit/SKILL.md)：仅根据本地 Git 差异生成提交说明，只在用户明确要求提交时提交本次任务范围内的源码、测试及必要构建/依赖配置。默认不提交文档、修复记录、日志、产物或秘密，保留无关改动和用户暂存；不依赖 Jira 工单号或凭据，不查询或写入 Jira，不隐式调用外部工单服务、不自动加 `Closes`、不评论或走单、不推送。仅生成说明不执行 commit。
+- [skills/jira-bugfix/SKILL.md](skills/jira-bugfix/SKILL.md)：分析修复、用户修复记录，以及明确要求的单独评论；明确授权的提交步骤转交 `git-commit`，不执行状态流转。
+- [skills/jira-ready-to-release/SKILL.md](skills/jira-ready-to-release/SKILL.md)：所有走单，包括 `Defect_new` 到 `READY TO RELEASE` 和普通 `Defect` 的 `Opened,Resolve,Verified_SW` 链，及其关联字段补写、提测单回写和评论。
+
+用户同时要求提交代码与走单时，先执行明确授权的 `git-commit`，再独立核验走单条件并交给 `jira-ready-to-release`；不能合并调用。提交成功不意味着 Jira 写入已获授权或走单条件已满足。
+
+`jira-bugfix` 与 `jira-ready-to-release` 显式共享原路径的 [jira_actions.py](skills/jira-bugfix/scripts/jira_actions.py) 和 [presets.json](skills/jira-bugfix/scripts/presets.json)，脚本内容不变，`git-commit` 不使用这些 Jira 依赖。Python 位置参数 CLI **不是**下述 stdin/stdout 单 JSON 适配器；此次拆分未新增 JSON 适配器，也不会自动配置 `skills.transition`。自动宿主的 `skills.bugfix` 仍使用 [prompts/bugfix.md](prompts/bugfix.md)，只准备四字段 JSON 资料；`git-commit` 不是新增自动执行阶段，不因导入指令获得 commit/push 或 Jira 写权限，不改配置、源码或 schema。
 
 每个 `skills.<阶段>` 可采用两种配置：
 
@@ -116,7 +132,9 @@ node jira-agent/bin/jira-agent.mjs status /absolute/path/to/run-directory
 node jira-agent/bin/jira-agent.mjs transition /absolute/path/to/run-directory --confirm
 ```
 
-必须配置真实走单 Skill，且当前运行已本地验证、证据与源码未变。该命令是**独立外部写操作**：先保存一次性 `commandId` 和 pending 状态，再调用 Skill；成功必须有远端回执。网络断开/响应丢失保留 `unknown`，再次执行会拒绝，不自动重发；需人工查询 Jira 及审计。内置程序不假定“本地验证”已经满足组织要求的设备验收、commit/push 或 Jira 工作流前置条件，走单适配器也必须核对这些条件。
+走单职责归 `jira-ready-to-release`，但只有其 `SKILL.md` 不能接通写操作。必须显式配置 `skills.transition` 为真实 `command` 类型适配器，调用时传入 `--confirm`，且当前运行已本地验证通过、证据与源码未变。角色名仍为 `transition`，沿用 `jira-agent.skill.v1` JSON 契约，不能将其改成新 Skill 名称，也不能直接把共享 Python CLI 声明为适配器。
+
+该命令是**独立外部写操作**：先保存一次性 `commandId` 和 `pending` 状态，再调用适配器；成功必须有真实远端回执。网络断开/响应丢失保留 `unknown`，已有 `pending/unknown` 时再次执行会拒绝，不自动重发；需人工查询 Jira 及审计。内置程序不假定“本地验证”已经满足组织要求的设备验收、commit/push 或 Jira 工作流前置条件，走单适配器也必须核对这些条件。不得通过新 Skill 或共享脚本绕过 Workflow TaskEffects/Gate；复用其业务时必须走原宿主授权接口，`--confirm` 不替代该审批。
 
 ## 6. 本地验证与已知边界
 

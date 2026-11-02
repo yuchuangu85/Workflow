@@ -3,14 +3,14 @@ name: jira-update
 description: >-
   生成解决缺陷时填写到 Jira 工单中的正文，包含根因、修复方案、测试建议和测试报告四部分，根因与方案依据工单和实际代码变更归纳。
   当用户要求更新、解决或评论 TCT-1234 等 Jira 工单时使用。
-  如需生成 Git 提交说明，改用 jira-commit。
+  如需本地代码提交或生成 Git 提交说明，改用 git-commit；两者不共享工单查询流程或提交模板。
 ---
 
 # Jira 工单解决说明
 
 生成解决缺陷时**写入 Jira 工单**的完整正文。唯一必填输入是 Jira 工单号。
 
-如需生成 Git 提交说明，改用 `jira-commit` 技能。两者的根因与修复方案必须保持相同表述，详见 `references/shared-inputs.md`。
+如需本地代码提交或生成 Git 提交说明，改用 [git-commit](../git-commit/SKILL.md)。该技能仅依据本地代码差异提交代码，不需要 Jira 工单号，也不查询或更新工单。本技能的工单信息与归纳规则见 `references/shared-inputs.md`，不作为代码提交的前置条件。
 
 ## 处理流程
 

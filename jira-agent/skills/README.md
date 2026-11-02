@@ -52,25 +52,37 @@ python3.12 jira-agent/skills/llm-anr/scripts/reconstruct_anr.py \
 
 当前集成仅引入并固定技能源码依赖。上游命令行工具不是本智能体的 `jira-agent.skill.v1` 单 JSON 适配器，因此不直接将 `anr_to_ai.py` 配置为 `skills.anr.command`；当前 `anr` 阶段仍使用 `prompts/anr.md`。执行型接入需要将上下文提取结果、原始证据引用及分析结果转换为[技能接口](../SKILL-CONTRACT.md)，不得以自然语言输出冒充已核验的 JSON 结果。子仓库的技能文档翻译与上游源码升级分开审阅；提交翻译时先提交子模块文档，再同步父仓库引用，不夹带可执行源码或父项目功能定制。
 
-## Jira 附件下载（jira-download）
+## Jira 日志与视频下载（jira-download）
 
-[`jira-download/SKILL.md`](jira-download/SKILL.md) 与 `download.mjs` 是本智能体的独立下载适配器，不是 `llm-anr` 的一部分。
+[`jira-download/SKILL.md`](jira-download/SKILL.md) 是合并后的唯一下载 Skill 入口，主要下载工单中的日志与视频，不是 `llm-anr` 的一部分。保留 `jira-download` 名称，因为默认 Node 适配器本来就支持这两类内容，名称准确且不破坏 `config.example.json` 及本机 `config.json` 的默认路径。
 
-## Jira 日志下载（jira-log-downloader）
+默认 `skills.download` 仍由 [`jira-download/download.mjs`](jira-download/download.mjs) 执行 `download` 角色和原 `jira-agent.skill.v1` 单 JSON 协议：HTTPS 同源、拒绝重定向、单文件/总量流式大小预算、不覆盖文件、不跟随符号链接、不解压原始归档。外链在 `unavailable` 中报告并按宿主原逻辑阻塞，不自动回退 Python。
 
-[`jira-log-downloader/SKILL.md`](jira-log-downloader/SKILL.md) 是独立的 Python Jira 日志与附件下载技能，支持 Jira 附件、描述或评论中的日志链接、T 盘分享链接、归档解压及日志片段过滤。它读取用户显式提供的凭据，或按技能文档从项目 `local.properties` 查找凭据；使用前请确认本地凭据与输出目录符合当前环境要求。
+可选 Python CLI [`jira-download/scripts/jira_log_downloader.py`](jira-download/scripts/jira_log_downloader.py) 及其说明 [`jira-download/references/python-downloader.md`](jira-download/references/python-downloader.md) 也在同一技能包内，用于已授权的描述/最新评论外链、`pan.tcl` 网盘及自动解压。它读取目标项目 `local.properties` 或显式凭据，控制台输出不是单 JSON；默认关闭 SSL 证书校验并自动解压，不具备 Node 相同的流式预算和原始证据保护。仅在可信代码和明确授权下独立运行，派生产物不能覆盖 Agent `raw/`，不自动接到宿主 `download` 阶段。
 
-## Jira 缺陷提交说明（jira-commit）
+原 [`log_filter.py`](jira-download/scripts/log_filter.py) 和 [`log_filter.bat`](jira-download/scripts/log_filter.bat) 一同迁入 `jira-download/scripts/`。Node 和 Python 脚本内容不变，仅归并资源；Python 说明不是第二个 SKILL 入口。本次不涉及主应用内置 Application Skill `jira-log-downloader` 的 ID、绑定或门禁，不作全局重命名。
 
-[`jira-commit/SKILL.md`](jira-commit/SKILL.md) 根据 Jira 工单与实际代码变更生成团队格式的提交说明；配套 `references/` 和 `templates/` 一并保留。仅在用户明确要求提交时执行提交，不自动推送。
+## Git 纯代码提交（git-commit）
+
+[`git-commit/SKILL.md`](git-commit/SKILL.md) 仅根据本地 Git 差异生成提交说明，不依赖 Jira 工单号或凭据，不查询或写入 Jira，不隐式调用外部工单服务、不自动加 `Closes`、不评论或走单、不推送。只有用户明确要求提交时，才提交本次任务范围内的源码、测试及必要构建/依赖配置；只要求生成说明不执行 commit。默认不提交文档、修复记录、日志、产物或秘密，保留无关改动及用户暂存，不能明确隔离时停止提交。
+
+提交范围见 [`git-commit/references/commit-scope.md`](git-commit/references/commit-scope.md)，通用模板见 [`git-commit/templates/commit-message.txt`](git-commit/templates/commit-message.txt)。它不是新增自动执行阶段，不修改宿主配置、源码或 schema，也不因导入获得提交权限。
 
 ## Jira 工单解决说明（jira-update）
 
-[`jira-update/SKILL.md`](jira-update/SKILL.md) 生成 Jira 工单的根因（`Root Cause`）、修复方案（`Solution`）、测试建议（`Test Suggestion`）与测试报告（`Test Report`）文本，复用与 `jira-commit` 一致的根因和方案。生成文本不等于已经测试或写入 Jira；真实验证结果与写入授权仍需单独确认。
+[`jira-update/SKILL.md`](jira-update/SKILL.md) 生成 Jira 工单的根因（`Root Cause`）、修复方案（`Solution`）、测试建议（`Test Suggestion`）与测试报告（`Test Report`）文本。它与 `git-commit` 可复用已核验的代码事实，但职责独立，不再共享 Jira 输入或固定模板；`git-commit` 不需要这些工单资料。生成文本不等于已经测试或写入 Jira；真实验证结果与写入授权仍需单独确认。
 
-## 缺陷修复与走单（jira-bugfix）
+## 缺陷分析修复与记录（jira-bugfix）
 
-[`jira-bugfix/SKILL.md`](jira-bugfix/SKILL.md) 的原始技能名称为 `bugfix`，提供 TclLauncher 场景的修复、提交、按用户记录与按需走单流程；包含 `scripts/jira_actions.py` 及字段预设 `scripts/presets.json`。其中的项目规则、字段标识与预设需按目标项目核对，不能直接视为 Workflow 的通用业务规则。
+[`jira-bugfix/SKILL.md`](jira-bugfix/SKILL.md) 的原始技能名称为 `bugfix`，负责 TclLauncher 场景的根因分析、修复、验证、用户修复记录和明确要求的独立评论，明确授权的提交步骤转交 `git-commit`，不执行 Jira 状态流转。作为宿主 `bugfix` 阶段使用时仍使用 `prompts/bugfix.md`，只整理 `{summary,commitMessage,verificationSummary,remainingRisks}` JSON 资料，不自动执行提交、记录写入或评论。
+
+## Jira 走单与发布就绪（jira-ready-to-release）
+
+[`jira-ready-to-release/SKILL.md`](jira-ready-to-release/SKILL.md) 承接用户明确要求的走单，覆盖 `Defect_new` 到 `READY TO RELEASE` 及普通缺陷的 `Opened,Resolve,Verified_SW` 流转，维护字段核验、处理人恢复、标签与评论、`Sync to Main` 和本地提测单回写的完整判定。仅修复、提交代码或单独评论不触发该技能。
+
+若用户同时要求提交代码与走单，先由 `git-commit` 完成授权的代码提交，再独立核验走单条件并调用 `jira-ready-to-release`，不能合并调用。提交成功不替代走单授权、验证或真实回执。
+
+`jira-bugfix` 与 `jira-ready-to-release` 显式共享原路径的 [`jira-bugfix/scripts/jira_actions.py`](jira-bugfix/scripts/jira_actions.py) 和 [`jira-bugfix/scripts/presets.json`](jira-bugfix/scripts/presets.json)，`git-commit` 不使用这些 Jira 依赖。不复制实现，不更改既有子命令；单独复制新技能目录不会自动携带这些依赖。字段与预设需按目标项目核对，不能视为 Workflow 的通用业务规则。该 Python CLI 仍不是单 JSON 命令适配器，新增说明不等于已绑定 Agent 的 `transition` 执行阶段。
 
 ## ProGuard 堆栈反混淆（proguard / launcher-deobfuscate）
 
@@ -81,6 +93,6 @@ python3.12 jira-agent/skills/llm-anr/scripts/reconstruct_anr.py \
 ## 导入与执行边界
 
 - 上述导入的技能包保留配套源码、模板和引用资料，不包含系统文件、Python 缓存与旧备份；同名文件先比较内容，仅更新存在差异的文件。
-- 这些包尚未适配本智能体的[技能命令协议](../SKILL-CONTRACT.md)。现有 `config.example.json` 不变，`download` 仍使用 `jira-download`，`bugfix` 仍使用 `prompts/bugfix.md`，不因复制文件自动启用脚本或授予权限。
+- 除默认 `jira-download/download.mjs` 已实现本智能体的[技能命令协议](../SKILL-CONTRACT.md) 外，其余指令包及可选 Python CLI 不等于已接通相应执行阶段。现有 `config.example.json` 不变，`download` 仍使用 `jira-download`，`bugfix` 仍使用 `prompts/bugfix.md`，不因复制文件自动启用脚本或授予权限。
 - 源技能引用的 `jira-read` 未包含在本次导入包中，相关只读操作仍需另行提供该技能或明确的等价接口。
 - 导入不触发提交、推送、Jira 评论或状态流转。执行型接入仍须遵守目标项目的授权与验证要求，不得绕过 Workflow 的 TaskEffects/Gate。

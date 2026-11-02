@@ -26,6 +26,8 @@
 
 ### download
 
+日志与视频下载只有 [skills/jira-download/SKILL.md](skills/jira-download/SKILL.md) 一个 Skill 入口。保留 `jira-download` 名称，因为默认 Node 适配器本来就支持日志和视频，名称准确且不改变示例或本机配置的默认路径。`skills.download` 仍调用 [skills/jira-download/download.mjs](skills/jira-download/download.mjs)，`download` 角色名、`jira-agent.skill.v1` 及输入输出 JSON 契约均不变。
+
 ```json
 {
   "ticket":{"key":"LAUNCHER-123","title":"标题","description":"实际描述"},
@@ -39,6 +41,10 @@
 
 宿主重算 SHA-256/大小，拒绝目录逃逸、符号链接及空文件。只接受本次 `outputDir` 下的实际原始文件；无 URL 回执代替下载。不要覆盖或删原始附件。若外链、归档缺少安全处理、部分下载失败，明确说明，不自动声称完成。
 
+默认 Node 适配器只下载 HTTPS 同源附件，拒绝重定向，执行单文件/总量的流式大小预算，不覆盖文件、不跟随符号链接、不解压原始归档。外链必须在 `unavailable` 中报告，并按宿主原逻辑阻塞；非日志/视频格式的明确排除项不会单独阻塞。不自动回退 Python，不因合并资源放宽原始证据或门禁边界。
+
+可选 [skills/jira-download/scripts/jira_log_downloader.py](skills/jira-download/scripts/jira_log_downloader.py) 是独立 Python CLI，说明见 [skills/jira-download/references/python-downloader.md](skills/jira-download/references/python-downloader.md)，用于已授权的描述/最新评论外链、`pan.tcl` 网盘及自动解压。它读取目标项目 `local.properties` 或显式凭据，控制台输出不是单 JSON；默认关闭 SSL 证书校验并自动解压，不具备 Node 相同的流式预算和原始证据保护。仅在可信代码和明确授权下独立运行，派生产物不能覆盖 Agent `raw/`，不自动接入宿主 `download` 阶段，也不能将它直接声明为单 JSON 适配器。Node 和 Python 脚本内容不变，仅归并资源。
+
 ### inspect / 专家 / video / reconstruct / repair / bugfix
 
 以 `src/schemas.mjs` 和 `prompts/<role>.md` 为准：
@@ -48,7 +54,15 @@
 - 视频 `videoEvidence` 使用 `{videoPath,framePath,seconds,observation}`。优先用输入 artifacts 中已提取的 frame；引用的秒数必须与采样记录一致。没有帧不能成功返回视频验收。
 - 时间线 `evidenceRefs` 使用 `绝对日志路径:起行-止行` 或 `绝对视频路径@秒数`，必须已经存在于已核验分析结果。
 - repair 仅返回 unified diff、原因、注释与测试说明，**不直接修改任何源码**。宿主在隔离 worktree 应用并执行实际验证。
-- bugfix 只整理资料，不执行 commit/push、修改代码或走单；应陈述设备/签名/线上未验证事项。
+- bugfix 阶段仍使用 `prompts/bugfix.md`，只整理资料，不执行 commit/push、修改代码、评论或走单；输出保持 `{summary,commitMessage,verificationSummary,remainingRisks}`，应陈述设备/签名/线上未验证事项。导入 Skill 不扩大此阶段权限。
+
+### 提交与 Jira 指令 Skill 的职责边界
+
+[skills/jira-bugfix/SKILL.md](skills/jira-bugfix/SKILL.md) 负责分析修复、用户修复记录和明确要求的单独评论，明确授权的提交步骤转交 [skills/git-commit/SKILL.md](skills/git-commit/SKILL.md)。`git-commit` 仅根据本地 Git 差异生成提交说明，只在用户明确要求提交时提交本次任务范围内的源码、测试及必要构建/依赖配置；默认不提交文档、修复记录、日志、产物或秘密，保留无关改动及用户暂存。不依赖 Jira 工单号或凭据，不查询或写入 Jira，不隐式调用外部工单服务、不自动加 `Closes`、不评论或走单、不推送；仅生成说明不执行 commit。
+
+这些交互式授权不适用于上述自动宿主的 bugfix 资料阶段；`git-commit` 不是新增自动执行阶段，不改配置、源码或 schema。所有走单仍由 [skills/jira-ready-to-release/SKILL.md](skills/jira-ready-to-release/SKILL.md) 负责，包含 `Defect_new` 到 `READY TO RELEASE` 和普通 `Defect` 的 `Opened,Resolve,Verified_SW` 链，以及走单关联的字段补写、提测单回写与评论。同时要求提交代码与走单时，先执行明确授权的 `git-commit`，再独立核验走单条件，不能合并调用；提交成功不替代走单授权和回执。
+
+`jira-bugfix` 与 `jira-ready-to-release` 显式共享原路径的 `skills/jira-bugfix/scripts/jira_actions.py` 和 `skills/jira-bugfix/scripts/presets.json`，不移动或修改脚本，`git-commit` 不使用这些 Jira 依赖。该 Python 位置参数 CLI 不遵循本 Agent 的 stdin/stdout 单 JSON 协议，不能直接声明为适配器；此次拆分不新增 JSON 适配器、不自动配置 `skills.transition`。
 
 ### mapping
 
@@ -79,13 +93,15 @@
 
 ### transition
 
+`jira-ready-to-release` 是走单指令 Skill 的名称，不替代 `transition` 角色名；`jira-agent.skill.v1` 及现有输入输出 JSON 契约不变。接入仍需真实 `command` 类型适配器，不能仅配置新 Skill 的 `path`。调用独立命令必须显式传入 `--confirm`，且当前运行本地验证通过、证据与源码仍与验证记录一致。
+
 额外输入包含持久化的 `commandId`、`verification`、`bugfix`、`patchSha256`、`source`。适配器必须使用实际 Jira API/既有走单 Skill，遵守项目的审批与提交/推送/设备验收要求，并将 commandId 用于幂等关联。
 
 ```json
 {"status":"completed","receiptId":"real-service-operation-id","summary":"实际操作及远端结果"}
 ```
 
-允许 status 为 completed/unknown/rejected。completed 需要非空真实回执；不能从模型自然语言声明成功。pending/unknown 无自动重发恢复命令，必须对账；本地记录不能当 Jira 已完成的独立证明。不得通过此新入口绕过 Workflow 现有 TaskEffects/Gate；需要复用其业务时应使用原宿主授权接口，而不是直接写它的数据库/伪造审批。
+允许 status 为 completed/unknown/rejected。调用前宿主先持久化 `commandId` 和 `pending`；completed 需要非空真实回执，不能从模型自然语言声明成功。pending/unknown 无自动重发恢复命令，必须对账；本地记录不能当 Jira 已完成的独立证明。不得通过此新入口或共享脚本绕过 Workflow 现有 TaskEffects/Gate；需要复用其业务时应使用原宿主授权接口，而不是直接写它的数据库/伪造审批，`--confirm` 不能替代该授权。
 
 ## 通用约束
 

@@ -45,6 +45,19 @@ test("downloads log and video attachments with explicit HTTPS authentication and
   for (const file of result.files) assert.equal(fs.readFileSync(file.path, "utf8"), "abc");
 });
 
+test("canonical download adapter covers every supported log and video extension", async () => {
+  const formats = [
+    ...["log", "txt", "gz", "zip", "7z", "tar", "tgz"].map(extension => [extension, "log"]),
+    ...["mp4", "mov", "mkv", "webm", "avi", "m4v"].map(extension => [extension, "video"]),
+  ];
+  const f = fixture(formats.map(([extension], index) => attachment(String(index + 1), `evidence.${extension}`)));
+  const result = await downloadJira(f.request, { env, fetchImpl: f.fetchImpl });
+  assert.deepEqual(result.files.map(file => file.kind), formats.map(([, kind]) => kind));
+  assert.equal(result.unavailable.length, 0);
+  for (const file of result.files) assert.equal(fs.readFileSync(file.path, "utf8"), "abc");
+  assert.equal(fs.readdirSync(f.request.outputDir).length, formats.length);
+});
+
 test("uses Basic only with explicit username and does not return credentials", async () => {
   const f = fixture([attachment("1", "main.log")]);
   const result = await downloadJira(f.request, { env: { ...env, JIRA_USERNAME: "fixture@example.test" }, fetchImpl: f.fetchImpl });
