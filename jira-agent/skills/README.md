@@ -72,9 +72,19 @@ python3.12 jira-agent/skills/llm-anr/scripts/reconstruct_anr.py \
 
 [`jira-update/SKILL.md`](jira-update/SKILL.md) 生成 Jira 工单的根因（`Root Cause`）、修复方案（`Solution`）、测试建议（`Test Suggestion`）与测试报告（`Test Report`）文本。它与 `git-commit` 可复用已核验的代码事实，但职责独立，不再共享 Jira 输入或固定模板；`git-commit` 不需要这些工单资料。生成文本不等于已经测试或写入 Jira；真实验证结果与写入授权仍需单独确认。
 
-## 缺陷分析修复与记录（jira-bugfix）
+## 缺陷分析修复与独立评论（jira-bugfix）
 
-[`jira-bugfix/SKILL.md`](jira-bugfix/SKILL.md) 的原始技能名称为 `bugfix`，负责 TclLauncher 场景的根因分析、修复、验证、用户修复记录和明确要求的独立评论，明确授权的提交步骤转交 `git-commit`，不执行 Jira 状态流转。作为宿主 `bugfix` 阶段使用时仍使用 `prompts/bugfix.md`，只整理 `{summary,commitMessage,verificationSummary,remainingRisks}` JSON 资料，不自动执行提交、记录写入或评论。
+[`jira-bugfix/SKILL.md`](jira-bugfix/SKILL.md) 的原始技能名称为 `bugfix`，负责 TclLauncher 场景的根因分析、修复、验证和明确要求的独立评论，明确授权的提交步骤转交 `git-commit`，保存或查询记录转交 [`bugfix-record`](bugfix-record/SKILL.md)，不执行 Jira 状态流转。作为宿主 `bugfix` 阶段使用时仍使用 `prompts/bugfix.md`，只整理 `{summary,commitMessage,verificationSummary,remainingRisks}` JSON 资料，不自动执行提交、记录保存或评论。
+
+独立评论脚本为 [`jira-bugfix/scripts/bugfix_actions.py`](jira-bugfix/scripts/bugfix_actions.py)，仅提供 `add-comment`；不保留 `bugfix-get`、记录保存、路径函数或常量，不依赖新记录技能脚本。不包含 `transition` / `chain` / `update-fields` / `submit-resolve` 等实现、预设或处理人修改能力，不导入其他技能脚本。
+
+## 本地修复记录（bugfix-record）
+
+[`bugfix-record/SKILL.md`](bugfix-record/SKILL.md) 独立负责保存和查询修复记录，脚本为 [`bugfix-record/scripts/bugfix_records.py`](bugfix-record/scripts/bugfix_records.py)。CLI 为 `append --from-file <record.json>`、`get <defectID>`（兼容别名 `bugfix-get`）。输入 JSON 字段为 `defect_id`、`test_issue`、`commit`、`description`、`root_cause`、`solution`、`test_suggestion`，全部是本地数据；只要求记录时直接调用此技能，不必重新分析。
+
+`--bugfix-file` 显式路径优先；否则在 `--cwd`（默认当前目录）下，优先使用 `--bugfix-user`，再仅从 `local.properties` 读取 `remote.sign.username`。用户名去点和空白后，目标文件为 `doc/bugfix/bugfix_<用户名去点和空白>.md`；无用户名时沿用历史 `doc/bugfix.md`。不读取密码或其他认证凭据，不访问 Jira、不执行 Git、评论或走单。
+
+与 release 兼容的八列表头为 `走单日期 | DefectID | 提测单 | 修复commit | 问题描述 | Root Cause | Solution | Test Suggestion`。共享的是目标项目记录格式，而非源码；release 自包含读取及成功后回写记录，不导入 `bugfix-record`。该技能不是新增自动执行阶段，导入不授予记录保存权限。
 
 ## Jira 走单与发布就绪（jira-ready-to-release）
 
@@ -82,11 +92,15 @@ python3.12 jira-agent/skills/llm-anr/scripts/reconstruct_anr.py \
 
 若用户同时要求提交代码与走单，先由 `git-commit` 完成授权的代码提交，再独立核验走单条件并调用 `jira-ready-to-release`，不能合并调用。提交成功不替代走单授权、验证或真实回执。
 
-`jira-bugfix` 与 `jira-ready-to-release` 显式共享原路径的 [`jira-bugfix/scripts/jira_actions.py`](jira-bugfix/scripts/jira_actions.py) 和 [`jira-bugfix/scripts/presets.json`](jira-bugfix/scripts/presets.json)，`git-commit` 不使用这些 Jira 依赖。不复制实现，不更改既有子命令；单独复制新技能目录不会自动携带这些依赖。字段与预设需按目标项目核对，不能视为 Workflow 的通用业务规则。该 Python CLI 仍不是单 JSON 命令适配器，新增说明不等于已绑定 Agent 的 `transition` 执行阶段。
+包内脚本为 [`jira-ready-to-release/scripts/jira_actions.py`](jira-ready-to-release/scripts/jira_actions.py)，字段预设为 [`jira-ready-to-release/scripts/presets.json`](jira-ready-to-release/scripts/presets.json)。两者由原混合脚本与预设逐字节机械迁入，完整保留原 CLI 子命令兼容性，包括技能不调用的 `submit-resolve`；保留实现不扩大技能的调用职责或授权。字段与预设仍需按目标项目核对，不能视为 Workflow 的通用业务规则。
 
-## ProGuard 堆栈反混淆（proguard / launcher-deobfuscate）
+各包无跨包脚本依赖；release 可独立复制运行，无需 bugfix 或记录技能包文件，但仍需目标项目记录、凭据与明确授权。原脚本与预设完整保持不变，自包含读取记录、成功后回写记录，不导入 `bugfix-record`；记录格式兼容见上述新技能摘要，数据兼容而非源码共享。`git-commit` 不使用这些 Jira 依赖。Python 位置参数 CLI 仍不是单 JSON 命令适配器；此次职责拆分不新增 JSON 适配器、不自动接通 Agent 的 `transition` 执行阶段、不授予 Jira 写权限。
 
-[`proguard/launcher-deobfuscate/SKILL.md`](proguard/launcher-deobfuscate/SKILL.md) 提供 Launcher 崩溃堆栈反混淆：按版本号或提测单查找预发布路径，获取混淆映射归档，再使用配套 `deobfuscate.py` 解析并还原堆栈。脚本保持来源版本，仅依赖 Python 标准库；说明中的命令路径已适配本仓库。凭据从 `--cwd` 指定项目的 `local.properties` 或显式参数读取。
+代码提交 `git-commit`、保存记录 `bugfix-record`、独立评论 `jira-bugfix`、走单 `jira-ready-to-release` 分别判断授权；修复完成不自动保存、commit、评论或走单。
+
+## ProGuard/R8 堆栈反混淆（proguard）
+
+[`proguard/SKILL.md`](proguard/SKILL.md) 与 [deobfuscate.py](proguard/deobfuscate.py) 直接位于 `proguard/`，技能标识统一为 `proguard`。当前实现仍面向 Launcher 崩溃堆栈：按版本号或提测单查找预发布路径，获取混淆映射归档，再解析并还原堆栈；展平与改名不表示扩展为所有项目的通用工具。脚本执行逻辑不变，仅更新名称说明；凭据从 `--cwd` 指定项目的 `local.properties` 或显式参数读取。
 
 该脚本使用自带的 R8 风格解析器，不等同于官方 R8 堆栈还原工具（retrace）的完整兼容性验证；远端查询、下载及映射文件与实际构建的对应关系仍需实际核验。此处仅引入源码，不自动配置为 `mapping` / `decode` 阶段的命令适配器。
 
@@ -95,4 +109,4 @@ python3.12 jira-agent/skills/llm-anr/scripts/reconstruct_anr.py \
 - 上述导入的技能包保留配套源码、模板和引用资料，不包含系统文件、Python 缓存与旧备份；同名文件先比较内容，仅更新存在差异的文件。
 - 除默认 `jira-download/download.mjs` 已实现本智能体的[技能命令协议](../SKILL-CONTRACT.md) 外，其余指令包及可选 Python CLI 不等于已接通相应执行阶段。现有 `config.example.json` 不变，`download` 仍使用 `jira-download`，`bugfix` 仍使用 `prompts/bugfix.md`，不因复制文件自动启用脚本或授予权限。
 - 源技能引用的 `jira-read` 未包含在本次导入包中，相关只读操作仍需另行提供该技能或明确的等价接口。
-- 导入不触发提交、推送、Jira 评论或状态流转。执行型接入仍须遵守目标项目的授权与验证要求，不得绕过 Workflow 的 TaskEffects/Gate。
+- 导入不触发记录保存、提交、推送、Jira 评论或状态流转。执行型接入仍须遵守目标项目的授权与验证要求，不得绕过 Workflow 的 TaskEffects/Gate。

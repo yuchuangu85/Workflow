@@ -3,25 +3,25 @@ name: jira-ready-to-release
 description: >-
   依据已完成的修复记录与验证材料执行 Jira 走单，处理 Defect_new 到 READY TO RELEASE，或普通缺陷的 Opened、Resolve、Verified_SW 流转。
   用户明确要求「走单」「transition」「resolve」「verified」「ready to release」「一键走新单」或给出「提测单为 LAUNCHER-XXXXX 走单 <defectID>」时使用。
-  仅分析修复、提交代码、记录修复信息或单独添加评论不属于本技能，分别使用 jira-bugfix、git-commit 或 jira-update。
+  仅分析修复、提交代码、保存修复记录或单独添加评论不属于本技能，分别使用 jira-bugfix、git-commit、bugfix-record 或 jira-update。
 ---
 
 # Jira 走单与发布就绪
 
 本技能承接已完成的缺陷修复，不负责分析改码，也不会因走单请求自动获得提交或推送权限。它负责核对提测单与修复记录、选择工单工作流、填写字段、流转、恢复处理人及回写本地记录。
 
-## 共享资源与执行边界
+## 包内资源与执行边界
 
-- [共享脚本](../jira-bugfix/scripts/jira_actions.py)与[字段预设](../jira-bugfix/scripts/presets.json)保留在 `jira-bugfix/scripts/`，供修复记录、独立评论和走单共用。本次拆分不复制或改写执行逻辑。
-- [修复记录规则](../jira-bugfix/SKILL.md)仍由 `jira-bugfix` 维护，两个技能读取同一份 `doc/bugfix/bugfix_<user>.md`，不另建走单记录格式。
-- 本技能是项目内的指令入口，明确依赖上述共享资源。单独复制或快照本目录不会自动携带相邻技能、生成脚本入口或授予执行权限；资源不可用时停止，不凭空补出执行器。
+- [走单脚本](scripts/jira_actions.py)与[字段预设](scripts/presets.json)直接位于本技能的 `scripts/`，由原混合脚本完整迁入，保留既有 CLI 行为。本包不导入或执行其他技能的脚本。
+- 修复记录沿用目标项目中的 `doc/bugfix/bugfix_<user>.md`，用户名去掉点和空白。表头固定为 `走单日期 | DefectID | 提测单 | 修复commit | 问题描述 | Root Cause | Solution | Test Suggestion`，与 [bugfix-record](../bugfix-record/SKILL.md) 的本地记录格式兼容；双方共用数据格式，而非源码。本包仍独立完成走单所需的读取与成功后回写，不导入记录技能脚本。
+- 单独复制或快照本目录即可带齐脚本和预设，不需要 `jira-bugfix` 包文件。目标项目、记录、凭据及授权仍须明确提供；目录自包含不表示自动授予执行权限，也不自动产生已验证的修复记录。
 - Python 脚本是位置参数 CLI，不是 `jira-agent.skill.v1` 单 JSON 适配器。Agent 的 `transition` 阶段仍须绑定真实 `command` 适配器，不能只配置本说明文件或直接把该 CLI 当作协议适配器。
 - 在 Agent 中走单仍需显式 `--confirm`、宿主验证与证据/源码一致性检查、一次性 `commandId` 和真实回执。`pending` / `unknown` 结果必须核对，不能自动重发；接入 Workflow 时不得绕过 TaskEffects/Gate。
 
-下文 `$JA` 指共享脚本，`$PROJECT` 指待修复 Android 项目的根目录，而不是默认指向 Workflow：
+下文 `$JA` 指本包走单脚本，`$PROJECT` 指待修复 Android 项目的根目录，而不是默认指向 Workflow：
 
 ```bash
-JA=<Agent根目录>/skills/jira-bugfix/scripts/jira_actions.py
+JA=<本 SKILL.md 所在目录>/scripts/jira_actions.py
 PROJECT=<待修复Android项目根目录>
 ```
 
@@ -35,7 +35,8 @@ PROJECT=<待修复Android项目根目录>
 | `走单 SOC17MT6878NA-17751` | 缺提测单 | 提醒用户提供，不要编造 |
 | `走单 LAUNCHER-24448` | Launcher 自身工单 | 不要求关联提测单，URL 字段用缺陷自身 URL 兜底 |
 | 走单目标在修复记录中无记录 | 缺修复信息 | 索要提交标识，核对后按修复记录规则补齐 |
-| 仅要求修复或记录 | 不属于走单 | 交给 `jira-bugfix`，不调用本技能 |
+| 仅要求修复 | 不属于走单 | 交给 `jira-bugfix`，不调用本技能 |
+| 仅要求保存或查询记录 | 不属于走单 | 交给 `bugfix-record`，不调用本技能 |
 | 仅要求提交代码 | 不属于走单 | 交给 `git-commit`，不调用本技能 |
 | 仅要求评论或生成评论正文 | 不属于走单 | 交给 `jira-bugfix` 的独立评论步骤或 `jira-update`，不流转状态 |
 
@@ -53,7 +54,7 @@ PROJECT=<待修复Android项目根目录>
    python3 "$JA" bugfix-get <defectID> --cwd "$PROJECT"
    ```
 
-   `found=true` 时取 `修复commit`、`问题描述`、`Root Cause`、`Solution`、`Test Suggestion`。`found=false` 时索要提交标识，用 `git show --stat <commitid>` / `git log -1 <commitid>` 核验，再按 `jira-bugfix` 的步骤 7 补记录；不能编造根因、提交或测试结果。
+   `found=true` 时取 `修复commit`、`问题描述`、`Root Cause`、`Solution`、`Test Suggestion`。`found=false` 时索要提交标识，用 `git show --stat <commitid>` / `git log -1 <commitid>` 核验，按用户授权交给 `bugfix-record` 补齐真实修复记录；若还需分析修复则交给 `jira-bugfix`，不能编造根因、提交或测试结果。
 
 ## 处理人保护规则
 
@@ -78,7 +79,7 @@ python3 "$JA" -u <user> -t <password> get-issuetype <defectID>
 
 工作流校验器通常每次只报一个缺失字段，失败的流转会回滚已填字段，不能采用「先填 A 再填 B」。`--dry-run` 只打印请求载荷，不发送请求，探测不到服务端校验器规则，也不等于真实验收。
 
-完整字段沿用共享 `presets.json`，用 `--preset` 引用，不从说明中硬抄字段标识：
+完整字段使用本包 `scripts/presets.json`，用 `--preset` 引用，不从说明中硬抄字段标识：
 
 | 预设 | 用途 |
 |---|---|
@@ -165,7 +166,7 @@ python3 "$JA" -u <user> -t <password> \
 | `get-issuetype <id>` | 查询工单类型 | 是 |
 | `bugfix-get <id>` | 读取已有修复记录 | 否 |
 | `bugfix-set-testissue <id> <提测单>` | 回写提测单列 | 否 |
-| `submit-resolve <id>` | 既有组合命令，会提交代码并流转，保留于共享脚本用于兼容，不属于本技能调用范围 | 是 |
+| `submit-resolve <id>` | 既有组合命令，会提交代码并流转，保留于本包脚本用于兼容，不属于本技能调用范围 | 是 |
 
 本技能不调用 `submit-resolve`。代码提交由 `git-commit` 独立负责；即使用户在同一请求中同时要求提交与走单，也应先按授权提交代码，再独立核验走单前置条件。提交导致源码身份或验证记录变化时，不能沿用旧验证直接走单。
 

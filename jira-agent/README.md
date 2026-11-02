@@ -76,17 +76,23 @@ node jira-agent/bin/jira-agent.mjs status /absolute/path/to/run-directory
 
 ## 3. 绑定你已有的 Skill
 
-**仓库包含 `skills/llm-anr/` 子模块、纯代码 Git 提交及 Jira 下载、修复、工单正文和独立走单等技能源码；源码存在不等于所有执行阶段已接通，mapping、解密与走单仍需真实适配器。** 完整目录、ANR 子模块入口及集成边界见[技能目录说明](skills/README.md)。当前 `skills.anr` 仍使用原阶段提示，不能将上游 CLI 直接当作本 Agent 的单 JSON 适配器。Crash/ANR/general/video、inspect、reconstruct、repair、bugfix 的内置文件是明确的阶段提示，不等于你私有的同名 Skill。
+**仓库包含 `skills/llm-anr/` 子模块、纯代码 Git 提交、本地修复记录及 Jira 下载、修复、工单正文和独立走单等技能源码；源码存在不等于所有执行阶段已接通，mapping、解密与走单仍需真实适配器。** 完整目录、ANR 子模块入口及集成边界见[技能目录说明](skills/README.md)。当前 `skills.anr` 仍使用原阶段提示，不能将上游 CLI 直接当作本 Agent 的单 JSON 适配器。Crash/ANR/general/video、inspect、reconstruct、repair、bugfix 的内置文件是明确的阶段提示，不等于你私有的同名 Skill。
 
 本地提交与 Jira 指令 Skill 按职责分离：
 
+- [skills/proguard/SKILL.md](skills/proguard/SKILL.md)：技能标识为 `proguard`，与 [deobfuscate.py](skills/proguard/deobfuscate.py) 直接放在 `skills/proguard/`。当前仍使用 Launcher 版本或提测单获取 ProGuard/R8 映射并还原堆栈；目录展平不扩大实际能力。接入 `mapping` / `decode` 仍需符合单 JSON 契约的真实适配器，不能直接把该 Python CLI 作为阶段命令；构建身份、派生目录和凭据使用均须核验。
 - [skills/git-commit/SKILL.md](skills/git-commit/SKILL.md)：仅根据本地 Git 差异生成提交说明，只在用户明确要求提交时提交本次任务范围内的源码、测试及必要构建/依赖配置。默认不提交文档、修复记录、日志、产物或秘密，保留无关改动和用户暂存；不依赖 Jira 工单号或凭据，不查询或写入 Jira，不隐式调用外部工单服务、不自动加 `Closes`、不评论或走单、不推送。仅生成说明不执行 commit。
-- [skills/jira-bugfix/SKILL.md](skills/jira-bugfix/SKILL.md)：分析修复、用户修复记录，以及明确要求的单独评论；明确授权的提交步骤转交 `git-commit`，不执行状态流转。
+- [skills/jira-bugfix/SKILL.md](skills/jira-bugfix/SKILL.md)：分析修复，以及明确要求的单独评论；明确授权的提交步骤转交 `git-commit`，保存或查询记录转交 `bugfix-record`，不执行状态流转。
+- [skills/bugfix-record/SKILL.md](skills/bugfix-record/SKILL.md)：独立保存和查询本地修复记录，脚本为 [bugfix_records.py](skills/bugfix-record/scripts/bugfix_records.py)，CLI 为 `append --from-file <record.json>`、`get <defectID>`（兼容别名 `bugfix-get`）。沿用 `--cwd` / `--bugfix-file` / `--bugfix-user` 的路径优先级和目标项目八列记录格式，与 release 数据兼容。只处理本地数据，不访问 Jira 或认证凭据、不执行 Git、评论或走单；用户名可显式指定，或仅从 `local.properties` 读取 `remote.sign.username`，不读密码。仅要求保存或查询记录时，不必重新分析。
 - [skills/jira-ready-to-release/SKILL.md](skills/jira-ready-to-release/SKILL.md)：所有走单，包括 `Defect_new` 到 `READY TO RELEASE` 和普通 `Defect` 的 `Opened,Resolve,Verified_SW` 链，及其关联字段补写、提测单回写和评论。
 
 用户同时要求提交代码与走单时，先执行明确授权的 `git-commit`，再独立核验走单条件并交给 `jira-ready-to-release`；不能合并调用。提交成功不意味着 Jira 写入已获授权或走单条件已满足。
 
-`jira-bugfix` 与 `jira-ready-to-release` 显式共享原路径的 [jira_actions.py](skills/jira-bugfix/scripts/jira_actions.py) 和 [presets.json](skills/jira-bugfix/scripts/presets.json)，脚本内容不变，`git-commit` 不使用这些 Jira 依赖。Python 位置参数 CLI **不是**下述 stdin/stdout 单 JSON 适配器；此次拆分未新增 JSON 适配器，也不会自动配置 `skills.transition`。自动宿主的 `skills.bugfix` 仍使用 [prompts/bugfix.md](prompts/bugfix.md)，只准备四字段 JSON 资料；`git-commit` 不是新增自动执行阶段，不因导入指令获得 commit/push 或 Jira 写权限，不改配置、源码或 schema。
+代码提交 `git-commit`、保存记录 `bugfix-record`、独立评论 `jira-bugfix`、走单 `jira-ready-to-release` 分别判断授权；修复完成不自动保存、commit、评论或走单。
+
+`jira-bugfix` 的 [bugfix_actions.py](skills/jira-bugfix/scripts/bugfix_actions.py) 仅有 `add-comment`，不保留 `bugfix-get`、记录保存、路径函数或常量，也不依赖新记录技能脚本。`jira-ready-to-release` 自带 [jira_actions.py](skills/jira-ready-to-release/scripts/jira_actions.py) 和 [presets.json](skills/jira-ready-to-release/scripts/presets.json)，原实现完整不变，在明确授权的走单流程中继续自包含读取记录、成功后回写记录，不导入 `bugfix-record`。
+
+各包无跨包脚本依赖；release 可独立复制运行，无需 bugfix 或记录技能包文件，但仍需目标项目记录、凭据与明确授权。与 `bugfix-record` 数据兼容，而非源码共享。`git-commit` 不使用这些 Jira 依赖。Python 位置参数 CLI **不是**下述 stdin/stdout 单 JSON 适配器；此次职责拆分不新增 JSON 适配器、不自动接通 `skills.transition`、不授予 Jira 写权限。自动宿主的 `skills.bugfix` 仍使用 [prompts/bugfix.md](prompts/bugfix.md)，只准备四字段 JSON 资料，不执行记录保存；`git-commit` 和 `bugfix-record` 都不是新增自动执行阶段，不因导入指令获得记录保存、commit/push 或 Jira 写权限，不改配置、源码或 schema。
 
 每个 `skills.<阶段>` 可采用两种配置：
 
@@ -132,9 +138,9 @@ node jira-agent/bin/jira-agent.mjs status /absolute/path/to/run-directory
 node jira-agent/bin/jira-agent.mjs transition /absolute/path/to/run-directory --confirm
 ```
 
-走单职责归 `jira-ready-to-release`，但只有其 `SKILL.md` 不能接通写操作。必须显式配置 `skills.transition` 为真实 `command` 类型适配器，调用时传入 `--confirm`，且当前运行已本地验证通过、证据与源码未变。角色名仍为 `transition`，沿用 `jira-agent.skill.v1` JSON 契约，不能将其改成新 Skill 名称，也不能直接把共享 Python CLI 声明为适配器。
+走单职责归 `jira-ready-to-release`，但只有其 `SKILL.md` 不能接通写操作。必须显式配置 `skills.transition` 为真实 `command` 类型适配器，调用时传入 `--confirm`，且当前运行已本地验证通过、证据与源码未变。角色名仍为 `transition`，沿用 `jira-agent.skill.v1` JSON 契约，不能将其改成新 Skill 名称，也不能直接把包内 Python CLI 声明为适配器。
 
-该命令是**独立外部写操作**：先保存一次性 `commandId` 和 `pending` 状态，再调用适配器；成功必须有真实远端回执。网络断开/响应丢失保留 `unknown`，已有 `pending/unknown` 时再次执行会拒绝，不自动重发；需人工查询 Jira 及审计。内置程序不假定“本地验证”已经满足组织要求的设备验收、commit/push 或 Jira 工作流前置条件，走单适配器也必须核对这些条件。不得通过新 Skill 或共享脚本绕过 Workflow TaskEffects/Gate；复用其业务时必须走原宿主授权接口，`--confirm` 不替代该审批。
+该命令是**独立外部写操作**：先保存一次性 `commandId` 和 `pending` 状态，再调用适配器；成功必须有真实远端回执。网络断开/响应丢失保留 `unknown`，已有 `pending/unknown` 时再次执行会拒绝，不自动重发；需人工查询 Jira 及审计。内置程序不假定“本地验证”已经满足组织要求的设备验收、commit/push 或 Jira 工作流前置条件，走单适配器也必须核对这些条件。不得通过新 Skill 或包内脚本绕过 Workflow TaskEffects/Gate；复用其业务时必须走原宿主授权接口，`--confirm` 不替代该审批。
 
 ## 6. 本地验证与已知边界
 

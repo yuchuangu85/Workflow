@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-launcher-deobfuscate — 一条龙反混淆脚本
+proguard — Launcher ProGuard/R8 mapping 堆栈反混淆脚本
 
 输入 Launcher 版本号，自动完成：
   1. 用 JQL 在 Jira 找到对应「应用提测单(Jenkins)」；

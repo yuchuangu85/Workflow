@@ -1,4 +1,11 @@
-# Launcher 崩溃日志反混淆（launcher-deobfuscate）
+---
+name: proguard
+description: >-
+  按 Launcher 版本号或提测单下载并使用 ProGuard/R8 mapping 还原混淆后的 Launcher 崩溃日志。
+  用户要求反混淆、还原崩溃堆栈、按版本下载 mapping 或执行 retrace 时使用。
+---
+
+# ProGuard/R8 堆栈反混淆
 
 ## 功能
 
@@ -18,25 +25,25 @@
 
 ## 使用方式
 
-脚本为本技能目录下的 `deobfuscate.py`，只依赖 Python 标准库。
+脚本为本技能目录下的 [deobfuscate.py](deobfuscate.py)，只依赖 Python 标准库。当前包名为 `proguard`，目录展平不扩大脚本的实际能力，当前仍面向 Launcher 版本和提测单流程。
 凭据从项目根目录 `local.properties` 的 `remote.sign.username` / `remote.sign.password`
 读取（Jira 与 teleweb 域账号共用同一套）。
 
 ```bash
 # 从文件读取日志（按版本号查提测单）
-python3 jira-agent/skills/proguard/launcher-deobfuscate/deobfuscate.py \
+python3 jira-agent/skills/proguard/deobfuscate.py \
     v10.2634.01.1701.G01.1 --log-file crash.log
 
 # 直接指定提测单号，跳过版本查询
-python3 jira-agent/skills/proguard/launcher-deobfuscate/deobfuscate.py \
+python3 jira-agent/skills/proguard/deobfuscate.py \
     --from-defect LAUNCHER-22999 --log-file crash.log
 
 # 直接传入日志文本
-python3 jira-agent/skills/proguard/launcher-deobfuscate/deobfuscate.py \
+python3 jira-agent/skills/proguard/deobfuscate.py \
     v10.2634.01.1701.G01.1 --log "	at oy0.run(...:170)"
 
 # 从标准输入读取日志，结果写入文件
-python3 jira-agent/skills/proguard/launcher-deobfuscate/deobfuscate.py \
+python3 jira-agent/skills/proguard/deobfuscate.py \
     v10.2634.01.1701.G01.1 --out result.log < crash.log
 ```
 
@@ -71,6 +78,14 @@ python3 jira-agent/skills/proguard/launcher-deobfuscate/deobfuscate.py \
   - 帧行支持 logcat 前缀（`... E AndroidRuntime: \tat ...`），原样保留前缀；
   - 异常消息行只反混淆「带包名的完整混淆类名」，不动 `null`/`on`/`invoke` 等普通词。
   - 为节省内存，只对日志中出现的候选混淆类建立成员索引（类名映射仍全量）。
+
+## Agent 接入边界
+
+- 当前脚本是位置参数 Python CLI，不是 `jira-agent.skill.v1` 单 JSON 适配器；不能直接替代 `mapping` 或 `decode` 阶段，也不因移动目录自动获得执行权限。
+- 使用与故障构建精确匹配的映射文件。脚本按版本或提测单查询到的文件不能单独证明 APK 包名、版本号与构建身份均已匹配，身份不明时停止，不使用邻近版本代替。
+- 原始日志保持不变，`--out` 和 `--out-dir` 指向独立派生目录，不覆盖宿主 `raw/` 中的证据。仅在明确授权的可信项目环境中读取凭据、访问 Jira 和下载映射，凭据不得写入输出。
+- 保留原脚本的 TLS 与归档处理行为，目录调整不代表这些路径已完成安全强化、真实服务或跨平台验收；脚本当前默认不校验 TLS 证书，不自动作为受控下载器失败后的回退。
+- 内置解析器采用 R8 风格映射，不等于官方 retrace 的完整兼容性保证，也不执行真正加密日志的解密。模型说明或局部测试不能代替实际构建匹配、远端下载及还原结果核验。
 
 ## 依赖
 

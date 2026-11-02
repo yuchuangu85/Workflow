@@ -10,17 +10,22 @@
 4. 按证据调用 Crash、ANR、通用或视频分析能力，给出带原文行号或真实帧时间的原因候选。将确定事实、相关现象、假设和未排除项分开。
 5. 对齐日志时间、视频时间与用户描述，恢复触发条件、事件序列和异常结果，形成可执行的复现模型。未实际运行的模型保持 `hypothesis`，不能写成已复现。
 6. 在宿主提供的隔离源码 worktree 中只读定位，提出最小统一 diff；补丁应包含回归测试与必要的原因、并发或生命周期注释。由宿主校验、应用补丁并实际执行验证命令。
-7. 依据宿主验证记录调用 bugfix 阶段，准备修复说明、提交说明与剩余风险。验证失败时不声称修复完成，不自动 commit、push 或 Jira 走单。
+7. 依据宿主验证记录调用 bugfix 阶段，准备修复说明、提交说明与剩余风险。验证失败时不声称修复完成，不自动保存修复记录、commit、push、评论或 Jira 走单。
 
 ## 技能职责与路由
 
 - [skills/jira-download/SKILL.md](skills/jira-download/SKILL.md) 是日志与视频下载的唯一 Skill 入口。保留 `jira-download` 名称，因为默认 Node 适配器本来就支持这两类内容，名称准确且无需改变 `config.example.json` 或本机配置的默认路径；`download` 角色名及单 JSON 协议不变。
-- [skills/jira-bugfix/SKILL.md](skills/jira-bugfix/SKILL.md) 负责分析修复、用户修复记录，以及用户明确要求的单独评论；明确授权的提交步骤转交 `git-commit`，评论不代表状态流转授权。
+- [skills/proguard/SKILL.md](skills/proguard/SKILL.md) 负责现有 Launcher 流程中的 ProGuard/R8 映射获取和堆栈反混淆，脚本为 [skills/proguard/deobfuscate.py](skills/proguard/deobfuscate.py)。先核验映射与故障构建精确匹配，保留原始日志，将结果写入派生目录；反混淆不等于解密。该 Python CLI 不是单 JSON 适配器，展平目录不会自动配置 `mapping` / `decode` 或授予执行权限。
+- [skills/jira-bugfix/SKILL.md](skills/jira-bugfix/SKILL.md) 负责分析修复，以及用户明确要求的单独评论；明确授权的提交步骤转交 `git-commit`，保存或查询修复记录转交 `bugfix-record`，评论不代表状态流转授权。
+- [skills/bugfix-record/SKILL.md](skills/bugfix-record/SKILL.md) 独立负责本地修复记录的保存与查询，脚本为 [skills/bugfix-record/scripts/bugfix_records.py](skills/bugfix-record/scripts/bugfix_records.py)。使用 `append --from-file <record.json>`、`get <defectID>`（兼容别名 `bugfix-get`），沿用 `--cwd` / `--bugfix-file` / `--bugfix-user` 的路径优先级及目标项目八列格式。只处理本地数据，不访问 Jira 或认证凭据、不执行 Git、评论或走单；用户名仅来自显式指定或 `local.properties` 的 `remote.sign.username`，不读密码。只要求记录时直接路由此技能，不必重新分析。
 - [skills/git-commit/SKILL.md](skills/git-commit/SKILL.md) 仅根据本地 Git 差异生成提交说明，只有用户明确要求提交时才提交本次任务范围内的源码、测试及必要构建/依赖配置。默认排除文档、修复记录、日志、产物和秘密，保留无关改动与用户暂存；不依赖 Jira 工单号或凭据，不查询或写入 Jira，不隐式调用外部工单服务、不自动加 `Closes`、不评论或走单、不推送。只要求生成提交说明时不执行 commit。
 - [skills/jira-ready-to-release/SKILL.md](skills/jira-ready-to-release/SKILL.md) 独立负责所有走单，包括 `Defect_new` 到 `READY TO RELEASE`、普通 `Defect` 的 `Opened,Resolve,Verified_SW` 链，以及走单关联的字段补写、提测单回写与评论。不得在 `jira-bugfix` 中执行这些流程。
 - 同时要求提交代码与走单时，先由 `git-commit` 完成授权的代码提交，再独立核验走单条件并交给 `jira-ready-to-release`；不能合并调用，也不能以提交成功替代走单授权、验证或回执。
-- `jira-bugfix` 与 `jira-ready-to-release` 显式共享原路径的 `skills/jira-bugfix/scripts/jira_actions.py` 与 `skills/jira-bugfix/scripts/presets.json`，不移动或修改脚本；`git-commit` 不使用这些 Jira 依赖。Python 位置参数 CLI 不等于本 Agent 的 stdin/stdout 单 JSON 适配器；此次拆分不新增 JSON 适配器，也不自动配置 `transition`。
-- 自动宿主的 `bugfix` 阶段仍使用 [prompts/bugfix.md](prompts/bugfix.md)，只准备符合现有四字段 schema 的 JSON 资料；`git-commit` 不是新增自动执行阶段。导入任一 Skill 不会授予 commit、push、评论或其他 Jira 写权限；交互式 Skill 的授权动作不能带入此阶段。
+- 代码提交 `git-commit`、保存记录 `bugfix-record`、独立评论 `jira-bugfix`、走单 `jira-ready-to-release` 分别判断授权；修复完成不自动保存、commit、评论或走单。
+- `jira-bugfix` 的 [skills/jira-bugfix/scripts/bugfix_actions.py](skills/jira-bugfix/scripts/bugfix_actions.py) 仅提供 `add-comment`，不保留记录查询、保存、路径函数或常量，也不依赖 `bugfix-record` 脚本。
+- `jira-ready-to-release` 自带 [skills/jira-ready-to-release/scripts/jira_actions.py](skills/jira-ready-to-release/scripts/jira_actions.py) 与 [skills/jira-ready-to-release/scripts/presets.json](skills/jira-ready-to-release/scripts/presets.json)，原实现完整不变，在明确授权的走单流程中继续自包含读取记录、成功后回写记录，不导入 `bugfix-record`。各包无跨包脚本依赖；release 可独立复制运行，无需 bugfix 或记录技能包文件，但仍需目标项目记录、凭据及明确授权。与 `bugfix-record` 数据兼容，而非源码共享。
+- Python 位置参数 CLI 不等于本 Agent 的 stdin/stdout 单 JSON 适配器；本次只分离脚本归属，不新增 JSON 适配器、不自动接通 `transition`、不授予 Jira 写权限。`git-commit` 不使用这些 Jira 依赖。
+- 自动宿主的 `bugfix` 阶段仍使用 [prompts/bugfix.md](prompts/bugfix.md)，只准备符合现有四字段 schema 的 JSON 资料，不执行记录保存；`git-commit` 和 `bugfix-record` 都不是新增自动执行阶段。导入任一 Skill 不会授予记录保存、commit、push、评论或其他 Jira 写权限；交互式 Skill 的授权动作不能带入此阶段。
 
 ## 下载执行边界
 
@@ -36,6 +41,6 @@
 - APK 版本与源码 revision 的对应关系不明时明确风险；不能仅因本地源码同名就认定与故障构建一致。
 - 模型说明不是工具回执、测试结果或真实设备验收。不同证据类别分开记录，缺失事实不填写虚构值。
 - 后续走单的指令职责归 `jira-ready-to-release`；独立 `transition` 命令仍只调用显式配置的真实 `command` 类型适配器，未配置时不执行，不因新增技能自动绑定。调用要求显式 `--confirm`、本地验证通过且证据与源码保持一致。`transition` 角色名与 `jira-agent.skill.v1` JSON 契约不变；先持久化 `commandId` 和 `pending`，成功须有真实远端回执，`pending/unknown` 不得自动重发。当前分析和修复阶段没有 Jira 写权限。
-- 不得借独立 CLI、Skill 导入或共享脚本绕过 Workflow TaskEffects/Gate。复用 Workflow 业务必须使用原宿主授权接口，不能直接写数据库或伪造审批；独立命令的 `--confirm` 不替代该授权。
+- 不得借独立 CLI、Skill 导入或包内脚本绕过 Workflow TaskEffects/Gate。复用 Workflow 业务必须使用原宿主授权接口，不能直接写数据库或伪造审批；独立命令的 `--confirm` 不替代该授权。
 
 本目录 `prompts/` 是内置阶段提示，可替换为用户实际 Skill。提示本身不实现私有 mapping、解密服务、视频解码或 Jira 工作流。

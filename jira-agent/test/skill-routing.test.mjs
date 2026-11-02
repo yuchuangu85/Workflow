@@ -13,15 +13,38 @@ const releasePath = "skills/jira-ready-to-release/SKILL.md";
 const commitPath = "skills/git-commit/SKILL.md";
 const downloadPath = "skills/jira-download/SKILL.md";
 const pythonDownloadReference = "skills/jira-download/references/python-downloader.md";
+const proguardPath = "skills/proguard/SKILL.md";
+const recordPath = "skills/bugfix-record/SKILL.md";
 
 test("bugfix keeps repair and explicit comments but routes Jira transitions to the release skill", () => {
   const instructions = read(bugfixPath);
   assert.match(instructions, /^name: bugfix$/m);
   assert.match(instructions, /jira-ready-to-release/);
-  assert.match(instructions, /步骤 8：添加评论/);
+  assert.match(instructions, /步骤 7：添加评论/);
   assert.doesNotMatch(instructions, /# 二、走单流程|## 处理人保护规则|--preset ready_to_release/);
-  assert.match(instructions, /doc\/bugfix\/bugfix_/);
+  assert.match(instructions, /bugfix-record/);
+  assert.doesNotMatch(instructions, /doc\/bugfix\/bugfix_|append_to_bugfix_md|用户修复记录文件规则|追加用户修复记录|bugfix-get/);
   assert.match(instructions, /the comment add by ai/);
+});
+
+test("local repair records have an independent skill and Agent routing", () => {
+  const instructions = read(recordPath);
+  assert.match(instructions, /^name: bugfix-record$/m);
+  for (const required of ["append --from-file", "get <defectID>", "scripts/bugfix_records.py", "--bugfix-file", "--bugfix-user", "Root Cause", "不访问 Jira"]) {
+    assert.ok(instructions.includes(required), `record skill must describe ${required}`);
+  }
+  for (const relative of [recordPath, bugfixPath, releasePath, "AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md", "prompts/bugfix.md"]) {
+    const document = read(relative);
+    assert.ok(document.includes("bugfix-record"), `${relative} must route record requests separately`);
+    for (const match of document.matchAll(/\]\(([^)]+)\)/g)) {
+      const target = match[1];
+      if (/^[a-z]+:/i.test(target) || target.startsWith("#")) continue;
+      const file = path.resolve(agentRoot, path.dirname(relative), decodeURIComponent(target.split("#")[0]));
+      assert.ok(fs.existsSync(file), `${relative} references a missing file: ${target}`);
+    }
+  }
+  const config = JSON.parse(read("config.example.json"));
+  assert.equal(config.skills["bugfix-record"], undefined);
 });
 
 test("release skill owns both workflow types and the existing completion safeguards", () => {
@@ -35,13 +58,17 @@ test("release skill owns both workflow types and the existing completion safegua
   assert.match(instructions, /不得报告走单成功/);
 });
 
-test("release skill declares its shared helper and all local Markdown links resolve", () => {
+test("release skill owns its scripts and presets and all local Markdown links resolve", () => {
   const instructions = read(releasePath);
-  assert.match(instructions, /\.\.\/jira-bugfix\/scripts\/jira_actions\.py/);
-  assert.match(instructions, /\.\.\/jira-bugfix\/scripts\/presets\.json/);
-  const presets = JSON.parse(read("skills/jira-bugfix/scripts/presets.json"));
+  assert.match(instructions, /\]\(scripts\/jira_actions\.py\)/);
+  assert.match(instructions, /\]\(scripts\/presets\.json\)/);
+  assert.doesNotMatch(instructions, /\.\.\/jira-bugfix\/scripts\//);
+  assert.equal(fs.existsSync(path.join(agentRoot, "skills/jira-bugfix/scripts/jira_actions.py")), false);
+  assert.equal(fs.existsSync(path.join(agentRoot, "skills/jira-bugfix/scripts/presets.json")), false);
+  assert.ok(fs.statSync(path.join(agentRoot, "skills/jira-bugfix/scripts/bugfix_actions.py")).isFile());
+  const presets = JSON.parse(read("skills/jira-ready-to-release/scripts/presets.json"));
   for (const preset of ["accept", "resolve", "verified_sw", "ready_to_release"]) {
-    assert.ok(presets[preset], `shared preset ${preset} must remain available`);
+    assert.ok(presets[preset], `release preset ${preset} must remain available`);
   }
   for (const relative of [bugfixPath, releasePath, "AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md"]) {
     for (const match of read(relative).matchAll(/\]\(([^)]+)\)/g)) {
@@ -51,6 +78,19 @@ test("release skill declares its shared helper and all local Markdown links reso
       assert.ok(fs.existsSync(file), `${relative} references a missing file: ${target}`);
     }
   }
+});
+
+test("Agent and skill instructions use independent bugfix and release script packages", () => {
+  for (const relative of ["AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md"]) {
+    const instructions = read(relative);
+    assert.ok(instructions.includes("jira-ready-to-release/scripts/jira_actions.py"), `${relative} must locate the independent release script`);
+    assert.ok(instructions.includes("jira-bugfix/scripts/bugfix_actions.py"), `${relative} must locate the limited bugfix script`);
+    assert.ok(!instructions.includes("jira-bugfix/scripts/jira_actions.py"), `${relative} retains a removed script path`);
+    assert.ok(!instructions.includes("jira-bugfix/scripts/presets.json"), `${relative} retains the release presets under bugfix`);
+  }
+  const instructions = read(bugfixPath);
+  assert.match(instructions, /scripts\/bugfix_actions\.py/);
+  assert.doesNotMatch(instructions, /\]\(scripts\/jira_actions\.py\)|^JA=|显式共享|共享脚本仍保留/m);
 });
 
 test("Agent documentation and the material-only stage name the independent release skill", () => {
@@ -163,4 +203,36 @@ test("Agent download instructions and all merged resource links use the canonica
       assert.ok(fs.existsSync(file), `${relative} references a missing file: ${target}`);
     }
   }
+});
+
+test("ProGuard skill is flattened under its canonical package name", () => {
+  assert.equal(fs.existsSync(path.join(agentRoot, "skills/proguard/launcher-deobfuscate")), false);
+  assert.ok(fs.statSync(path.join(agentRoot, proguardPath)).isFile());
+  assert.ok(fs.statSync(path.join(agentRoot, "skills/proguard/deobfuscate.py")).isFile());
+  const instructions = read(proguardPath);
+  assert.match(instructions, /^name: proguard$/m);
+  assert.match(instructions, /python3 jira-agent\/skills\/proguard\/deobfuscate\.py/);
+  assert.match(instructions, /目录名称统一为 `proguard`|当前包名为 `proguard`/);
+  assert.doesNotMatch(instructions, /skills\/proguard\/launcher-deobfuscate/);
+});
+
+test("Agent routes ProGuard to the flat skill without changing mapping and decode permissions", () => {
+  const instructions = read(proguardPath);
+  for (const required of ["Launcher", "单 JSON", "精确匹配", "派生", "不等于解密"]) {
+    assert.ok((instructions + read("AGENT.md")).includes(required), `ProGuard boundary must include ${required}`);
+  }
+  for (const relative of [proguardPath, "AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md"]) {
+    const document = read(relative);
+    assert.ok(document.includes("proguard"), `${relative} must describe the canonical skill`);
+    assert.ok(!document.includes("proguard/launcher-deobfuscate"), `${relative} retains the removed path`);
+    for (const match of document.matchAll(/\]\(([^)]+)\)/g)) {
+      const target = match[1];
+      if (/^[a-z]+:/i.test(target) || target.startsWith("#")) continue;
+      const file = path.resolve(agentRoot, path.dirname(relative), decodeURIComponent(target.split("#")[0]));
+      assert.ok(fs.existsSync(file), `${relative} references a missing file: ${target}`);
+    }
+  }
+  const config = JSON.parse(read("config.example.json"));
+  assert.equal(config.skills.mapping, undefined);
+  assert.equal(config.skills.decode, undefined);
 });
