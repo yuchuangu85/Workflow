@@ -1,0 +1,17 @@
+[Root Cause]:
+{{ROOT_CAUSE}}
+
+
+
+[Solution]:
+{{SOLUTION}}
+
+
+
+[Test Suggestion]:
+按照 defect 步骤测试
+
+
+
+[Test Report]:
+本地测试ok

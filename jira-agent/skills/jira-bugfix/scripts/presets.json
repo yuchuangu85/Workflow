@@ -1,0 +1,54 @@
+{
+  "accept": {
+    "_comment": "Assigned/Opened → Accept 流转。workflow validator 要求 End User Feedback 非空。",
+    "fields": {
+      "customfield_11538": {"id": "11512", "_label": "End User Feedback = NO"}
+    }
+  },
+
+  "resolve": {
+    "_comment": "Resolve 流转，目前观测到无强制隐式必填字段。若真实场景需要 Fix Version / Resolution，请通过 --field 追加。",
+    "fields": {}
+  },
+
+  "verified_sw": {
+    "_comment": "Verified_SW 流转的完整必填字段（实测 LAUNCHER-22970，2026-08-28）。validator 逐项校验，每次只报一个缺失字段，顺序：Bug Category → Root Cause Detail → Solution → Solution Category → IsREQ Archive → User Impact → Operators Affected → Common issue。加上 transition 元数据 required=True 的 components / Regression，共 10 个必填项。Root Cause Detail / Solution / Bug Category 子项每单不同，务必 --field 覆盖为真实值。Solution(textfield)限 255 字符，超长报 '输入的文本太长'。",
+    "fields": {
+      "components":            [{"id": "42084", "_label": "模块=Launcher (本单模块可能不同，如 Search/HomeSettings，务必用 GET transitions?expand=transitions.fields 查 allowedValues)"}],
+      "customfield_11530":     {"id": "11476", "_label": "Regression = NO (YES=11475/TBD=11477)"},
+      "customfield_11541":     {"id": "11525", "child": {"id": "51408"}, "_label": "Bug Category = 内部软件问题 > R&D-代码逻辑问题 (子项 id：评估不准11540/需求遗漏11542/翻译未发起11543/UI实现问题11545/软件设计问题51406/数据库问题51407/代码逻辑问题51408/外部库使用不当51409/参数配置51410/工具使用不当51411/回归问题51412)"},
+      "customfield_15321":     "_NEED_OVERRIDE: Root Cause Detail (textarea，填真实根因详情)",
+      "customfield_23402":     "_NEED_OVERRIDE: Solution (textfield，限 255 字符，填真实方案)",
+      "customfield_19529":     {"id": "36242", "child": {"id": "36254"}, "_label": "Solution Category = SW > SW提交代码 (父级 MTK/Qcom/KaiOS/LAB/HW/SW/VAL/3rd/Server/Environment/CTS/Others)"},
+      "customfield_11542":     {"id": "11799", "_label": "IsREQ Archive = NO (YES=11798)"},
+      "customfield_27018":     {"id": "56649", "_label": "User Impact = 客户可感知 (涉及Ergo=57288/客户不可感知=56650)"},
+      "customfield_27022":     [{"id": "56679", "_label": "Operators Affected = All (multiselect 数组)"}],
+      "customfield_20503":     {"id": "39105", "_label": "Common issue = NO (YES=39104)"}
+    }
+  },
+
+  "ready_to_release": {
+    "_comment": "Defect_new 新单 Assigned → READY TO RELEASE (transition id=101) 一步走单的完整必填字段。实测于 SOC17MT6878GL-8002 (2026-08-18)，一次性带齐可避免逐个撞 validator。带 _NEED_OVERRIDE 的字段每单不同，务必用 --field 覆盖为真实值。URL 类字段(customfield_10838/customfield_11107)必须是合法 URL：有提测单时用提测单 URL，否则用该 defect 自身 URL 兜底。日期字段(customfield_19408)填走单当天 YYYY-MM-DD。发布路径版本号(customfield_17105)填提测单号或占位。注意：Sync to Main(customfield_17854) 不在该 transition screen 里，走单成功(HTTP 204)后需用 update-fields 单独补写 {\"id\":\"30867\"}(=Yes)。",
+    "fields": {
+      "components":            [{"id": "248890", "_label": "Launcher (GL 项目 component id，NA 项目可能不同，务必用 GET transitions?expand=transitions.fields 查 allowedValues)"}],
+      "customfield_21511":     "_NEED_OVERRIDE: Test Suggestion (取 bugfix md 的 Test Suggestion)",
+      "customfield_21510":     "_NEED_OVERRIDE: Impacts (按分析结果填文本)",
+      "customfield_12626":     "_NEED_OVERRIDE: Root cause (取 bugfix md 的 Root Cause)",
+      "customfield_23402":     "_NEED_OVERRIDE: Solution (取 bugfix md 的 Solution)",
+      "customfield_15321":     "_NEED_OVERRIDE: Root Cause Detail (textarea，可复用 Root cause 文本)",
+      "customfield_11542":     {"id": "11799", "_label": "IsREQ Archive = NO"},
+      "customfield_20503":     {"id": "39105", "_label": "Common issue = NO"},
+      "customfield_27018":     {"id": "56649", "_label": "User Impact = 客户可感知 (可选 57288涉及Ergo/56650客户不可感知)"},
+      "customfield_27022":     [{"id": "56679", "_label": "Operators Affected = All"}],
+      "customfield_19529":     {"id": "36242", "child": {"id": "36254"}, "_label": "Solution Category = SW > SW提交代码 (占位，需按实际覆盖)"},
+      "customfield_11541":     {"id": "11525", "child": {"id": "11541"}, "_label": "Bug Category = 内部软件问题 > Requirements not fully implemented (占位，需按实际覆盖)"},
+      "customfield_10838":     "_NEED_OVERRIDE_URL: 发布路径Gitlab/SVN 地址 (提测单 URL，无提测单则用 defect 自身 URL)",
+      "customfield_11107":     "_NEED_OVERRIDE_URL: 自测报告 (必须合法 URL，同上)",
+      "customfield_17105":     "_NEED_OVERRIDE: 发布路径Gitlab/SVN版本号 (提测单号或占位)",
+      "customfield_19408":     "_NEED_OVERRIDE: Defect Import Date (走单当天 YYYY-MM-DD)",
+      "customfield_17137":     {"id": "27948", "child": {"id": "27951"}, "_label": "VAL Refuse Type = Validation > Incomplete validation (only when VAL Refuse == YES; other parents: 27943/27952/27954/27956/27958/27960/27962/27964/27966)"},
+      "customfield_17138":     "_NEED_OVERRIDE: VAL Refuse Root Cause (textarea, only when VAL Refuse == YES)",
+      "customfield_17139":     "_NEED_OVERRIDE: VAL Refuse Solution (text, only when VAL Refuse == YES)"
+    }
+  }
+}
