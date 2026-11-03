@@ -387,6 +387,35 @@ describe("LlmClient Tool Call protocol", () => {
     ).rejects.toThrow("stdout 必须是单个合法 JSON");
   });
 
+  it("maps native Claude CLI envelopes across host-owned tool turns without model-generated usage", async () => {
+    const script = [
+      "let input='';process.stdin.on('data',c=>input+=c);process.stdin.on('end',()=>{",
+      "const request=JSON.parse(input);const first=request.turn===1;",
+      "const schema=JSON.parse(process.argv[process.argv.indexOf('--json-schema')+1]);",
+      "if(schema.properties.usage||!request.responseFormat.includes('Do not execute'))process.exit(2);",
+      "if(!first&&!request.messages.some(m=>m.role==='tool'&&m.toolResult.callId==='claude_1'))process.exit(3);",
+      "const turn={protocol:'mx.tool-loop.v1',assistantText:first?'Request host catalog':'done',toolCalls:first?[{callId:'claude_1',name:'list_skills',input:{}}]:[],finishReason:first?'tool_calls':'stop'};",
+      "console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,model:'claude-fixture',usage:{input_tokens:request.turn*10,output_tokens:3},...(first?{result:'Native schema output',structured_output:turn}:{result:JSON.stringify(turn)})}));",
+      "});",
+    ].join("\n");
+    const client = new LlmClient({
+      allowExternalApi: true,
+      allowedCliCommands: [process.execPath],
+      providers: [{ id: "claude-cli", kind: "cli", command: process.execPath, args: ["-e", script, "--"], cliOutputFormat: "claude-json" }],
+    });
+    const first = await client.nextToolTurn(initialMessages(), tools, { runId: "claude-cli", turn: 1, retries: 0 });
+    expect(first).toMatchObject({
+      providerId: "claude-cli", model: "claude-fixture", finishReason: "tool_calls",
+      toolCalls: [{ callId: "claude_1", name: "list_skills", input: {} }],
+      usage: { promptTokens: 10, completionTokens: 3, usageKnown: true },
+    });
+    const second = await client.nextToolTurn(followUp(initialMessages(), "claude_1"), tools, { runId: "claude-cli", turn: 2, retries: 0 });
+    expect(second).toMatchObject({
+      assistantText: "done", toolCalls: [], finishReason: "stop",
+      usage: { promptTokens: 20, completionTokens: 3, usageKnown: true },
+    });
+  });
+
   it("keeps Tool Turn fallback semantics when the selected provider is unavailable", async () => {
     const client = new LlmClient({
       providers: [

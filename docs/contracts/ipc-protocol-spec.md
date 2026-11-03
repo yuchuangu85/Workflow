@@ -145,6 +145,10 @@ interface IpcError {
 
 `TaskView.output.automation` 提供执行模式、授权范围/期限、运行状态和转人工原因；私有授权身份不通过任务 IPC 暴露。遇到低置信度、超范围、缺少日志处理能力、额外下载确认或未授权写操作时，原人工门禁保留并显示原因。
 
+桌面 `task.get` 额外提供顶层 `logLocation: { directory, temporary } | null`，供流程页在下载完成后显示真实绝对目录，包含已有下载记录的归档任务。N2 开始保存前重新读取 `workspace.downloads.root`，将完整日志副本发布到 `<当前下载根目录>/<工单号>/logs-<唯一标识>/`，未配置时使用系统 Downloads；保存成功的 `temporary` 为 `false`，`output.logDownloadStorage` 为 `configured`。修改设置对尚未开始保存的下载和后续下载立即生效，一次保存固定使用同一根目录，不迁移已完成下载，也不将已保存位置重新映射到新根目录。分析、跳过或中止只清理独立的私有分析副本，不删除已保存的用户文件；设置页原有保留策略及显式删除仍适用。存量私有日志位置保持 `temporary: true`。目录或文件缺失、identity 不匹配时返回 `null`，不显示失效路径。真实位置描述符仅存在宿主私有检查点，不进入公共 `output`、Agent 输入或审计记录；CLI/MCP 的任务投影和 `task.list` 不包含位置，调用载荷不能开启路径披露。
+
+可信桌面查询 `LOG_DOWNLOAD` 手动处理门禁时，响应中的 `pending.payload.downloadDir` 从当前下载设置即时投影工单目录，不修改门禁原始载荷或审批绑定；外部调用不获得该路径。模型调用失败、无效响应与缺少有效下载回执分别显示可区分的失败原因，不再全部显示 `E_LOG_ACQUISITION_INCOMPLETE`。
+
 `task.receipts`/`ticket.receipt` 为 GUI/CLI/MCP 共享的 `read` 操作，拒绝额外 actor、approvalRef 或执行字段。回执归业务账本所有，不要求或合成 AgentRun；原审批关联只作诊断而非 bearer grant。新增行记录 Gate 消费证明与账本时间，历史缺失明确标为 unavailable/projection。pending 保持 outcome_unknown，确定的 completed 不等于业务成功（例如 Jira applied:false）；详见 [AgentPort 能力与未知副作用](agent-port-spec.md#4-能力与未知副作用)。
 
 接管发生在验证/审批等写入前检查点时，任务可暂停后由人工审批续跑。若 Git/Jira 写入节点已经领取持久化副作用许可，再在异步预检期间撤销授权，写入会被阻止，但该许可不删除、不重新发放：保留工作区/检查点，标记为 `FAILED` + `recovery.state: manual_required`，禁用通用 resume/retry，要求人工核对后新建任务。这是已有“未知副作用不重发”协议的保守边界，不承诺写入阶段透明接管续跑。若原修复分支已经创建，新任务需要另选新分支，不能复用对话框中的默认分支名。

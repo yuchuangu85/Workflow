@@ -164,31 +164,41 @@ function InspectorValue({ value, path, bridge }: { value: unknown; path: string;
   return <span className="inspector-text">{String(value)}</span>;
 }
 
-function LogAgentFeedback({ output }: { output: TaskView["output"] }): JSX.Element | null {
+function LogAgentFeedback({ output, logLocation }: Pick<TaskView, "output" | "logLocation">): JSX.Element | null {
   const { t } = useTranslation();
-  const agent = output.logAgent;
-  if (!isRecord(agent) || agent.agentId !== "log-download-agent") return null;
-  const status = agent.status;
-  if (
-    status !== "running" &&
-    status !== "downloading" &&
-    status !== "completed" &&
-    status !== "manual_required" &&
-    status !== "cancelled"
-  ) {
-    return null;
-  }
+  const candidate = output.logAgent;
+  const status = isRecord(candidate) && candidate.agentId === "log-download-agent" ? candidate.status : undefined;
+  const agent = isRecord(candidate) && (
+    status === "running" ||
+    status === "downloading" ||
+    status === "completed" ||
+    status === "manual_required" ||
+    status === "cancelled"
+  ) ? candidate : null;
+  if (!agent && !logLocation) return null;
   const tone = status === "cancelled" ? "gray" : status === "completed" ? "green" : status === "manual_required" ? "orange" : "blue";
 
   return (
-    <section className="flow-log-agent" role="status" aria-label={t("flow.logAgent.title")}>
-      <strong>{t("flow.logAgent.title")}</strong>
-      <StatusBadge text={t(`flow.logAgent.status.${status}`)} tone={tone} />
-      {typeof agent.attachmentCount === "number" && Number.isSafeInteger(agent.attachmentCount) && agent.attachmentCount >= 0 && (
-        <span>{t("flow.logAgent.attachmentCount", { count: agent.attachmentCount })}</span>
+    <section className="flow-log-agent" role="status" aria-label={t(agent ? "flow.logAgent.title" : "flow.logAgent.path")}>
+      {agent && <>
+        <strong>{t("flow.logAgent.title")}</strong>
+        <StatusBadge text={t(`flow.logAgent.status.${status}`)} tone={tone} />
+        {typeof agent.attachmentCount === "number" && Number.isSafeInteger(agent.attachmentCount) && agent.attachmentCount >= 0 && (
+          <span>{t("flow.logAgent.attachmentCount", { count: agent.attachmentCount })}</span>
+        )}
+        {typeof agent.reason === "string" && agent.reason && (
+          <p className="flow-log-agent-reason">{t("flow.logAgent.reason", { reason: agent.reason })}</p>
+        )}
+      </>}
+      {logLocation && (
+        <div className="flow-log-agent-location">
+          <strong>{t("flow.logAgent.path")}</strong>
+          <code>{logLocation.directory}</code>
+          {logLocation.temporary && <span className="muted">{t("flow.logAgent.temporary")}</span>}
+        </div>
       )}
-      {typeof agent.reason === "string" && agent.reason && (
-        <p className="flow-log-agent-reason">{t("flow.logAgent.reason", { reason: agent.reason })}</p>
+      {logLocation === null && status === "completed" && output.logDownloadMode === "automatic" && output.logDownloadStorage !== "configured" && (
+        <p className="flow-log-agent-reason muted">{t("flow.logAgent.cleaned")}</p>
       )}
     </section>
   );
@@ -526,7 +536,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
           </> : t("execution.notGranted")}</dd>
         </dl>}
       </section>
-      <LogAgentFeedback output={view.output} />
+      <LogAgentFeedback output={view.output} logLocation={view.logLocation} />
       {taskRecoveryState === "checking" && (
         <p role="status" className="muted">
           正在核对任务恢复状态，暂不可继续或审批
@@ -1169,10 +1179,12 @@ function FlowConfirmationCard(props: {
             ) : (
               <>
                 <p>{p.reason ?? "未检测到可分析日志。"}</p>
-                <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
-                {p.downloadDir && (
-                  <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
-                )}
+                {p.downloadDir ? (
+                  <>
+                    <p>请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：</p>
+                    <code style={{ display: "block", overflowWrap: "anywhere" }}>{p.downloadDir}</code>
+                  </>
+                ) : <p>自动下载未完成，可重试日志 Agent，或在工单详情页手动下载日志后继续。</p>}
               </>
             )}
             <LogDownloadSources

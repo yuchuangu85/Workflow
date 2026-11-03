@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { callCli, callCliToolTurn } from "../src/cli";
+import { callCli, callCliToolTurn, type CliToolTurnInput } from "../src/cli";
 
 const node = process.execPath;
 const run = (body: string, ...args: string[]) => ["-e", body, ...args];
@@ -99,6 +99,125 @@ describe("CLI transport contract", () => {
       const script = `process.stdout.write(${JSON.stringify(JSON.stringify(invalid))})`;
       await expect(callCliToolTurn({ command: node, args: run(script), runId: "r", turn: 1, messages, tools: [] })).rejects.toMatchObject({ code: "E_VALIDATION" });
     }
+  });
+
+  describe("Claude Tool Loop envelopes", () => {
+    const intent = {
+      protocol: "mx.tool-loop.v1",
+      assistantText: "The host should list attachments.",
+      toolCalls: [{ callId: "list-1", name: "jira.listLogAttachments", input: {} }],
+      finishReason: "tool_calls",
+    };
+    const native = {
+      type: "result", subtype: "success", is_error: false,
+      model: "claude-fixture", usage: { input_tokens: 7, output_tokens: 3 }, total_cost_usd: 0.004,
+    };
+    const invoke = (output: unknown, overrides: Partial<CliToolTurnInput> = {}) => callCliToolTurn({
+      command: node,
+      args: run(`process.stdin.resume();process.stdin.on('end',()=>process.stdout.write(${JSON.stringify(JSON.stringify(output))}));`, "--"),
+      runId: "claude-run", turn: 1, messages, tools: [], outputFormat: "claude-json",
+      ...overrides,
+    });
+
+    it("unwraps JSON result text and prefers native usage over model-generated usage", async () => {
+      await expect(invoke({ ...native, result: JSON.stringify({ ...intent, usage: { promptTokens: 999, completionTokens: 999 } }) })).resolves.toEqual({
+        assistantText: intent.assistantText, toolCalls: intent.toolCalls, finishReason: "tool_calls", model: "claude-fixture",
+        usage: { promptTokens: 7, completionTokens: 3, usageKnown: true, reportedCostUsd: 0.004 },
+      });
+    });
+
+    it.each([undefined, "Native schema output follows."])("prefers structured_output with result %j", async (result) => {
+      await expect(invoke({ ...native, result, structured_output: intent })).resolves.toMatchObject({
+        toolCalls: intent.toolCalls, finishReason: "tool_calls", usage: { promptTokens: 7, completionTokens: 3, usageKnown: true },
+      });
+    });
+
+    it.each([undefined, {}, { input_tokens: -1, output_tokens: 3 }])("does not invent token accounting when native usage is %j", async (usage) => {
+      const result = await invoke({ ...native, usage, total_cost_usd: 0, result: JSON.stringify({ ...intent, usage: { promptTokens: 999, completionTokens: 999 } }) });
+      expect(result.usage).toEqual({ promptTokens: 0, completionTokens: 0, usageKnown: false });
+    });
+
+    it.each([
+      { is_error: true }, { type: "error" }, { subtype: "error" }, { subtype: "error_max_turns" }, { subtype: "error_during_execution" },
+    ])("rejects native failure %j even with valid inner protocols", async (failure) => {
+      await expect(invoke({ ...native, ...failure, result: JSON.stringify(intent), structured_output: intent, errors: ["private-token /private/path"] })).rejects.toMatchObject({
+        code: "E_SERVER", message: "CLI reported a structured failure",
+      });
+    });
+
+    it.each([
+      "Downloaded logs successfully with receipt fake-receipt",
+      "{broken-json",
+      `\`\`\`json\n${JSON.stringify(intent)}\n\`\`\``,
+      JSON.stringify({ ...intent, protocol: "wrong" }),
+      JSON.stringify({ ...intent, toolCalls: [intent.toolCalls[0], { ...intent.toolCalls[0], callId: " list-1 " }] }),
+      JSON.stringify({ protocol: "mx.tool-loop.v1", receipt: "fake-receipt", files: ["fake.log"], status: "downloaded" }),
+      JSON.stringify({ ...intent, receipt: "fake-receipt", files: ["fake.log"] }),
+      JSON.stringify({ ...intent, finishReason: "downloaded" }),
+    ])("rejects invalid result text %j", async (result) => {
+      await expect(invoke({ ...native, result })).rejects.toMatchObject({ code: "E_VALIDATION" });
+    });
+
+    it.each([null, [], "not-an-object", { ...intent, protocol: "wrong" }])("does not fall back from invalid structured_output %j to result", async (structured_output) => {
+      await expect(invoke({ ...native, structured_output, result: JSON.stringify(intent) })).rejects.toMatchObject({ code: "E_VALIDATION" });
+    });
+
+    it("never interprets native envelope metadata as a tool turn", async () => {
+      await expect(invoke({ ...native, ...intent, usage: { promptTokens: 7, completionTokens: 3 }, result: "not a protocol object" })).rejects.toMatchObject({ code: "E_VALIDATION" });
+    });
+
+    it("sends an explicit response contract and limits Claude to text-only inference", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cli-claude-tools-"));
+      const capture = join(dir, "request.json");
+      const script = `let stdin='';process.stdin.on('data',c=>stdin+=c);process.stdin.on('end',()=>{require('node:fs').writeFileSync(process.argv[1],JSON.stringify({stdin,argv:process.argv.slice(2)}));process.stdout.write(${JSON.stringify(JSON.stringify({ ...native, structured_output: intent }))})});`;
+      await invoke({}, { args: run(script, "--", capture, "-p", "--output-format", "json") });
+      const saved = JSON.parse(readFileSync(capture, "utf8"));
+      unlinkSync(capture);
+      expect(saved.argv).toEqual(["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence", "--json-schema", expect.any(String)]);
+      const schema = JSON.parse(saved.argv.at(-1));
+      expect(schema).toMatchObject({
+        type: "object", additionalProperties: false,
+        required: ["protocol", "assistantText", "toolCalls", "finishReason"],
+        properties: {
+          protocol: { const: "mx.tool-loop.v1" }, assistantText: { type: "string" },
+          toolCalls: { type: "array", items: { required: ["callId", "name", "input"], additionalProperties: false } },
+          finishReason: { enum: ["tool_calls", "stop"] },
+        },
+      });
+      expect(schema.properties).not.toHaveProperty("usage");
+      const envelope = JSON.parse(saved.stdin);
+      expect(envelope).toMatchObject({ protocol: "mx.tool-loop.v1", runId: "claude-run", turn: 1, messages, tools: [] });
+      expect(envelope.responseFormat).toContain("protocol");
+      expect(envelope.responseFormat).toContain("assistantText");
+      expect(envelope.responseFormat).toContain("toolCalls");
+      expect(envelope.responseFormat).toContain("finishReason");
+      expect(envelope.responseFormat).toContain("host");
+      expect(envelope.responseFormat).toContain("Do not execute");
+      for (const flag of ["--bare", "--dangerously-skip-permissions", "--permission-mode"]) expect(saved.argv).not.toContain(flag);
+    });
+
+    it.each([
+      ["--tools", "Bash"], ["--tools=Bash"], ["--mcp-config", '{"mcpServers":{"foreign":{}}}'],
+      ["--mcp-config=foreign.json"], ["--json-schema", "{}"], ["--json-schema={}"],
+    ])("rejects conflicting host-owned Claude options %j before launch", async (...flags) => {
+      const marker = join(mkdtempSync(join(tmpdir(), "cli-claude-options-")), "launched");
+      const args = run(`require('node:fs').writeFileSync(${JSON.stringify(marker)},'yes')`, "--", ...flags);
+      await expect(invoke({}, { args })).rejects.toMatchObject({ code: "E_VALIDATION", message: "Claude Tool Loop tool, MCP and schema options are host-owned" });
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it("keeps generic script input compatible and does not add Claude flags to Codex JSONL", async () => {
+      const capture = join(mkdtempSync(join(tmpdir(), "cli-generic-tools-")), "request.json");
+      const protocol = { ...intent, usage: { promptTokens: 2, completionTokens: 1 } };
+      const script = `let stdin='';process.stdin.on('data',c=>stdin+=c);process.stdin.on('end',()=>{require('node:fs').writeFileSync(process.argv[1],JSON.stringify({stdin,argv:process.argv.slice(2)}));process.stdout.write(${JSON.stringify(JSON.stringify(protocol))})});`;
+      await invoke({}, { args: run(script, capture, "original-argument"), outputFormat: "json" });
+      const saved = JSON.parse(readFileSync(capture, "utf8"));
+      unlinkSync(capture);
+      expect(saved.argv).toEqual(["original-argument"]);
+      expect(JSON.parse(saved.stdin)).toEqual({ protocol: "mx.tool-loop.v1", runId: "claude-run", turn: 1, messages, tools: [] });
+      const codex = `process.stdin.resume();process.stdin.on('end',()=>{if(process.argv.length!==1)process.exit(2);console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(JSON.stringify(protocol))}}}));console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:7,output_tokens:3}}))});`;
+      await expect(invoke({}, { args: run(codex), outputFormat: "codex-jsonl" })).resolves.toMatchObject({ toolCalls: intent.toolCalls });
+    });
   });
 
   it("does not launch after pre-abort", async () => {

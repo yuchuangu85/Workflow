@@ -66,6 +66,7 @@ import type {
 import { TaskEffects, type RecordTaskEffectApproval } from "./task-effects";
 import type { RecoveryCheckpoint, TaskRecoveryValidator } from "./task-recovery";
 import { LOG_ACQUISITION_AGENT_ID, type LogAcquisitionPorts, type LogAcquisitionResult } from "./log-acquisition-agent";
+import { savedTaskLogLocation, saveTaskLogFiles } from "./task-log-storage";
 import {
   automationFilesAllowed,
   automationRepositoryCurrent,
@@ -869,6 +870,24 @@ export class TaskRunner {
 
   private downloadRoot(): string {
     return this.deps.downloadRootResolver?.() ?? this.deps.downloadRoot;
+  }
+
+  get manualLogDirectory(): string {
+    return path.resolve(this.downloadRoot(), this.state.ticketKey);
+  }
+
+  /** Desktop-only display metadata; never include this location in Agent input or output. */
+  get logLocation(): { directory: string; temporary: boolean } | null {
+    if (this.output._savedLogArtifact !== undefined) return savedTaskLogLocation(this.output._savedLogArtifact);
+    const artifact = privateLogArtifactFrom(this.output._logArtifact);
+    if (!artifact || !isPrivateLogArtifactDirectory(artifact.directory, this.deps.attachmentArtifactRoot)) return null;
+    try {
+      const stat = fs.lstatSync(artifact.directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== artifact.dev || stat.ino !== artifact.ino) return null;
+      return { directory: artifact.directory, temporary: true };
+    } catch {
+      return null;
+    }
   }
 
   private attachmentBudget(
@@ -2255,6 +2274,7 @@ export class TaskRunner {
       if (issue) throw new TypedError("E_PERMISSION", issue);
     };
     let inventoryChanged = false;
+    let storageFailureReason: string | undefined;
     const currentAdmission = async (requestSignal?: AbortSignal): Promise<LogDownloadAdmission> => {
       authorize(requestSignal);
       const attachments = await jira.listAttachments(this.state.ticketKey, { signal: requestSignal ?? signal });
@@ -2298,6 +2318,22 @@ export class TaskRunner {
         try {
           authorize(requestSignal);
           if (artifact.files.length !== files.length) throw new TypedError("E_VALIDATION", "日志 Agent 下载 artifact 不完整");
+          try {
+            this.output._savedLogArtifact = await saveTaskLogFiles({
+              ticketKey: this.state.ticketKey,
+              artifact,
+              downloadRoot: this.downloadRoot(),
+              signal: requestSignal ?? signal,
+              authorize: () => authorize(requestSignal),
+            });
+          } catch (error) {
+            if (!(error instanceof TypedError && ["E_ABORTED", "E_GATE_REQUIRED", "E_PERMISSION"].includes(error.code)) && !signal?.aborted && !requestSignal?.aborted) {
+              storageFailureReason = "日志已下载，但无法保存到设置中的日志下载目录，请检查目录是否存在且可写后重试";
+            }
+            throw error;
+          }
+          authorize(requestSignal);
+          this.output.logDownloadStorage = "configured";
           const logicalFiles = this.publicLogFiles(files, directory);
           const receipt = `log-download-${randomUUID()}`;
           this.output.logFiles = logicalFiles;
@@ -2349,7 +2385,14 @@ export class TaskRunner {
       }
       this.deps.audit.append({ actor: "system", action: "log.agent.failed", taskId: this.state.id, payload: { agentId: LOG_ACQUISITION_AGENT_ID, code: error instanceof TypedError ? error.code : "E_INTERNAL" } });
     }
-    const reason = result?.reason ?? "日志下载 Agent 未完成，请重新确认授权或手动提供日志";
+    const failureMessages: Record<string, string> = {
+      E_LOG_ACQUISITION_PROVIDER_FAILED: this.output._logArtifact
+        ? "附件已下载并保存，但日志下载 Agent 的模型调用失败，流程尚未确认完成。可使用已下载日志继续（E_LOG_ACQUISITION_PROVIDER_FAILED）"
+        : "日志下载 Agent 的模型调用失败，尚未开始附件下载。请检查 Provider/CLI 输出协议后重试（E_LOG_ACQUISITION_PROVIDER_FAILED）",
+      E_LOG_ACQUISITION_PROTOCOL_INVALID: "日志下载 Agent 返回了无效的工具调用响应，流程尚未确认完成。请检查模型配置后重试（E_LOG_ACQUISITION_PROTOCOL_INVALID）",
+      E_LOG_ACQUISITION_INCOMPLETE: "日志下载 Agent 尚未生成有效下载回执，请重试或手动提供日志（E_LOG_ACQUISITION_INCOMPLETE）",
+    };
+    const reason = storageFailureReason ?? (result?.reason ? failureMessages[result.reason] ?? result.reason : undefined) ?? "日志下载 Agent 未完成，请重新确认授权或手动提供日志";
     this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "manual_required", reason };
     if (this.automationAuthorization) this.handoffAutomation("日志下载 Agent 需要人工处理");
     if (inventoryChanged || !marker?.approvalId || this.deps.gate.get(marker.approvalId)?.status !== "approved") {

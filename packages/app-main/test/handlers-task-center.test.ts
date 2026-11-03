@@ -525,6 +525,7 @@ describe("task.get 任务详情", () => {
         logFiles: ["/private/var/folders/secret/device.log"],
         _logArtifactDirectory: "/private/var/folders/secret/private-artifacts",
         _logArtifact: { directory: "/private/var/folders/secret/private-artifacts" },
+        _savedLogArtifact: { directory: "/Users/example/configured-downloads/MX-902/logs-private" },
       }),
       created_at: "2026-08-01T00:00:00.000Z",
       updated_at: "2026-08-01T00:00:00.000Z",
@@ -535,6 +536,7 @@ describe("task.get 任务详情", () => {
     expect(output).toMatchObject({ logFiles: ["device.log"] });
     expect(output).not.toHaveProperty("_logArtifactDirectory");
     expect(output).not.toHaveProperty("_logArtifact");
+    expect(output).not.toHaveProperty("_savedLogArtifact");
   });
 
   it("任务视图会脱敏 live 和归档 lastError 中的主机路径", async () => {

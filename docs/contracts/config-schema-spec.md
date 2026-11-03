@@ -357,4 +357,6 @@ _契约 v1。当前载体为 5 个逻辑面、2 个 JSON Schema 文件与 1 个 
 
 每个 CLI provider 可选 `cliInputFormat: text | messages-json`、`cliOutputFormat: auto | text | json | claude-json | codex-jsonl`、`cliPromptArgument: boolean`。默认 stdin + text 角色消息；promptArgument 只追加一个 argv 参数，不经过 shell。
 
+Tool Loop 的 stdin 保持 `mx.tool-loop.v1` 请求对象；仅 `claude-json` 模式额外提供明确的响应格式说明，通用脚本的输入字段保持不变。CLI 仅生成待宿主校验、执行的工具意图，不自行执行下载或命令。`claude-json` 从原生 `type: result` 外层的 `structured_output` 或严格 JSON `result` 字符串读取协议对象，不将原生外层元数据误当作工具响应；原生失败状态仍拒绝，token 用量采用外层真实计量而非模型生成值。此模式限制 Claude 内置工具及额外 MCP 配置；通用脚本保留原有严格协议，不接受自然语言成功声明、损坏 JSON 或伪造下载回执。
+
 迁移旧 CLI 配置时需**另行显式**加入 `allowedCliCommands` 并启用 `allowExternalApi`，否则拒绝执行。命令 allow-list 不代表限制了其网络能力；CLI 无法证明满足 `allowedExternalOrigins`，因此设置 origin 限制时禁止 CLI。API 的公网外发仍需 `allowExternalApi: true`；缺少 origins 列表表示允许显式配置的公网端点，而非自动尝试任意 Provider。

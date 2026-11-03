@@ -402,6 +402,7 @@ describe("bounded log acquisition agent loop", () => {
       persistence: { append: (event) => { events.push(event); } },
     });
     expect(result.status).toBe("manual_required");
+    expect(result.reason).toBe("E_LOG_ACQUISITION_PROVIDER_FAILED");
     expect(host.list).not.toHaveBeenCalled();
     expect(host.download).not.toHaveBeenCalled();
     expect(JSON.stringify([result, events])).not.toMatch(/private|secret|https/);
@@ -420,6 +421,14 @@ describe("bounded log acquisition agent loop", () => {
     expect(host.download).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ status: "manual_required", files: [] });
     expect(result.receipt).toBeUndefined();
+  });
+
+  it("distinguishes an invalid provider response from an unrequested download", async () => {
+    const host = ports();
+    const result = await run({ nextTurn: async () => ({ assistantText: 1, toolCalls: [], finishReason: "stop" }) as unknown as AgentTurn }, host);
+    expect(result).toMatchObject({ status: "manual_required", reason: "E_LOG_ACQUISITION_PROTOCOL_INVALID" });
+    expect(host.list).not.toHaveBeenCalled();
+    expect(host.download).not.toHaveBeenCalled();
   });
 
   it("limits each tool to two calls", async () => {

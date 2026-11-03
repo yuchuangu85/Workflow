@@ -210,6 +210,7 @@ async function startApplication(): Promise<void> {
   });
   const runtime = registerIpcHandlers(handlerPort, broadcast, {
     fileSink,
+    isTrustedDesktopTaskRead: trustedRenderer,
     onAuditReady: audit => externalOperations.setAudit(audit),
     vaultKeyProtector: createElectronVaultKeyProtector(safeStorage),
     localAgentSourcePreflight: { check: () => localAgentService.preflight() },

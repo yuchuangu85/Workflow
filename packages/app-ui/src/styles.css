@@ -757,6 +757,13 @@ button.sidebar-item.active {
   white-space: pre-wrap;
 }
 
+.flow-log-agent-location {
+  display: grid;
+  flex-basis: 100%;
+  min-width: 0;
+  gap: 4px;
+}
+
 /* 流程页下方双栏共用可视高度：记录流与节点详情始终对齐，内容各自在栏内滚动。 */
 .flow-split-grid {
   --flow-panel-height: min(56vh, 520px);

@@ -162,6 +162,7 @@ export interface TaskView {
   nodeIndex: number;
   updatedAt: string;
   lastError?: string;
+  logLocation?: { directory: string; temporary: boolean } | null;
   output: Record<string, unknown> & { automation?: TaskAutomationView };
   pending: { approvalId: string; gate: string; payload: unknown } | null;
   group: TaskGroup;

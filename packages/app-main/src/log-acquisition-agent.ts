@@ -346,7 +346,11 @@ export async function runLogAcquisitionAgent(options: {
     });
     if (options.signal?.aborted) return manualResult(runId, "E_CANCELLED");
     if (loop.status !== "completed") {
-      return manualResult(runId, acquisition.result(runId).reason ?? "E_LOG_ACQUISITION_INCOMPLETE");
+      const failure = acquisition.result(runId).reason;
+      if (failure && failure !== "E_LOG_ACQUISITION_INCOMPLETE") return manualResult(runId, failure);
+      return manualResult(runId, loop.stopReason === "provider_error"
+        ? "E_LOG_ACQUISITION_PROVIDER_FAILED"
+        : loop.stopReason === "invalid_turn" ? "E_LOG_ACQUISITION_PROTOCOL_INVALID" : "E_LOG_ACQUISITION_INCOMPLETE");
     }
     return acquisition.result(runId);
   } catch {

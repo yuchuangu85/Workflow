@@ -1,4 +1,5 @@
 // 流程可视化页组件测试（S17：管道渲染/审批弹窗/approve 调用）。
+import { readFileSync } from "node:fs";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { BridgeInvokeResult, IpcBridge, TaskView } from "../src/bridge";
@@ -631,6 +632,23 @@ describe("FlowPage（S17）", () => {
     });
   });
 
+  it("下载失败且未提供目录时不展示空的目录指引", async () => {
+    const { bridge } = makeBridge({
+      ...baseView,
+      phase: "FETCHED",
+      nodeIndex: 1,
+      pending: {
+        approvalId: "failed-log-agent",
+        gate: "LOG_DOWNLOAD",
+        payload: { title: "日志下载 Agent 需要人工处理", reason: "模型调用失败", agentRetry: true },
+      },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    expect(await screen.findByText("自动下载未完成，可重试日志 Agent，或在工单详情页手动下载日志后继续。")).toBeTruthy();
+    expect(screen.queryByText("请先在工单详情页手动下载日志到以下目录，再返回此流程点击继续：")).toBeNull();
+    expect(screen.getByRole("button", { name: "重试日志 Agent" })).toBeTruthy();
+  });
+
   it("日志已准备后仍需人工确认是否分析", async () => {
     const view: TaskView = {
       ...baseView,
@@ -1214,6 +1232,9 @@ describe.each(["zh-CN", "en"] as const)("FlowPage log-download Agent (%s)", (lan
     ready: "Agent 已下载的日志保存在主机私有目录中，可继续分析。",
     useLogs: "使用 Agent 已下载日志",
     retry: "重试日志 Agent",
+    location: "日志路径",
+    temporary: "临时目录，分析完成后自动清理",
+    cleaned: "临时日志已清理",
   } : {
     title: "Log-download Agent",
     statuses: {
@@ -1229,7 +1250,178 @@ describe.each(["zh-CN", "en"] as const)("FlowPage log-download Agent (%s)", (lan
     ready: "Agent-downloaded logs are stored privately on the host and are ready for analysis.",
     useLogs: "Use Agent-downloaded logs",
     retry: "Retry log Agent",
+    location: "Log path",
+    temporary: "Temporary directory; removed after analysis",
+    cleaned: "Temporary logs removed",
   };
+
+  it.each([
+    { mode: "automatic", temporary: false },
+    { mode: "automatic", temporary: true },
+    { mode: "manual", temporary: false },
+    { mode: "manual", temporary: true },
+    { mode: undefined, temporary: false },
+    { mode: undefined, temporary: true },
+  ])("shows a $mode log location without Agent metadata (temporary: $temporary)", async ({ mode, temporary }) => {
+    await changeAppLanguage(language);
+    const directory = "/Users/test/Downloads/Workflow/MX-1/logs";
+    const { bridge } = makeBridge({
+      ...baseView,
+      logLocation: { directory, temporary },
+      output: { logDownloadMode: mode },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const band = await screen.findByRole("status", { name: copy.location });
+    expect(band.classList.contains("flow-log-agent")).toBe(true);
+    expect(band.classList.contains("card")).toBe(false);
+    expect(within(band).getByText(directory).tagName).toBe("CODE");
+    expect(screen.getAllByText(directory)).toHaveLength(1);
+    expect(screen.queryByText(copy.title)).toBeNull();
+    expect(Boolean(within(band).queryByText(copy.temporary))).toBe(temporary);
+    expect(screen.queryByText(copy.cleaned)).toBeNull();
+  });
+
+  it.each([
+    { agentId: "legacy-downloader", status: "completed" },
+    { agentId: "log-download-agent", status: "unknown" },
+  ])("does not hide a valid location for unsupported Agent metadata: %j", async (logAgent) => {
+    await changeAppLanguage(language);
+    const directory = "/Users/test/Downloads/Workflow/MX-1/logs";
+    const { bridge } = makeBridge({
+      ...baseView,
+      logLocation: { directory, temporary: false },
+      output: { logAgent },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const band = await screen.findByRole("status", { name: copy.location });
+    expect(within(band).getByText(directory)).toBeTruthy();
+    expect(screen.queryByText(copy.title)).toBeNull();
+  });
+
+  it("shows a completed Agent and its permanent location once without cleanup text", async () => {
+    await changeAppLanguage(language);
+    const directory = "/Users/test/Downloads/Workflow/MX-1/logs";
+    const { bridge } = makeBridge({
+      ...baseView,
+      logLocation: { directory, temporary: false },
+      output: {
+        logDownloadMode: "automatic",
+        logDownloadStorage: "configured",
+        logAgent: { agentId: "log-download-agent", status: "completed", attachmentCount: 2 },
+      },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const band = await screen.findByRole("status", { name: copy.title });
+    expect(within(band).getByText(copy.statuses.completed)).toBeTruthy();
+    expect(within(band).getByText(copy.attachments)).toBeTruthy();
+    expect(within(band).getByText(directory).tagName).toBe("CODE");
+    expect(screen.getAllByText(directory)).toHaveLength(1);
+    expect(screen.getAllByText(copy.location)).toHaveLength(1);
+    expect(screen.queryByRole("status", { name: copy.location })).toBeNull();
+    expect(screen.queryByText(copy.temporary)).toBeNull();
+    expect(screen.queryByText(copy.cleaned)).toBeNull();
+  });
+
+  it.each([false, true])("does not claim configured logs were cleaned (initially available: %s)", async (available) => {
+    await changeAppLanguage(language);
+    const directory = "/Users/test/Downloads/Workflow/MX-1/logs";
+    let current: TaskView = {
+      ...baseView,
+      logLocation: available ? { directory, temporary: false } : null,
+      output: {
+        logDownloadMode: "automatic",
+        logDownloadStorage: "configured",
+        logAgent: { agentId: "log-download-agent", status: "completed" },
+      },
+    };
+    let onStateChanged: ((payload: unknown) => void) | undefined;
+    const { bridge } = makeBridge(baseView, (channel) => channel === "task.get" ? { ok: true, data: current } : undefined);
+    bridge.on = (topic, handler) => {
+      if (topic === "task.state_changed") onStateChanged = handler;
+      return () => undefined;
+    };
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    await screen.findByRole("status", { name: copy.title });
+    if (available) expect(screen.getByText(directory)).toBeTruthy();
+    expect(screen.queryByText(copy.cleaned)).toBeNull();
+
+    current = { ...current, logLocation: null };
+    await act(async () => { onStateChanged?.({ taskId: "t1" }); });
+    expect(screen.queryByText(directory)).toBeNull();
+    expect(screen.queryByText(copy.temporary)).toBeNull();
+    expect(screen.queryByText(copy.cleaned)).toBeNull();
+  });
+
+  it("keeps long paths in the existing wrapping status-band container", async () => {
+    await changeAppLanguage(language);
+    const directory = `/Users/test/Downloads/${"long-directory-name-".repeat(80)}/logs`;
+    const { bridge } = makeBridge({
+      ...baseView,
+      logLocation: { directory, temporary: false },
+      output: {},
+    });
+    const style = document.createElement("style");
+    style.textContent = readFileSync("src/styles.css", "utf8");
+    document.head.appendChild(style);
+    try {
+      render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+      const band = await screen.findByRole("status", { name: copy.location });
+      const path = within(band).getByText(directory);
+      const location = path.parentElement!;
+      expect(path.tagName).toBe("CODE");
+      expect(location.classList.contains("flow-log-agent-location")).toBe(true);
+      expect(getComputedStyle(band).overflowWrap).toBe("anywhere");
+      expect(getComputedStyle(band).flexWrap).toBe("wrap");
+      expect(getComputedStyle(location).minWidth).toBe("0");
+      expect(band.classList.contains("card")).toBe(false);
+    } finally {
+      style.remove();
+    }
+  });
+
+  it.each(["completed", "manual_required"] as const)("shows the downloaded log directory when the Agent is %s", async (status) => {
+    await changeAppLanguage(language);
+    const directory = "/Users/test/Library/Application Support/Workflow/log-artifacts/jira-log-download-ready";
+    const { bridge } = makeBridge({
+      ...baseView,
+      logLocation: { directory, temporary: true },
+      output: { logAgent: { agentId: "log-download-agent", status, attachmentCount: 1 } },
+    });
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+
+    const band = await screen.findByRole("status", { name: copy.title });
+    expect(within(band).getByText(copy.location)).toBeTruthy();
+    expect(within(band).getByText(directory).tagName).toBe("CODE");
+    expect(within(band).getByText(copy.temporary)).toBeTruthy();
+  });
+
+  it("removes the expired directory after automatic log cleanup", async () => {
+    await changeAppLanguage(language);
+    const directory = "/private/log-artifacts/jira-log-download-cleaned";
+    let current: TaskView = {
+      ...baseView,
+      logLocation: { directory, temporary: true },
+      output: { logDownloadMode: "automatic", logAgent: { agentId: "log-download-agent", status: "completed" } },
+    };
+    let onStateChanged: ((payload: unknown) => void) | undefined;
+    const { bridge } = makeBridge(baseView, (channel) => channel === "task.get" ? { ok: true, data: current } : undefined);
+    bridge.on = (topic, handler) => {
+      if (topic === "task.state_changed") onStateChanged = handler;
+      return () => undefined;
+    };
+    render(<FlowPage bridge={bridge} taskId="t1" onBack={vi.fn()} />);
+    expect(await screen.findByText(directory)).toBeTruthy();
+
+    current = { ...current, logLocation: null };
+    await act(async () => { onStateChanged?.({ taskId: "t1" }); });
+    expect(await screen.findByText(copy.cleaned)).toBeTruthy();
+    expect(screen.queryByText(directory)).toBeNull();
+    expect(screen.queryByText(copy.temporary)).toBeNull();
+  });
 
   it.each(["running", "downloading", "completed", "manual_required"] as const)("renders %s in an unframed status band", async (status) => {
     await changeAppLanguage(language);

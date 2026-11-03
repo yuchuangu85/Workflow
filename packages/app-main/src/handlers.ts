@@ -180,6 +180,7 @@ import { projectTaskEffectReceipts } from "./legacy-effect-receipts";
 import { createProductionAgentAdapters } from "./production-agent-adapters";
 import { createManagerAgentAdapter, createProductionToolAgent } from "./production-tool-agent";
 import { currentExternalOperationAuthority } from "./external-operations";
+import { savedTaskLogLocation } from "./task-log-storage";
 import {
   AgentSkillLoaderMcpProvider,
   LocalFirstSkillCatalogProvider,
@@ -1626,6 +1627,8 @@ export interface TaskView {
   nodeIndex: number;
   updatedAt: string;
   lastError?: string;
+  /** Desktop IPC only; omitted from external task projections and Agent evidence. */
+  logLocation?: { directory: string; temporary: boolean } | null;
   output: Record<string, unknown>;
   pending: { approvalId: string; gate: string; payload: unknown } | null;
   /** 任务中心分组（UI §5 分组 / §8.1 徽标）：active/human/done/failed。 */
@@ -1736,9 +1739,10 @@ function publicTaskOutput(output: Record<string, unknown>): Record<string, unkno
   delete publicOutput._agentToolLoopRecovery;
   delete publicOutput._logArtifactDirectory;
   delete publicOutput._logArtifact;
+  delete publicOutput._savedLogArtifact;
   delete publicOutput._automationAuthorization;
-  // Checkpoints from older versions may still contain absolute log paths. The renderer only needs
-  // stable artifact names, never host filesystem layout.
+  // Shared output contains stable artifact names only. Desktop locations use a separate trusted
+  // projection, including checkpoints from older versions that stored absolute log filenames.
   if (Array.isArray(publicOutput.logFiles)) {
     publicOutput.logFiles = publicOutput.logFiles.flatMap((value) =>
       typeof value === "string" && value.length > 0 ? [path.basename(value)] : [],
@@ -2055,14 +2059,25 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
      * 单个任务详情。与 list 一致：registry 优先，退到 task_session 归档行。
      * 重启恢复的人工 pending 和 FAILED 检查点由 registry 返回 live=true；DONE/ABORTED 或不可恢复行仍可查看但只读。
      */
-    get(payload: unknown): TaskView {
+    get(payload: unknown, options?: { includeLogLocation?: boolean }): TaskView {
       const p = (payload ?? {}) as { taskId?: string };
       if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
       const runner = deps.registry.get(p.taskId);
-      if (runner) return toView(runner, deps.tickets);
+      if (runner) {
+        const view = toView(runner, deps.tickets);
+        if (options?.includeLogLocation) {
+          view.logLocation = runner.logLocation;
+          if (view.pending?.gate === "LOG_DOWNLOAD" && view.pending.payload && typeof view.pending.payload === "object" && !Array.isArray(view.pending.payload)) {
+            view.pending = { ...view.pending, payload: { ...view.pending.payload, downloadDir: runner.manualLogDirectory } };
+          }
+        }
+        return view;
+      }
       const row = deps.tasks.get(p.taskId);
       if (!row) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
-      return rowToView(row, deps.tickets);
+      const view = rowToView(row, deps.tickets);
+      if (options?.includeLogLocation) view.logLocation = savedTaskLogLocation(decodeCheckpointObject(row.output_json)._savedLogArtifact);
+      return view;
     },
     /** Read-only public projection, including tasks that never called an Agent. */
     receipts(payload: unknown): WorkflowReceiptPage {
@@ -3869,6 +3884,8 @@ export interface IpcRegistrationOptions {
   background?: boolean;
   /** Trusted transport wiring; never supplied by an IPC caller. */
   onAuditReady?: (audit: AuditWriter) => void;
+  /** Host-owned renderer guard for local-only task download paths. */
+  isTrustedDesktopTaskRead?: (event: unknown) => boolean;
   /** Host-native approval only; no renderer-supplied confirmation boolean. */
   confirmMcpTool?: ConfirmMcpTool;
   /** Host-native approval for destructive manual cleanup; absent hosts fail closed. */
@@ -4952,7 +4969,10 @@ export function registerIpcHandlers(
   ipcMain.handle("task.resumeQueue", () => task.resumeQueue());
   ipcMain.handle("task.queueSnapshot", () => task.queueSnapshot());
   ipcMain.handle("task.list", (_e, payload: unknown) => task.list(payload));
-  ipcMain.handle("task.get", (_e, payload: unknown) => task.get(payload));
+  ipcMain.handle("task.get", (event, payload: unknown) => task.get(payload, {
+    includeLogLocation: currentExternalOperationAuthority() === undefined &&
+      options.isTrustedDesktopTaskRead?.(event) === true,
+  }));
   ipcMain.handle("task.receipts", (_e, payload: unknown) => task.receipts(payload));
   ipcMain.handle("task.records", (_e, payload: unknown) => task.records(payload));
   ipcMain.handle("task.timeline.get", (_e, payload: unknown) => task.timeline(payload));

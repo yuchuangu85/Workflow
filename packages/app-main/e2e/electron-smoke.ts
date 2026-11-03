@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
-import { approvalPayloadHash, GateManager } from "@jira/task-core";
+import { approvalPayloadHash, describeLogArtifacts, GateManager } from "@jira/task-core";
 import type { WorkflowReceiptPage } from "@jira/shared-ipc";
 import { _electron as electron, type ElectronApplication } from "playwright";
 
@@ -173,6 +173,37 @@ function seedReportTask(home: string): void {
   db.close();
 }
 
+function seedDownloadedLogTask(home: string): string {
+  const root = path.join(home, "agent-home");
+  const attachmentRoot = path.join(root, "attachments");
+  mkdirSync(attachmentRoot, { recursive: true });
+  const directory = mkdtempSync(path.join(attachmentRoot, "jira-log-download-"));
+  writeFileSync(path.join(directory, "device.log"), "FATAL EXCEPTION: main\n");
+  const artifact = describeLogArtifacts(directory);
+  const downloadRoot = path.join(home, "configured log downloads");
+  const savedDirectory = path.join(downloadRoot, "MX-E2E-LOG", "logs-smoke");
+  mkdirSync(savedDirectory, { recursive: true });
+  writeFileSync(path.join(savedDirectory, "device.log"), "FATAL EXCEPTION: main\n");
+  const savedArtifact = describeLogArtifacts(savedDirectory);
+  writeFileSync(path.join(root, "config.json"), JSON.stringify({ version: 1, workspace: { downloads: { root: downloadRoot } } }));
+  const db = openDatabase(path.join(root, "storage.db"));
+  try {
+    const tickets = new TicketDao(db);
+    tickets.upsert({ ...tickets.get("MX-E2E-REPORT")!, key: "MX-E2E-LOG", title: "Downloaded log path fixture" });
+    const tasks = new TaskDao(db);
+    tasks.upsert({
+      ...tasks.get("e2e-report-task")!, id: "e2e-log-task", ticket_key: "MX-E2E-LOG",
+      phase: "LOGS_DOWNLOADED", node_index: 2, last_error: null,
+      output_json: JSON.stringify({
+        logAgent: { agentId: "log-download-agent", status: "completed", attachmentCount: 1 },
+        logDownloadMode: "automatic", logDownloadStorage: "configured", logFiles: ["device.log"],
+        _logArtifact: artifact, _savedLogArtifact: savedArtifact,
+      }),
+    });
+  } finally { db.close(); }
+  return savedArtifact.directory;
+}
+
 async function run(): Promise<void> {
   const newestBuildInputMtime = newestWorkspaceBuildInputMtime();
   assertFreshBuild(mainEntry, newestBuildInputMtime);
@@ -185,6 +216,7 @@ async function run(): Promise<void> {
   mkdirSync(path.dirname(projectConfig), { recursive: true });
   writeFileSync(projectConfig, JSON.stringify({ version: 1, logging: { retentionDays: 7 } }));
   seedReportTask(home);
+  const downloadedLogDirectory = seedDownloadedLogTask(home);
   let application: ElectronApplication | undefined;
   let failure: unknown;
   try {
@@ -216,6 +248,10 @@ async function run(): Promise<void> {
     const sharedTask = externalCli("task", "get", "e2e-report-task");
     assert.equal(sharedTask.status, 0, sharedTask.stderr);
     assert.equal(JSON.parse(sharedTask.stdout).ticketKey, "MX-E2E-REPORT");
+    const sharedLogTask = externalCli("task", "get", "e2e-log-task");
+    assert.equal(sharedLogTask.status, 0, sharedLogTask.stderr);
+    assert.equal(Object.hasOwn(JSON.parse(sharedLogTask.stdout), "logLocation"), false);
+    assert.ok(!sharedLogTask.stdout.includes(downloadedLogDirectory));
     const receiptArgs = ["call", "task.receipts", "--params", JSON.stringify({ taskId: "e2e-report-task" })];
     const receiptRead = externalCli(...receiptArgs);
     assert.equal(receiptRead.status, 0, receiptRead.stderr);
@@ -388,6 +424,20 @@ async function run(): Promise<void> {
         await page.getByText("Electron smoke Skill", { exact: true }).waitFor({ state: "visible" });
       }
       if (navigation === "任务中心") {
+        await page.locator("tr").filter({ hasText: "MX-E2E-LOG" }).getByRole("button", { name: "查看", exact: true }).click();
+        const downloadedLogAgent = page.getByRole("status", { name: "日志下载 Agent", exact: true });
+        await downloadedLogAgent.getByText(downloadedLogDirectory, { exact: true }).waitFor({ state: "visible" });
+        assert.equal(await downloadedLogAgent.getByText("临时目录，分析完成后自动清理", { exact: true }).count(), 0,
+          "Saved logs must not be presented as temporary artifacts");
+        for (const width of [1280, 820]) {
+          await application.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(size, 900), width);
+          await page.waitForFunction((expected) => innerWidth === expected, width);
+          assert.equal(await downloadedLogAgent.evaluate(element => element.scrollWidth > element.clientWidth + 1), false,
+            "Downloaded log path overflows its status band");
+          await page.screenshot({ path: path.join(logAgentEvidence, `log-path-${width}.png`) });
+        }
+        await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 900));
+        await page.getByRole("button", { name: /回列表/ }).click();
         const taskRow = page.locator("tr").filter({ hasText: "MX-E2E-REPORT" });
         await taskRow.getByRole("button", { name: "查看", exact: true }).click();
         await page.getByRole("heading", { name: /MX-E2E-REPORT.*分析流程/ }).waitFor({ state: "visible" });

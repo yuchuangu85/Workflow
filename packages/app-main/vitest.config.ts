@@ -13,6 +13,7 @@ export default defineConfig({
       "@jira/task-core": workspaceSource("task-core"),
       "@jira/core-storage": workspaceSource("core-storage"),
       "@jira/jira-client": workspaceSource("jira-client"),
+      "@jira/llm-client": workspaceSource("llm-client"),
       "@jira/shared-ipc": workspaceSource("shared-ipc"),
     },
   },
