@@ -1,3 +1,4 @@
-{{SUBJECT}}
+feat(<JIRA-ID>): <需求标题>
 
-{{BODY}}
+<需求描述>
+Closes <JIRA-ID>

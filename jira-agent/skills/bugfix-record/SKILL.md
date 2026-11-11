@@ -10,7 +10,7 @@ description: >-
 
 独立负责记录保存与查询。依据用户已提供或已核验的缺陷编号、问题描述、根因、方案、测试建议和实际提交信息写入本地文件；不能为填满表格编造根因、提交哈希、测试结果或提测单。只有查询需求时不修改文件，仅要求记录时不必重新运行分析修复流程。
 
-本技能自带 [scripts/bugfix_records.py](scripts/bugfix_records.py)，仅依赖 Python 标准库。它不访问 Jira、不执行 Git、不加载密码，也不依赖其他技能的脚本。独立评论交给 `jira-bugfix`，代码提交交给 `git-commit`，走单交给 `jira-ready-to-release`，分别判断授权，保存记录不自动触发这些动作。
+本技能自带 [scripts/bugfix_records.py](scripts/bugfix_records.py)，仅依赖 Python 标准库。它不访问 Jira、不执行 Git、不加载密码，也不依赖其他技能的脚本。bug修复交给 `jira-bugfix`，代码提交交给 `git-commit`，走单交给 `jira-ready-to-release`，分别判断授权，保存记录不自动触发这些动作。
 
 ## 记录位置
 

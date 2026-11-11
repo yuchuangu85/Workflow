@@ -29,13 +29,6 @@ import re
 import sys
 from datetime import datetime, timedelta
 
-# Windows 控制台默认 GBK，中文提示会乱码；强制 UTF-8 输出。
-for _stream in (sys.stdout, sys.stderr):
-    try:
-        _stream.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 # logcat 时间戳： "08-19 11:37:42.327"
 TS_RE = re.compile(r"^(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d{3})")
 # 用于比较的基准年份（logcat 无年份，仅用于构造可比较的 datetime）

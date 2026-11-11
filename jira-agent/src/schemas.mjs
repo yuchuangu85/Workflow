@@ -12,6 +12,9 @@ export const schemas = {
   reconstruct: object({ scenario: object({ timeline: array(object({ event: string, evidenceRefs: array(string) })), preconditions: array(string), steps: array(string), expected: string, actual: string }), reproduction: object({ status: { type: "string", enum: ["hypothesis", "observed"] }, model: string, steps: array(string), testPlan: array(string), limitations: array(string) }) }),
   repair: object({ patch: string, summary: string, rootCause: string, comments: array(string), tests: array(string) }),
   bugfix: object({ summary: string, commitMessage: string, verificationSummary: string, remainingRisks: array(string) }),
+  commit: object({ status: { type: "string", enum: ["completed", "duplicate", "rejected"] }, commitSha: string, branch: string, files: array(string), summary: string }),
+  record: object({ status: { type: "string", enum: ["completed", "duplicate", "rejected"] }, bugfixFile: string, commitSha: string, summary: string }),
+  comment: object({ status: { type: "string", enum: ["completed", "duplicate", "rejected"] }, commentId: string, summary: string }),
   transition: object({ status: { type: "string", enum: ["completed", "unknown", "rejected"] }, receiptId: string, summary: string }),
 };
 

@@ -1,179 +1,255 @@
 ---
 name: jira-ready-to-release
 description: >-
-  依据已完成的修复记录与验证材料执行 Jira 走单，处理 Defect_new 到 READY TO RELEASE，或普通缺陷的 Opened、Resolve、Verified_SW 流转。
+  依据已完成的修复记录、真实提交、评论和验证材料执行 Jira 走单，处理 Defect_new 到 READY TO RELEASE，或普通缺陷的 Opened、Resolve、Verified_SW 流转。
   用户明确要求「走单」「transition」「resolve」「verified」「ready to release」「一键走新单」或给出「提测单为 LAUNCHER-XXXXX 走单 <defectID>」时使用。
-  仅分析修复、提交代码、保存修复记录或单独添加评论不属于本技能，分别使用 jira-bugfix、git-commit、bugfix-record 或 jira-update。
+  仅分析修复、提交代码、保存修复记录或单独添加评论不属于本技能，分别使用 jira-bugfix、git-commit、bugfix-record 或 jira-comment。
 ---
 
 # Jira 走单与发布就绪
 
-本技能承接已完成的缺陷修复，不负责分析改码，也不会因走单请求自动获得提交或推送权限。它负责核对提测单与修复记录、选择工单工作流、填写字段、流转、恢复处理人及回写本地记录。
+本技能承接已完成的缺陷修复，不负责分析改码，也不会因走单请求自动获得提交或推送权限。它负责核对提测单、per-user bugfix 记录、真实提交和评论，选择实际工单工作流，填写字段，流转状态，追加 `Launcher` 标签，核验 `Sync to Main`，恢复原处理人，并回写本地记录。
 
-## 包内资源与执行边界
+## 一、资源与执行边界
 
-- [走单脚本](scripts/jira_actions.py)与[字段预设](scripts/presets.json)直接位于本技能的 `scripts/`，由原混合脚本完整迁入，保留既有 CLI 行为。本包不导入或执行其他技能的脚本。
-- 修复记录沿用目标项目中的 `doc/bugfix/bugfix_<user>.md`，用户名去掉点和空白。表头固定为 `走单日期 | DefectID | 提测单 | 修复commit | 问题描述 | Root Cause | Solution | Test Suggestion`，与 [bugfix-record](../bugfix-record/SKILL.md) 的本地记录格式兼容；双方共用数据格式，而非源码。本包仍独立完成走单所需的读取与成功后回写，不导入记录技能脚本。
-- 单独复制或快照本目录即可带齐脚本和预设，不需要 `jira-bugfix` 包文件。目标项目、记录、凭据及授权仍须明确提供；目录自包含不表示自动授予执行权限，也不自动产生已验证的修复记录。
-- Python 脚本是位置参数 CLI，不是 `jira-agent.skill.v1` 单 JSON 适配器。Agent 的 `transition` 阶段仍须绑定真实 `command` 适配器，不能只配置本说明文件或直接把该 CLI 当作协议适配器。
-- 在 Agent 中走单仍需显式 `--confirm`、宿主验证与证据/源码一致性检查、一次性 `commandId` 和真实回执。`pending` / `unknown` 结果必须核对，不能自动重发；接入 Workflow 时不得绕过 TaskEffects/Gate。
+- [走单脚本](scripts/jira_actions.py) 与 [字段预设](scripts/presets.json) 位于本技能的 `scripts/`，保留旧 CLI 行为。本技能不导入其他技能脚本。
+- `scripts/transition_adapter.py` 是 Agent 使用的真实 `jira-agent.skill.v1` 单 JSON 适配器，仅由宿主 `transition <run> --confirm` 调用；它不调用 `submit-resolve`。
+- Agent 自动路径要求已有真实 `commitSha`、bugfix-record 回执和已核验 Jira comment。评论由 [jira-comment](../jira-comment/SKILL.md) 处理，不在走单阶段重新编造或重复添加。
+- 走单必须具备 `release.deliveryVerified: true`。本地 commit、评论、测试通过或状态流转成功都不能单独证明组织交付或发布完成。
+- 所有写操作使用 HTTPS、环境凭据、超时和真实读回；凭据不进入 argv、日志、评论或报告。每一步先持久化 `pending`，响应丢失或效果未知时标记 `unknown`，禁止自动重放。
+- 独立 CLI 需要显式 `-u/-t`；Agent 适配器只从宿主注入的环境变量读取凭据。`--confirm` 是宿主授权门，不是绕过 Workflow TaskEffects/Gate 的替代品。
 
-下文 `$JA` 指本包走单脚本，`$PROJECT` 指待修复 Android 项目的根目录，而不是默认指向 Workflow：
+下文 `$JA` 指本技能目录下的旧 CLI，`$PROJECT` 指待修复 Android 项目根目录：
 
 ```bash
 JA=<本 SKILL.md 所在目录>/scripts/jira_actions.py
-PROJECT=<待修复Android项目根目录>
+PROJECT=<待修复 Android 项目根目录>
 ```
 
-脚本仅依赖 Python 标准库。需要 Jira 的子命令必须显式传入 `-u/-t`，它不会自动加载 Jira 密码；本地记录解析可用 `--cwd "$PROJECT"` 定位用户名和文件。不要把凭据写入说明、记录或输出。
+## 二、验证走单流程
 
-## 触发判定
+### 2.1 触发场景与话术判定
 
 | 用户输入 | 判定 | 动作 |
 |---|---|---|
-| `提测单为 LAUNCHER-22931 走单 SOC17MT6878NA-17751` | 信息完整 | 核对修复记录后走单，成功后回写提测单并追加评论 |
-| `走单 SOC17MT6878NA-17751` | 缺提测单 | 提醒用户提供，不要编造 |
-| `走单 LAUNCHER-24448` | Launcher 自身工单 | 不要求关联提测单，URL 字段用缺陷自身 URL 兜底 |
-| 走单目标在修复记录中无记录 | 缺修复信息 | 索要提交标识，核对后按修复记录规则补齐 |
+| `提测单为 LAUNCHER-22931 走单 SOC17MT6878NA-17751` | 完整走单：提测单和目标 defect 都已提供 | 读取 per-user bugfix 记录，核对 commit/根因/方案/测试/评论后走单；成功后回写提测单并核验所有回执 |
+| `走单 SOC17MT6878NA-17751` | 非 Launcher 缺提测单 | 提醒用户提供提测单，不自行编造，停止走单 |
+| `走单 LAUNCHER-24448` | Launcher 自身工单 | 不要求关联提测单；URL 字段用该 defect 自身 URL 兜底，继续核验其他前置条件 |
+| 目标 defect 不在 per-user bugfix 文件 | 缺修复信息 | 提醒用户提供 commit id 或问题描述/根因/方案；核验后先补记录，再继续走单 |
 | 仅要求修复 | 不属于走单 | 交给 `jira-bugfix`，不调用本技能 |
-| 仅要求保存或查询记录 | 不属于走单 | 交给 `bugfix-record`，不调用本技能 |
 | 仅要求提交代码 | 不属于走单 | 交给 `git-commit`，不调用本技能 |
-| 仅要求评论或生成评论正文 | 不属于走单 | 交给 `jira-bugfix` 的独立评论步骤或 `jira-update`，不流转状态 |
+| 仅要求保存或查询记录 | 不属于走单 | 交给 `bugfix-record`，不调用本技能 |
+| 仅要求评论或生成评论正文 | 不属于走单 | 交给 `jira-comment`，不流转状态 |
 
-「提测单」（`提测单为 XXX`，通常为 `LAUNCHER-XXXXX`）与走单目标的缺陷工单号含义不同，不要混淆。话术含糊时按不走单处理，说明缺少哪些信息或授权。
+解析时严格区分：
 
-## 前置检查
+- 「提测单」：`提测单为 XXX` 或 `提测单=XXX`，通常为 `LAUNCHER-XXXXX`。
+- 「走单目标」：`走单 <defectID>`。
 
-1. 确认用户明确要求走单，核对目标工单、提测单、真实修复提交与验证记录。走单不代表已经满足组织要求的设备验收或发布条件；缺失则停止，不以模型说明代替证据。
-2. 在目标项目读取 `local.properties` 获取用户名及用户修复记录路径；凭据仅在授权的实际调用中使用，不输出。
-3. 目标以 `LAUNCHER-` 开头时，提测单列留空，不要求用户另给提测单；其他项目单未给提测单时，提醒并停止：
-   > 请提供该缺陷的提测单（如 `提测单为 LAUNCHER-XXXXX`），用于回写修复记录并拼接走单 URL 字段。
-4. 读取修复记录：
+两者不是同一个工单号。话术含糊时按不走单处理，说明缺少的授权或输入；不要因为存在 Jira 单号就自动查询、流转或评论。
+
+### 2.2 走单前置检查
+
+按以下顺序执行，任何一步失败都停止：
+
+1. 确认用户明确要求走单，读取目标项目 `local.properties`，确定 `remote.sign.username`、per-user bugfix 文件路径和宿主凭据来源。密码只交给可信 Jira adapter，不写入记录或输出。
+2. 核对提测单：
+   - 目标 defect 以 `LAUNCHER-` 开头：提测单列保持空白，不要求用户另给提测单，URL 字段使用 defect 自身 URL 兜底。
+   - 其他项目 defect 未给提测单：停止并提示：
+     > 请提供该 defect 的提测单（如 `提测单为 LAUNCHER-XXXXX`），用于回写 bugfix 记录并拼接走单 URL 字段。
+   - 提测单不能用猜测值、当前分支名或本地 commit 代替。
+3. 读取 per-user bugfix 记录：
 
    ```bash
    python3 "$JA" bugfix-get <defectID> --cwd "$PROJECT"
    ```
 
-   `found=true` 时取 `修复commit`、`问题描述`、`Root Cause`、`Solution`、`Test Suggestion`。`found=false` 时索要提交标识，用 `git show --stat <commitid>` / `git log -1 <commitid>` 核验，按用户授权交给 `bugfix-record` 补齐真实修复记录；若还需分析修复则交给 `jira-bugfix`，不能编造根因、提交或测试结果。
+   `found=true` 时读取 `修复commit`、`问题描述`、`Root Cause`、`Solution`、`Test Suggestion` 和提测单列。`--bugfix-file` 可显式指定记录文件，优先于 per-user 路径；`found=false` 时停止并提示：
 
-## 处理人保护规则
+   > per-user bugfix 记录里没有 `<defectID>` 的信息。请提供该修复的 commit id（或问题描述/根因/方案），核验后补全记录，再继续走单。
 
-`transition` / `chain` / `submit-resolve` 均须遵守，防止状态流转改变处理人：
+   用户提供 commit id 后，使用 `git show --stat <commitid>`、`git log -1 <commitid>` 和实际代码差异核验，按 [bugfix-record](../bugfix-record/SKILL.md) 格式补一行；不得编造根因、方案、测试结果或提交。
+4. 核对真实提交、源码身份和验证证据：
+   - commit 必须真实存在且与修复记录一致。
+   - 提交后的源码树、worktree 和验证内容不能发生未核验变化。
+   - 本地测试、日志分析或模型建议不能替代组织要求的设备/发布验收。
+5. 核对评论：Agent 适配器要求 Jira 中已有与本次 commit 匹配的 comment ID 和正文，且包含 AI 署名。没有真实 comment 回执时，不进入状态流转。
+6. 确认 `release.deliveryVerified: true`。该值必须来自组织实际交付前提，不得由本地 commit、bugfix 记录或状态名称推断。
 
-1. 任何字段更新或状态流转之前，读取并记录当前 `assignee`。脚本的 `[INFO] <issue> current assignee: ...` 用于记录原处理人，不代替远端完成回执。
-2. 状态流转、评论、`Launcher` 标签、`Sync to Main` 等动作全部完成后，用流转前记录的标识恢复 `assignee`。流程失败时也须按脚本的恢复逻辑处理，记录恢复结果。
-3. 重新读取工单核验恢复结果。恢复请求失败或校验不匹配时，命令返回失败，不得报告走单完全成功。
-4. `--dry-run` 只显示将要恢复的处理人，不写 Jira。
-5. 最终汇报分别陈述状态流转结果与处理人恢复结果，不能相互替代。
+### 2.3 处理人保护规则
 
-## 判断走单类型
+所有 `transition`、`chain`、`update-fields` 和 Agent 自动走单都必须保护原 `assignee`：
+
+1. 在任何字段更新或状态流转前读取并记录当前 `assignee`；缺少可恢复的用户标识时停止。
+2. 状态流转、评论核验、`Launcher` 标签、`Sync to Main` 和其他动作完成后，用原标识恢复处理人。
+3. 再读工单核验恢复结果。恢复请求失败或读回不匹配时，走单只能报告失败或 `unknown`，不能报告完全成功。
+4. `--dry-run` 只显示将恢复的处理人，不写 Jira。
+5. 最终报告分开说明状态流转、字段/标签、处理人恢复和本地记录结果；状态流转成功不等于处理人恢复成功。
+
+### 2.4 判断工单类型与工作流
+
+独立 CLI 查询类型：
 
 ```bash
 python3 "$JA" -u <user> -t <password> get-issuetype <defectID>
 ```
 
-- `Defect_new`：从 `Assigned` 一步流转至 `READY TO RELEASE`，流转标识通常为 101。项目可能为 `SOC17MT6878NA`、`SOC17MT6878GL`、`JZXN5PHONE` 等，以该单实际可用的流转为准，不能因技能名称就跳过工作流核验。
-- 其他工单类型（普通 `Defect`）：用 `chain` 依次流转至 `Opened,Resolve,Verified_SW`。状态名以实际工作流为准，是 `Resolve`，不是 `Resolved`。
+- `issuetype = Defect_new`：走新单流程，从当前可用状态一步流转到 `READY TO RELEASE`。常见 transition id 为 101，但必须以该单实际 transitions 为准。
+- 其他类型（例如普通 `Defect`）：走 `Opened -> Resolve -> Verified_SW` 的常规链路，状态名以实际 workflow 为准；不要把 `Resolve` 臆改成 `Resolved`。
 
-## 必填字段：一次性带齐
+### 2.5 字段、预设与 allowedValues
 
-工作流校验器通常每次只报一个缺失字段，失败的流转会回滚已填字段，不能采用「先填 A 再填 B」。`--dry-run` 只打印请求载荷，不发送请求，探测不到服务端校验器规则，也不等于真实验收。
+工作流 validator 通常一次只报告一个缺失字段，失败后已填字段不会持久化。因此必须在第一次写入前准备完整字段，不能先填一个字段再逐个撞 400。`--dry-run` 只展示载荷，不证明服务端 validator 接受。
 
-完整字段使用本包 `scripts/presets.json`，用 `--preset` 引用，不从说明中硬抄字段标识：
+使用 `scripts/presets.json`，不要从旧文档手抄字段 id：
 
 | 预设 | 用途 |
 |---|---|
-| `accept` | `Accept` 流转，`End User Feedback=NO` |
-| `resolve` | `Resolve` 流转，无强制必填 |
-| `verified_sw` | 流转至 `Verified_SW`，10 个必填字段（原始实测 LAUNCHER-22970，2026-08-28） |
-| `ready_to_release` | `Defect_new` 流转至 `READY TO RELEASE`，流转标识 101，共 16 个字段（原始实测 SOC17MT6878GL-8002，2026-08-18） |
+| `accept` | Accept 流转，`End User Feedback=NO` |
+| `resolve` | Resolve 流转；没有预设强制字段时仍须核对实际 workflow |
+| `verified_sw` | 普通缺陷的 Verified_SW 流转，包含 components、Regression、Bug Category、Root Cause Detail、Solution、Solution Category、IsREQ Archive、User Impact、Operators Affected、Common issue 等必填项 |
+| `ready_to_release` | Defect_new 到 READY TO RELEASE 的完整预设，包含组件、测试建议、影响、根因、方案、URL、日期及其他 validator 字段 |
 
-这些是既有项目预设，不保证适用于所有项目或当前 Jira 配置。标记 `_NEED_OVERRIDE` 的字段每单不同，必须用 `--field` 传入修复记录中的真实值；字段名、标识、允许值与子项见预设的 `_label` / `_comment`。
-
-覆盖前必须核对 `components`、`Bug Category` 子项及级联字段。Launcher 在 LAUNCHER 项目的模块标识为 42084，在 GL 项目为 248890；工单也可能属于 Search/HomeSettings，不能盲用。
+每单不同的 `_NEED_OVERRIDE` 字段必须由真实 bugfix 记录、发布信息或用户明确字段覆盖；不得把 `_NEED_OVERRIDE`、示例文本或 placeholder 发给 Jira。覆盖前核对：
 
 ```bash
-# 核验目标流转的字段和 allowedValues
-curl -u <user>:<pass> "https://jira.tcl.com/rest/api/2/issue/<KEY>/transitions?expand=transitions.fields"
-# 如已提供 jira-read，也可列出工单所有非空字段及中文名
-python <jira-read>/scripts/jira_read.py fields <KEY>
+curl -u <user>:<pass> \
+  "https://jira.tcl.com/rest/api/2/issue/<KEY>/transitions?expand=transitions.fields"
 ```
 
-- 级联字段写法为 `{"id":"<父>","child":{"id":"<子>"}}`，多选数组为 `[{"id":"xx"}]`。
-- URL 字段必须为合法 URL；有提测单时使用提测单 URL，否则用缺陷自身 URL。日期格式为 `YYYY-MM-DD`。
-- `Solution`（`customfield_23402`）是文本字段，限 255 字符，超长会报 `输入的文本太长`。
-- 不在流转界面的 `Sync to Main`（`customfield_17854`）须在走单成功后单独用 `update-fields` 写为 `{"id":"30867"}`（Yes），确认 `[OK]`。
-- 走单成功后脚本调用 `add_label` 追加 `Launcher` 标签，不覆盖已有标签。失败仅告警，因此最终仍须核验，不能把告警当作完整成功。
-- `VAL Refuse`（`customfield_11531`）为 `YES` 时才填写 `customfield_17137/17138/17139`，为 `NO` 时从载荷中省略。被拒绝或重新打开后再次走单时，校验器可能要求这些字段，正常新单不必盲填。
+重点核对 `components`、`Bug Category` 子项和其他级联字段。Launcher、GL、NA 以及 Search/HomeSettings 等项目/模块的 id 可能不同，不能盲用示例值。
 
-## 执行步骤
+字段规则：
 
-1. 解析提测单与目标缺陷工单号，构造 URL 字段。
-2. 用 `get-issuetype` 确认工单类型，读取修复记录并核验真实提交、根因、方案、测试建议及验证证据。
-3. 查询目标流转的 `allowedValues`，核对模块与级联字段标识。
-4. 一次性带齐预设字段执行流转：
-   - `Defect_new`：使用 `transition --to "Ready to Release" --preset ready_to_release`，用 `--comment` 传四段式评论；脚本只在流转成功后添加评论。
-   - 普通缺陷：使用 `chain --steps Opened,Resolve,Verified_SW --preset-map <step=preset>`。`chain` 没有 `--comment` 参数，流转完成后单独调用 `add-comment`。
-5. 流转成功（HTTP 204）后，立即用 `update-fields` 补写 `customfield_17854={"id":"30867"}`，逐单确认结果，同时核验标签、评论和处理人恢复状态。
-6. 用 `bugfix-set-testissue` 回写原修复记录的提测单列；`LAUNCHER-` 自身工单保持留空。记录原内容与历史行必须保留，不得重排或覆盖。
+- 级联字段：`{"id":"<parent>","child":{"id":"<child>"}}`。
+- 多选字段：`[{"id":"<id>"}]`。
+- URL 字段必须是合法 URL；有提测单用提测单 URL，无提测单用 defect 自身 URL。
+- 日期字段使用 `YYYY-MM-DD`。
+- `customfield_23402` Solution 通常限制 255 字符，超长必须先精简并保留真实含义。
+- `VAL Refuse` 为 `YES` 时才填写 `customfield_17137/17138/17139`；为 `NO` 时从载荷中省略。
+- `Sync to Main` (`customfield_17854`) 不在常规 transition screen 时，成功流转后单独写 `{"id":"30867"}` 并读回确认。
+- `Launcher` 标签只能追加，不能覆盖已有标签；标签失败不能被忽略为完整成功。
 
-   ```bash
-   python3 "$JA" bugfix-set-testissue <defectID> <提测单> --cwd "$PROJECT"
-   ```
+### 2.6 Defect_new 新单流程
 
-`--bugfix-test-issue` 与 `--bugfix-commit` 可让走单成功后自动追加记录，已存在的行会跳过，再用 `bugfix-set-testissue` 更新提测单。追加失败仅告警，需单独核验本地记录，不能据此声称完整完成。
+适用于 `Defect_new`，项目可能为 `SOC17MT6878NA`、`SOC17MT6878GL`、`JZXN5PHONE` 等，不能按项目名猜 workflow。
 
-若报字段缺失，以当前流转的实际 `allowedValues` 修正。脚本通过工单 `names` 自动映射字段时可能出错，HTTP 400 报「xxx 的值不能为空」时，应回到 REST 元数据取得准确标识。既有脚本仅对明确返回的 HTTP 400 缺失字段进行自动补齐，最多 25 轮；这不是对网络超时、响应丢失或未知效果的重发授权。调用失败、响应丢失或仅完成部分步骤时记录实际状态，禁止重跑整条流程掩盖 `unknown` 或部分写入。
+1. 读取当前 issue、类型和可用 transition，确认目标为 `READY TO RELEASE`。
+2. 使用 `ready_to_release` 预设，一次性填入完整字段；`Impacts`、Root Cause、Solution、Test Suggestion、Root Cause Detail、URL、版本号和日期等逐单覆盖。
+3. Agent 适配器先核验已有 commit、bugfix 记录和 comment，再执行状态流转；普通缺陷的 `chain` 没有 `--comment` 参数，需在链路完成后由独立 comment 阶段处理；旧 CLI 的 `--comment` 仅是独立 CLI 行为，不代表 Agent 自动路径可跳过 comment 前置条件。
+4. 流转成功后核验状态读回、`Launcher` 标签、`Sync to Main=Yes` 和 assignee 恢复。
+5. 非 Launcher defect 有提测单时，回写原 per-user bugfix 记录；Launcher defect 的提测单列保持空白。
 
-## 命令示例
+`Defect_new -> READY TO RELEASE` 的常用完整字段如下，实际组件、级联子项和 allowedValues 以当前 issue 元数据为准：
+
+| 字段 | fieldId | 规则 |
+|---|---|---|
+| 模块 | `components` | 数组；Launcher/GL/NA 及 Search/HomeSettings 的 id 可能不同，必须查询 allowedValues |
+| Test Suggestion | `customfield_21511` | 取 bugfix 记录的 Test Suggestion |
+| Impacts | `customfield_21510` | 根据分析结果填写 |
+| Root cause | `customfield_12626` | 取 bugfix 记录 Root Cause |
+| Solution | `customfield_23402` | 取真实方案，通常限制 255 字符 |
+| Root Cause Detail | `customfield_15321` | 可复用真实根因详情 |
+| IsREQ Archive | `customfield_11542` | 默认 NO：`{"id":"11799"}` |
+| Common issue | `customfield_20503` | 默认 NO：`{"id":"39105"}` |
+| User Impact | `customfield_27018` | 依实际影响选择 allowedValues |
+| Operators Affected | `customfield_27022` | 数组，默认 All：`[{"id":"56679"}]` |
+| Solution Category | `customfield_19529` | 级联值，默认 SW > SW提交代码；按实际覆盖 |
+| Bug Category | `customfield_11541` | 级联值，不能沿用不匹配项目的示例子项 |
+| 发布路径地址 | `customfield_10838` | 有提测单用提测单 URL，否则用 defect 自身 URL |
+| 自测报告 | `customfield_11107` | 必须是合法 URL |
+| 发布路径版本号 | `customfield_17105` | 提测单号或项目规则允许的占位 |
+| Defect Import Date | `customfield_19408` | `YYYY-MM-DD`，使用走单当天 |
+
+`Sync to Main` (`customfield_17854`) 通常不在 transition screen，流转成功后单独写 `{"id":"30867"}` 并读回确认。`VAL Refuse` 为 `YES` 时才发送 `customfield_17137/17138/17139`；为 `NO` 时必须从载荷中删除这些字段。
+
+### 2.7 普通 Defect 流程
+
+普通缺陷使用 `Opened, Resolve, Verified_SW` 链路，按实际可用 transition 调整状态名。每一步必须使用对应预设和真实字段覆盖：
+
+- `Accept`/`Opened`：使用 `accept` 或实际 workflow 所需字段。
+- `Resolve`：使用 `resolve`，需要 Fix Version、Resolution 或其他字段时通过 `release.fields`/`stepFields` 明确提供。
+- `Verified_SW`：使用 `verified_sw`，一次性带齐 validator 所需字段；Root Cause Detail、Solution、Bug Category 子项和模块必须使用当前 defect 的真实值。
+
+`Verified_SW` 的常用必填字段如下：
+
+| 字段 | fieldId | 规则 |
+|---|---|---|
+| 模块 | `components` | 数组；默认 Launcher，但必须按当前 issue allowedValues 核对 |
+| Regression | `customfield_11530` | 默认 NO：`{"id":"11476"}` |
+| Bug Category | `customfield_11541` | 级联值，常用内部软件问题 > R&D-代码逻辑问题；子项必须按当前元数据核对 |
+| Root Cause Detail | `customfield_15321` | 真实根因详情 |
+| Solution | `customfield_23402` | 真实方案，限 255 字符 |
+| Solution Category | `customfield_19529` | 级联值，默认 SW > SW提交代码 |
+| IsREQ Archive | `customfield_11542` | 默认 NO：`{"id":"11799"}` |
+| User Impact | `customfield_27018` | 依实际影响选择 |
+| Operators Affected | `customfield_27022` | 多选数组，默认 All |
+| Common issue | `customfield_20503` | 默认 NO：`{"id":"39105"}` |
+
+Jira validator 逐项报缺失字段，失败时字段不会持久化；因此必须在同一次 transition 请求中带齐全部必填字段。级联字段使用 `{"id":"<父>","child":{"id":"<子>"}}`，多选字段使用数组。若自动映射的 fieldId 与服务端不符，回到 `transitions?expand=transitions.fields` 或 `editmeta` 获取准确值，不要反复盲撞 400。
+
+普通链路完成后同样核验评论、标签、Sync to Main、assignee 恢复和本地记录回写。不能因为普通缺陷不走 `READY TO RELEASE` 就省略字段或回执核验。
+
+### 2.8 执行、回写与失败恢复
+
+Agent 自动入口：
+
+```bash
+node jira-agent/bin/jira-agent.mjs transition /absolute/run-dir --confirm --test-issue LAUNCHER-456
+```
+
+`transition_adapter.py` 会：
+
+1. 读取 issue 身份、原 assignee、已有 comment 和本地记录，确认它们与 commit/defect 一致。
+2. 根据 issuetype 选择 `READY TO RELEASE` 或 `Opened,Resolve,Verified_SW`。
+3. 在第一次外部写入前解析所有字段并拒绝残留 placeholder。
+4. 为每个 transition、标签、Sync to Main、处理人恢复和本地回写持久化 `release-<commandId>.json` 的 pending/completed/unknown 步骤。
+5. 任一步失败、响应丢失、超时或恢复结果不确定时返回 `unknown`；必须查阅步骤日志和只读对账，禁止整链重跑。
+
+旧 CLI 参考：
 
 ```bash
 python3 "$JA" -u <user> -t <password> \
-  transition SOC17MT6878GL-8002 --to "Ready to Release" \
-  --cwd "$PROJECT" --preset ready_to_release \
-  --field "components=[{\"id\":\"248890\"}]" \
-  --field "customfield_21511=<Test Suggestion>" \
-  --field "customfield_21510=<Impacts>" \
-  --field "customfield_12626=<Root Cause>" \
-  --field "customfield_23402=<Solution，限255字符>" \
-  --field "customfield_15321=<Root Cause Detail>" \
-  --field "customfield_10838=https://jira.tcl.com/browse/<提测单或defect>" \
-  --field "customfield_11107=https://jira.tcl.com/browse/<提测单或defect>" \
-  --field "customfield_17105=<提测单号或占位>" \
-  --field "customfield_19408=<走单当天 YYYY-MM-DD>" \
-  --bugfix-test-issue <提测单> --bugfix-commit <short-hash> \
-  --comment $'[Root Cause]:<根因>\n[Solution]:<方案>\n[Test Suggestion]:<建议>\n[Test Report]:see detail on jira'
+  transition <defectID> --to "Ready to Release" --cwd "$PROJECT" \
+  --preset ready_to_release --field "customfield_23402=<真实方案>" \
+  --bugfix-test-issue <提测单> --bugfix-commit <commit>
 
-# 成功后补写 Sync to Main=Yes
+# 需要时单独核验 Sync to Main
 python3 "$JA" -u <user> -t <password> \
-  update-fields SOC17MT6878GL-8002 --field "customfield_17854={\"id\":\"30867\"}"
+  update-fields <defectID> --field 'customfield_17854={"id":"30867"}'
 ```
 
-字段多、含中文与级联 JSON 时，可用临时 Python 程序构造请求或调用 CLI，避免命令行长度限制与 GBK 乱码，但不能因此绕过授权和宿主协议。中文内容使用 UTF-8 文件，写入后重新读取核验；不要把凭据写入临时资料或日志。
+中文字段或评论使用 UTF-8 文件，写入后重新读取核验；不通过命令行拼接密码或未经核验的中文内容。`submit-resolve` 即使仍保留在旧脚本中，也不属于本技能自动路径。
 
-用户明确要求不填写提测单/提交记录时，不虚构值：URL 字段用缺陷自身 URL 兜底，`customfield_17105` 按既有项目规则使用缺陷工单号占位，本地记录的相应列留空。其他校验或授权条件不能据此省略。
+## 三、脚本参考
 
-## 脚本参考
-
-公共参数 `-u/--user`、`-t/--token`、`--server` 必须放在子命令之前。支持的写操作可在子命令后加 `--dry-run`；`get-issuetype` 与 `bugfix-get` 是读取，不使用该参数。
+公共参数 `-u/--user`、`-t/--token`、`--server` 必须放在子命令之前。支持的旧 CLI 子命令：
 
 | 子命令 | 用途 | 需 Jira 凭据 |
 |---|---|:---:|
 | `transition <id>` | 单步流转，使用预设和显式字段覆盖 | 是 |
 | `chain <id>` | 多步流转，使用 `--steps` 与 `--preset-map` | 是 |
 | `update-fields <ids>` | 补写字段，不流转状态 | 是 |
-| `add-comment <ids>` | 显式添加评论，保留固定 AI 署名 | 是 |
+| `add-comment <ids>` | 显式添加评论和 AI 署名 | 是 |
 | `get-issuetype <id>` | 查询工单类型 | 是 |
-| `bugfix-get <id>` | 读取已有修复记录 | 否 |
-| `bugfix-set-testissue <id> <提测单>` | 回写提测单列 | 否 |
-| `submit-resolve <id>` | 既有组合命令，会提交代码并流转，保留于本包脚本用于兼容，不属于本技能调用范围 | 是 |
+| `bugfix-get <id>` | 读取 per-user 修复记录 | 否 |
+| `bugfix-set-testissue <id> <提测单>` | 回写修复记录的提测单列 | 否 |
+| `submit-resolve <id>` | 历史组合命令，仅兼容保留；本技能不调用 | 是 |
 
-本技能不调用 `submit-resolve`。代码提交由 `git-commit` 独立负责；即使用户在同一请求中同时要求提交与走单，也应先按授权提交代码，再独立核验走单前置条件。提交导致源码身份或验证记录变化时，不能沿用旧验证直接走单。
+代码提交由 `git-commit` 独立负责；记录保存由 `bugfix-record` 负责；评论由 `jira-comment` 负责。即使用户在同一请求中同时要求提交与走单，也必须先完成并核验提交、记录和评论，再重新确认源码/验证身份后走单。记录查询和提测单回写支持 `--cwd <项目根目录>`、`--bugfix-file <明确记录文件>`；显式文件优先于 `--bugfix-user` 和 `remote.sign.username` 推导的 per-user 文件。
 
-修复记录参数沿用原契约：`--cwd` 指目标项目；`--bugfix-file` 显式路径优先级最高；其次是 `--bugfix-user` 或 `remote.sign.username` 对应的用户记录，最后兜底 `doc/bugfix.md`。`--bugfix-test-issue` / `--bugfix-commit` / `--bugfix-description` 分别提供提测单、短提交哈希与问题描述。
+## 四、完成条件
 
-## 完成条件
+只有以下条件全部满足，才能报告“走单完成”：
 
-状态流转成功、`Launcher` 标签已追加、四段式评论已添加（含 `the comment add by ai` 署名）、`Sync to Main=Yes` 已确认、原 `assignee` 已恢复并核验、本地修复记录已按规则回写，缺一项均不得报告走单成功。
+- 目标 issue 身份和 issuetype 已核验。
+- 目标状态已真实读回：`READY TO RELEASE`，或普通缺陷链路的最终 `Verified_SW`。
+- 所有必填字段和 allowedValues 已接受，未残留 placeholder。
+- `Launcher` 标签已读回；已有标签未被覆盖。
+- `Sync to Main=Yes` 已读回确认。
+- 原 assignee 已恢复并读回匹配。
+- 已有 comment 与真实 commit、目标 defect 和 AI 署名匹配。
+- per-user bugfix 记录已读取，非 Launcher 的提测单已按授权回写并核验；Launcher 记录保持提测单列规则。
+- `release.deliveryVerified` 的组织交付前提已明确确认。
 
-分别报告远端流转、评论、字段、标签、处理人恢复与本地记录结果；HTTP 请求失败或没有真实回执时保留失败、部分完成或 `unknown`，不自动重发，也不将建议、预演或模型文字当作完成证据。
+分别报告状态流转、字段、评论、标签、Sync to Main、处理人恢复和本地记录结果。任何失败、部分完成、响应丢失或 `unknown` 都必须保留实际状态，禁止自动重发，不能把 HTTP 204、dry-run、模型文字或本地 commit 当作发布交付完成；缺少任一完成条件时，不得报告走单成功。

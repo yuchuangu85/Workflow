@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { execute, transition } from "../src/workflow.mjs";
+import { execute, repairRun, transition } from "../src/workflow.mjs";
 import { directory, localFile, readJson, runProcess, ticketKey } from "../src/io.mjs";
 import { SkillRunner } from "../src/skills.mjs";
 import { validate, schemas } from "../src/schemas.mjs";
@@ -42,15 +42,24 @@ async function fixture(t, changes = {}) {
       throw new Error(`Unexpected role ${role}`);
     },
   };
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(async () => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }));
   return { root, config, runner, calls, sourceRoot };
+}
+
+// Mirrors the human-confirmed CLI sequence: run (analysis) then repair --confirm.
+async function analyzeAndRepair(f, key = "TEST-7") {
+  let runDir;
+  try {
+    runDir = (await execute(f.config, key, { runner: f.runner })).runDir;
+    return await repairRun(f.config, runDir, { confirmed: true, runner: f.runner });
+  } catch (error) { throw Object.assign(error, { runDir: error.runDir ?? runDir }); }
 }
 
 test("full isolated flow preserves raw logs, applies annotated patch, verifies and defers Jira writes", async t => {
   const f = await fixture(t);
   // A dirty original must remain untouched and is not silently copied into the repair worktree.
   fs.writeFileSync(path.join(f.sourceRoot, "unrelated.txt"), "user work");
-  const state = await execute(f.config, "test-7", { runner: f.runner });
+  const state = await analyzeAndRepair(f, "test-7");
   assert.equal(state.status, "verified_local");
   assert.equal(state.ticketKey, "TEST-7");
   assert.equal(state.verification[0].status, "passed");
@@ -66,13 +75,47 @@ test("full isolated flow preserves raw logs, applies annotated patch, verifies a
   assert.equal(f.calls.filter(role => role === "transition").length, 1);
 });
 
-test("analysis-only creates no worktree and never runs repair/verification/transition", async t => {
+test("run stops after analysis: no worktree, repair, verification or transition until a human confirms", async t => {
   const f = await fixture(t);
-  const state = await execute(f.config, "TEST-7", { runner: f.runner, repair: false });
+  const state = await execute(f.config, "TEST-7", { runner: f.runner });
   assert.equal(state.status, "analyzed");
+  assert.equal(state.stage, "await_repair_confirm");
   assert.ok(!state.source);
   assert.ok(!f.calls.includes("repair"));
   assert.ok(!fs.existsSync(f.config.worktreeRoot));
+  assert.match(fs.readFileSync(path.join(state.runDir, "report.md"), "utf8"), /待人工确认[\s\S]*repair <runDir> --confirm/);
+});
+
+test("repair refuses without --confirm and does not touch source", async t => {
+  const f = await fixture(t);
+  const state = await execute(f.config, "TEST-7", { runner: f.runner });
+  await assert.rejects(repairRun(f.config, state.runDir, { runner: f.runner }), /人工确认/);
+  assert.ok(!f.calls.includes("repair"));
+  assert.ok(!fs.existsSync(f.config.worktreeRoot));
+  assert.equal(readJson(path.join(state.runDir, "state.json")).status, "analyzed");
+});
+
+test("confirmed repair verifies but stops before commit, and cannot be repeated on the same run", async t => {
+  const f = await fixture(t);
+  const state = await analyzeAndRepair(f);
+  assert.equal(state.status, "verified_local");
+  assert.equal(state.stage, "await_commit_confirm");
+  assert.ok(state.repairConfirmedAt);
+  assert.ok(!f.calls.some(role => ["commit", "record", "comment", "transition"].includes(role)));
+  assert.equal((await runProcess("git", ["rev-parse", "HEAD"], { cwd: state.source.worktree })).stdout.trim(), state.source.baseCommit);
+  await assert.rejects(repairRun(f.config, state.runDir, { confirmed: true, runner: f.runner }), /仅分析完成且尚未修改/);
+  assert.equal(f.calls.filter(role => role === "repair").length, 1);
+});
+
+test("repair uses the analyzed revision even if the source branch moved after analysis", async t => {
+  const f = await fixture(t);
+  const analyzed = await execute(f.config, "TEST-7", { runner: f.runner });
+  fs.writeFileSync(path.join(f.sourceRoot, "later.txt"), "later");
+  await runProcess("git", ["add", "later.txt"], { cwd: f.sourceRoot });
+  await runProcess("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "later"], { cwd: f.sourceRoot });
+  const state = await repairRun(f.config, analyzed.runDir, { confirmed: true, runner: f.runner });
+  assert.equal(state.source.baseCommit, analyzed.analysisSource.baseCommit);
+  assert.ok(!fs.existsSync(path.join(state.source.worktree, "later.txt")));
 });
 
 test("invented log quote blocks before repair", async t => {
@@ -94,7 +137,7 @@ test("failed real verification prevents bugfix and transition", async t => {
   const f = await fixture(t);
   f.config.verification[0].args = ["-e", "process.exit(7)"];
   let runDir;
-  await assert.rejects(execute(f.config, "TEST-7", { runner: f.runner }), error => { runDir = error.runDir; return /exit=7/.test(error.message); });
+  await assert.rejects(analyzeAndRepair(f), error => { runDir = error.runDir; return /exit=7/.test(error.message); });
   assert.equal(readJson(path.join(runDir, "state.json")).verification[0].status, "failed");
   assert.ok(!f.calls.includes("bugfix"));
   await assert.rejects(transition(f.config, runDir, { confirmed: true, runner: f.runner }), /仅本地验证/);
@@ -102,7 +145,7 @@ test("failed real verification prevents bugfix and transition", async t => {
 
 test("post-verification source changes block delayed transition", async t => {
   const f = await fixture(t);
-  const state = await execute(f.config, "TEST-7", { runner: f.runner });
+  const state = await analyzeAndRepair(f);
   fs.writeFileSync(path.join(state.source.worktree, "extra.mjs"), "// unverified new file\n");
   await assert.rejects(transition(f.config, state.runDir, { confirmed: true, runner: f.runner }), /源码已变化/);
   assert.ok(!f.calls.includes("transition"));
@@ -110,7 +153,7 @@ test("post-verification source changes block delayed transition", async t => {
 
 test("lost Jira response persists unknown and cannot automatically replay", async t => {
   const f = await fixture(t, { transition: async () => { throw new Error("connection lost after send"); } });
-  const state = await execute(f.config, "TEST-7", { runner: f.runner });
+  const state = await analyzeAndRepair(f);
   await assert.rejects(transition(f.config, state.runDir, { confirmed: true, runner: f.runner }), /connection lost/);
   assert.equal(readJson(path.join(state.runDir, "state.json")).transition.status, "unknown");
   await assert.rejects(transition(f.config, state.runDir, { confirmed: true, runner: f.runner }), /已有记录/);
@@ -122,8 +165,9 @@ test("rejects unsafe keys, traversal, symlinks and malformed structured fields",
   assert.throws(() => ticketKey("../../x"));
   assert.throws(() => ticketKey("TEST-0"));
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "jira-path-")));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.symlinkSync(root, path.join(root, "link"));
+  t.after(async () => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }));
+  try { fs.symlinkSync(root, path.join(root, "link")); }
+  catch (error) { if (error.code === "EPERM") { t.skip("Windows account lacks symlink privilege"); return; } throw error; }
   assert.throws(() => directory(path.join(root, "link")));
   assert.throws(() => localFile(root, "../outside"));
   assert.throws(() => validate({ summary: "fake" }, schemas.crash));
@@ -162,7 +206,7 @@ test("bounded process runner enforces timeout and cancellation without shell int
 test("timeout settles descendants even when their direct parent has already exited", { skip: process.platform === "win32" }, async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "jira-process-tree-")));
   const pidfile = path.join(root, "pid");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(async () => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }));
   const grandchild = `require('node:fs').writeFileSync(${JSON.stringify(pidfile)}, String(process.pid)); process.on('SIGTERM',()=>{});setInterval(()=>{},1000);`;
   const parent = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{stdio:'ignore'});setInterval(()=>{},1000);`;
   let pid;
@@ -176,7 +220,7 @@ test("timeout settles descendants even when their direct parent has already exit
 
 test("prompt-only transition cannot masquerade as a real Jira executor", async t => {
   const f = await fixture(t);
-  const state = await execute(f.config, "TEST-7", { runner: f.runner });
+  const state = await analyzeAndRepair(f);
   f.config.skills.transition = { path: "pretend-transition.md" };
   await assert.rejects(transition(f.config, state.runDir, { confirmed: true, runner: f.runner }), /command 类型真实/);
   assert.ok(!f.calls.includes("transition"));
@@ -189,10 +233,16 @@ test("real CLI child-process Skill adapters complete the fixture without Electro
   const filename = path.join(f.root, "config.json");
   fs.writeFileSync(filename, JSON.stringify(f.config));
   const cli = fileURLToPath(new URL("../bin/jira-agent.mjs", import.meta.url));
-  const processResult = await runProcess(process.execPath, [cli, "run", "CLI-23", "--config", filename], { timeoutMs: 30_000 });
-  const result = JSON.parse(processResult.stdout);
+  const analyzed = JSON.parse((await runProcess(process.execPath, [cli, "run", "CLI-23", "--config", filename], { timeoutMs: 90_000 })).stdout);
+  assert.equal(analyzed.status, "analyzed");
+  assert.match(analyzed.next, /repair .* --confirm/);
+  await assert.rejects(runProcess(process.execPath, [cli, "repair", analyzed.runDir, "--config", filename], { timeoutMs: 90_000 }), /exit=1/);
+  assert.equal(readJson(path.join(analyzed.runDir, "state.json")).status, "analyzed");
+  const result = JSON.parse((await runProcess(process.execPath, [cli, "repair", analyzed.runDir, "--confirm", "--config", filename], { timeoutMs: 90_000 })).stdout);
   assert.equal(result.status, "verified_local");
+  assert.match(result.next, /commit .* --confirm/);
   assert.ok(fs.existsSync(result.report));
+  assert.ok(fs.existsSync(result.patch));
   const recorded = readJson(path.join(result.runDir, "state.json"));
   assert.equal(recorded.verification[0].status, "passed");
   assert.equal(fs.readdirSync(path.join(result.runDir, "stages")).length, 6);
@@ -227,7 +277,7 @@ test("two APK builds use separate mapping identities and derived logs before spe
       return { scenario: { timeline: [{ event: "Crash", evidenceRefs: [ref] }], preconditions: [], steps: ["Reopen"], expected: "Open", actual: "Crash" }, reproduction: { status: "observed", model: "Fixture", steps: [], testPlan: [], limitations: [] } };
     },
   });
-  const state = await execute(f.config, "TEST-7", { repair: false, runner: f.runner });
+  const state = await execute(f.config, "TEST-7", { runner: f.runner });
   assert.equal(f.calls.filter(role => role === "mapping").length, 2);
   assert.equal(f.calls.filter(role => role === "decode").length, 2);
   assert.equal(state.artifacts.filter(file => file.kind === "mapping").length, 2);
@@ -245,7 +295,7 @@ test("video with no real frames is blocked rather than fabricating visual analys
     inspect: async input => ({ builds: [], categories: [], videoPaths: input.artifacts.map(file => file.path) }),
     video: async () => ({ summary: "I watched it", hypotheses: [], videoEvidence: [], limitations: ["Actually cannot read a movie"] }),
   });
-  await assert.rejects(execute(f.config, "TEST-7", { repair: false, runner: f.runner }), /视频未生成可核验帧/);
+  await assert.rejects(execute(f.config, "TEST-7", { runner: f.runner }), /视频未生成可核验帧/);
 });
 
 test("doctor exposes missing source, verification and conditional integrations without credentials", async t => {
@@ -293,7 +343,7 @@ for (const [name, method, invalidOutput, invalidLines, expected] of [
       return { logs: [{ path: file, originalPath: original, method, lineMap: [{ decodedStart: 1, decodedEnd: invalidLines ? 1000 : 3, originalStart: 1, originalEnd: 3 }] }] };
     },
   });
-  await assert.rejects(execute(f.config, "TEST-7", { repair: false, runner: f.runner }), expected);
+  await assert.rejects(execute(f.config, "TEST-7", { runner: f.runner }), expected);
   assert.ok(!f.calls.includes("crash"));
 });
 

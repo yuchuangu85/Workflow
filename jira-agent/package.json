@@ -6,8 +6,8 @@
   "engines": { "node": ">=22.5" },
   "bin": { "jira-fix-agent": "bin/jira-agent.mjs" },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node test/run.mjs",
     "lint": "eslint bin src skills test",
-    "check": "node --check bin/jira-agent.mjs && node --test test/*.test.mjs"
+    "check": "node --check bin/jira-agent.mjs && node test/run.mjs"
   }
 }

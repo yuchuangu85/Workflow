@@ -1,8 +1,12 @@
 {
   "schemaVersion": 1,
-  "downloadRoot": "download",
+  "downloadRoot": null,
   "worktreeRoot": ".worktrees",
   "sourceRoot": null,
+  "pythonCommand": "python",
+  "commentServer": "https://jira.tcl.com",
+  "proguard": { "manifest": null, "allowedHosts": [] },
+  "release": { "deliveryVerified": false, "fields": {} },
   "claudeCommand": "claude",
   "videoPreprocessing": { "ffmpeg": "ffmpeg", "intervalSeconds": 5, "maxFrames": 24 },
   "limits": {
@@ -12,18 +16,24 @@
   },
   "skills": {
     "download": {
-      "path": "skills/jira-download/SKILL.md",
-      "command": "node",
-      "args": ["{agentRoot}/skills/jira-download/download.mjs"]
+      "path": "skills/jira-log-downloader/SKILL.md",
+      "command": "python",
+      "args": ["-B", "{agentRoot}/skills/jira-log-downloader/scripts/jira_log_downloader.py"]
     },
     "inspect": { "path": "prompts/inspect.md" },
-    "crash": { "path": "prompts/crash.md" },
+    "mapping": { "command": "python", "args": ["-B", "{agentRoot}/skills/proguard/mapping_adapter.py"] },
+    "decode": { "command": "python", "args": ["-B", "{agentRoot}/skills/proguard/decode_adapter.py"] },
+    "crash": { "path": "skills/jira-crash/SKILL.md" },
     "anr": { "path": "prompts/anr.md" },
     "general": { "path": "prompts/general.md" },
     "video": { "path": "prompts/video.md" },
     "reconstruct": { "path": "prompts/reconstruct.md" },
-    "repair": { "path": "prompts/repair.md" },
-    "bugfix": { "path": "prompts/bugfix.md" }
+    "repair": { "path": "prompts/repair.md", "instructions": ["skills/jira-bugfix/SKILL.md"] },
+    "bugfix": { "path": "prompts/bugfix.md" },
+    "commit": { "command": "python", "args": ["-B", "{agentRoot}/skills/git-commit/scripts/commit.py"] },
+    "record": { "command": "python", "args": ["-B", "{agentRoot}/skills/bugfix-record/scripts/adapter.py"] },
+    "comment": { "path": "skills/jira-comment/SKILL.md", "command": "python", "args": ["-B", "{agentRoot}/skills/jira-bugfix/scripts/comment_adapter.py"] },
+    "transition": { "command": "python", "args": ["-B", "{agentRoot}/skills/jira-ready-to-release/scripts/transition_adapter.py"] }
   },
   "verification": []
 }

@@ -12,15 +12,18 @@ const bugfixPath = "skills/jira-bugfix/SKILL.md";
 const releasePath = "skills/jira-ready-to-release/SKILL.md";
 const commitPath = "skills/git-commit/SKILL.md";
 const downloadPath = "skills/jira-download/SKILL.md";
-const pythonDownloadReference = "skills/jira-download/references/python-downloader.md";
 const proguardPath = "skills/proguard/SKILL.md";
 const recordPath = "skills/bugfix-record/SKILL.md";
+const commentPath = "skills/jira-comment/SKILL.md";
+const nonProjectCommentTemplatePath = "skills/jira-comment/templates/jira-comment-non-project.txt";
+const legacyCommentSkillName = ["jira", "update"].join("-");
+const legacyCommentSkillPath = path.join("skills", legacyCommentSkillName);
 
 test("bugfix keeps repair and explicit comments but routes Jira transitions to the release skill", () => {
   const instructions = read(bugfixPath);
   assert.match(instructions, /^name: bugfix$/m);
   assert.match(instructions, /jira-ready-to-release/);
-  assert.match(instructions, /步骤 7：添加评论/);
+  assert.match(instructions, /jira-comment/);
   assert.doesNotMatch(instructions, /# 二、走单流程|## 处理人保护规则|--preset ready_to_release/);
   assert.match(instructions, /bugfix-record/);
   assert.doesNotMatch(instructions, /doc\/bugfix\/bugfix_|append_to_bugfix_md|用户修复记录文件规则|追加用户修复记录|bugfix-get/);
@@ -103,10 +106,28 @@ test("Agent documentation and the material-only stage name the independent relea
   assert.match(read("prompts/bugfix.md"), /只准备资料/);
 });
 
-test("default configuration does not turn the release instructions into a write executor", () => {
+test("Agent Step 9 defines one-confirm automatic commit, record and comment gates", () => {
+  const instructions = read("AGENT.md");
+  assert.match(instructions, /一次确认即授权第 9 步完整自动链路/);
+  assert.match(instructions, /自动调用 \[bugfix-record\]/);
+  assert.match(instructions, /自动调用 \[jira-comment\]/);
+  assert.match(instructions, /不得跳过 commit 直接写记录或评论/);
+  assert.match(instructions, /unknown.*状态/s);
+  assert.match(instructions, /不能重复写入/);
+  assert.match(instructions, /第 9 步不执行 transition/);
+});
+
+test("default configuration binds a real release executor but does not invoke it during run", () => {
   const config = JSON.parse(read("config.example.json"));
   assert.equal(config.skills.bugfix.path, "prompts/bugfix.md");
-  assert.equal(config.skills.transition, undefined);
+  assert.equal(config.skills.transition.command, "python");
+  assert.ok(config.skills.transition.args.at(-1).endsWith("jira-ready-to-release/scripts/transition_adapter.py"));
+  for (const role of ["download", "commit", "record", "comment", "transition", "mapping", "decode"]) {
+    assert.equal(config.skills[role].command, "python", `${role} adapter must be a Python script`);
+    assert.ok(config.skills[role].args.at(-1).endsWith(".py"), `${role} adapter must be a Python script`);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(agentRoot, "skills"), { recursive: true }).filter(name => String(name).endsWith(".mjs")), [], "skills must not ship Node scripts");
+  assert.equal(config.release.deliveryVerified, false);
 });
 
 test("a release instruction without a real command is rejected by the transition configuration", () => {
@@ -146,7 +167,7 @@ test("generic commit template does not carry Jira placeholders or ticket-closing
 });
 
 test("Agent and related skills route code commits to git-commit with no stale name or link", () => {
-  const files = ["AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md", "prompts/bugfix.md", bugfixPath, releasePath, "skills/jira-update/SKILL.md", "skills/jira-update/references/shared-inputs.md", commitPath, "skills/git-commit/references/commit-scope.md"];
+  const files = ["AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md", "prompts/bugfix.md", bugfixPath, releasePath, commentPath, "skills/jira-comment/references/shared-inputs.md", commitPath, "skills/git-commit/references/commit-scope.md"];
   for (const relative of files) {
     const instructions = read(relative);
     assert.ok(instructions.includes("git-commit"), `${relative} must describe code-only commit routing`);
@@ -158,41 +179,48 @@ test("Agent and related skills route code commits to git-commit with no stale na
       assert.ok(fs.existsSync(file), `${relative} references a missing file: ${target}`);
     }
   }
-  assert.doesNotMatch(read("skills/jira-update/references/shared-inputs.md"), /两个技能.*必须复用/);
+  assert.match(read(commentPath), /^name: jira-comment$/m);
+  assert.match(read(commentPath), /git-commit.*bugfix-record.*comment adapter/s);
+  assert.match(read(commentPath), /jira-comment-non-project\.txt/);
+  assert.ok(fs.statSync(path.join(agentRoot, nonProjectCommentTemplatePath)).isFile());
+  assert.match(read(commentPath), /无法确定|是该项目导致|不是该项目问题/);
+  assert.match(read(commentPath), /ROOT_CAUSE|ANALYSIS_RESULT|WETHER_NEED_HELP/);
+  assert.match(read("skills/jira-comment/templates/jira-comment.txt"), /\{\{TEST_SUGGESTION\}\}/);
+  assert.match(read("skills/jira-comment/templates/jira-comment.txt"), /\{\{TEST_REPORT\}\}/);
+  assert.match(read(nonProjectCommentTemplatePath), /\[Analysis Result\]:/);
+  assert.match(read(nonProjectCommentTemplatePath), /\{\{ANALYSIS_RESULT\}\}/);
+  assert.match(read(nonProjectCommentTemplatePath), /\[Need Help\]:/);
+  assert.match(read(nonProjectCommentTemplatePath), /\{\{WETHER_NEED_HELP\}\}/);
+  assert.match(read("skills/jira-comment/references/shared-inputs.md"), /jira-comment/);
+  assert.doesNotMatch(read("skills/jira-comment/references/shared-inputs.md"), /两个技能.*必须复用/);
+  assert.equal(fs.existsSync(path.join(agentRoot, legacyCommentSkillPath)), false);
+  assert.doesNotMatch(files.map(relative => read(relative)).join("\n"), new RegExp(legacyCommentSkillName));
+  const config = JSON.parse(read("config.example.json"));
+  assert.equal(config.skills.comment.path, commentPath);
   assert.match(read(releasePath), /不调用.*submit-resolve/);
 });
 
-test("Jira log and video downloads use one canonical skill without changing the default adapter", () => {
-  assert.equal(fs.existsSync(path.join(agentRoot, "skills/jira-log-downloader/SKILL.md")), false);
+test("the canonical download skill uses only the bounded Python adapter", () => {
   const instructions = read(downloadPath);
-  assert.match(instructions, /^name: jira-download$/m);
-  assert.match(instructions, /日志/);
-  assert.match(instructions, /视频/);
-  for (const relative of ["download.mjs", "scripts/jira_log_downloader.py", "scripts/log_filter.py", "scripts/log_filter.bat", "references/python-downloader.md"]) {
-    assert.ok(fs.statSync(path.join(agentRoot, "skills/jira-download", relative)).isFile(), `merged resource must exist: ${relative}`);
-  }
+  assert.match(instructions, /scripts\/download\.py/);
+  assert.doesNotMatch(instructions, /jira_log_downloader|python-downloader|download\.mjs/);
   const config = JSON.parse(read("config.example.json"));
   assert.deepEqual(config.skills.download, {
     path: downloadPath,
-    command: "node",
-    args: ["{agentRoot}/skills/jira-download/download.mjs"],
+    command: "python",
+    args: ["-B", "{agentRoot}/skills/jira-download/scripts/download.py"],
   });
 });
 
-test("optional Python downloads do not replace the bounded JSON adapter or raw evidence", () => {
+test("the canonical download skill documents the JSON adapter boundary", () => {
   const instructions = read(downloadPath);
-  const reference = read(pythonDownloadReference);
-  for (const required of ["download.mjs", "unavailable", "同源", "原始", "不会自动回退"]) {
-    assert.ok(instructions.includes(required), `default download boundary must include ${required}`);
+  for (const required of ["scripts/download.py", "unavailable", "同源", "原始", "不使用其他下载实现"]) {
+    assert.ok(instructions.includes(required), `download boundary must include ${required}`);
   }
-  for (const required of ["Python CLI", "--list-only", "--verify-ssl", "--yes", "非交互", "派生", "不是", "JSON"]) {
-    assert.ok(reference.includes(required), `legacy downloader reference must include ${required}`);
-  }
-  assert.doesNotMatch(reference, /^name: jira-log-downloader$/m);
 });
 
 test("Agent download instructions and all merged resource links use the canonical package", () => {
-  for (const relative of ["AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md", downloadPath, pythonDownloadReference]) {
+  for (const relative of ["AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md", downloadPath]) {
     const instructions = read(relative);
     assert.ok(instructions.includes("jira-download"), `${relative} must describe the canonical downloader`);
     assert.ok(!instructions.includes("skills/jira-log-downloader/"), `${relative} must not use the removed resource directory`);
@@ -233,6 +261,6 @@ test("Agent routes ProGuard to the flat skill without changing mapping and decod
     }
   }
   const config = JSON.parse(read("config.example.json"));
-  assert.equal(config.skills.mapping, undefined);
-  assert.equal(config.skills.decode, undefined);
+  assert.equal(config.skills.mapping.command, "python");
+  assert.equal(config.skills.decode.command, "python");
 });

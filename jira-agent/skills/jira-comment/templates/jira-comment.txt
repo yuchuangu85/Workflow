@@ -9,9 +9,9 @@
 
 
 [Test Suggestion]:
-按照 defect 步骤测试
+{{TEST_SUGGESTION}}
 
 
 
 [Test Report]:
-本地测试ok
+{{TEST_REPORT}}

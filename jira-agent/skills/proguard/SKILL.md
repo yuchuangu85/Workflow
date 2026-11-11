@@ -79,6 +79,10 @@ python3 jira-agent/skills/proguard/deobfuscate.py \
   - 异常消息行只反混淆「带包名的完整混淆类名」，不动 `null`/`on`/`invoke` 等普通词。
   - 为节省内存，只对日志中出现的候选混淆类建立成员索引（类名映射仍全量）。
 
+## 自动宿主适配器
+
+新增 `mapping_adapter.py` / `decode_adapter.py` 实现 stdin/stdout 单 JSON。mapping 使用明确配置的构建清单（四字段精确身份、SHA-256、真实 provenance、path 或白名单 HTTPS URL），不自动挑最新。decode 复用 R8Retracer，逐行保留内联展开来源，只写派生文件。默认 TLS 校验、映射凭据独立 MAPPING_TOKEN、不转发 Jira 密码；来源不足会阻塞。此适配器不执行真正解密或 native 符号化。
+
 ## Agent 接入边界
 
 - 当前脚本是位置参数 Python CLI，不是 `jira-agent.skill.v1` 单 JSON 适配器；不能直接替代 `mapping` 或 `decode` 阶段，也不因移动目录自动获得执行权限。

@@ -15,19 +15,23 @@ export async function countLines(file) {
 async function* boundedLines(file) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let pending = "";
-  for await (const chunk of fs.createReadStream(file)) {
-    pending += decoder.decode(chunk, { stream: true });
-    let end;
-    while ((end = pending.indexOf("\n")) >= 0) {
-      const line = pending.slice(0, end).replace(/\r$/, "");
-      requireValue(Buffer.byteLength(line) <= 64 * 1024, "日志单行超过引用预算，需要 Skill 预处理");
-      yield line;
-      pending = pending.slice(end + 1);
+  const input = fs.createReadStream(file);
+  const closed = new Promise(resolve => input.once("close", resolve));
+  try {
+    for await (const chunk of input) {
+      pending += decoder.decode(chunk, { stream: true });
+      let end;
+      while ((end = pending.indexOf("\n")) >= 0) {
+        const line = pending.slice(0, end).replace(/\r$/, "");
+        requireValue(Buffer.byteLength(line) <= 64 * 1024, "日志单行超过引用预算，需要 Skill 预处理");
+        yield line;
+        pending = pending.slice(end + 1);
+      }
+      requireValue(Buffer.byteLength(pending) <= 64 * 1024, "日志单行超过引用预算，需要 Skill 预处理");
     }
-    requireValue(Buffer.byteLength(pending) <= 64 * 1024, "日志单行超过引用预算，需要 Skill 预处理");
-  }
-  pending += decoder.decode();
-  if (pending) yield pending.replace(/\r$/, "");
+    pending += decoder.decode();
+    if (pending) yield pending.replace(/\r$/, "");
+  } finally { input.destroy(); await closed; }
 }
 
 export async function registerFiles(runDir, files, limits, kind) {
@@ -43,7 +47,7 @@ export async function registerFiles(runDir, files, limits, kind) {
     total += size;
     requireValue(size > 0 && size <= limits.maxFileBytes && total <= limits.maxTotalBytes, "证据为空或超过大小限额");
     const fileKind = kind ?? entry.kind;
-    requireValue(["log", "video", "mapping", "frame"].includes(fileKind), "非预期证据类型");
+    requireValue(["log", "video", "mapping", "frame", "archive"].includes(fileKind), "非预期证据类型");
     result.push({ ...entry, path: file, kind: fileKind, bytes: size, sha256: await fileHash(file) });
   }
   return result;
@@ -75,12 +79,12 @@ export async function validateInspection(result, artifacts) {
   for (const build of result.builds) {
     requireValue(build.id && !ids.has(build.id), "APK build id 重复或缺失");
     ids.add(build.id);
-    requireValue(build.packageName && (build.versionCode || build.versionName) && build.evidence.length > 0, "APK 身份/版本缺少可核验日志依据，不能猜测 mapping");
+    requireValue(build.logPaths.length > 0, "APK build 没有对应日志");
     for (const item of build.evidence) {
       requireValue(build.logPaths.includes(item.path), "APK 版本引用必须属于本 build 的日志，不能交叉引用其他版本");
       await excerpt(item, artifacts);
     }
-    requireValue(build.logPaths.every(file => build.evidence.some(item => item.path === file)), "每个日志都需要自身的版本依据，不能借用另一份日志身份");
+    if (build.mappingRequired) requireValue(build.logPaths.every(file => build.evidence.some(item => item.path === file)), "每个日志都需要自身的版本依据，不能借用另一份日志身份");
     const quotes = build.evidence.map(item => item.quote).join("\n");
     for (const field of ["packageName", "versionName", "versionCode", "buildId"]) {
       requireValue(!build[field] || quotes.includes(build[field]), `APK ${field} 未出现在引用证据中`);
@@ -90,6 +94,7 @@ export async function validateInspection(result, artifacts) {
       for (const field of ["packageName", "versionName", "versionCode", "buildId"]) requireValue(!build[field] || ownQuotes.includes(build[field]), `日志自身的 APK ${field} 证据不匹配`);
     }
     requireValue(build.logPaths.length > 0, "APK build 没有对应日志");
+    if (build.mappingRequired) requireValue(build.packageName && build.versionName && build.versionCode && build.buildId, "需要 mapping 的构建缺少精确身份");
     for (const file of build.logPaths) {
       requireValue(artifacts.some(item => item.path === file && item.kind === "log") && !assigned.has(file), "日志必须明确且唯一地归属一个 APK build");
       assigned.add(file);
@@ -145,6 +150,10 @@ export function reportMarkdown(state) {
   }
   lines.push("", "## 场景与复现模型", JSON.stringify(state.reconstruction ?? {}, null, 2), "", "## 源码修改与原因注释", state.repair?.summary ?? "未修改", ...(state.repair?.comments ?? []), "", "## 实际验证命令");
   for (const check of state.verification ?? []) lines.push(`- ${check.command} ${check.args.join(" ")}：${check.status}；stdout SHA-256 ${check.stdoutSha256 ?? "不可用"}`);
-  lines.push("", "## Bugfix 资料（未 commit / push）", JSON.stringify(state.bugfix ?? {}, null, 2), "", "## 验收边界", "本地命令通过不等于真实设备复现、修复 APK 验收或 Jira 走单完成。视频帧与时间戳由可信 Skill 产生；宿主检查文件与引用，不独立证明视频语义或因果关系。", "");
+  lines.push("", "## Bugfix 资料", JSON.stringify(state.bugfix ?? {}, null, 2));
+  if (state.actions) lines.push("", "## 提交、记录与评论", JSON.stringify(state.actions, null, 2));
+  const pending = { analyzed: "请确认上述原因分析。确认修改后执行 `repair <runDir> --confirm`；本步骤未修改源码。", verified_local: "请检查 fix.patch 与 worktree 中的修改。确认提交后执行 `commit <runDir> --confirm`；本步骤未提交代码。", completed_local: "本地提交、记录与评论已完成。走单需单独执行 `transition <runDir> --confirm`。" }[state.status];
+  if (pending) lines.push("", "## 待人工确认", pending);
+  lines.push("", "## 验收边界", "本地命令通过不等于真实设备复现、修复 APK 验收或 Jira 状态流转完成。视频帧与时间戳由可信 Skill 产生；宿主检查文件与引用，不独立证明视频语义或因果关系。", "");
   return lines.join("\n");
 }

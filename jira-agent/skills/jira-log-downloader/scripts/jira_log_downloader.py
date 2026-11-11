@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import http.client
 import json
 import os
 import re
@@ -29,6 +31,7 @@ import ssl
 import sys
 import time
 import tarfile
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,14 +44,6 @@ try:
 except ImportError:  # pragma: no cover
     py7zr = None  # type: ignore
     _HAS_PY7ZR = False
-
-
-# Windows 控制台默认 GBK，中文提示与文件名会乱码；强制 UTF-8 输出。
-for _stream in (sys.stdout, sys.stderr):
-    try:
-        _stream.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # pragma: no cover
-        pass
 
 
 # =============================================================================
@@ -135,23 +130,11 @@ def load_properties(path: str) -> Dict[str, str]:
     return props
 
 
-def load_credentials(*start_dirs: str) -> Tuple[str, str]:
-    """从 local.properties 读取 Jira 凭证，返回 (username, password)。
-
-    依次用每个 start_dir 向上查找，取第一个命中的 local.properties。
-    典型用法是先传 cwd（项目目录）再传脚本所在目录，使脚本装在仓库外也能工作。
-    """
-    lp = None
-    for d in start_dirs:
-        if not d:
-            continue
-        lp = find_local_properties(d)
-        if lp:
-            break
+def load_credentials(start_dir: str) -> Tuple[str, str]:
+    """从 local.properties 读取 Jira 凭证，返回 (username, password)。"""
+    lp = find_local_properties(start_dir)
     if not lp:
-        raise RuntimeError(
-            "未找到 local.properties（请在项目目录下运行，或用 -u/-t 显式传入凭证）"
-        )
+        raise RuntimeError("未找到 local.properties，请用 -u/-t 显式传入凭证")
     props = load_properties(lp)
     username = props.get("remote.sign.username", "").strip()
     password = props.get("remote.sign.password", "")
@@ -353,13 +336,61 @@ def url_to_filename(url: str) -> str:
 # pan.tcl.com（T盘 / gc_teamwork）网盘分享链接解析
 # =============================================================================
 
-_PAN_SHARE_HOSTS = ("pan.tcl.com",)
+_PAN_BASE = "https://pan.tcl.com"
+_PAN_PAGE_SIZE = 100
+_PAN_MAX_ITEMS = 100_000
 
 
 def is_pan_share_url(url: str) -> bool:
-    """判断是否为 pan.tcl.com 网盘分享短链（形如 https://pan.tcl.com/s/<hash>）。"""
-    host = urllib.parse.urlparse(url).netloc.lower()
-    return any(h in host for h in _PAN_SHARE_HOSTS)
+    """Recognize the exact Pan host, including the browser share-page URL."""
+    return urllib.parse.urlparse(url).hostname == "pan.tcl.com"
+
+
+def _pan_validate_url(url: str) -> None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid Pan URL") from None
+    if (parsed.scheme != "https" or parsed.hostname != "pan.tcl.com"
+            or port not in (None, 443) or parsed.username or parsed.password
+            or parsed.fragment):
+        raise ValueError("Expected an HTTPS pan.tcl.com URL")
+
+
+def _pan_share_id(url: str) -> str:
+    _pan_validate_url(url)
+    parsed = urllib.parse.urlsplit(url)
+    match = re.fullmatch(r"/s/([A-Za-z0-9_-]+)/?", parsed.path)
+    if match:
+        return match.group(1)
+    hashes = urllib.parse.parse_qs(parsed.query).get("hash", [])
+    if (parsed.path == "/web/share.html" and len(hashes) == 1
+            and re.fullmatch(r"[A-Za-z0-9_-]+", hashes[0])):
+        return hashes[0]
+    raise ValueError("Expected /s/<share-id> or /web/share.html?hash=<share-id>")
+
+
+class _PanNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _pan_open(url: str, method: str = "GET", payload=None, referer: str = ""):
+    _pan_validate_url(url)
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json",
+               "X-Requested-With": "XMLHttpRequest"}
+    if referer:
+        headers["Referer"] = referer
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    opener = urllib.request.build_opener(
+        _PanNoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context())
+    )
+    return opener.open(request, timeout=120)
 
 
 def _pan_request_json(
@@ -367,81 +398,211 @@ def _pan_request_json(
     referer: str = "",
 ) -> Tuple[int, Any]:
     """向 pan.tcl.com 后端发送 JSON 请求，返回 (status, parsed_json)。"""
-    ctx = ssl._create_unverified_context()
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "X-Requested-With": "XMLHttpRequest",
-        "Accept": "application/json",
-    }
-    if referer:
-        headers["Referer"] = referer
-    data = None
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        resp = urllib.request.urlopen(req, context=ctx)
-        body = resp.read()
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode("utf-8", "replace") or "{}")
-    return resp.status, json.loads(body.decode("utf-8", "replace"))
+        with _pan_open(url, method, payload, referer) as response:
+            body = response.read(8 * 1024 * 1024 + 1)
+            if len(body) > 8 * 1024 * 1024:
+                raise ValueError("Pan API response exceeds 8 MiB")
+            try:
+                return response.status, json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                raise ValueError("Invalid Pan JSON response") from None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code, {"stat": f"HTTP_{exc.code}"}
+
+
+def _pan_api(share_id: str, endpoint: str, **params) -> Dict[str, Any]:
+    params = {"shareId": share_id, "password": "", **params}
+    referer = f"{_PAN_BASE}/web/share.html?hash={share_id}"
+    url = f"{_PAN_BASE}/s/api/{endpoint}"
+    if endpoint == "shareDownloadRequest":
+        status, result = _pan_request_json(url, "POST", params, referer)
+    else:
+        status, result = _pan_request_json(
+            url + "?" + urllib.parse.urlencode(params), referer=referer
+        )
+    if status != 200 or not isinstance(result, dict) or result.get("stat") != "OK":
+        stat = str(result.get("stat", "invalid")) if isinstance(result, dict) else "invalid"
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,100}", stat):
+            stat = "invalid"
+        raise ValueError(f"{endpoint} failed: HTTP {status}, {stat}")
+    return result
+
+
+def _pan_name(name: str) -> str:
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith((" ", "."))
+            or re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", name, re.IGNORECASE)):
+        raise ValueError("Unsafe Pan filename")
+    return name
+
+
+def _list_pan_share(share_url: str) -> Tuple[str, List[Dict[str, Any]]]:
+    share_id = _pan_share_id(share_url)
+    share = _pan_api(share_id, "shareGetInfo").get("share") or {}
+    if not isinstance(share, dict) or not isinstance(share.get("auth") or {}, dict):
+        raise ValueError("Invalid Pan share metadata")
+    if (share.get("auth") or {}).get("downloadable") in (False, 0):
+        raise ValueError("Share does not allow downloading")
+    roots = share.get("files") or [share.get("fileInfo") or share]
+    if not isinstance(roots, list):
+        raise ValueError("Invalid Pan share roots")
+    discovered = len(roots)
+    if discovered > _PAN_MAX_ITEMS:
+        raise ValueError("Pan share exceeds entry limit")
+    pending = [(item, ()) for item in roots]
+    seen_ids, seen_paths = set(), set()
+    files: List[Dict[str, Any]] = []
+    while pending:
+        item, parents = pending.pop()
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Pan entry")
+        fid = str(item.get("fid", ""))
+        parts = (*parents, _pan_name(item.get("name")))
+        relative = "/".join(parts)
+        if (not re.fullmatch(r"[0-9]+", fid) or fid in seen_ids
+                or relative.casefold() in seen_paths):
+            raise ValueError("Invalid or repeated Pan file ID/path")
+        seen_ids.add(fid)
+        seen_paths.add(relative.casefold())
+        if len(seen_ids) > _PAN_MAX_ITEMS or len(parts) > 100:
+            raise ValueError("Pan share exceeds entry/depth limit")
+        attr = item.get("attr", 0)
+        if not isinstance(attr, int):
+            raise ValueError("Invalid Pan entry attributes")
+        if item.get("dir") is True or attr & 16:
+            page, total = 1, None
+            child_ids = set()
+            while True:
+                result = _pan_api(share_id, "shareDirList", fid=fid,
+                                  pageIndex=page, pageSize=_PAN_PAGE_SIZE)
+                rows = result.get("rows")
+                if not isinstance(rows, list):
+                    raise ValueError("Pan directory response has no rows")
+                if "total" in result:
+                    reported = result["total"]
+                    if (not isinstance(reported, int) or isinstance(reported, bool)
+                            or reported < 0 or (total is not None and total != reported)):
+                        raise ValueError("Pan directory changed during pagination")
+                    total = reported
+                for child in rows:
+                    if not isinstance(child, dict):
+                        raise ValueError("Invalid Pan directory entry")
+                    child_id = str(child.get("fid", ""))
+                    if not child_id or child_id in child_ids:
+                        raise ValueError("Pan directory pagination repeated a file ID")
+                    discovered += 1
+                    if discovered > _PAN_MAX_ITEMS:
+                        raise ValueError("Pan share exceeds entry limit")
+                    child_ids.add(child_id)
+                    pending.append((child, parts))
+                if total is not None and len(child_ids) == total:
+                    break
+                if total is not None and len(child_ids) > total:
+                    raise ValueError("Pan directory returned more entries than its total")
+                if not rows or (total is None and len(rows) < _PAN_PAGE_SIZE):
+                    if total is not None and len(child_ids) != total:
+                        raise ValueError("Incomplete Pan directory listing")
+                    break
+                page += 1
+        else:
+            size = item.get("size")
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                raise ValueError("Invalid Pan file size")
+            files.append({"fid": fid, "name": relative, "size": size})
+    if not files:
+        raise ValueError("Share contains no downloadable files")
+    return share_id, sorted(files, key=lambda entry: entry["name"])
+
+
+def _pan_download_url(share_id: str, fid: str) -> str:
+    url = _pan_api(share_id, "shareDownloadRequest", fid=fid).get("downloadUrl")
+    if not isinstance(url, str) or not url:
+        raise ValueError("shareDownloadRequest returned no downloadUrl")
+    _pan_validate_url(url)
+    return url
 
 
 def resolve_pan_share(share_url: str) -> Tuple[List[Tuple[str, str, int]], str]:
-    """解析 pan.tcl.com 分享短链，返回 ``[(下载直链, 文件名, 字节数)]``。
+    """Resolve short/page URLs, recursively returning file-relative paths."""
+    try:
+        share_id, files = _list_pan_share(share_url)
+        return [(_pan_download_url(share_id, item["fid"]), item["name"], item["size"])
+                for item in files], ""
+    except (ValueError, OSError, http.client.HTTPException) as exc:
+        return [], str(exc) if isinstance(exc, ValueError) else type(exc).__name__
 
-    单文件分享使用 ``fileInfo``，文件夹/多文件分享使用 ``files``；每个文件都要用
-    自己的 ``fid`` 请求下载地址。
-    """
-    host = urllib.parse.urlparse(share_url)
-    share_id = host.path.rstrip("/").split("/")[-1]
-    if not share_id or share_id.lower() == "s":
-        share_id = urllib.parse.parse_qs(host.query).get("hash", [""])[0]
-    if not share_id:
-        return [], f"无法从 {share_url} 解析 shareId"
 
-    base = f"{host.scheme}://{host.netloc}"
-    referer = f"{base}/web/share.html?hash={share_id}"
-    info_url = f"{base}/s/api/shareGetInfo?shareId={share_id}"
-    status, obj = _pan_request_json(info_url, referer=referer)
-    if status != 200 or obj.get("stat") != "OK":
-        return [], f"shareGetInfo 失败: {obj.get('errText') or obj.get('stat')}"
+def _pan_destination(target_dir: str, relative: str) -> str:
+    parts = relative.split("/")
+    for part in parts:
+        _pan_name(part)
+    dest = os.path.join(os.path.abspath(target_dir), *parts)
+    current = dest
+    while True:
+        path = _long_path(current)
+        if os.path.lexists(path):
+            attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+            if os.path.islink(path) or attributes & 0x400:
+                raise ValueError("Pan download target contains a link/reparse point")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return dest
 
-    share = obj.get("share") or {}
-    files = share.get("files") or []
-    if not files:
-        file_info = share.get("fileInfo") or share
-        files = [file_info]
 
-    downloads: List[Tuple[str, str, int]] = []
-    dl_url = f"{base}/s/api/shareDownloadRequest"
-    for file_info in files:
-        fid = file_info.get("fid")
-        if not fid:
-            continue
-        status, result = _pan_request_json(
-            dl_url,
-            method="POST",
-            payload={"fid": str(fid), "password": "", "shareId": share_id},
-            referer=referer,
-        )
-        if status != 200 or result.get("stat") != "OK":
-            return [], (
-                f"shareDownloadRequest 失败 ({file_info.get('name') or fid}): "
-                f"{result.get('errText') or result.get('stat')}"
-            )
-        download_url = result.get("downloadUrl")
-        if not download_url:
-            return [], f"shareDownloadRequest 未返回 downloadUrl ({file_info.get('name') or fid})"
-        downloads.append((
-            download_url,
-            str(file_info.get("name") or "share_log"),
-            int(file_info.get("size") or 0),
-        ))
-    if not downloads:
-        return [], "分享中没有可下载的文件"
-    return downloads, ""
+def _download_pan_file(
+    share_id: str, entry: Dict[str, Any], target_dir: str,
+    downloaded_archives: List[str], size_limit_bytes: int, assume_yes: bool,
+) -> Optional[bool]:
+    """Stream a file to a temporary path, then publish without overwriting."""
+    part = None
+    try:
+        dest = _pan_destination(target_dir, entry["name"])
+        if os.path.lexists(_long_path(dest)):
+            raise ValueError("Destination already exists; refusing to overwrite")
+        if entry["size"] > size_limit_bytes and not _confirm_large_download(
+                entry["name"], entry["size"], assume_yes):
+            return None
+        # Request the signed URL only when this file is ready to transfer.
+        url = _pan_download_url(share_id, entry["fid"])
+        parent = _long_path(os.path.dirname(dest))
+        os.makedirs(parent, exist_ok=True)
+        digest, size = hashlib.sha256(), 0
+        with _pan_open(url, referer=f"{_PAN_BASE}/web/share.html?hash={share_id}") as response:
+            if response.status != 200:
+                raise ValueError(f"Pan download returned HTTP {response.status}")
+            length = response.headers.get("Content-Length")
+            if length is not None and (not length.isdecimal() or int(length) != entry["size"]):
+                raise ValueError("Content-Length does not match Pan file size")
+            with tempfile.NamedTemporaryFile(dir=parent, suffix=".part", delete=False) as stream:
+                part = stream.name
+                while True:
+                    block = response.read(1024 * 1024)
+                    if not block:
+                        break
+                    size += len(block)
+                    if size > entry["size"]:
+                        raise ValueError("Pan download exceeded expected file size")
+                    stream.write(block)
+                    digest.update(block)
+        if size != entry["size"]:
+            raise ValueError(f"Incomplete Pan download: {size} of {entry['size']} bytes")
+        _pan_destination(target_dir, entry["name"])
+        os.link(part, _long_path(dest))
+        if is_archive(dest):
+            downloaded_archives.append(dest)
+        print(f"[+] 已下载 {entry['name']} ({size} bytes) [log] SHA256={digest.hexdigest()}")
+        return True
+    except (ValueError, OSError, http.client.HTTPException) as exc:
+        error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        print(f"[-] 下载失败 {entry['name']}: {error}")
+        return False
+    finally:
+        if part is not None:
+            os.unlink(part)
 
 
 # =============================================================================
@@ -649,6 +810,13 @@ def extract_downloaded_logs(target_dir: str, log_files: List[str]) -> None:
     archives = [p for p in log_files if os.path.isfile(p) and is_archive(p)]
     if not archives:
         return
+    destinations = set()
+    for archive in archives:
+        root = os.path.join(os.path.dirname(archive), _archive_stem(archive))
+        key = os.path.abspath(root).casefold()
+        if key in destinations or os.path.lexists(_long_path(root)):
+            raise RuntimeError(f"Refusing to overwrite an existing/duplicate extraction directory: {root}")
+        destinations.add(key)
     print(f"[i] 开始解压 {len(archives)} 个压缩包...")
     for p in archives:
         name = os.path.basename(p)
@@ -788,6 +956,16 @@ def download_attachments(
         print(f"[!] issue {defect_id} 没有附件也没有 log 链接", file=sys.stderr)
 
     if list_only:
+        for _, url, _ in tasks:
+            if is_pan_share_url(url):
+                try:
+                    _, files = _list_pan_share(url)
+                except (ValueError, OSError, http.client.HTTPException) as exc:
+                    reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    raise RuntimeError(f"Pan share listing failed: {reason}") from None
+                print(f"[i] T盘分享: {len(files)} 个文件, {sum(f['size'] for f in files)} bytes")
+                for entry in files:
+                    print(f"    {entry['name']} ({entry['size']} bytes)")
         return target_dir
 
     if not tasks:
@@ -798,28 +976,30 @@ def download_attachments(
 
     success = 0
     failed = 0
+    skipped = 0
     downloaded_archives: List[str] = []
     for filename, content_url, kind in tasks:
-        # pan.tcl.com 网盘分享短链：先解析出真实下载直链、文件名与大小；
-        # 一个分享可能含多个文件，逐个下载。
+        # Enumerate folders first; signed URLs are obtained just before each transfer.
         if is_pan_share_url(content_url):
-            pan_files, err = resolve_pan_share(content_url)
-            if not pan_files:
-                print(f"[-] 解析网盘分享失败 {content_url}: {err}")
+            try:
+                share_id, pan_files = _list_pan_share(content_url)
+            except (ValueError, OSError, http.client.HTTPException) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                print(f"[-] 解析网盘分享失败: {reason}")
                 failed += 1
                 continue
-            print(f"[i] 网盘分享 {content_url} 含 {len(pan_files)} 个文件")
-            for dl_url, pan_name, pan_size in pan_files:
-                ok = _download_one(
-                    client, dl_url, pan_name, "log", target_dir,
-                    downloaded_archives, size_limit_bytes, assume_yes,
-                    known_size=pan_size,
+            print(f"[i] 网盘分享含 {len(pan_files)} 个文件")
+            for entry in pan_files:
+                ok = _download_pan_file(
+                    share_id, entry, target_dir, downloaded_archives,
+                    size_limit_bytes, assume_yes,
                 )
                 if ok is True:
                     success += 1
                 elif ok is False:
                     failed += 1
-                # ok is None -> 用户跳过大文件，不计入成功/失败
+                else:
+                    skipped += 1
             continue
 
         ok = _download_one(
@@ -830,13 +1010,17 @@ def download_attachments(
             success += 1
         elif ok is False:
             failed += 1
+        else:
+            skipped += 1
 
-    print(f"[i] 完成：成功 {success} 个，失败 {failed} 个")
+    print(f"[i] 完成：成功 {success} 个，失败 {failed} 个，跳过 {skipped} 个")
 
     # 下载完成后解压 log 压缩包（含嵌套压缩包）
     if downloaded_archives:
         extract_downloaded_logs(target_dir, downloaded_archives)
 
+    if failed or skipped:
+        raise RuntimeError(f"下载未完整完成：失败 {failed} 个，跳过 {skipped} 个")
     return target_dir
 
 
@@ -868,11 +1052,9 @@ def main() -> int:
     if args.user and args.token:
         user, token = args.user, args.token
     else:
-        # 先从当前工作目录向上查找 local.properties（脚本可能装在仓库外，
-        # 如 ~/.claude/skills 或 E:\AI\skills），找不到再回退到脚本所在目录。
-        user, token = load_credentials(
-            os.getcwd(), os.path.dirname(os.path.abspath(__file__))
-        )
+        # 以脚本所在目录向上查找 local.properties（仓库根目录）
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        user, token = load_credentials(script_dir)
 
     client = JiraClient(args.server, user, token, verify_ssl=args.verify_ssl)
     try:
