@@ -8,7 +8,7 @@
 
 ## 阶段
 
-- `download`：[skills/jira-log-downloader/SKILL.md](skills/jira-log-downloader/SKILL.md)，使用 `skills/jira-log-downloader/scripts/jira_log_downloader.py`。返回 `{ticket,files,unavailable}`，files 为本次 raw 下的真实日志/视频。HTTPS 同源、拒绝重定向、预算、不覆盖/链接；不使用其他下载实现。
+- `download`：[skills/jira-log-downloader/SKILL.md](skills/jira-log-downloader/SKILL.md)，使用 `skills/jira-log-downloader/scripts/jira_log_downloader.py` 的无位置参数 JSON 入口。校验 protocol/role，只通过环境变量接收宿主凭据；返回 `{ticket,files,unavailable}`，files 为本次 raw 下的真实日志/视频。HTTPS 同源、拒绝重定向、预算、不覆盖/链接、不解压；不使用其他下载实现，不回退位置参数 CLI。`legacyCli` 不参与协议选择；外链和空附件如实登记，工单读取成功不等于分析完成。
 - 分类前宿主 `src/prepare.py` 解包 ZIP/TAR/GZIP 到派生目录，登记来源/哈希，raw 不变。7z/嵌套/加密不支持时阻塞，不伪造可读行。
 - `inspect`：builds/categories/videoPaths。每个日志唯一归属构建，自身身份逐字引用，混合版本不能借用另一日志证据。mapping 需要四字段精确身份。
 - `mapping`：[proguard](skills/proguard/SKILL.md) 的 `mapping_adapter.py`，输入 build、limits、proguard.manifest；输出 `{identity:{packageName,versionName,versionCode,buildId},mappingPath,provenance}`。可信清单唯一命中、原文件 SHA-256、明确来源；远端 HTTPS 白名单、单独 MAPPING_TOKEN、无重定向，不猜最新版本。

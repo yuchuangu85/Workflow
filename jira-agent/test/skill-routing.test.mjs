@@ -11,7 +11,7 @@ const read = relative => fs.readFileSync(path.join(agentRoot, relative), "utf8")
 const bugfixPath = "skills/jira-bugfix/SKILL.md";
 const releasePath = "skills/jira-ready-to-release/SKILL.md";
 const commitPath = "skills/git-commit/SKILL.md";
-const downloadPath = "skills/jira-download/SKILL.md";
+const downloadPath = "skills/jira-log-downloader/SKILL.md";
 const proguardPath = "skills/proguard/SKILL.md";
 const recordPath = "skills/bugfix-record/SKILL.md";
 const commentPath = "skills/jira-comment/SKILL.md";
@@ -202,19 +202,19 @@ test("Agent and related skills route code commits to git-commit with no stale na
 
 test("the canonical download skill uses only the bounded Python adapter", () => {
   const instructions = read(downloadPath);
-  assert.match(instructions, /scripts\/download\.py/);
-  assert.doesNotMatch(instructions, /jira_log_downloader|python-downloader|download\.mjs/);
+  assert.match(instructions, /scripts\/jira_log_downloader\.py/);
+  assert.doesNotMatch(instructions, /jira-download\/|python-downloader|download\.mjs/);
   const config = JSON.parse(read("config.example.json"));
   assert.deepEqual(config.skills.download, {
     path: downloadPath,
     command: "python",
-    args: ["-B", "{agentRoot}/skills/jira-download/scripts/download.py"],
+    args: ["-B", "{agentRoot}/skills/jira-log-downloader/scripts/jira_log_downloader.py"],
   });
 });
 
 test("the canonical download skill documents the JSON adapter boundary", () => {
   const instructions = read(downloadPath);
-  for (const required of ["scripts/download.py", "unavailable", "同源", "原始", "不使用其他下载实现"]) {
+  for (const required of ["scripts/jira_log_downloader.py", "unavailable", "同源", "原始", "不使用其他下载实现"]) {
     assert.ok(instructions.includes(required), `download boundary must include ${required}`);
   }
 });
@@ -222,8 +222,8 @@ test("the canonical download skill documents the JSON adapter boundary", () => {
 test("Agent download instructions and all merged resource links use the canonical package", () => {
   for (const relative of ["AGENT.md", "README.md", "SKILL-CONTRACT.md", "skills/README.md", downloadPath]) {
     const instructions = read(relative);
-    assert.ok(instructions.includes("jira-download"), `${relative} must describe the canonical downloader`);
-    assert.ok(!instructions.includes("skills/jira-log-downloader/"), `${relative} must not use the removed resource directory`);
+    assert.ok(instructions.includes("jira-log-downloader"), `${relative} must describe the canonical downloader`);
+    assert.ok(!instructions.includes("skills/jira-download/"), `${relative} must not use the removed resource directory`);
     for (const match of instructions.matchAll(/\]\(([^)]+)\)/g)) {
       const target = match[1];
       if (/^[a-z]+:/i.test(target) || target.startsWith("#")) continue;

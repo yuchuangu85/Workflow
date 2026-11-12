@@ -95,9 +95,47 @@ def add_comment(request: Dict[str, Any], fetch: Optional[Callable] = None, env: 
     return {"status": "completed", "commentId": comment_id, "summary": "Jira 独立评论已添加并读回核验"}
 
 
+def update_comment(request: Dict[str, Any], fetch: Optional[Callable] = None, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    fetch = fetch or _default_fetch
+    env = os.environ if env is None else env
+    key = str(request.get("ticketKey", "")).strip().upper()
+    if not TICKET_KEY.fullmatch(key):
+        raise CommentError("需要合法 Jira 单号")
+    comment_id = str(request.get("commentId", "")).strip()
+    if not comment_id.isdigit():
+        raise CommentError("更新评论需要合法 comment ID")
+    server = request.get("commentServer") or env.get("JIRA_BASE_URL") or "https://jira.tcl.com"
+    parts = urlsplit(server)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise CommentError("评论需要可信 HTTPS Jira 地址")
+    headers = {"authorization": _authorization(env), "accept": "application/json",
+               "content-type": "application/json; charset=utf-8"}
+    body = comment_body(request)
+    endpoint = f"{server.rstrip('/')}/rest/api/2/issue/{key}/comment/{comment_id}"
+    timeout = (request.get("timeoutMs") or 60000) / 1000
+    status, _ = fetch(endpoint, "PUT", headers, json.dumps({"body": body}).encode("utf-8"), timeout)
+    if status not in (200, 201):
+        raise CommentError(f"Jira comment update HTTP {status}")
+    status, raw = fetch(endpoint, "GET", headers, None, 60)
+    if not 200 <= status < 300:
+        raise CommentError("评论 readback 失败")
+    actual = json.loads(raw.decode("utf-8"))
+    if str(actual.get("id")) != comment_id or actual.get("body") != body:
+        raise CommentError("评论 ID/正文 readback 不匹配")
+    return {"status": "completed", "commentId": comment_id, "summary": "Jira 评论已更新并读回核验"}
+
+
+def read_request(stream=None) -> Dict[str, Any]:
+    source = stream or sys.stdin.buffer
+    return json.loads(source.read().decode("utf-8"))
+
+
 def main() -> int:
     try:
-        result = add_comment(json.load(sys.stdin))
+        # The host protocol is UTF-8 JSON. Do not let the Windows console code page
+        # decode Chinese request text before it reaches the Jira JSON encoder.
+        request = read_request()
+        result = update_comment(request) if request.get("operation") == "update" else add_comment(request)
     except Exception:  # noqa: BLE001 - never echo URLs or credentials
         sys.stderr.write("Jira comment failed; reconcile remote state before retry.\n")
         return 1

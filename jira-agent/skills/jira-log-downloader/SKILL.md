@@ -10,7 +10,26 @@ description: >
 
 根据 defectID 下载 Jira 单中的**附件**和**描述里的 log 链接**到本地目录。
 
-## 功能
+## 宿主 JSON 入口
+
+Agent 使用同一脚本 `scripts/jira_log_downloader.py`，不传位置参数，通过 stdin 发送
+`jira-agent.skill.v1` 单 JSON 请求；stdout 仅返回 `{ticket,files,unavailable}`。
+此模式不使用其他下载实现，也不回退到下方独立 CLI。
+
+- 必须指定 `protocol: "jira-agent.skill.v1"`、`role: "download"`、`ticketKey`、
+  规范化绝对路径 `outputDir` 和 `limits.maxFileBytes/maxTotalBytes`；可配置 `limits.timeoutMs`。
+- 凭据只来自宿主注入的 `JIRA_BASE_URL`、`JIRA_TOKEN`、可选 `JIRA_USERNAME` 环境变量；
+  不在此模式读取 `local.properties`，不经 argv 传密码，不输出认证头或网络异常详情。
+- 获取真实工单标题、描述、附件清单，只下载与 Jira 同源的 HTTPS 日志/视频附件；
+  启用 TLS 证书校验，拒绝重定向，按流式单文件、累计字节和时间预算执行。
+- 原始附件不覆盖、不解压、不跟随链接；哈希及解包由宿主登记，未完成文件不列入 `files`。
+- 正文外链、图片或不支持的附件进入 `unavailable`。原 CLI 支持 T盘不代表 JSON 模式
+  已获取这些外链；空附件仍返回真实工单信息，但不能据此宣称已完成日志分析。
+- 不再配置无效的 `legacyCli` 开关；无位置参数时的 JSON 模式才是宿主真实适配器。
+
+## 独立 CLI 功能
+
+以下位置参数、T盘、自动解压和兼容 TLS 开关仅适用于独立 CLI，不属于上述宿主 JSON 模式。
 
 - 输入一个 Jira 单号（defectID），自动读取该项目 `local.properties` 中的
   `remote.sign.username` / `remote.sign.password` 作为 Basic Auth 凭证。
@@ -92,4 +111,4 @@ description: >
 - T盘文件名不做扁平化或静默改名；危险文件名、重复项、目录枚举不完整、下载失败或
   大文件未确认跳过均报告未完成。存在失败/跳过项时 CLI 返回非零退出码，不以目录存在
   或脚本打印“完成”作为下载成功证明。
-- 本脚本仍是独立位置参数 CLI；这些改动不代表实现了 `jira-agent.skill.v1` JSON 适配器。
+- 传入位置参数时保留独立 CLI；不传位置参数时执行上述受控 JSON 入口，二者权限和产物边界不同。

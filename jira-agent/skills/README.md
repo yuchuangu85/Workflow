@@ -4,7 +4,7 @@
 
 ## 执行链
 
-1. [jira-log-downloader](jira-log-downloader/SKILL.md)：默认由 `jira-log-downloader/scripts/jira-log-downloader.py` 下载工单描述、日志和视频。同源 HTTPS、拒绝重定向、流式预算、不覆盖；外链留在 `unavailable`，不会自动回退不安全下载器。
+1. [jira-log-downloader](jira-log-downloader/SKILL.md)：默认由 `jira-log-downloader/scripts/jira_log_downloader.py` 的无位置参数 JSON 入口下载工单描述、日志和视频。同源 HTTPS、拒绝重定向、流式预算、不覆盖、不解压；外链留在 `unavailable`，不会自动回退位置参数 CLI 或不安全下载器。
 2. 宿主 `src/prepare.py`：ZIP/TAR/GZIP 解到派生目录，保留原始归档。拒绝路径穿越、链接、超限、嵌套归档及不支持的 7z。
 3. [proguard](proguard/SKILL.md)：`mapping_adapter.py` 用精确构建清单获取 mapping；`decode_adapter.py` 复用 R8Retracer 并保留逐行来源。反混淆不等于解密；原 `deobfuscate.py` CLI 保留，但其旧 TLS/自动选择行为不作为自动宿主入口。
 4. [jira-crash](jira-crash/SKILL.md)：Java/Kotlin、native signal/abort/tombstone 分析；根因必须带可核验日志引用。混淆必须先还原，缺 symbols 不猜源码位置。

@@ -1,4 +1,5 @@
 import copy
+import io
 import importlib.util
 import json
 import os
@@ -58,6 +59,36 @@ class CommentAdapterTests(unittest.TestCase):
             comment.add_comment({**self.request, "commentServer": "http://jira.example"}, fetch=wrong_body, env={"JIRA_TOKEN": "secret"})
         with self.assertRaisesRegex(comment.CommentError, "JIRA_TOKEN"):
             comment.add_comment(self.request, fetch=wrong_body, env={})
+
+    def test_json_stdin_entrypoint_preserves_utf8_comment_text(self):
+        request = {**self.request,
+                   "repair": {"rootCause": "平板 Hotseat 预测槽位刷新异常",
+                              "summary": "同步当前可见容量并刷新推荐图标",
+                              "tests": ["拖拽 Files 后检查推荐补位"]},
+                   "testReport": "真实设备复测通过"}
+        parsed = comment.read_request(io.BytesIO(
+            json.dumps(request, ensure_ascii=False).encode("utf-8")
+        ))
+        body = comment.comment_body(parsed)
+        self.assertIn("平板 Hotseat 预测槽位刷新异常", body)
+        self.assertIn("真实设备复测通过", body)
+
+    def test_update_preserves_comment_id_and_uses_put(self):
+        calls = []
+        request = {**self.request, "commentId": "42", "operation": "update",
+                   "repair": {"rootCause": "中文根因", "summary": "中文方案", "tests": ["中文测试"]}}
+
+        def fetch(url, method, headers, body, timeout):
+            calls.append((url, method, headers, body))
+            if method == "PUT":
+                return 200, b""
+            return 200, json.dumps({"id": "42", "body": json.loads(calls[0][3])["body"]}, ensure_ascii=False).encode("utf-8")
+
+        result = comment.update_comment(request, fetch=fetch, env={"JIRA_TOKEN": "secret"})
+        self.assertEqual(result["commentId"], "42")
+        self.assertEqual([call[1] for call in calls], ["PUT", "GET"])
+        self.assertIn("中文根因", json.loads(calls[0][3])["body"])
+        self.assertEqual(calls[0][2]["content-type"], "application/json; charset=utf-8")
 
 
 class ReleaseAdapterTests(unittest.TestCase):

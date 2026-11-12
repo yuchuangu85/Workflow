@@ -10,7 +10,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "skills/jira-download/scripts/download.py"
+SCRIPT = ROOT / "skills/jira-log-downloader/scripts/jira_log_downloader.py"
 spec = importlib.util.spec_from_file_location("jira_download", SCRIPT)
 download = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(download)
@@ -137,40 +137,35 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(result["files"], [])
         self.assertNotIn("token=secret", json.dumps(result["unavailable"]))
 
-    def test_downloads_allowlisted_external_link_without_jira_credentials(self):
+    def test_external_file_cloud_link_is_unavailable_in_same_origin_json_mode(self):
         request, fetch = self.fixture([], "Logs at https://file-cloud-abc.leiniao.com/logs/main.log")
         result = download.download_jira(request, fetch=fetch, env=ENV)
-        self.assertEqual(len(result["files"]), 1)
-        self.assertEqual(result["files"][0]["kind"], "log")
-        external_call = self.calls[-1]
-        self.assertEqual(external_call[0], "https://file-cloud-abc.leiniao.com/logs/main.log")
-        self.assertNotIn("authorization", external_call[1])
+        self.assertEqual(result["files"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(any("not downloaded" in item["reason"] for item in result["unavailable"]))
 
     def test_rejects_non_allowlisted_external_link_without_request(self):
         request, fetch = self.fixture([], "Logs at https://evil.example/logs/main.log")
         result = download.download_jira(request, fetch=fetch, env=ENV)
         self.assertEqual(result["files"], [])
         self.assertEqual(len(self.calls), 1)
-        self.assertIn("allowlist", result["unavailable"][0]["reason"])
+        self.assertIn("not downloaded", result["unavailable"][0]["reason"])
 
-    def test_resolves_pan_share_and_validates_returned_download_url(self):
+    def test_pan_share_is_not_implicitly_resolved_by_json_mode(self):
         request, fetch = self.fixture([], "Logs at https://pan.tcl.com/s/share-123")
-        original = download._pan_json
-        calls = []
-        try:
-            def fake_pan(url, method, payload=None, referer=""):
-                calls.append((url, method, payload))
-                if method == "GET":
-                    return 200, {"stat": "OK", "share": {"files": [{"fid": "f1", "name": "shared.log", "size": 3}]}}
-                return 200, {"stat": "OK", "downloadUrl": "https://file-cloud-abc.leiniao.com/logs/shared.log"}
-            download._pan_json = fake_pan
-            result = download.download_jira(request, fetch=fetch, env=ENV)
-        finally:
-            download._pan_json = original
-        self.assertEqual(len(result["files"]), 1)
-        self.assertEqual(result["files"][0]["attachmentId"], "external-0-0")
-        self.assertEqual([call[1] for call in calls], ["GET", "POST"])
-        self.assertNotIn("authorization", self.calls[-1][1])
+        result = download.download_jira(request, fetch=fetch, env=ENV)
+        self.assertEqual(result["files"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(any("not downloaded" in item["reason"] for item in result["unavailable"]))
+
+    def test_json_entry_validates_protocol_and_role_before_network(self):
+        for update in ({"protocol": "wrong", "role": "download"},
+                       {"protocol": "jira-agent.skill.v1", "role": "comment"}):
+            result = subprocess.run([sys.executable, "-B", str(SCRIPT)], input=json.dumps(update).encode(),
+                                    capture_output=True, timeout=30, env={**os.environ, "JIRA_TOKEN": "fixture-only-token"})
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, b"")
+            self.assertNotIn(b"fixture-only-token", result.stderr)
 
     def test_returns_raw_archives_without_extraction(self):
         request, fetch = self.fixture([attachment("1", "logs.zip"), attachment("2", "logs.tar.gz"), attachment("3", "logs.7z")])
@@ -257,6 +252,26 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(Path(result["files"][0]["path"]).read_bytes(), b"abc")
         self.assertEqual(len(result["unavailable"]), 1)
         self.assertNotRegex(json.dumps(result), "fixture-only-token|secret:")
+
+    def test_unexpected_attachment_errors_fail_closed(self):
+        request, fetch = self.fixture([attachment("1", "main.log")])
+
+        def broken(url, headers, timeout):
+            if "/rest/api/2/issue/" in url:
+                return fetch(url, headers, timeout)
+            class BrokenResponse:
+                status = 200
+                headers = None
+
+                def read(self, size):
+                    return b"abc"
+
+                def close(self):
+                    pass
+            return BrokenResponse()
+
+        with self.assertRaises(AttributeError):
+            download.download_jira(request, fetch=broken, env=ENV)
 
     def test_fails_closed_for_identity_metadata_and_expired_deadline(self):
         request, fetch = self.fixture()

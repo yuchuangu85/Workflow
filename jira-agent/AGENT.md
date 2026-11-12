@@ -172,6 +172,7 @@ python -B -X utf8 scripts/reconstruct_anr.py "<context-root|group-directory|anr_
 ## 可信执行边界
 
 - 命令适配器使用 `jira-agent.skill.v1`。Python 历史位置参数 CLI 不是该协议，不能直接冒充 adapter。
+- 下载脚本 `skills/jira-log-downloader/scripts/jira_log_downloader.py` 无位置参数时执行真实 JSON 入口；传入工单位置参数时保留独立 CLI，宿主不得自动回退，二者下载、凭据与解包边界不可混用。
 - `skills/jira-bugfix/scripts/bugfix_actions.py` 保留独立 add-comment CLI；自动评论遵循 [jira-comment](skills/jira-comment/SKILL.md)，并走安全 HTTPS `skills/jira-bugfix/scripts/comment_adapter.py`，凭据只在程序内部使用，不放 argv、日志、报告。
 - `skills/jira-ready-to-release/scripts/jira_actions.py` 与 `scripts/presets.json` 为既有独立资源；新 transition adapter 复用预设/本地回写，不调用 submit-resolve。普通单 `Opened,Resolve,Verified_SW`，Defect_new 到 READY TO RELEASE。
 - git-commit 仅本次源码/测试/必要配置，保留 hooks/签名及用户原仓库状态，排除文档、修复记录、秘密、日志、产物。不自动 push，不把本地 commit 称为已远端交付。

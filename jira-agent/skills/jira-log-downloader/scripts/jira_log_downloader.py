@@ -28,15 +28,20 @@ import os
 import re
 import shutil
 import ssl
+import stat
 import sys
 import time
 import tarfile
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote, urljoin, urlsplit
 
 try:
     import py7zr  # type: ignore
@@ -1024,6 +1029,347 @@ def download_attachments(
     return target_dir
 
 
+
+CHUNK_BYTES = 64 * 1024
+MAX_ISSUE_BYTES = 4 * 1024 * 1024
+MAX_REQUEST_BYTES = 1024 * 1024
+TOTAL_SECONDS = 15 * 60
+REQUEST_SECONDS = 300
+LOG = re.compile(r"\.(?:log|txt|gz|zip|7z|tar|tgz)$", re.IGNORECASE)
+VIDEO = re.compile(r"\.(?:mp4|mov|mkv|webm|avi|m4v)$", re.IGNORECASE)
+TICKET_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
+ATTACHMENT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+DESCRIPTION_LINK = re.compile(r"https?://[^\s<>\"\\]+")
+# Network exceptions can embed URLs or tokens, so only host-generated reasons are surfaced.
+SAFE_REASON = re.compile(r"^(Attachment (request|response|stream|byte)|Destination |outputDir |Partial attachment)")
+MAX_SAFE_INTEGER = 2 ** 53 - 1
+
+
+class DownloadError(Exception):
+    """Host-generated failure whose message is safe to report."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Returning None makes urllib surface the 3xx instead of following it with credentials.
+        return None
+
+
+class _Response:
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+        self.status = getattr(raw, "status", None) or raw.code
+        self.headers = raw.headers
+
+    def read(self, size: int) -> bytes:
+        return self._raw.read(size)
+
+    def close(self) -> None:
+        self._raw.close()
+
+
+def _skill_fetch(url: str, headers: Dict[str, str], timeout: float) -> _Response:
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        return _Response(opener.open(urllib.request.Request(url, headers=headers, method="GET"), timeout=timeout))
+    except urllib.error.HTTPError as error:
+        return _Response(error)
+
+
+def _check_deadline(deadline: Optional[float]) -> float:
+    if deadline is None:
+        return REQUEST_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Download aborted")
+    return min(remaining, REQUEST_SECONDS)
+
+
+def validate_request(request: Any) -> None:
+    if not isinstance(request, dict) or not isinstance(request.get("ticketKey"), str) or not TICKET_KEY.fullmatch(request["ticketKey"]):
+        raise ValueError("ticketKey must be a canonical Jira key")
+    output = request.get("outputDir")
+    if not isinstance(output, str) or not os.path.isabs(output) or os.path.normpath(output) != output:
+        raise ValueError("outputDir must be a normalized absolute directory")
+    limits = request.get("limits")
+    for key in ("maxFileBytes", "maxTotalBytes"):
+        value = limits.get(key) if isinstance(limits, dict) else None
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_SAFE_INTEGER:
+            raise ValueError(f"limits.{key} must be a positive safe integer")
+
+
+def _directory_identity(directory: str):
+    info = os.lstat(directory)
+    canonical = os.path.normcase(os.path.realpath(directory)) == os.path.normcase(directory)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or not canonical:
+        raise DownloadError("outputDir must not contain symlinks")
+    return info.st_dev, info.st_ino
+
+
+def prepare_directory(directory: str) -> Callable[[], None]:
+    target = Path(directory)
+    current = Path(target.anchor)
+    _directory_identity(str(current))
+    for part in target.parts[1:]:
+        current = current / part
+        try:
+            current.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        _directory_identity(str(current))
+    expected = _directory_identity(directory)
+
+    def check() -> None:
+        if _directory_identity(directory) != expected:
+            raise DownloadError("outputDir identity changed")
+
+    return check
+
+
+def safe_name(name: Any) -> str:
+    value = str(name).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    value = unicodedata.normalize("NFC", value)
+    value = re.sub(r'[<>:"|?*]', "_", value)
+    value = re.sub(r"[. ]+$", "", value)
+    value = "".join("_" if ord(character) < 32 or ord(character) == 127 else character for character in value)
+    while len(value.encode("utf-8")) > 160:
+        value = value[:-1]
+    return value if value and value not in (".", "..") else "attachment"
+
+
+def description_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return ""
+    if value.get("type") == "hardBreak":
+        return "\n"
+    text = value["text"] if isinstance(value.get("text"), str) else ""
+    content = value.get("content")
+    children = "".join(description_text(item) for item in content) if isinstance(content, list) else ""
+    return text + children + ("\n" if value.get("type") in ("paragraph", "heading", "listItem") else "")
+
+
+def _bounded_json(response: Any, deadline: Optional[float] = None) -> Any:
+    if not 200 <= response.status < 300:
+        raise DownloadError(f"Jira issue request failed (HTTP {response.status})")
+    chunks: List[bytes] = []
+    size = 0
+    while True:
+        _check_deadline(deadline)
+        chunk = response.read(CHUNK_BYTES)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > MAX_ISSUE_BYTES:
+            raise DownloadError("Jira issue response exceeds metadata limit")
+        chunks.append(chunk)
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise DownloadError("Jira issue response is not valid JSON") from None
+
+
+def _origin(parts) -> tuple:
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.scheme, (parts.hostname or "").lower(), port
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view[:CHUNK_BYTES])
+        if written == 0:
+            raise DownloadError("Attachment write made no progress")
+        view = view[written:]
+
+
+def _auth_header(env: Dict[str, str]) -> str:
+    token = env.get("JIRA_TOKEN")
+    if not isinstance(token, str) or not token or re.search(r"[\r\n]", token):
+        raise ValueError("JIRA_TOKEN must be explicitly configured")
+    username = env.get("JIRA_USERNAME")
+    if username is not None and (not isinstance(username, str) or not username or re.search(r"[:\r\n]", username)):
+        raise ValueError("JIRA_USERNAME is invalid")
+    if username:
+        return "Basic " + base64.b64encode(f"{username}:{token}".encode("utf-8")).decode("ascii")
+    return "Bearer " + token
+
+
+def _base_url(raw: Any) -> tuple:
+    parts = urlsplit(raw if isinstance(raw, str) else "")
+    try:
+        parts.port
+    except ValueError:
+        parts = urlsplit("")
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("JIRA_BASE_URL must be an HTTPS URL without credentials, query, or fragment")
+    return f"https://{parts.netloc}{parts.path.rstrip('/')}/", _origin(parts)
+
+
+def _link_label(link: str) -> str:
+    try:
+        parts = urlsplit(link)
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{parts.hostname or ''}{port}{parts.path or '/'}"
+    except ValueError:
+        # No raw link or credential is logged.
+        return "description link"
+
+
+def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[Dict[str, str]] = None,
+                  deadline: Optional[float] = None) -> Dict[str, Any]:
+    """Download one issue's log/video attachments into request["outputDir"]."""
+    fetch = fetch or _skill_fetch
+    env = os.environ if env is None else env
+    validate_request(request)
+    base, base_origin = _base_url(env.get("JIRA_BASE_URL"))
+    authorization = _auth_header(env)
+    _check_deadline(deadline)
+    output_dir = request["outputDir"]
+    limits = request["limits"]
+    check_directory = prepare_directory(output_dir)
+    key = request["ticketKey"]
+    issue_url = f"{base}rest/api/2/issue/{quote(key, safe='')}?fields=summary,description,attachment"
+    response = fetch(issue_url, {"authorization": authorization, "accept": "application/json"}, _check_deadline(deadline))
+    try:
+        issue = _bounded_json(response, deadline)
+    finally:
+        response.close()
+    fields = issue.get("fields") if isinstance(issue, dict) else None
+    if not isinstance(fields, dict) or issue.get("key") != key or not isinstance(fields.get("summary"), str):
+        raise DownloadError("Jira issue response identity or fields do not match request")
+    ticket = {"key": issue["key"], "title": fields["summary"], "description": description_text(fields.get("description"))}
+    files: List[Dict[str, str]] = []
+    unavailable: List[Dict[str, str]] = []
+    ids = set()
+    total = 0
+    attachments = fields.get("attachment")
+    if attachments is None:
+        attachments = []
+    if not isinstance(attachments, list):
+        raise DownloadError("Jira attachment inventory is invalid")
+    # Links in issue text are untrusted evidence, not executable download instructions.
+    description = fields.get("description")
+    links = dict.fromkeys(DESCRIPTION_LINK.findall(json.dumps(description if description is not None else "", ensure_ascii=False)))
+    for link in links:
+        unavailable.append({"name": _link_label(link), "reason": "Description links require an explicit external download Skill; not downloaded"})
+    for attachment in attachments:
+        _check_deadline(deadline)
+        filename = attachment.get("filename") if isinstance(attachment, dict) else None
+        name = safe_name(filename if filename is not None else "attachment")
+        kind = "video" if VIDEO.search(name) else "log" if LOG.search(name) else None
+        if kind is None:
+            unavailable.append({"name": name, "reason": "Unsupported attachment format"})
+            continue
+        raw_id = attachment.get("id")
+        attachment_id = "" if raw_id is None else str(raw_id)
+        if not ATTACHMENT_ID.fullmatch(attachment_id) or attachment_id in ids:
+            unavailable.append({"name": name, "reason": "Invalid or duplicate attachment identity"})
+            continue
+        ids.add(attachment_id)
+        content = attachment.get("content")
+        if not isinstance(content, str):
+            unavailable.append({"name": name, "reason": "Attachment URL must remain on the configured Jira origin"})
+            continue
+        try:
+            content_url = urljoin(base, content)
+            content_parts = urlsplit(content_url)
+            content_origin = _origin(content_parts)
+        except ValueError:
+            unavailable.append({"name": name, "reason": "Attachment content URL is invalid"})
+            continue
+        if content_origin != base_origin or content_parts.username or content_parts.password or content_parts.fragment:
+            unavailable.append({"name": name, "reason": "Attachment URL must remain on the configured Jira origin"})
+            continue
+        size = attachment.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= MAX_SAFE_INTEGER:
+            unavailable.append({"name": name, "reason": "Attachment size is invalid"})
+            continue
+        if size > limits["maxFileBytes"] or size > limits["maxTotalBytes"] - total:
+            unavailable.append({"name": name, "reason": "Attachment exceeds configured byte limits"})
+            continue
+        destination = os.path.join(output_dir, f"{attachment_id}--{name}")
+        partial: Optional[str] = None
+        fd: Optional[int] = None
+        data = None
+        try:
+            check_directory()
+            if os.path.lexists(destination):
+                raise DownloadError("Destination already exists; evidence will not be overwritten")
+            data = fetch(content_url, {"authorization": authorization}, _check_deadline(deadline))
+            if not 200 <= data.status < 300:
+                raise DownloadError(f"Attachment request failed (HTTP {data.status})")
+            length = data.headers.get("content-length")
+            if length is not None and (not re.fullmatch(r"\d+", str(length)) or int(length) > limits["maxFileBytes"] or int(length) > limits["maxTotalBytes"] - total):
+                raise DownloadError("Attachment response exceeds configured byte limits")
+            check_directory()
+            partial = os.path.join(output_dir, f".partial-{attachment_id}-{uuid.uuid4()}")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(partial, flags, 0o600)
+            received = 0
+            while True:
+                _check_deadline(deadline)
+                chunk = data.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                check_directory()
+                if len(chunk) > limits["maxFileBytes"] - received or len(chunk) > limits["maxTotalBytes"] - total:
+                    raise DownloadError("Attachment stream exceeds configured byte limits; partial evidence retained")
+                received += len(chunk)
+                total += len(chunk)
+                _write_all(fd, chunk)
+            if received == 0 or received != size:
+                raise DownloadError("Attachment byte count does not match Jira metadata; partial evidence retained")
+            os.fsync(fd)
+            pinned = os.fstat(fd)
+            os.close(fd)
+            fd = None
+            check_directory()
+            current = os.lstat(partial)
+            if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+                raise DownloadError("Partial attachment identity changed")
+            # Hard-link publication is exclusive: unlike rename, it never replaces another run's evidence.
+            os.link(partial, destination)
+            os.unlink(partial)
+            partial = None
+            check_directory()
+            files.append({"path": destination, "kind": kind, "attachmentId": attachment_id})
+        except (DownloadError, OSError, urllib.error.URLError, TimeoutError) as error:
+            message = str(error) if isinstance(error, DownloadError) else ""
+            reason = message if SAFE_REASON.match(message) else "Attachment download failed; inspect Jira connectivity and permissions"
+            unavailable.append({"name": name, "reason": reason + (f" (partial: {os.path.basename(partial)})" if partial else "")})
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Download aborted") from None
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if data is not None:
+                data.close()
+    if not files and not attachments:
+        unavailable.append({"name": key, "reason": "No Jira attachments were returned"})
+    return {"ticket": ticket, "files": files, "unavailable": unavailable}
+
+
+def skill_main() -> int:
+    try:
+        raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise ValueError("Download request exceeds 1 MiB")
+        request = json.loads(raw.decode("utf-8"))
+        if not isinstance(request, dict) or request.get("protocol") != "jira-agent.skill.v1" or request.get("role") != "download":
+            raise ValueError("Invalid download protocol or role")
+        timeout_ms = (request.get("limits") or {}).get("timeoutMs", TOTAL_SECONDS * 1000)
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+            raise ValueError("Invalid download deadline")
+        result = download_jira(request, deadline=time.monotonic() + min(timeout_ms / 1000, TOTAL_SECONDS))
+    except Exception:  # noqa: BLE001 - never echo URLs or credentials from the failure
+        sys.stderr.write("Jira download Skill failed; check explicit configuration, request, and connectivity. Existing evidence is retained.\n")
+        return 1
+    sys.stdout.write(json.dumps(result, ensure_ascii=True) + "\n")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="jira_log_downloader",
@@ -1073,4 +1419,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(skill_main() if len(sys.argv) == 1 else main())

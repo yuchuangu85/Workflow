@@ -19,7 +19,6 @@
       "path": "skills/jira-log-downloader/SKILL.md",
       "command": "python",
       "args": ["-B", "{agentRoot}/skills/jira-log-downloader/scripts/jira_log_downloader.py"],
-      "legacyCli": true,
       "timeoutMs": 1800000
     },
     "inspect": { "path": "prompts/inspect.md" },

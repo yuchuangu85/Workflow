@@ -51,7 +51,7 @@ D:\download/<KEY>/<run-id>/
   fix.patch     最小含注释补丁
 ```
 
-1. [jira-download](skills/jira-download/SKILL.md) 的 `skills/jira-download/scripts/download.py` 获取描述和同源日志/视频，拒绝重定向，流式限制大小；失败和外链进入 `unavailable`，不把部分下载称为成功，不会自动回退 Python。
+1. [jira-log-downloader](skills/jira-log-downloader/SKILL.md) 的 `skills/jira-log-downloader/scripts/jira_log_downloader.py` 无位置参数 JSON 入口获取描述和同源日志/视频，拒绝重定向，流式限制大小；失败和外链进入 `unavailable`，不把部分下载称为成功。传入位置参数的独立 CLI 仍保留，但宿主不回退到该模式，也不使用无效的 `legacyCli` 开关。
 2. ZIP/TAR/GZIP 解包到派生目录，保留原件，拒绝穿越、链接、超限及嵌套归档；7z 需自配可信处理器。
 3. 检查 build identity 和 crash/anr/general 分类，混合构建分别处理。需要反混淆时先调用 [proguard](skills/proguard/SKILL.md)，精确匹配 packageName/versionName/versionCode/buildId，保留逐行映射。
 4. Crash 由 [jira-crash](skills/jira-crash/SKILL.md) 分析；ANR 由已填充的 [llm-anr](skills/llm-anr/README.md) 组件完成证据提取、分类、专项分析和过程重建，但宿主运行仍需配置真实 `skills.anr.command` 适配器；视频必须有实际帧证据。只读源码上下文用于定位机制，版本对应不明时报告风险。
