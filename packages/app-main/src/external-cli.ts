@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { createFixFollower, type AttachKeys } from "./fix-follow";
+import { FIX_WRITE_STAGES, type FixWriteStage, type FixWriteStatus, type FixWritePlan } from "@jira/shared-ipc";
+import { createFixFollower, transportDown, type AttachKeys } from "./fix-follow";
 import type { ExternalMcpTool } from "./external-mcp";
 import { EXTERNAL_OPERATIONS } from "./external-operations";
 
@@ -28,6 +29,9 @@ export const EXTERNAL_CLI_HELP = `External host commands (JSON output by default
   fix start <key> [--review] [--command-id <id>] [--json]
   fix list [--ticket <key>] [--json]
   fix show <id> [--json]
+  fix write-plan <id> --stage repair|deliver|transition [--text | --json]
+  fix write-execute <id> --stage repair|deliver|transition --revision N --intent SHA256 --command-id ID [--json]
+  fix write-status <id> [--follow [--interval-ms N] [--timeout-ms N]] [--json]
   fix attach <id> [--after N] [--interval-ms N] [--timeout-ms N] [--json]
   fix answer|permit <id> --revision N --request ID --request-revision N --intent HASH
        --decision yes|no [--command-id ID] [--json]
@@ -73,16 +77,19 @@ For safe retries, supply the same --command-id from the first request.
 Fix --review waits for an input decision before fetching. Attach is observational unless you issue
 a displayed, revision-bound command. Native-only permission decisions require an eligible owner.
 Fix watch emits NDJSON: { taskId, snapshot, events }. Detaching does not cancel the analysis.
+Write-plan and write-status are read-only. Write-execute requests a separate native owner confirmation.
+Deliver combines local commit, repair record and Jira comment; no push or ticket transition.
+Write-status --follow emits changed status snapshots, without replay or retry of any effect.
 Watch defaults: interval 1000 ms, timeout 300000 ms. Other operations use call.`;
 
 type Flags = Record<string, string | true>;
 type Command =
   | { kind: "operations" }
   | { kind: "host"; action: "status" | "stop" }
-  | { kind: "call"; name: string; payload: Record<string, unknown> }
+  | { kind: "call"; name: string; payload: Record<string, unknown>; format?: "write-plan-text" }
   | {
       kind: "watch";
-      domain: "task" | "fix";
+      domain: "task" | "fix" | "write-status";
       text: boolean;
       taskId: string;
       after: number;
@@ -215,7 +222,58 @@ function watchCommand(domain: "fix" | "task", args: string[], attach = false): C
   };
 }
 
+function writeCommand(action: string, args: string[]): Command {
+  if (action === "write-status") {
+    const { positionals, flags } = parse(args, ["--interval-ms", "--timeout-ms"], ["--follow"]);
+    arity(positionals, 1, 1, "fix write-status <id> [--follow]");
+    const taskId = id(positionals[0], "task id");
+    if (flags["--follow"])
+      return {
+        kind: "watch",
+        domain: "write-status",
+        text: false,
+        taskId,
+        after: 0,
+        intervalMs: integer(text(flags, "--interval-ms"), "--interval-ms", 1, 60000) ?? 1000,
+        timeoutMs: integer(text(flags, "--timeout-ms"), "--timeout-ms", 1, 86400000) ?? 300000,
+      };
+    if (flags["--interval-ms"] || flags["--timeout-ms"])
+      throw new Error("Watch timing options require --follow");
+    return call("fix.writeStatus", { taskId });
+  }
+  const execute = action === "write-execute";
+  const { positionals, flags } = parse(
+    args,
+    execute ? ["--stage", "--command-id", "--intent", "--revision"] : ["--stage"],
+    execute ? [] : ["--text"],
+  );
+  if(flags["--text"] && flags["--json"]) throw new Error("--text and --json are mutually exclusive");
+  arity(positionals, 1, 1, "fix " + action + " <id> --stage repair|deliver|transition");
+  const taskId = id(positionals[0], "task id"),
+    stage = text(flags, "--stage") as FixWriteStage;
+  if (!FIX_WRITE_STAGES.includes(stage))
+    throw new Error("--stage must be repair, deliver, or transition");
+  if (!execute) return {kind:"call",name:"fix.writePlan",payload:{taskId,stage},...(flags["--text"] ? {format:"write-plan-text" as const} : {})};
+  const intentHash = requireText(text(flags, "--intent"), "--intent SHA256");
+  if (!/^[a-f0-9]{64}$/.test(intentHash))
+    throw new Error("--intent must be the SHA-256 of the reviewed plan");
+  return call("fix.writeExecute", {
+    taskId,
+    stage,
+    intentHash,
+    commandId: id(text(flags, "--command-id"), "--command-id"),
+    expectedRevision: integer(
+      requireText(text(flags, "--revision"), "--revision"),
+      "--revision",
+      1,
+      Number.MAX_SAFE_INTEGER,
+    ),
+  });
+}
+
 function fixCommand(action: string, args: string[]): Command {
+  if (["write-plan", "write-execute", "write-status"].includes(action))
+    return writeCommand(action, args);
   if (action === "watch" || action === "attach")
     return watchCommand("fix", args, action === "attach");
   if (action === "answer" || action === "permit" || action === "cancel") {
@@ -600,6 +658,21 @@ function command(args: string[], options: ExternalCliOptions): Command | undefin
   return ticketCommand(action, rest);
 }
 
+function renderWritePlan(p:FixWritePlan): string {
+  const lines = [`${p.ticketKey} · ${p.taskId} · ${p.stage} · revision ${p.revision}`,
+    p.canExecute ? "Preview only: separate native owner confirmation required." : "Execution unavailable.",
+    ...(p.intentHash ? ["Intent SHA-256: "+p.intentHash] : []), ...(p.expiresAt ? ["Expires: "+p.expiresAt] : []),
+    ...(p.scope ?? []).map(x=>"Scope: "+x),
+    ...p.actions.map((action,i)=>`${i+1}. ${action}`),
+    ...(p.stage==="deliver" ? ["Delivery covers local commit → repair record → Jira comment. No push or transition."] : []),
+    ...p.blockers.map(b=>"Blocked: "+b),
+  ];
+  if(p.patch) lines.push("Patch SHA-256: "+p.patch.sha256, ...p.patch.files.map(f=>"File: "+f),p.patch.diff);
+  // A diff is untrusted terminal data. Preserve control codepoints visibly rather than executing or omitting them.
+  return lines.join("\n").replace(/[^\S\n\t ]|[\p{Cc}\p{Cf}]/gu, c =>
+    c==="\n"||c==="\t" ? c : "\\u{"+c.codePointAt(0)!.toString(16)+"}");
+}
+
 function print(value: unknown, options: ExternalCliOptions): void {
   options.print(JSON.stringify(value) ?? "null");
 }
@@ -704,11 +777,27 @@ async function watch(
         })
       : undefined;
   let failures = 0;
+  let lastWriteView: string | undefined;
   let cursor = request.after;
   try {
     for (;;) {
       try {
-        if (follower) {
+        if (request.domain === "write-status") {
+          const state = (await invoke("fix.writeStatus", {
+            taskId: request.taskId,
+          })) as FixWriteStatus;
+          if (
+            state?.taskId !== request.taskId ||
+            !Array.isArray(state.receipts) ||
+            !Number.isSafeInteger(state.revision)
+          )
+            throw new Error("Invalid write status");
+          const frame = JSON.stringify(state);
+          if (frame !== lastWriteView) {
+            options.print(frame);
+            lastWriteView = frame;
+          }
+        } else if (follower) {
           if (await follower.poll()) return;
         } else {
           const next = await pollTask(invoke, request.taskId, cursor, options);
@@ -717,7 +806,16 @@ async function watch(
         }
         failures = 0;
       } catch (error) {
-        if (controller.signal.aborted || !follower?.reconnect(error)) throw error;
+        if (
+          controller.signal.aborted ||
+          !(
+            follower?.reconnect(error) ||
+            (request.domain === "write-status" &&
+              lastWriteView !== undefined &&
+              transportDown(error))
+          )
+        )
+          throw error;
         failures++;
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -765,13 +863,28 @@ export async function runExternalCli(
   else if (request.kind === "host") print(await client[request.action](), options);
   else {
     try {
-      print(
-        await (options.signal
-          ? client.call(request.name, request.payload, options.signal)
-          : client.call(request.name, request.payload)),
-        options,
-      );
+      const result=await (options.signal ? client.call(request.name, request.payload, options.signal)
+        : client.call(request.name, request.payload));
+      if(request.format==="write-plan-text") options.print(renderWritePlan(result as FixWritePlan));
+      else print(result,options);
     } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (
+        request.name === "fix.writeExecute" &&
+        (code === "E_CONFLICT" || code === "E_GATE_REQUIRED")
+      ) {
+        // Only reconcile status. Losing the read cannot turn the rejected write into a success.
+        try {
+          const status = await client.call(
+            "fix.writeStatus",
+            { taskId: request.payload.taskId },
+            options.signal,
+          );
+          print({ error: code, status }, options);
+        } catch {
+          /* Preserve the original rejection. */
+        }
+      }
       if (
         ["fix.answer", "fix.permit", "fix.cancel"].includes(request.name) &&
         (err as { code?: string })?.code === "E_CONFLICT"

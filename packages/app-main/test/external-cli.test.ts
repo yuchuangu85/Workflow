@@ -1605,3 +1605,110 @@ it.each(["permit", "cancel"] as const)(
     expect(await attached).toBe(true);
   },
 );
+
+describe("Jira fix M3 reviewed writes", () => {
+  const digest = "a".repeat(64);
+  const argv = [
+    "fix",
+    "write-execute",
+    "fix-1",
+    "--stage",
+    "deliver",
+    "--revision",
+    "12",
+    "--intent",
+    digest,
+    "--command-id",
+    "my-write",
+  ];
+  it("plan and status are read-only; execution forwards only an explicitly supplied, exact binding", async () => {
+    const h = harness();
+    await h.run(["fix", "write-plan", "fix-1", "--stage", "repair"]);
+    await h.run(["fix", "write-status", "fix-1"]);
+    expect(h.client.call.mock.calls).toEqual([
+      ["fix.writePlan", { taskId: "fix-1", stage: "repair" }],
+      ["fix.writeStatus", { taskId: "fix-1" }],
+    ]);
+    await h.run(argv);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.writeExecute", {
+      taskId: "fix-1",
+      stage: "deliver",
+      expectedRevision: 12,
+      intentHash: digest,
+      commandId: "my-write",
+    });
+  });
+  it.each([
+    ["write-plan", "f", "--stage", "push"],
+    ["write-plan", "f", "--stage", "repair", "--path", "/tmp/edit"],
+    ["write-execute", "f", "--stage", "repair"],
+    ["write-execute", "f", "--stage", "deliver", "--intent", "not-digest"],
+    [
+      "write-execute",
+      "f",
+      "--stage",
+      "transition",
+      "--revision",
+      "0",
+      "--intent",
+      digest,
+      "--command-id",
+      "c",
+    ],
+    ["write-execute", "f", "--stage", "deliver", "--revision", "1", "--intent", digest],
+    ["write-execute", "f", "--stage", "repair", "--confirm"],
+    ["write-status", "f", "--force"],
+    ["write-status", "f", "--interval-ms", "10"],
+  ])(
+    "rejects an incomplete plan binding, forbidden effects or forged confirmation before host access",
+    async (...input) => {
+      const h = harness();
+      await expect(h.run(["fix", ...input])).rejects.toThrow();
+      expect(h.client.call).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["E_CONFLICT", "E_GATE_REQUIRED"])(
+    "reads receipts on %s without replanning or resending",
+    async (code) => {
+      const h = harness();
+      h.client.call
+        .mockRejectedValueOnce(Object.assign(new Error("stale or missing"), { code }))
+        .mockResolvedValueOnce({ phase: "outcome_unknown" });
+      await expect(h.run(argv)).rejects.toThrow("stale or missing");
+      expect(h.client.call.mock.calls.map(([name]) => name)).toEqual([
+        "fix.writeExecute",
+        "fix.writeStatus",
+      ]);
+      expect(JSON.parse(h.print.mock.calls[0][0])).toEqual({
+        error: code,
+        status: { phase: "outcome_unknown" },
+      });
+    },
+  );
+  it("follow emits changed receipt snapshots and stops without any mutation on client detach", async () => {
+    vi.useFakeTimers();
+    const h = harness(),
+      controller = new AbortController();
+    h.options.signal = controller.signal;
+    const initial = {
+      schemaVersion: 1,
+      taskId: "f",
+      revision: 8,
+      phase: "verified_local",
+      receipts: [],
+      blockers: [],
+    };
+    h.client.call
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValue({ ...initial, revision: 9, phase: "outcome_unknown" });
+    const stream = h.run(["fix", "write-status", "f", "--follow", "--interval-ms", "5"]);
+    const ended = expect(stream).rejects.toThrow("detached");
+    await vi.advanceTimersByTimeAsync(11);
+    controller.abort(new Error("detached"));
+    await ended;
+    expect(h.print.mock.calls.map(([line]) => JSON.parse(line).revision)).toEqual([8, 9]);
+    expect(h.client.call.mock.calls.every(([name]) => name === "fix.writeStatus")).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

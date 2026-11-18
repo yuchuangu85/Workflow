@@ -195,6 +195,8 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
     grant: "read",
     operations: [
       ["fix.list", "List previously accepted analysis-only Jira tasks."],
+      ["fix.writePlan", "Preview one bounded write stage, its exact actions, patch scope and blockers. No approval or effect dispatch."],
+      ["fix.writeStatus", "Read persisted per-effect receipts and unknown outcome barriers; no retry."],
       ["fix.snapshot", "Read one Jira analysis snapshot and report without starting work."],
       ["fix.events", "Read ordered public stage events after a cursor."],
       ["agentRun.catalog", "Read host-registered Agent adapter versions, schemas and proven capabilities."],
@@ -328,6 +330,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "approve",
     operations: [
+      ["fix.writeExecute", "Request the native owner to confirm one exact reviewed stage. Never push; no automatic replay."],
       ["fix.permit", "Respond to one bound Jira analysis permission; true approval requires native human confirmation."],
       ["agentRun.respondPermission", "Respond to an exact Agent permission request; human-only decisions still require independent host attestation."],
       [

@@ -1,10 +1,12 @@
 # 以 jira-agent 为内核的 GUI / CLI 设计
 
-> 设计与实施记录 · 2026-11-19 · 原始方案依据仓库基线 `e276948`，细化 [ADR-020](../adr/0020-modular-workflow-platform.md)。M1、M2 已实现；M3、M4 仍是提案。不要求先建通用流程引擎。
+> 设计与实施记录 · 2026-11-19 · 原始方案依据仓库基线 `e276948`，细化 [ADR-020](../adr/0020-modular-workflow-platform.md)。M1、M2 已实现；M3 已有默认关闭、范围受限的本地实现，真实项目待验收；M4 仍是提案。不要求先建通用流程引擎。
 
 **M1 实现增量**：`fix.start/list/snapshot/events`、CLI 的 start/list/show/watch、工单详情与任务中心已接入。[实际支持范围与配置](../contracts/external-api-spec.md#jira-fix-m1)。每个业务任务只有一次分析 AgentRun，任务 ID 与 AgentRun ID 分开；用该次持久序号投影进度，不建立第二份任务状态。后续多阶段才需要跨运行的任务级事件序列。
 
-**M2 实现增量**：终端 `fix attach` 和 GUI 详情读取同一待办与事件，`fix.answer/permit/cancel` 进入宿主的版本校验与回执。待办限于读取前的可选询问，以及向已绑定本机模型发送证据前的原生许可。没有修复待办或 Jira/Git 写操作；自然语言会话也未开放。[控制参数、恢复和权限边界](../contracts/external-api-spec.md#jira-fix-m2)。
+**M2 实现增量**：终端 `fix attach` 和 GUI 详情读取同一待办与事件，`fix.answer/permit/cancel` 进入宿主的版本校验与回执。待办限于读取前的可选询问，以及向已绑定本机模型发送证据前的原生许可。单独使用 M2 没有修复待办或 Jira/Git 写操作；自然语言会话也未开放。[控制参数、恢复和权限边界](../contracts/external-api-spec.md#jira-fix-m2)。
+
+**M3 实现增量**：已分析任务不会自动修复。仅限接纳时已绑定可信写策略的任务，经 G1 隔离验证、G2 提交＋记录＋评论、G4 单独走单逐项推进。每步持久化发送回执，未知结果禁止跨任务重发。授权提案只来自宿主私有目录，走单另需独立发布系统签名。首版仅支持受限 Node/Java 验证和显式的单步 Jira Cloud 工作流，真实部署未放行。[精确使用说明](../contracts/jira-fix-controlled-writes.md)。
 
 ## 1. 先定义用户能做什么
 
@@ -97,3 +99,10 @@ jira-agent fix show TASK_ID               → 报告、证据引用、待办和�
 - 本机另用伪终端驱动构建后的 CLI：输入 `detach` 后任务仍在等待读取确认，重新 attach 输入 `answer no <revision>` 后任务停在 `blocked / E_FIX_STOPPED`。没有配置个人凭证。
 - 分别在等待回答和在途下载时取消，后者实际中止 HTTP。强杀 owner 后重新启动，原先运行中及等待中的任务按原 ID 显示 `interrupted`，未重读附件。配置模拟本机模型后，即使 CLI 有 `approve`，headless 仍不能代批。整个场景中模拟 Jira 附件正文共读取 4 次，模型请求、Jira 写入、Git 调用均为 0。M1 双向接续 smoke 也已重跑。
 - 原生弹窗的决定绑定、默认不消费、迟到或取消的处理另有自动化测试；这不等于真人点击、真实 Jira / 模型、打包签名或跨平台发布验收。
+
+### M3 本机验收记录（2026-11-19）
+
+- `pnpm --filter @jira/app-main test:fix-write-smoke`：真实构建的 Electron、CLI、本机 Git、临时应用目录、模拟 Jira Cloud。依次验证原生确认拒绝、GUI 执行 G1、CLI 执行 G2、缺少外部发布回执时两端不能走单、获得签名 fixture 后 GUI 单独执行 G4。分别测试正常响应和评论已保存后断开 HTTP 连接：后者两端保留同一未知回执，重复命令没有触发第二次 POST；作者不符不结算，恢复精确读回后原回执才更新为完成。两个场景各产生五个完成回执、一次评论 POST 和一次状态转换；源仓库 HEAD / 工作区不变。测试进程模拟原生对话的选择与系统密钥保护，不是无人值守生产审批通道。
+- Git / 内核测试覆盖基线或补丁变化、策略中额外验证项失败、隔离依赖或目录被替换、提交对账、只读源工作区，以及独立 Agent 既有 unified diff。写服务故障测试对五种操作逐一注入发送前/发送后未落回执的崩溃，检查跨任务屏障和分步回执；运行时测试模拟评论已创建但响应丢失，其他作者的同文评论不能解除屏障，精确读回才结算，期间没有第二次 POST。
+- 工作区 `pnpm test`：3489 通过、15 跳过；构建、类型检查、lint、文档/脚本与出站审计检查通过。独立 `jira-agent/test/run.mjs` 在提供 Python 3.12 的同一环境中为 57 通过、1 跳过、5 失败；这 5 个下载器和 Skill 路由/模板失败在改前基线 `a1824cb` 也逐项复现。
+- 只交付[受限配置档](../contracts/jira-fix-controlled-writes.md)。真实 Jira 测试项目写入、组织发布系统对接、真人原生确认、签名安装和跨平台验收均未据此通过；没有测试站点明确授权，不做真实写入。

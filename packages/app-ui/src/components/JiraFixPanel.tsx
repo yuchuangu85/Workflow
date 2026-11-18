@@ -8,6 +8,7 @@ import {
 } from "@jira/shared-ipc";
 import { fixApi, type IpcBridge } from "../bridge";
 import { agentRunDisplay } from "../agent-run-api";
+import { JiraFixWriteReview } from "./JiraFixWriteReview";
 import { StatusBadge } from "./StatusBadge";
 
 const pollMs = 1_000;
@@ -378,6 +379,7 @@ function FixDetail({
               ))}
             </ol>
           </details>
+          <JiraFixWriteReview api={api} taskId={taskId} />
         </>
       )}
     </section>

@@ -42,6 +42,8 @@ Server 读取使用 v2 工单/评论/transitions/status 与附件元数据，搜
 | /issue/{key}/comment     | GET  | startAt、maxResults≤100                                                                                    | listComments；body 文本和 bodyAdf         |
 | /issue/{key}/transitions | GET  | expand=transitions.fields                                                                                  | 读取 target to.id、required===true 的字段 |
 
+[M3 受控写](jira-fix-controlled-writes.md)只访问策略固定的 Cloud 站点，不走 MCP 兜底。预检用独立的 `jira-fix-write-token` 调用 `GET /myself` 核对 `accountId`，以及 `GET /mypermissions?issueKey=…&permissions=…` 核对该工单的评论或流转权限。评论通过 `GET /issue/{key}/comment/{id}` 核对 ID、作者和原始 ADF；如 POST 响应丢失，先在完整的有界评论列表中定位唯一匹配。以上读取均不会重发 POST。
+
 ### 2.2 附件
 
 | 端点                                    | 方法 | 约束                                                                               | 用途                                 |

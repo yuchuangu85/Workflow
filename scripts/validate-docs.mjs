@@ -196,6 +196,10 @@ if (/registerJiraFixHandlers\(\s*ipcMain,/.test(handlerSource)) {
   const fixSource = read("packages/app-main/src/jira-fix-ipc.ts");
   for (const match of fixSource.matchAll(/register\("(\w+)",/g)) registeredHandlers.add(`fix.${match[1]}`);
 }
+if (/registerJiraFixWriteHandlers\(\s*ipcMain,/.test(handlerSource)) {
+  const fixSource = read("packages/app-main/src/jira-fix-ipc.ts");
+  for (const match of fixSource.matchAll(/register<\w+>\("(fix\.write\w+)",/g)) registeredHandlers.add(match[1]);
+}
 const appMainSource = fs
   .readdirSync(path.join(root, "packages/app-main/src"))
   .filter((file) => file.endsWith(".ts"))

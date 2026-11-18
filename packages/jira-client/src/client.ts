@@ -1,4 +1,5 @@
 // Jira REST 客户端（docs/contracts/rest-api-endpoints.md §2 端点落地，MCP 通道的能力兜底）。
+import { isDeepStrictEqual } from "node:util";
 import { adfToText, toAdf, type JiraRichText } from "./adf";
 import { JiraTransport, type JiraTransportOptions, type JiraRequestOptions } from "./transport";
 import { JiraMutationJournal } from "./mutations";
@@ -18,6 +19,12 @@ import type {
 } from "./types";
 
 const log = createLogger("jira.rest");
+
+type ExpectedTransition = { fromStatusId: string; toStatusId: string };
+function transitionIntent(key: string, body: unknown, expected?: ExpectedTransition) {
+  // Keep the legacy signature when no managed preconditions were requested.
+  return { action: "transition", key, body, ...(expected ? { expected } : {}) };
+}
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -262,6 +269,50 @@ export class JiraRestClient {
     throw new TypedError("E_VALIDATION", "Jira 搜索分页预算耗尽，请使用 nextPageToken");
   }
 
+  /** Cloud write preflight: require a real permission for this exact issue and principal. */
+  async issueWritePermission(key: string, permission: "ADD_COMMENTS" | "TRANSITION_ISSUES", options: JiraOperationOptions = {}): Promise<boolean> {
+    await this.rejectServerMutation(options);
+    const raw = await this.request<{ permissions?: Record<string, {havePermission?:boolean}> }>("GET",
+      "/rest/api/3/mypermissions?issueKey=" + segment(key) + "&permissions=" + permission, undefined, options);
+    return raw.permissions?.[permission]?.havePermission === true;
+  }
+  async currentAccountId(options: JiraOperationOptions = {}): Promise<string> {
+    await this.rejectServerMutation(options);
+    const user = await this.request<{accountId?:string}>("GET", "/rest/api/3/myself", undefined, options);
+    if(typeof user.accountId !== "string" || !/^[A-Za-z0-9:_-]{1,128}$/.test(user.accountId))
+      throw new TypedError("E_AUTH","无法确认当前 Jira 服务主体");
+    return user.accountId;
+  }
+  /**
+   * Owner-side readback for a managed Cloud comment, not a text/display projection.
+   * If its POST response was lost, require a complete bounded page and one candidate;
+   * always read the individual resource independently. Never write or retry a POST.
+   */
+  async confirmPostedComment(
+    key: string, text: string, accountId: string, knownId?: string,
+  ): Promise<string | null> {
+    if (this.options.deployment !== "cloud" || !accountId || !text) return null;
+    type Raw = { id?: string; body?: unknown; author?: { accountId?: string } };
+    const endpoint = "/rest/api/3/issue/" + segment(key) + "/comment";
+    const expected = toAdf(text);
+    const matches = (c: Raw) =>
+      c?.author?.accountId === accountId && isDeepStrictEqual(c.body, expected);
+    let id = knownId;
+    if (id === undefined) {
+      const page = await this.request<{ startAt?: number; total?: number; comments?: Raw[] }>(
+        "GET", endpoint + "?startAt=0&maxResults=100",
+      );
+      if (page.startAt !== 0 || !Array.isArray(page.comments) ||
+          page.total !== page.comments.length || page.total > 100) return null;
+      const found = page.comments.filter(matches);
+      if (found.length !== 1) return null;
+      id = found[0].id;
+    }
+    if (typeof id !== "string" || !/^\d{1,64}$/.test(id)) return null;
+    const comment = await this.request<Raw>("GET", endpoint + "/" + id);
+    return comment?.id === id && matches(comment) ? id : null;
+  }
+
   async listComments(
     key: string,
     opts: { startAt?: number; maxResults?: number; signal?: AbortSignal; timeoutMs?: number } = {},
@@ -392,10 +443,13 @@ export class JiraRestClient {
     return { url, headers: { authorization } };
   }
 
-  async getTransitions(key: string, options?: JiraOperationOptions): Promise<JiraTransition[]> {
+  async getTransitions(key: string, options?: JiraOperationOptions & { requireFieldsMetadata?:boolean }): Promise<JiraTransition[]> {
     const suffix = segment(key) + "/transitions?expand=transitions.fields";
     const raw = await this.read<{ transitions?: Array<Record<string, unknown>> }>("/rest/api/3/issue/" + suffix, "/rest/api/2/issue/" + suffix, options);
     return (raw.transitions ?? []).map((t) => {
+      if (options?.requireFieldsMetadata && (!t.fields || typeof t.fields !== "object" || Array.isArray(t.fields) ||
+          Object.values(t.fields).some(v => !v || typeof v !== "object" || typeof v.required !== "boolean")))
+        throw new TypedError("E_CONFLICT","Jira 流转没有提供完整的必填字段元数据");
       const to = t.to as { id?: string; name?: string } | undefined;
       return { id: String(t.id ?? ""), name: String(t.name ?? ""),
         ...(to?.id ? { to: { id: to.id, name: to.name ?? "" } } : {}),
@@ -403,8 +457,14 @@ export class JiraRestClient {
     });
   }
 
+  /** Only the exact single-step, no-fields transition for this site and operation can settle G4. */
+  hasConfirmedTransition(operationId: string, key: string, transitionId: string, expected: ExpectedTransition): boolean {
+    return this.mutations.completedExact(operationId,
+      transitionIntent(key, { transition: { id: transitionId }, fields: {} }, expected));
+  }
+
   async transition(key: string, transitionId: string, fields: { resolution?: string; comment?: JiraRichText; fixVersions?: string[] },
-    opts: JiraOperationOptions & { approvalId?: string; pollAttempts?: number; pollIntervalMs?: number } = {}): Promise<TransitionOutcome> {
+    opts: JiraOperationOptions & { approvalId?: string; pollAttempts?: number; pollIntervalMs?: number; expected?: ExpectedTransition } = {}): Promise<TransitionOutcome> {
     const attempts = pageNumber(opts.pollAttempts, 3, 0, 30);
     const interval = pageNumber(opts.pollIntervalMs, 300, 0, 60000);
     if (opts.signal?.aborted) throw new TypedError("E_ABORTED", "Jira 操作已取消");
@@ -414,11 +474,14 @@ export class JiraRestClient {
     }, ...(fields.comment !== undefined ? { update: { comment: [{ add: { body: toAdf(fields.comment) } }] } } : {}) };
     return this.withDeadline(opts, async (scoped) => {
       await this.rejectServerMutation(scoped);
-      return this.mutations.run(opts.idempotencyKey, { action: "transition", key, body }, async () => {
-      const target = (await this.getTransitions(key, scoped)).find((transition) => transition.id === transitionId);
+      return this.mutations.run(opts.idempotencyKey, transitionIntent(key, body, opts.expected), async () => {
+      const target = (await this.getTransitions(key, {...scoped,requireFieldsMetadata:!!opts.expected})).find((transition) => transition.id === transitionId);
       if (!target) throw new TypedError("E_CONFLICT", "目标流转不可达（当前状态不允许该 transition）");
       if (!target.to?.id) throw new TypedError("E_SERVER", "Jira transition 缺少目标状态 ID，拒绝未确认写入");
       const before = await this.getIssue(key, scoped);
+      if (opts.expected && (before.key !== key || before.statusId !== opts.expected.fromStatusId ||
+          target.to.id !== opts.expected.toStatusId || target.requiredFields.length !== 0))
+        throw new TypedError("E_CONFLICT", "流转及前置状态已改变，不符合精确授权");
       if (!before.statusId || before.statusId === target.to.id) throw new TypedError("E_CONFLICT", "无法可靠确认当前状态或同状态 transition，拒绝写入");
       try { await this.request("POST", "/rest/api/3/issue/" + segment(key) + "/transitions", body, scoped); }
       catch (error) {
@@ -429,7 +492,7 @@ export class JiraRestClient {
       for (let i = 0; i <= attempts; i++) {
         if (i > 0) await delay(interval, scoped.signal);
         const current = await this.getIssue(key, scoped);
-        if (current.statusId === target.to.id) return { confirmed: true, status: current.status ?? target.to.name, statusId: target.to.id, previousStatus: before.status, previousStatusId: before.statusId };
+        if ((!opts.expected || current.key === key) && current.statusId === target.to.id) return { confirmed: true, status: current.status ?? target.to.name, statusId: target.to.id, previousStatus: before.status, previousStatusId: before.statusId };
       }
       throw new TypedError("E_TIMEOUT", "Jira transition 轮询耗尽，目标状态未确认；不会自动重试写入");
       });

@@ -555,6 +555,10 @@ MCP 与 CLI 即使获得 `approve` 也不自动成为 `human`，GUI payload 同�
 实际注册的 10 个 `agentRun.*` 操作、权限区分、Schema 和状态详见 [AgentPort 当前契约](agent-port-spec.md)。安全 preload 白名单、外部 CLI/MCP 目录和 GUI 使用同一注册协议。普通输入与权限回应是不同授权操作，入口来源不构成人类证明。
 
 
+## Jira Fix M3
+
+`fix.writePlan` / `fix.writeStatus`（read）与 `fix.writeExecute`（approve + owner 原生确认）在同一宿主校验；分析快照不等于写入回执。见[受控写操作、启用条件和恢复边界](jira-fix-controlled-writes.md)。
+
 ## Jira Fix M1：跨端只读分析
 
 `fix.start`（control）与 `fix.list / fix.snapshot / fix.events`（read）注册在同一宿主；GUI preload 与外部操作目录使用相同校验。`taskId` 标识整项分析，`agentRunId` 标识本次执行，公开阶段事件按序号查询。请求不接收宿主文件路径、URL、模型命令或写操作。见[具体范围和权限](external-api-spec.md#jira-fix-m1)。

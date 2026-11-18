@@ -1,3 +1,4 @@
+export { validateRepairProposal, generateRepairDiff, inspectRepairDiff } from "./repair-proposal.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { analyzeRegisteredEvidence } from "./analysis.mjs";

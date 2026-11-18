@@ -12,3 +12,7 @@ export function analyzePreparedEvidence(options:{
   workRoot:string; signal?:AbortSignal; onProgress?:(stage:ManagedStage)=>void;
   invoke?:(request:ManagedSkillRequest)=>Promise<unknown>;
 }):Promise<ManagedAnalysis>;
+
+export function validateRepairProposal(input:{rootCause:string;patch:string}):void | Promise<void>;
+export function generateRepairDiff(file:string,before:string,after:string):string | Promise<string>;
+export function inspectRepairDiff(patch:string,allowed:ReadonlySet<string>,readBase:(file:string)=>Promise<string>):Promise<Map<string,string>>;

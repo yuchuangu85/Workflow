@@ -7,7 +7,7 @@ import { agentPublicValue } from "./agent-public-value";
 import type { AgentActor, AgentAdapter, AgentRunService, ManagedRunCommand } from "./agent-run-service";
 
 /** Private port: never accept text, paths, URLs, profile selection or limits in public commands. */
-export type JiraFixEvidenceLoader = (ticketKey: string, signal: AbortSignal) => Promise<JiraFixEvidence>;
+export type JiraFixEvidenceLoader = (ticketKey: string, signal: AbortSignal, writePolicyHash?:string) => Promise<JiraFixEvidence>;
 
 export const jiraFixDefinition = { id: "jira-fix", version: "1" } as const;
 export const jiraFixProfile = { id: "host-jira-fix-readonly", revision: 1, configHash: "prepared-evidence-offline-v1" } as const;
@@ -75,7 +75,7 @@ export function createJiraFixAdapter(options: { loadEvidence: JiraFixEvidenceLoa
     ...jiraFixDefinition, managedOnly: true,
     progressStages: ["fetch", "stage", "inspect", "crash", "general", "reconstruct", "report", "blocked"],
     inputSchema: { type: "object", required: ["ticketKey"], additionalProperties: false,
-      properties: { ticketKey: { type: "string", maxLength: 120, pattern: keyPattern.source }, reviewBeforeFetch:{type:"boolean"} } },
+      properties: { ticketKey: { type: "string", maxLength: 120, pattern: keyPattern.source }, reviewBeforeFetch:{type:"boolean"}, writePolicyHash:{type:"string",pattern:"^[a-f0-9]{64}$"} } },
     outputSchema: { oneOf: [
       { type: "object", additionalProperties: false, required: ["outcome", "code"],
         properties: { outcome: { const: "blocked" }, code: { enum: Object.keys(errors) } } },
@@ -109,7 +109,7 @@ export function createJiraFixAdapter(options: { loadEvidence: JiraFixEvidenceLoa
           bound();
         }
         context.progress("fetch");
-        const source = await options.loadEvidence(ticketKey, context.signal);
+        const source = await options.loadEvidence(ticketKey, context.signal, (request.input as {writePolicyHash?:string}).writePolicyHash);
         context.signal.throwIfAborted();
         if (source.ticket.key !== ticketKey) throw new TypedError("E_VALIDATION", "Ticket identity mismatch");
         if (useModel) {
@@ -175,7 +175,8 @@ function summarize(run: AgentRun, ticketKey: string): FixTaskSummary {
 export class JiraFixService {
   private readonly confirmations = new Map<string,{identity:string; promise:Promise<FixControlReceipt>}>();
   constructor(private readonly agents: AgentRunService, private readonly model?: JiraFixModelFactory,
-    private readonly confirm?: (interaction:AgentInteraction, decision:boolean) => Promise<boolean>) {}
+    private readonly confirm?: (interaction:AgentInteraction, decision:boolean) => Promise<boolean>,
+    private readonly admissionPolicy?: (ticketKey:string) => string | undefined) {}
   start({ ticketKey, commandId, reviewBeforeFetch }: { ticketKey: string; commandId: string; reviewBeforeFetch?: boolean }, actor: AgentActor): FixTaskSummary {
     ticket(ticketKey);
     if (!actor.capabilities.includes("read") || !actor.capabilities.includes("control"))
@@ -191,10 +192,11 @@ export class JiraFixService {
     }
     const profile = activeJiraFixProfile(this.model);
     const interactionBudget = (reviewBeforeFetch ? 90_000 : 0) + (profile.id !== jiraFixProfile.id ? 90_000 : 0);
+    const writePolicyHash = this.admissionPolicy?.(ticketKey);
     const run = this.agents.startManaged({ schemaVersion: 1, definition: jiraFixDefinition, profile,
       commandId: `fix-start:${key}`, goal: "Analyze authorized Jira evidence; stop before repair.",
       correlation: { businessRunId: taskId, stepId: "analysis" }, inputSchemaVersion: 1, outputSchemaVersion: 1,
-      input: { ticketKey, ...(reviewBeforeFetch ? {reviewBeforeFetch:true} : {}) }, budget: { maxCalls: 1, maxParallel: 1, maxDepth: 0, timeoutMs: 180_000 + interactionBudget } }, actor);
+      input: { ticketKey, ...(writePolicyHash ? {writePolicyHash} : {}), ...(reviewBeforeFetch ? {reviewBeforeFetch:true} : {}) }, budget: { maxCalls: 1, maxParallel: 1, maxDepth: 0, timeoutMs: 180_000 + interactionBudget } }, actor);
     return summarize(run, ticketKey);
   }
   list({ ticketKey }: { ticketKey?: string }, actor: AgentActor): FixTaskSummary[] {
@@ -220,7 +222,9 @@ export class JiraFixService {
       canRespond:interaction.kind === "input" ? actor.capabilities.includes("control") : !!this.confirm && actor.capabilities.includes("approve"),
       confirmation:interaction.kind === "input" ? "not-required" : this.confirm ? "owner-native" : "unavailable",
     };
+    const { writePolicyHash } = input as { writePolicyHash?:string };
     return { ...summarize(run, (input as { ticketKey: string }).ticketKey), highWatermark, ...details,
+      ...(writePolicyHash ? {writePolicyHash} : {}),
       canCancel: actor.capabilities.includes("control") && ["queued","running","needs_input","needs_permission"].includes(run.status),
       ...(pending ? {pending} : {}) };
   }

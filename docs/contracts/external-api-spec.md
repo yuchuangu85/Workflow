@@ -49,6 +49,10 @@ jira-agent fix answer TASK_ID --revision N --request REQUEST_ID --request-revisi
 jira-agent fix watch TASK_ID --after N --json         # N here is the last event cursor
 ```
 
+## Jira Fix M3
+
+`fix.writePlan` / `fix.writeStatus`（read）与 `fix.writeExecute`（approve + owner 原生确认）在同一宿主校验；分析快照不等于写入回执。见[受控写操作、启用条件和恢复边界](jira-fix-controlled-writes.md)。
+
 ## Host Ownership
 
 One process owns each `MX_AGENT_HOME`. A running desktop application can serve external

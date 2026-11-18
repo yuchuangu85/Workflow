@@ -64,7 +64,9 @@ jira-agent fix show TASK_ID
 
 `--review` 是可选的：勾选 GUI 中对应选项或传入此参数，会先等你决定是否读取工单及附件。打开 GUI 任务详情或在交互终端 `attach`，按显示的任务版本作答；两端同时回答，只有一个决定生效。Ctrl-C 只断开终端；取消要用 `fix cancel TASK_ID --revision N`。脚本可用 `fix watch TASK_ID --after N --json` 从上次输出的 `events.nextCursor` 接续。
 
-同一命令 ID 与相同参数重投返回原任务；新一轮分析用新 ID。`start` 只表示接纳，最终以 `phase` 为准。离线分析不调用模型；若显式启用本机模型，还需桌面宿主的原生确认。附着到 headless 的 GUI 不能代替该确认。宿主崩溃后，未完成任务标记为 `interrupted`，不会重跑。仍不提供聊天、修复、提交、评论或走单。见[证据与模型配置](docs/contracts/external-api-spec.md#jira-fix-m1)和[交互与恢复契约](docs/contracts/external-api-spec.md#jira-fix-m2)。
+同一命令 ID 与相同参数重投返回原任务；新一轮分析用新 ID。`start` 只表示接纳，最终以 `phase` 为准。离线分析不调用模型；若显式启用本机模型，还需桌面宿主的原生确认。附着到 headless 的 GUI 不能代替该确认。宿主崩溃后，未完成任务标记为 `interrupted`，不会重跑。默认分析不会修复、提交、评论或走单，也不提供聊天。见[证据与模型配置](docs/contracts/external-api-spec.md#jira-fix-m1)和[交互与恢复契约](docs/contracts/external-api-spec.md#jira-fix-m2)。
+
+另有默认关闭的 **M3 受控写**：符合宿主策略的新任务可在 GUI 审阅完整补丁，或用 `jira-agent fix write-plan TASK_ID --stage repair --text` 查看同一提案。修复验证、本地提交＋记录＋评论、Jira 走单分别要求桌面宿主原生确认；不会 push。本机配置、CLI 执行命令、签名交付凭据与支持边界见[受控写操作契约](docs/contracts/jira-fix-controlled-writes.md)。
 
 ## CLI 用法
 

@@ -11,3 +11,4 @@ export * from "./task-execution";
 export * from "./agent-run";
 export * from "./jira-fix";
 export * from "./fix-event-page";
+export * from "./jira-fix-write";

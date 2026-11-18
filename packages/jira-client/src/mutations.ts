@@ -97,6 +97,12 @@ export class JiraMutationJournal {
     };
   }
 
+  /** Read-only proof for a prior operation, never a permit to send. */
+  completedExact(key: string, intent: unknown): boolean {
+    const receipt = this.getReceipt(key);
+    return receipt?.status === "completed" && receipt.intent.requestHash === hash(canonical(intent));
+  }
+
   run<T>(key: string | undefined, intent: unknown, operation: () => Promise<T>): Promise<T> {
     if (key === undefined) return operation();
     if (!this.root || typeof key !== "string" || key.length === 0 || key.length > 1024) return Promise.reject(new TypedError("E_VALIDATION", "幂等写入需要有效 key 和持久化 idempotencyDir"));

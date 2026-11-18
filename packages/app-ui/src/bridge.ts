@@ -2,6 +2,7 @@
 import { isIpcEnvelope } from "@jira/shared-ipc";
 import type {
   FixTaskSummary,
+  FixWritePlan, FixWriteExecuteRequest, FixWriteStatus, FixWriteStage,
   FixCancelRequest,
   FixDecisionRequest,
   FixControlReceipt,
@@ -105,6 +106,9 @@ export function fixApi(bridge: IpcBridge) {
       unwrap<FixTaskSummary[]>(bridge.invoke("fix.list", ticketKey ? { ticketKey } : {})),
     start: (ticketKey: string, commandId: string, reviewBeforeFetch = false) =>
       unwrap<FixTaskSummary>(bridge.invoke("fix.start", { ticketKey, commandId, ...(reviewBeforeFetch ? {reviewBeforeFetch:true} : {}) })),
+    writePlan: (taskId:string,stage:FixWriteStage) => unwrap<FixWritePlan>(bridge.invoke("fix.writePlan",{taskId,stage})),
+    writeStatus: (taskId:string) => unwrap<FixWriteStatus>(bridge.invoke("fix.writeStatus",{taskId})),
+    writeExecute: (request:FixWriteExecuteRequest) => unwrap<FixWriteStatus>(bridge.invoke("fix.writeExecute",request)),
     cancel: (payload: FixCancelRequest) => unwrap<FixControlReceipt>(bridge.invoke("fix.cancel",payload)),
     answer: (payload: FixDecisionRequest) => unwrap<FixControlReceipt>(bridge.invoke("fix.answer",payload)),
     permit: (payload: FixDecisionRequest) => unwrap<FixControlReceipt>(bridge.invoke("fix.permit",payload)),

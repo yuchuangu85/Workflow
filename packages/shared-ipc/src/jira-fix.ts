@@ -51,6 +51,8 @@ export interface FixControlReceipt {
   acceptedRevision: number;
 }
 export interface FixSnapshot extends FixTaskSummary {
+  /** Owner policy pinned on new admission only. A fingerprint is not authority. */
+  writePolicyHash?: string;
   pending?: FixPending;
   canCancel?: boolean;
   highWatermark: number;

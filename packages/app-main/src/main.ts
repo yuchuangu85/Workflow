@@ -236,6 +236,20 @@ async function startApplication(): Promise<void> {
         logger.warn({ error, ...snapshot }, "Process memory report capture failed");
       }
     },
+    confirmFixWrite: async plan => {
+      const parent=BrowserWindow.getFocusedWindow()??BrowserWindow.getAllWindows()[0];
+      const remaining=Date.parse(plan.expiresAt??"")-Date.now();
+      if(!parent||parent.isDestroyed()||mcpShutdownStarted||!plan.canExecute||!plan.intentHash||!(remaining>0))return false;
+      const gate={repair:"G1 隔离应用并验证",deliver:"G2 本地提交 → 修复记录 → Jira 评论",transition:"G4 独立 Jira 走单"}[plan.stage];
+      const response=await dialog.showMessageBox(parent,{
+        type:"warning",title:"Jira 受控写入",message:`${gate}：${plan.ticketKey}。是否批准这些精确动作？`,
+        detail:[`任务：${plan.taskId} / r${plan.revision}`,...(plan.scope??[]),...plan.actions,
+          ...(plan.patch?[`补丁 SHA-256：${plan.patch.sha256}`,...plan.patch.files,plan.patch.diff]:[]),
+          `授权摘要：${plan.intentHash}`,`有效期至：${plan.expiresAt}`].join("\n"),
+        buttons:["不执行","批准本次动作"],defaultId:0,cancelId:0,noLink:true,signal:AbortSignal.timeout(remaining),
+      });
+      return response.response===1 && !mcpShutdownStarted;
+    },
     confirmFixPermission: (pending, decision) => confirmFixDecision(pending, decision, async options => {
       const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
       if (!parent || parent.isDestroyed() || mcpShutdownStarted)

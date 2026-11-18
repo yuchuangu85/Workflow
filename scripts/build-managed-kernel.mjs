@@ -4,7 +4,7 @@ import fs from "node:fs";
 const output = new URL("../packages/jira-agent-kernel/dist/", import.meta.url);
 fs.rmSync(output, {recursive:true, force:true});
 for (const file of [
-  "src/managed.mjs", "src/analysis.mjs", "src/crash.mjs", "src/evidence.mjs", "src/evidence-io.mjs", "src/schemas.mjs",
+  "src/managed.mjs", "src/analysis.mjs", "src/repair-proposal.mjs", "src/crash.mjs", "src/evidence.mjs", "src/evidence-io.mjs", "src/schemas.mjs",
   "prompts/inspect.md", "prompts/crash.md", "prompts/general.md", "prompts/reconstruct.md", "skills/jira-crash/SKILL.md",
 ]) {
   const to = new URL(file, output);
@@ -13,4 +13,6 @@ for (const file of [
 }
 fs.copyFileSync(new URL("../packages/jira-agent-kernel/managed.d.ts", import.meta.url), new URL("managed.d.ts", output));
 // CJS hosts on Node 22.5 must not use require(esm).
-fs.writeFileSync(new URL("managed.cjs", output), 'exports.analyzePreparedEvidence = async options => (await import("./src/managed.mjs")).analyzePreparedEvidence(options);\n');
+const cjs = ["validateRepairProposal","generateRepairDiff","inspectRepairDiff","analyzePreparedEvidence"].map(name =>
+  `exports.${name} = async (...args) => (await import("./src/managed.mjs")).${name}(...args);\n`).join("");
+fs.writeFileSync(new URL("managed.cjs", output), cjs);

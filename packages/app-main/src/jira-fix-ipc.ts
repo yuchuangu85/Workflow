@@ -5,6 +5,12 @@ import {
   MAX_IPC_PAYLOAD_BYTES,
   MAX_IPC_RESPONSE_BYTES,
   TypedError,
+  FIX_WRITE_STAGES,
+  type FixWritePlanRequest,
+  type FixWriteExecuteRequest,
+  type FixWriteStatusRequest,
+  type FixWritePlan,
+  type FixWriteStatus,
   type FixControlReceipt,
   type FixCancelRequest,
   type FixDecisionRequest,
@@ -39,6 +45,12 @@ export const FIX_OPERATION_SCHEMAS = {
     "commandId",
   ]),
   "fix.cancel": obj(change, Object.keys(change)),
+  "fix.writePlan": obj({ taskId: id, stage: { enum: FIX_WRITE_STAGES } }, ["taskId", "stage"]),
+  "fix.writeStatus": obj({ taskId: id }, ["taskId"]),
+  "fix.writeExecute": obj(
+    { ...change, stage: { enum: FIX_WRITE_STAGES }, intentHash: response.intentHash },
+    ["taskId", "stage", "commandId", "expectedRevision", "intentHash"],
+  ),
   "fix.answer": obj(response, Object.keys(response)),
   "fix.permit": obj(response, Object.keys(response)),
   "fix.list": obj({ ticketKey: key }, []),
@@ -63,30 +75,63 @@ interface FixOperations {
     actor: AgentActor,
   ): FixEventPage | Promise<FixEventPage>;
 }
-export function registerJiraFixHandlers(
-  port: IpcMainHandlePort,
-  service: FixOperations,
-  getActor: (event: unknown) => AgentActor,
-) {
+/** Native confirmation lives in the write service, not in the caller, transport, or payload. */
+export interface FixWriteOperations {
+  plan(input: FixWritePlanRequest, actor: AgentActor): FixWritePlan | Promise<FixWritePlan>;
+  execute(
+    input: FixWriteExecuteRequest,
+    actor: AgentActor,
+  ): FixWriteStatus | Promise<FixWriteStatus>;
+  status(input: FixWriteStatusRequest, actor: AgentActor): FixWriteStatus | Promise<FixWriteStatus>;
+}
+function registrar(port: IpcMainHandlePort, getActor: (event: unknown) => AgentActor) {
   const ajv = new Ajv({ strict: false });
-  function register<K extends keyof FixOperations>(
-    name: K,
+  return function register<P>(
+    name: keyof typeof FIX_OPERATION_SCHEMAS,
     grant: "control" | "approve" | "read",
-    call: (payload: Parameters<FixOperations[K]>[0], actor: AgentActor) => unknown,
+    call: (payload: P, actor: AgentActor) => unknown,
   ) {
-    const channel = `fix.${name}` as const;
-    const valid = ajv.compile(FIX_OPERATION_SCHEMAS[channel]);
-    port.handle(channel, async (event, input) => {
+    const valid = ajv.compile(FIX_OPERATION_SCHEMAS[name]);
+    port.handle(name, async (event, input) => {
       assertIpcPayloadSchema(input);
       assertJsonSize(input, MAX_IPC_PAYLOAD_BYTES, "Jira Fix request");
       if (!valid(input)) throw new TypedError("E_VALIDATION", ajv.errorsText(valid.errors));
       const actor = getActor(event);
       if (!actor?.id || !actor.capabilities.includes(grant))
         throw new TypedError("E_PERMISSION", `Jira Fix requires ${grant}`);
-      const result = await call(input as Parameters<FixOperations[K]>[0], actor);
+      const result = await call(input as P, actor);
       assertJsonSize(result, MAX_IPC_RESPONSE_BYTES, "Jira Fix response");
       return result;
     });
+  };
+}
+
+export function registerJiraFixWriteHandlers(
+  port: IpcMainHandlePort,
+  ops: FixWriteOperations,
+  getActor: (event: unknown) => AgentActor,
+) {
+  const register = registrar(port, getActor);
+  register<FixWritePlanRequest>("fix.writePlan", "read", (p, a) => ops.plan(p, a));
+  register<FixWriteExecuteRequest>("fix.writeExecute", "approve", (p, a) => {
+    if (!a.capabilities.includes("read"))
+      throw new TypedError("E_PERMISSION", "Write execution requires read and approve");
+    return ops.execute(p, { ...a, human: false }); // permission to ask the owner, never pre-attested human approval
+  });
+  register<FixWriteStatusRequest>("fix.writeStatus", "read", (p, a) => ops.status(p, a));
+}
+export function registerJiraFixHandlers(
+  port: IpcMainHandlePort,
+  service: FixOperations,
+  getActor: (event: unknown) => AgentActor,
+) {
+  const handle = registrar(port, getActor);
+  function register<K extends keyof FixOperations>(
+    name: K,
+    grant: "control" | "approve" | "read",
+    call: (p: Parameters<FixOperations[K]>[0], actor: AgentActor) => unknown,
+  ) {
+    handle(`fix.${name}`, grant, call);
   }
   register("start", "control", (p, a) => service.start(p, a));
   register("answer", "control", (p, a) => service.answer(p, a));

@@ -75,7 +75,7 @@ import type {
   McpServerConfig,
   TestConnectionResult,
 } from "@jira/mcp-client";
-import { filterFingerprint, toIpcError, TOPICS, TypedError, type AgentInteraction } from "@jira/shared-ipc";
+import { filterFingerprint, toIpcError, TOPICS, TypedError, type FixWritePlan, type AgentInteraction } from "@jira/shared-ipc";
 import type {
   CaseLibraryMetrics,
   DataLifecycleManualCleanupConfirmRequest,
@@ -126,7 +126,7 @@ import {
   createSourceIndexLifecycleAdapter,
   createTicketLifecycleAdapter,
 } from "./data-lifecycle-runtime";
-import { readAppConfig, updateAppConfig } from "./app-config-store";
+import { loadAppConfig, readAppConfig, updateAppConfig } from "./app-config-store";
 import { createConfigHandlers } from "./config-handlers";
 import { writeStoredZip } from "./diagnostic-archive";
 import {
@@ -176,7 +176,10 @@ import { AgentService } from "./agent-service";
 import { AgentRunService, type AgentAdapter } from "./agent-run-service";
 import { registerAgentRunHandlers } from "./agent-run-ipc";
 import { createJiraFixEvidenceLoader } from "./jira-fix-evidence";
-import { registerJiraFixHandlers } from "./jira-fix-ipc";
+import { registerJiraFixHandlers, registerJiraFixWriteHandlers } from "./jira-fix-ipc";
+import { loadWritePolicy, type BoundPolicy } from "./jira-fix-write-policy";
+import { createJiraFixWriteRuntime } from "./jira-fix-write-runtime";
+import { JiraFixWriteService } from "./jira-fix-write-service";
 import { createJiraFixLocalModel } from "./jira-fix-model";
 import { activeJiraFixProfile, createJiraFixAdapter, JiraFixService } from "./jira-fix-service";
 import { createLegacyAgentPort } from "./legacy-agent-port";
@@ -3892,6 +3895,7 @@ export interface IpcRegistrationOptions {
   isTrustedDesktopTaskRead?: (event: unknown) => boolean;
   /** Host-native approval only; no renderer-supplied confirmation boolean. */
   confirmMcpTool?: ConfirmMcpTool;
+  confirmFixWrite?: (plan:FixWritePlan)=>Promise<boolean>;
   confirmFixPermission?: (pending: AgentInteraction, decision: boolean) => Promise<boolean>;
   /** Host-native approval for destructive manual cleanup; absent hosts fail closed. */
   confirmManualCleanup?: ConfirmManualCleanup;
@@ -4456,15 +4460,42 @@ export function registerIpcHandlers(
     createProvider: (profile, snapshot) => createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root), workflowGatewayRuntime });
   const skillToolAgent = createProductionToolAgent(applicationSkills);
   const jiraFixModel = () => createJiraFixLocalModel(configFile, audit, mcpVault);
+  const budgetForEvidence = () => Math.min(dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? Infinity,
+    dataLifecycle.budgetLimits("attachmentConfirmationBytes").softLimit ?? Infinity,
+    dataLifecycle.budgetLimits("attachmentBytes").softLimit ?? Infinity);
+  const defaultEvidence = createJiraFixEvidenceLoader(
+    () => createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
+      createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress), budgetForEvidence);
+  function checkFixSite(b:BoundPolicy) {
+    const cfg=loadAppConfig(configFile);
+    if(cfg.source!=="loaded" || cfg.warnings.length || cfg.config.jira?.instanceUrl?.replace(/\/$/,"")!==b.p.site ||
+       cfg.config.jira?.deployment!=="cloud")
+      throw new TypedError("E_PERMISSION","M3 需要显式配置并固定到同一 Jira Cloud 站点");
+    return cfg.config.jira;
+  }
+  function pinnedJira(b:BoundPolicy, entry:"jira-pat"|"jira-fix-write-token") {
+    const config=checkFixSite(b);
+    let credentialHash:string|undefined;
+    return new JiraRestClient({baseUrl:b.p.site,deployment:"cloud",auth:config.auth??{type:"bearer"},
+      onEgress:auditJiraEgress,idempotencyDir:jiraEffectsDir,
+      tokenProvider:async()=>{
+        if(loadWritePolicy().binding!==b.binding || JSON.stringify(checkFixSite(b).auth)!==JSON.stringify(config.auth))
+          throw new TypedError("E_PERMISSION","Jira 写策略或身份已变化");
+        const token=await mcpVault.get(entry);
+        const hash=createHash("sha256").update(token).digest("hex");
+        if(credentialHash && hash!==credentialHash)throw new TypedError("E_PERMISSION","本次核验期间凭证已轮换");
+        credentialHash=hash;
+        return token;
+      }});
+  }
   const jiraFixAdapter = createJiraFixAdapter({
-    model: jiraFixModel,
-    workRoot: path.join(paths.root, "jira-fix-staging"),
-    loadEvidence: createJiraFixEvidenceLoader(
-      () => createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
-        createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress),
-      () => Math.min(dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? Infinity,
-        dataLifecycle.budgetLimits("attachmentConfirmationBytes").softLimit ?? Infinity,
-        dataLifecycle.budgetLimits("attachmentBytes").softLimit ?? Infinity)),
+    model: jiraFixModel, workRoot: path.join(paths.root, "jira-fix-staging"),
+    loadEvidence:(ticket,signal,binding)=>{
+      if(!binding) return defaultEvidence(ticket,signal);
+      const b=loadWritePolicy();
+      if(b.binding!==binding || b.p.ticketKey!==ticket) throw new TypedError("E_PERMISSION","M3 任务的证据来源已变化");
+      return createJiraFixEvidenceLoader(()=>pinnedJira(b,"jira-pat"),budgetForEvidence)(ticket,signal);
+    }
   });
   const durableAgents = new AgentRunService({
     file: path.join(paths.root, "agent-runs.sqlite"),
@@ -4503,7 +4534,16 @@ export function registerIpcHandlers(
     const external = currentExternalOperationAuthority();
     return { id: "workflow-local-user", capabilities: external?.grants ?? ["read", "control", "approve"], human: false };
   };
-  registerJiraFixHandlers(ipcMain, new JiraFixService(durableAgents, jiraFixModel, options.confirmFixPermission), getLocalAgentActor);
+  const fixes = new JiraFixService(durableAgents, jiraFixModel, options.confirmFixPermission, ticket => {
+    // A missing, invalid, or revoked opt-in never upgrades an analysis (including historical M1/M2 runs).
+    try { const b=loadWritePolicy(); checkFixSite(b); return b.p.ticketKey===ticket ? b.binding : undefined; }
+    catch { return undefined; }
+  });
+  registerJiraFixHandlers(ipcMain, fixes, getLocalAgentActor);
+  const fixWrites=new JiraFixWriteService({file:path.join(paths.root,"jira-fix-writes.sqlite"),
+    snapshot:(taskId,actor)=>fixes.snapshot({taskId},actor),confirm:options.confirmFixWrite,
+    port:createJiraFixWriteRuntime({home:fs.realpathSync.native(paths.root),checkSite:checkFixSite,jira:b=>pinnedJira(b,"jira-fix-write-token")})});
+  registerJiraFixWriteHandlers(ipcMain,fixWrites,getLocalAgentActor);
   registerAgentRunHandlers(ipcMain, {
     catalog: () => { refreshProductionAgents(); return durableAgents.catalog(); },
     start: (request, actor) => { refreshProductionAgents(); return durableAgents.start(request, actor); },
@@ -5240,6 +5280,7 @@ export function registerIpcHandlers(
     resume: () => scheduler.resume(),
     close: async () => {
       logs.close();
+      await fixWrites.close();
       await durableAgents?.close();
       await skillExecutions.close();
       await scheduler.stop();

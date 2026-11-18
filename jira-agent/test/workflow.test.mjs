@@ -358,3 +358,12 @@ test("copying the directory outside the repo keeps CLI help and doctor independe
   assert.equal(JSON.parse(check.stdout).ready, false);
   assert.ok(!fs.existsSync(path.join(copy, "node_modules")));
 });
+
+test("standalone preserves applicability of a unified-only repair without git extended headers", async t => {
+  const plain = patch.slice(patch.indexOf("--- a/"));
+  const f = await fixture(t, { repair: () => ({ patch:plain, rootCause:"Session guard", summary:"Fix check", comments:["Explain the guard"], tests:["Run local verification"] }) });
+  const result = await analyzeAndRepair(f);
+  assert.equal(result.status, "verified_local");
+  assert.equal(result.repair.patch, plain);
+  assert.match(fs.readFileSync(path.join(result.source.worktree,"value.mjs"),"utf8"), /value = 2/);
+});

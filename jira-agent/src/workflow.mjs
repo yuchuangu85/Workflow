@@ -1,3 +1,4 @@
+import { validateRepairProposal } from "./repair-proposal.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -182,6 +183,7 @@ export async function repairRun(config, run, { confirmed = false, runner, signal
       state.source.branch = branch;
       const annotationAuthor = config.annotationAuthor ?? readSigningCredentials(sourceRoot).username;
       state.repair = await call("repair", { sourceRoot: worktree, source: state.source, analyses: state.analyses, reconstruction: state.reconstruction, annotationAuthor, annotationDate: new Date().toISOString().slice(0, 10).replaceAll("-", "") });
+      validateRepairProposal(state.repair);
       requireValue(state.repair.patch.trim() && state.repair.comments.length > 0 && state.repair.tests.length > 0, "修复需要补丁、解释原因的注释和回归测试计划");
       requireValue(/^\+\s*(?:\/\/|\/\*|\* |#(?!!))/m.test(state.repair.patch), "修复补丁没有添加实际原因注释");
       requireValue(!(await git(["status", "--porcelain", "--untracked-files=all"], worktree, signal)).stdout.trim(), "修复 Skill 不得直接修改 worktree；必须返回待宿主应用的 diff");
