@@ -32,6 +32,24 @@ function auditFixture() {
 }
 
 describe("external operation grants and catalog", () => {
+  it("keeps Jira fix decisions revision-bound and separates read, control and approve", async () => {
+    const registry = new ExternalOperationRegistry();
+    const handler = vi.fn(() => ({}));
+    for (const name of ["fix.snapshot", "fix.answer", "fix.permit", "fix.cancel"])
+      registry.handle(name, handler);
+    expect(registry.list(["read"]).map(tool => tool.name)).toEqual(["fix.snapshot"]);
+    const command = { taskId: "fix-1", expectedRevision: 3, commandId: "client-1" };
+    const answer = { ...command, requestId: "input-1", requestRevision: 1, intentHash: "a".repeat(64), decision: true };
+    await expect(registry.call("fix.permit", answer, "cli", ["read", "control"])).rejects.toMatchObject({ code: "E_PERMISSION" });
+    await expect(registry.call("fix.answer", answer, "desktop", ["read", "approve"])).rejects.toMatchObject({ code: "E_PERMISSION" });
+    await expect(registry.call("fix.cancel", command, "mcp", ["read"])).rejects.toMatchObject({ code: "E_PERMISSION" });
+    for (const payload of [{ ...answer, human: true }, { ...answer, intentHash: "unbound" }, { ...answer, expectedRevision: 0 }])
+      await expect(registry.call("fix.permit", payload, "cli", ["read", "approve"])).rejects.toMatchObject({ code: "E_VALIDATION" });
+    expect(handler).not.toHaveBeenCalled();
+    await registry.call("fix.answer", answer, "cli", ["read", "control"]);
+    expect(handler).toHaveBeenCalledExactlyOnceWith(undefined, answer);
+  });
+
   it("publishes strict AgentPort schemas with separate ordinary-input and permission grants", async () => {
     const registry = new ExternalOperationRegistry();
     const grants: Record<string, ExternalGrant> = {

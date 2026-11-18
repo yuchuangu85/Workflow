@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { analyzePreparedEvidence } from "@workflow/independent-jira-agent/managed";
-import { TypedError, type AgentProfileBinding, type AgentRun, type FixPhase, type FixSnapshot, type FixEventPage, type FixTaskSummary } from "@jira/shared-ipc";
+import { TypedError, type AgentInteraction, type FixCancelRequest, type FixDecisionRequest, type FixControlReceipt, type FixPending, type AgentProfileBinding, type AgentRun, type FixPhase, type FixSnapshot, type FixEventPage, type FixTaskSummary } from "@jira/shared-ipc";
 import type { JiraFixEvidence } from "./jira-fix-evidence";
 import { agentPublicValue } from "./agent-public-value";
-import type { AgentActor, AgentAdapter, AgentRunService } from "./agent-run-service";
+import type { AgentActor, AgentAdapter, AgentRunService, ManagedRunCommand } from "./agent-run-service";
 
 /** Private port: never accept text, paths, URLs, profile selection or limits in public commands. */
 export type JiraFixEvidenceLoader = (ticketKey: string, signal: AbortSignal) => Promise<JiraFixEvidence>;
@@ -12,7 +12,7 @@ export type JiraFixEvidenceLoader = (ticketKey: string, signal: AbortSignal) => 
 export const jiraFixDefinition = { id: "jira-fix", version: "1" } as const;
 export const jiraFixProfile = { id: "host-jira-fix-readonly", revision: 1, configHash: "prepared-evidence-offline-v1" } as const;
 type Invoke = NonNullable<Parameters<typeof analyzePreparedEvidence>[0]["invoke"]>;
-export type JiraFixModelFactory = () => { profile: AgentProfileBinding; invoke: Invoke } | undefined;
+export type JiraFixModelFactory = () => { profile: AgentProfileBinding; displayLabel?: string; invoke: Invoke } | undefined;
 const unavailableProfile = { id: "host-jira-fix-model-unavailable", revision: 1, configHash: "invalid-managed-binding" };
 export function activeJiraFixProfile(model?: JiraFixModelFactory): AgentProfileBinding {
   // Invalid opt-in is never equivalent to no opt-in. Admit a truthful blocked task that can be queried.
@@ -21,12 +21,21 @@ export function activeJiraFixProfile(model?: JiraFixModelFactory): AgentProfileB
 function sameProfile(a: AgentProfileBinding, b: AgentProfileBinding) {
   return a.id === b.id && a.revision === b.revision && a.configHash === b.configHash;
 }
+// Preserve the original M1 start namespace; all M2 controls share it for subject-wide cross-operation conflict detection.
+function commandKey(actor:AgentActor, commandId:string) {
+  if (typeof commandId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(commandId))
+    throw new TypedError("E_VALIDATION","Invalid command identity");
+  return createHash("sha256").update(JSON.stringify([actor.id, commandId])).digest("hex");
+}
 const keyPattern = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
 const ticket = (value: string): string => {
   if (typeof value !== "string" || value.length > 120 || !keyPattern.test(value)) throw new TypedError("E_VALIDATION", "Invalid Jira ticket key");
   return value;
 };
 const errors = {
+  E_FIX_STOPPED: "用户选择停止；未读取工单或下载附件。",
+  E_FIX_REFUSED: "未授权将证据交给本机模型；未发送任何模型请求。",
+  E_FIX_EXPIRED: "待办已过期；未继续执行。",
   E_FIX_EVIDENCE: "证据不足、类型不受支持或校验失败。",
   E_FIX_UNSUPPORTED: "缺少可靠证据或所需的专项分析能力。",
   E_FIX_PROFILE: "模型配置无效或运行期间已更改；未使用其他提供方。",
@@ -66,7 +75,7 @@ export function createJiraFixAdapter(options: { loadEvidence: JiraFixEvidenceLoa
     ...jiraFixDefinition, managedOnly: true,
     progressStages: ["fetch", "stage", "inspect", "crash", "general", "reconstruct", "report", "blocked"],
     inputSchema: { type: "object", required: ["ticketKey"], additionalProperties: false,
-      properties: { ticketKey: { type: "string", maxLength: 120, pattern: keyPattern.source } } },
+      properties: { ticketKey: { type: "string", maxLength: 120, pattern: keyPattern.source }, reviewBeforeFetch:{type:"boolean"} } },
     outputSchema: { oneOf: [
       { type: "object", additionalProperties: false, required: ["outcome", "code"],
         properties: { outcome: { const: "blocked" }, code: { enum: Object.keys(errors) } } },
@@ -77,7 +86,7 @@ export function createJiraFixAdapter(options: { loadEvidence: JiraFixEvidenceLoa
             properties: { id: { type: "string", maxLength: 128 }, sha256: { type: "string", pattern: "^[a-f0-9]{64}$" } },
           } } } },
     ] },
-    capabilities: { cancel: true, input: false, permission: false, resume: false, steer: false },
+    capabilities: { cancel: true, input: true, permission: true, resume: false, steer: false },
     async execute(request, context): Promise<Result> {
       // No standalone execute(), shell, unscoped model, hooks or write-capable Jira client in this adapter.
       const ticketKey = ticket((request.input as { ticketKey: string }).ticketKey);
@@ -92,10 +101,37 @@ export function createJiraFixAdapter(options: { loadEvidence: JiraFixEvidenceLoa
           return current;
         };
         const useModel = !!bound();
+        if ((request.input as {reviewBeforeFetch?: boolean}).reviewBeforeFetch) {
+          const proceed = await context.requestInput({kind:"input", prompt:`是否开始读取 ${ticketKey} 的工单和日志附件？停止不会下载附件。`,
+            schema:{type:"boolean"}, ttlMs:90_000});
+          if (proceed !== true) throw Object.assign(new Error("Fetch review stopped"), {code:"E_FIX_STOPPED"});
+          context.signal.throwIfAborted();
+          bound();
+        }
         context.progress("fetch");
         const source = await options.loadEvidence(ticketKey, context.signal);
         context.signal.throwIfAborted();
         if (source.ticket.key !== ticketKey) throw new TypedError("E_VALIDATION", "Ticket identity mismatch");
+        if (useModel) {
+          const selected = bound();
+          if (!selected) throw Object.assign(new Error("Model revoked"), {code:"E_FIX_PROFILE"});
+          const evidence = source.evidence.map(({id,text,sha256}) => {
+            if (createHash("sha256").update(text).digest("hex") !== sha256) throw new TypedError("E_VALIDATION", "Evidence digest mismatch");
+            return {id,sha256};
+          });
+          // Bind exactly what may leave the host, not user/renderer supplied paths or an open-ended model capability.
+          const intentHash = createHash("sha256").update(JSON.stringify({
+            action:"fix.readonly.local-model-analysis.v1", taskId:request.correlation!.businessRunId, runId:context.agentRunId,
+            ticketKey, ticketDigest:createHash("sha256").update(JSON.stringify(source.ticket)).digest("hex"), evidence,
+            profile:request.profile
+          })).digest("hex");
+          const modelLabel = stripVTControlCharacters(selected.displayLabel ?? selected.profile.id)
+            .replace(/[^a-zA-Z0-9 _/.:@[\]-]/g,"?").slice(0,256);
+          const allowed = await context.requestInput({kind:"permission",humanOnly:true,intentHash,schema:{type:"boolean"},ttlMs:90_000,
+            prompt:`允许将 ${ticketKey} 的标题、描述和 ${evidence.length} 份已核验日志发送给已绑定本机模型 ${modelLabel} 用于本次只读分析？不含写入权限。配置指纹：${request.profile.configHash}`});
+          if (allowed !== true) throw Object.assign(new Error("Inference denied"), {code:"E_FIX_REFUSED"});
+          bound(); context.signal.throwIfAborted();
+        }
         const output = await analyzePreparedEvidence({ ticket: source.ticket, evidence: source.evidence,
           workRoot: options.workRoot, signal: context.signal, onProgress: context.progress,
           ...(useModel ? { invoke: ((input) => {
@@ -114,9 +150,10 @@ export function createJiraFixAdapter(options: { loadEvidence: JiraFixEvidenceLoa
         return { outcome: "analyzed", summary, report, evidence: output.evidence };
       } catch (error) {
         context.signal.throwIfAborted();
-        const code = safeErrorCode(error);
+        const code = error instanceof Error && error.message === "E_AGENT_INPUT_EXPIRED" ? "E_FIX_EXPIRED" : safeErrorCode(error);
         if (!code) throw error; // AgentRunService publishes no raw adapter exception or stack.
-        context.progress("blocked");
+        // An expired wait remains needs_input/permission until the actual run settles; no fabricated running event.
+        if (code !== "E_FIX_EXPIRED") context.progress("blocked");
         return { outcome: "blocked", code };
       }
     },
@@ -127,7 +164,7 @@ const queuedBindingDenied = (run: AgentRun) => run.status === "failed" && ["E_PE
 const phase = (run: AgentRun): FixPhase => {
   if (queuedBindingDenied(run)) return "blocked";
   if (run.status === "completed") return (run.result as Result)?.outcome === "analyzed" ? "analyzed" : "blocked";
-  if (["queued", "cancelled", "failed", "interrupted"].includes(run.status)) return run.status as FixPhase;
+  if (["queued", "cancelled", "failed", "interrupted", "needs_input", "needs_permission", "cancelling"].includes(run.status)) return run.status as FixPhase;
   return "analyzing";
 };
 function summarize(run: AgentRun, ticketKey: string): FixTaskSummary {
@@ -136,30 +173,32 @@ function summarize(run: AgentRun, ticketKey: string): FixTaskSummary {
 }
 /** M1 fixes have exactly one read-only Agent invocation; its committed sequence is the task sequence. */
 export class JiraFixService {
-  constructor(private readonly agents: AgentRunService, private readonly model?: JiraFixModelFactory) {}
-  start({ ticketKey, commandId }: { ticketKey: string; commandId: string }, actor: AgentActor): FixTaskSummary {
+  private readonly confirmations = new Map<string,{identity:string; promise:Promise<FixControlReceipt>}>();
+  constructor(private readonly agents: AgentRunService, private readonly model?: JiraFixModelFactory,
+    private readonly confirm?: (interaction:AgentInteraction, decision:boolean) => Promise<boolean>) {}
+  start({ ticketKey, commandId, reviewBeforeFetch }: { ticketKey: string; commandId: string; reviewBeforeFetch?: boolean }, actor: AgentActor): FixTaskSummary {
     ticket(ticketKey);
-    if (typeof commandId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(commandId))
-      throw new TypedError("E_VALIDATION", "Invalid command identity");
     if (!actor.capabilities.includes("read") || !actor.capabilities.includes("control"))
       throw new TypedError("E_PERMISSION", "Fix start requires read and control");
-    const key = createHash("sha256").update(JSON.stringify([actor.id, commandId])).digest("hex");
+    const key = commandKey(actor,commandId);
     const taskId = `fix-${key}`;
     // Pin the first admission even after the owner rotates model configuration. Never silently fork on retry.
     const [existing] = this.agents.managedBusinessRuns(jiraFixDefinition, actor, { businessRunId: taskId });
     if (existing) {
-      if ((existing.input as { ticketKey: string }).ticketKey !== ticketKey)
+      if ((existing.input as { ticketKey: string }).ticketKey !== ticketKey || !!(existing.input as {reviewBeforeFetch?:boolean}).reviewBeforeFetch !== !!reviewBeforeFetch)
         throw new TypedError("E_CONFLICT", "Command identity reused with different content");
       return summarize(existing.run, ticketKey);
     }
-    const run = this.agents.startManaged({ schemaVersion: 1, definition: jiraFixDefinition, profile: activeJiraFixProfile(this.model),
+    const profile = activeJiraFixProfile(this.model);
+    const interactionBudget = (reviewBeforeFetch ? 90_000 : 0) + (profile.id !== jiraFixProfile.id ? 90_000 : 0);
+    const run = this.agents.startManaged({ schemaVersion: 1, definition: jiraFixDefinition, profile,
       commandId: `fix-start:${key}`, goal: "Analyze authorized Jira evidence; stop before repair.",
       correlation: { businessRunId: taskId, stepId: "analysis" }, inputSchemaVersion: 1, outputSchemaVersion: 1,
-      input: { ticketKey }, budget: { maxCalls: 1, maxParallel: 1, maxDepth: 0, timeoutMs: 180000 } }, actor);
+      input: { ticketKey, ...(reviewBeforeFetch ? {reviewBeforeFetch:true} : {}) }, budget: { maxCalls: 1, maxParallel: 1, maxDepth: 0, timeoutMs: 180_000 + interactionBudget } }, actor);
     return summarize(run, ticketKey);
   }
   list({ ticketKey }: { ticketKey?: string }, actor: AgentActor): FixTaskSummary[] {
-    return this.agents.managedBusinessRuns(jiraFixDefinition, actor, ticketKey === undefined ? {} : { input: { ticketKey: ticket(ticketKey) } })
+    return this.agents.managedBusinessRuns(jiraFixDefinition, actor, ticketKey === undefined ? {} : { inputFieldEquals:["ticketKey",ticket(ticketKey)] })
       .map(({run, input}) => summarize(run, (input as { ticketKey: string }).ticketKey));
   }
   private find(taskId: string, actor: AgentActor) {
@@ -174,7 +213,63 @@ export class JiraFixService {
       : { evidence: [], ...(result?.outcome === "blocked" ? { error: { code: result.code, message: errors[result.code] } }
         : queuedBindingDenied(run) ? { error: { code: "E_FIX_PROFILE", message: errors.E_FIX_PROFILE } }
         : run.error ? { error: { code: run.error.code, message: run.error.message } } : {}) };
-    return { ...summarize(run, (input as { ticketKey: string }).ticketKey), highWatermark, ...details };
+    const interaction = ["needs_input","needs_permission"].includes(run.status) ? this.agents.managedPending(run.agentRunId,actor) : undefined;
+    const pending: FixPending | undefined = interaction && {
+      requestId:interaction.id, revision:interaction.revision, prompt:interaction.prompt, kind:interaction.kind,
+      humanOnly:interaction.humanOnly, intentHash:interaction.intentHash, expiresAt:interaction.expiresAt,
+      canRespond:interaction.kind === "input" ? actor.capabilities.includes("control") : !!this.confirm && actor.capabilities.includes("approve"),
+      confirmation:interaction.kind === "input" ? "not-required" : this.confirm ? "owner-native" : "unavailable",
+    };
+    return { ...summarize(run, (input as { ticketKey: string }).ticketKey), highWatermark, ...details,
+      canCancel: actor.capabilities.includes("control") && ["queued","running","needs_input","needs_permission"].includes(run.status),
+      ...(pending ? {pending} : {}) };
+  }
+  private receipt(request:FixCancelRequest, operation:FixControlReceipt["operation"], acceptedRevision:number):FixControlReceipt {
+    return {schemaVersion:1,taskId:request.taskId,commandId:request.commandId,operation,acceptedRevision};
+  }
+  private decision(request:FixDecisionRequest, operation:"answer"|"permit", actor:AgentActor):ManagedRunCommand {
+    return {commandId:`fix-start:${commandKey(actor,request.commandId)}`, expectedRevision:request.expectedRevision, operation,
+      decision:{requestId:request.requestId,revision:request.requestRevision,intentHash:request.intentHash,value:request.decision}};
+  }
+  answer(request:FixDecisionRequest, actor:AgentActor):FixControlReceipt {
+    const {run} = this.find(request.taskId,actor);
+    return this.receipt(request,"answer",this.agents.resolveManaged(run.agentRunId,this.decision(request,"answer",actor),{...actor,human:false}));
+  }
+  async permit(request:FixDecisionRequest, actor:AgentActor): Promise<FixControlReceipt> {
+    const {run} = this.find(request.taskId,actor), command = this.decision(request,"permit",actor);
+    const check = this.agents.checkManagedCommand(run.agentRunId,command,actor);
+    if (check.accepted !== undefined) return this.receipt(request,"permit",check.accepted);
+    if (!this.confirm || !check.pending) throw new TypedError("E_PERMISSION","需要宿主原生确认；待办未消费");
+    const key = check.pending.id;
+    const identity = JSON.stringify([actor.id,run.agentRunId,command]);
+    const flight = this.confirmations.get(key);
+    if (flight) {
+      if (flight.identity !== identity) throw new TypedError("E_CONFLICT","该权限待办已有原生确认请求");
+      return flight.promise;
+    }
+    const promise = Promise.resolve().then(async () => {
+      const pending = check.pending!;
+      const remaining = Date.parse(pending.expiresAt) - Date.now();
+      if (remaining <= 0) throw new TypedError("E_CONFLICT", "待办已过期");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const confirmed = await Promise.race([
+          this.confirm!(pending, request.decision),
+          new Promise<never>((_,reject) => {
+            timer = setTimeout(() => reject(new TypedError("E_CONFLICT","原生确认超时；待办已过期")), remaining);
+          }),
+        ]);
+        if (!confirmed) throw new TypedError("E_PERMISSION","原生确认未通过；待办未消费");
+      } finally { if (timer !== undefined) clearTimeout(timer); }
+      return this.receipt(request,"permit",this.agents.resolveManaged(run.agentRunId,command,{...actor,human:true}));
+    });
+    this.confirmations.set(key,{identity,promise});
+    try { return await promise; } finally { this.confirmations.delete(key); }
+  }
+  async cancel(request:FixCancelRequest, actor:AgentActor):Promise<FixControlReceipt> {
+    const {run} = this.find(request.taskId,actor);
+    const revision = await this.agents.cancelManaged(run.agentRunId,{commandId:`fix-start:${commandKey(actor,request.commandId)}`,expectedRevision:request.expectedRevision,operation:"cancel"},actor);
+    return this.receipt(request,"cancel",revision);
   }
   events({taskId, after = 0, limit = 100}: { taskId: string; after?: number; limit?: number }, actor: AgentActor): FixEventPage {
     const { run, highWatermark } = this.find(taskId, actor);

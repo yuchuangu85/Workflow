@@ -94,7 +94,9 @@ function readDescriptor(home: string): HostDescriptor {
     return value;
   } catch (error) {
     if (error instanceof TypedError) throw error;
-    throw new TypedError("E_NOT_FOUND", "宿主未运行；请打开 GUI 或运行 jira-agent host start");
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      throw new TypedError("E_NOT_FOUND", "宿主未运行；请打开 GUI 或运行 jira-agent host start", "host_unavailable");
+    throw new TypedError("E_AUTH", "宿主连接文件无效或不可读");
   }
 }
 
@@ -435,7 +437,7 @@ export class ExternalHostClient {
         );
       const timer = setTimeout(
         () =>
-          finish(new TypedError("E_TIMEOUT", "宿主响应超时；请先查询任务状态，勿直接重发写操作")),
+          finish(new TypedError("E_TIMEOUT", "宿主响应超时；请先查询任务状态，勿直接重发写操作", "host_unavailable")),
         300_000,
       );
       const decoder = new JsonLineDecoder(
@@ -455,18 +457,22 @@ export class ExternalHostClient {
       );
       socket.once("connect", () => socket.write(JSON.stringify(request) + "\n"));
       socket.on("data", (chunk) => decoder.push(chunk));
-      socket.on("end", () => decoder.end());
-      socket.once("error", () =>
+      // A complete reply (including a malformed full frame) settles in the data handler.
+      // EOF before its LF leaves the result unknown, even when a prefix arrived.
+      const disconnected = () => finish(new TypedError(
+        "E_SERVER", "宿主连接关闭；写请求结果未知时先核对状态", "host_unavailable",
+      ));
+      socket.once("end", disconnected);
+      socket.once("error", (error: NodeJS.ErrnoException) =>
         finish(
           new TypedError(
             "E_SERVER",
             "无法连接宿主；可能尚未就绪或已退出。写请求结果未知时先核对状态",
+            ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ENOENT", "ETIMEDOUT"].includes(error.code ?? "") ? "host_unavailable" : undefined,
           ),
         ),
       );
-      socket.once("close", () =>
-        finish(new TypedError("E_SERVER", "宿主连接关闭；写请求结果未知时先核对状态")),
-      );
+      socket.once("close", disconnected);
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
     });

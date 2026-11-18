@@ -18,6 +18,8 @@ import {
 import * as pkg from "../package.json";
 import { ExternalHostClient } from "./external-host";
 import { parseExternalGrants } from "./external-operations";
+import { createInterface } from "node:readline";
+import type { AttachKeys } from "./fix-follow";
 import { EXTERNAL_CLI_HELP, runExternalCli } from "./external-cli";
 import { serveExternalMcp } from "./external-mcp";
 
@@ -246,7 +248,18 @@ export async function dispatch(args: string[], print: (text: string) => void = c
     }
     return;
   }
-  if (await runExternalCli(args, { home: agentHome(), print })) return;
+  const attachKeys: AttachKeys | undefined = process.stdin.isTTY && process.stdout.isTTY ?
+    (onLine, detach) => {
+      const lines = createInterface({ input: process.stdin,output: process.stdout });
+      lines.on("line", onLine);
+      lines.on("SIGINT", detach);
+      lines.on("close", detach);
+      return () => {
+        lines.off("close", detach); lines.off("SIGINT", detach); lines.off("line", onLine);
+        lines.close();
+      };
+    } : undefined;
+  if (await runExternalCli(args, { home: agentHome(), print, attachKeys })) return;
   if (args[0] === "mcp") {
     await mcpCommand(args.slice(1), print);
     return;

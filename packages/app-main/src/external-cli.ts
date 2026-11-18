@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { pinFixEventPage, type FixEventPage } from "@jira/shared-ipc";
+import { createFixFollower, type AttachKeys } from "./fix-follow";
 import type { ExternalMcpTool } from "./external-mcp";
 import { EXTERNAL_OPERATIONS } from "./external-operations";
 
@@ -16,6 +16,7 @@ export interface ExternalCliOptions {
   home: string;
   print: (text: string) => void;
   readInput?: (file: string) => string;
+  attachKeys?: AttachKeys;
   client?: ExternalCliClient;
   signal?: AbortSignal;
 }
@@ -24,9 +25,13 @@ export const EXTERNAL_CLI_HELP = `External host commands (JSON output by default
   operations [--json]
   call <operation> [--input <file|-> | --params '<json-object>'] [--json]
   host status|stop [--json]
-  fix start <key> [--command-id <id>] [--json]
+  fix start <key> [--review] [--command-id <id>] [--json]
   fix list [--ticket <key>] [--json]
   fix show <id> [--json]
+  fix attach <id> [--after N] [--interval-ms N] [--timeout-ms N] [--json]
+  fix answer|permit <id> --revision N --request ID --request-revision N --intent HASH
+       --decision yes|no [--command-id ID] [--json]
+  fix cancel <id> --revision N [--command-id ID] [--json]
   fix watch <id> [--after N] [--interval-ms 1..60000] [--timeout-ms 1..86400000] [--json]
   task create <key> [--execution <policy-file|->] [--json]
   task list [--group active|human|done|failed|all] [--ticket <key>] [--json]
@@ -65,6 +70,8 @@ Task creation defaults to manual execution. --execution supplies an explicit pol
 Watch emits one JSON object per timeline page: { taskId, task, timeline }.
 Fix start is analysis-only: reads UTF-8 .log/.txt ticket attachments; no repair or Jira comments.
 For safe retries, supply the same --command-id from the first request.
+Fix --review waits for an input decision before fetching. Attach is observational unless you issue
+a displayed, revision-bound command. Native-only permission decisions require an eligible owner.
 Fix watch emits NDJSON: { taskId, snapshot, events }. Detaching does not cancel the analysis.
 Watch defaults: interval 1000 ms, timeout 300000 ms. Other operations use call.`;
 
@@ -76,6 +83,7 @@ type Command =
   | {
       kind: "watch";
       domain: "task" | "fix";
+      text: boolean;
       taskId: string;
       after: number;
       intervalMs: number;
@@ -189,16 +197,17 @@ function keys(positionals: string[], usage: string): string[] {
   return positionals.map((key) => id(key, "ticket key"));
 }
 
-function watchCommand(domain: "fix" | "task", args: string[]): Command {
+function watchCommand(domain: "fix" | "task", args: string[], attach = false): Command {
   const { positionals, flags } = parse(args, [
     "--interval-ms",
     "--timeout-ms",
     ...(domain === "fix" ? ["--after"] : []),
   ]);
-  arity(positionals, 1, 1, `${domain} watch <id>`);
+  arity(positionals, 1, 1, `${domain} ${attach ? "attach" : "watch"} <id>`);
   return {
     kind: "watch",
     domain,
+    text: attach && !flags["--json"],
     taskId: id(positionals[0], "task id"),
     after: integer(text(flags, "--after"), "--after", 0, Number.MAX_SAFE_INTEGER) ?? 0,
     intervalMs: integer(text(flags, "--interval-ms"), "--interval-ms", 1, 60_000) ?? 1_000,
@@ -207,7 +216,39 @@ function watchCommand(domain: "fix" | "task", args: string[]): Command {
 }
 
 function fixCommand(action: string, args: string[]): Command {
-  if (action === "watch") return watchCommand("fix", args);
+  if (action === "watch" || action === "attach")
+    return watchCommand("fix", args, action === "attach");
+  if (action === "answer" || action === "permit" || action === "cancel") {
+    const decision = action !== "cancel";
+    const { positionals, flags } = parse(args, [
+      "--revision",
+      "--command-id",
+      ...(decision ? ["--request", "--request-revision", "--decision", "--intent"] : []),
+    ]);
+    arity(positionals, 1, 1, `fix ${action} <id> --revision N`);
+    const required = (flag: string) => requireText(text(flags, flag), flag);
+    const payload: Record<string, unknown> = {
+      taskId: id(positionals[0], "task id"),
+      expectedRevision: integer(required("--revision"), "--revision", 1, Number.MAX_SAFE_INTEGER),
+      commandId: id(text(flags, "--command-id") ?? randomUUID(), "--command-id"),
+    };
+    if (decision) {
+      const selected = required("--decision");
+      if (selected !== "yes" && selected !== "no") throw new Error("--decision must be yes or no");
+      Object.assign(payload, {
+        requestId: id(required("--request"), "--request"),
+        requestRevision: integer(
+          required("--request-revision"),
+          "--request-revision",
+          1,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        intentHash: id(required("--intent"), "--intent"),
+        decision: selected === "yes",
+      });
+    }
+    return call("fix." + action, payload);
+  }
   if (action === "list") {
     const { positionals, flags } = parse(args, ["--ticket"]);
     arity(positionals, 0, 0, "fix list [--ticket <key>]");
@@ -218,10 +259,11 @@ function fixCommand(action: string, args: string[]): Command {
     );
   }
   if (action === "start") {
-    const { positionals, flags } = parse(args, ["--command-id"]);
-    arity(positionals, 1, 1, "fix start <key> [--command-id <id>]");
+    const { positionals, flags } = parse(args, ["--command-id"], ["--review"]);
+    arity(positionals, 1, 1, "fix start <key> [--review] [--command-id <id>]");
     return call("fix.start", {
       ticketKey: id(positionals[0], "ticket key"),
+      ...(flags["--review"] ? { reviewBeforeFetch: true } : {}),
       commandId: id(text(flags, "--command-id") ?? randomUUID(), "--command-id <id>"),
     });
   }
@@ -596,31 +638,6 @@ type WatchPoll = (
   options: ExternalCliOptions,
 ) => Promise<{ cursor: number; terminal: boolean }>;
 
-const pollFix: WatchPoll = async (invoke, taskId, cursor, options) => {
-  const snapshot = object(await invoke("fix.snapshot", { taskId }), "Fix snapshot");
-  const watermark = snapshot.highWatermark;
-  if (
-    snapshot.taskId !== taskId ||
-    typeof watermark !== "number" ||
-    !Number.isSafeInteger(watermark) ||
-    cursor > watermark
-  ) {
-    throw new Error("Invalid fix snapshot or --after cursor beyond its highWatermark");
-  }
-  do {
-    const page = await invoke("fix.events", { taskId, after: cursor, limit: 100 });
-    const events = pinFixEventPage(taskId, cursor, watermark, page as FixEventPage);
-    print({ taskId, snapshot, events }, options);
-    cursor = events.nextCursor;
-  } while (cursor < watermark);
-  return {
-    cursor,
-    terminal: ["analyzed", "blocked", "failed", "cancelled", "interrupted"].includes(
-      String(snapshot.phase),
-    ),
-  };
-};
-
 const pollTask: WatchPoll = async (invoke, taskId, cursor, options) => {
   // Read state first so a terminal observation is followed by its durable timeline drain.
   const task = object(await invoke("task.get", { taskId }), "Task watch state");
@@ -673,18 +690,46 @@ async function watch(
     if (controller.signal.aborted) return Promise.reject(abortReason(controller.signal));
     return abortable(client.call(name, payload, controller.signal), controller.signal);
   };
-  const poll = request.domain === "fix" ? pollFix : pollTask;
+  const detach = new Error("Detached; no task cancellation sent");
+  const follower =
+    request.domain === "fix"
+      ? createFixFollower({
+          taskId: request.taskId,
+          after: request.after,
+          text: request.text,
+          invoke,
+          print: options.print,
+          keys: options.attachKeys,
+          detach: () => controller.abort(detach),
+        })
+      : undefined;
+  let failures = 0;
   let cursor = request.after;
   try {
     for (;;) {
-      const next = await poll(invoke, request.taskId, cursor, options);
-      if (next.terminal) return;
-      cursor = next.cursor;
+      try {
+        if (follower) {
+          if (await follower.poll()) return;
+        } else {
+          const next = await pollTask(invoke, request.taskId, cursor, options);
+          if (next.terminal) return;
+          cursor = next.cursor;
+        }
+        failures = 0;
+      } catch (error) {
+        if (controller.signal.aborted || !follower?.reconnect(error)) throw error;
+        failures++;
+      }
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await abortable(
           new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, request.intervalMs);
+            timer = setTimeout(
+              resolve,
+              failures
+                ? Math.min(5000, Math.max(100, request.intervalMs) * 2 ** Math.min(5, failures - 1))
+                : request.intervalMs,
+            );
           }),
           controller.signal,
         );
@@ -692,7 +737,11 @@ async function watch(
         clearTimeout(timer);
       }
     }
+  } catch (error) {
+    if (error !== detach) throw error;
+    options.print(detach.message);
   } finally {
+    follower?.close();
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", onAbort);
   }
@@ -714,12 +763,29 @@ export async function runExternalCli(
     options.client ?? new (await import("./external-host")).ExternalHostClient(options.home, "cli");
   if (request.kind === "watch") await watch(client, request, options);
   else if (request.kind === "host") print(await client[request.action](), options);
-  else
-    print(
-      await (options.signal
-        ? client.call(request.name, request.payload, options.signal)
-        : client.call(request.name, request.payload)),
-      options,
-    );
+  else {
+    try {
+      print(
+        await (options.signal
+          ? client.call(request.name, request.payload, options.signal)
+          : client.call(request.name, request.payload)),
+        options,
+      );
+    } catch (err) {
+      if (
+        ["fix.answer", "fix.permit", "fix.cancel"].includes(request.name) &&
+        (err as { code?: string })?.code === "E_CONFLICT"
+      ) {
+        // Refresh for the operator without substituting newer revisions into the rejected command.
+        const snapshot = await client.call(
+          "fix.snapshot",
+          { taskId: request.payload.taskId },
+          options.signal,
+        );
+        print({ error: "E_CONFLICT", snapshot }, options);
+      }
+      throw err;
+    }
+  }
   return true;
 }

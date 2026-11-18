@@ -235,6 +235,35 @@ describe("external host ownership and authentication", () => {
     expect(() => claim(f.home, "desktop")).toThrowError(expect.objectContaining({ code: "E_CONFLICT" }));
   });
 
+  it("classifies EOF halfway through a reply as a disconnect, not an accepted command or malformed full frame", async () => {
+    const f = fixture();
+    await f.owner.listen(f.registry);
+    const client = new ExternalHostClient(f.home, "cli");
+    const originalEnd = net.Socket.prototype.end;
+    const frames = ['{"id":', 'not-json\n'];
+    vi.spyOn(net.Socket.prototype, "end").mockImplementation(function (this: net.Socket, ...args: unknown[]) {
+      if (frames.length && typeof args[0] === "string" && args[0].includes('"ok":'))
+        args[0] = frames.shift();
+      return Reflect.apply(originalEnd, this, args) as net.Socket;
+    });
+    await expect(client.status()).rejects.toMatchObject({ code: "E_SERVER", detail: "host_unavailable" });
+    await expect(client.status()).rejects.toBeInstanceOf(SyntaxError);
+    await expect(client.status()).resolves.toMatchObject({ state: "ready" });
+  });
+
+  it("marks only a missing owner descriptor as transient, not an invalid private descriptor", async () => {
+    const f = fixture();
+    await f.owner.listen(f.registry);
+    const client = new ExternalHostClient(f.home,"cli");
+    const original = fs.readFileSync(f.file);
+    try {
+      fs.unlinkSync(f.file);
+      expect(()=>client.status()).toThrowError(expect.objectContaining({code:"E_NOT_FOUND",detail:"host_unavailable"}));
+      fs.writeFileSync(f.file,"{",{mode:0o600});
+      expect(()=>client.status()).toThrowError(expect.objectContaining({code:"E_AUTH"}));
+    } finally { fs.writeFileSync(f.file,original,{mode:0o600}); }
+  });
+
   it("pins a GUI attachment to the authenticated instance rather than silently changing owners", async () => {
     const f = fixture();
     f.registry.handle("task.list", () => []);

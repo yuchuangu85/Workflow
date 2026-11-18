@@ -11,6 +11,10 @@ import { AgentCapabilityJournal, type AgentCapabilityHandler, type AgentCapabili
 
 /** Constructed by trusted adapters, never deserialized from request input. */
 export interface AgentActor { id: string; capabilities: readonly string[]; human: boolean }
+export interface ManagedRunCommand {
+  commandId: string; expectedRevision: number; operation: "answer" | "permit" | "cancel";
+  decision?: { requestId: string; revision: number; intentHash: string; value: boolean };
+}
 export interface AgentAuthority { profile: AgentProfileBinding; capabilities: readonly string[] }
 export interface AgentInteractionRequest {
   kind: "input" | "permission";
@@ -136,8 +140,11 @@ export class AgentRunService {
         (owner,json_extract(request,'$.definition.id'),json_extract(request,'$.definition.version'),json_extract(request,'$.correlation.businessRunId'));
       CREATE TABLE IF NOT EXISTS agent_event (run_id TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL,
         PRIMARY KEY(run_id, sequence));
+      CREATE TABLE IF NOT EXISTS agent_managed_receipt (owner TEXT NOT NULL, command_id TEXT NOT NULL, hash TEXT NOT NULL,
+        accepted_revision INTEGER NOT NULL, PRIMARY KEY(owner,command_id));
       CREATE TABLE IF NOT EXISTS agent_interaction (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, snapshot TEXT NOT NULL,
         response TEXT, command_id TEXT, response_hash TEXT);
+      CREATE INDEX IF NOT EXISTS agent_interaction_by_run ON agent_interaction(run_id);
       CREATE TABLE IF NOT EXISTS agent_artifact (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, ref TEXT NOT NULL, content TEXT NOT NULL);`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS agent_business_binding
       (run_id TEXT PRIMARY KEY, business_run_id TEXT NOT NULL, attempt INTEGER NOT NULL);`);
@@ -178,6 +185,8 @@ export class AgentRunService {
     const adapter = this.adapters.get(`${request.definition.id}@${request.definition.version}`);
     if ((adapter?.managedOnly === true) !== managed)
       fail("E_PERMISSION", "Use the owning business operation for managed Agent definitions");
+    if (managed && this.db.prepare("SELECT 1 FROM agent_managed_receipt WHERE owner=? AND command_id=?").get(actor.id,request.commandId))
+      fail("E_CONFLICT", "Command identity already used for a different managed operation");
     const hash = digest(request);
     const existing = this.db.prepare("SELECT id FROM agent_run WHERE owner=? AND command_id=?").get(actor.id, request.commandId) as { id: string } | undefined;
     if (existing) {
@@ -265,14 +274,18 @@ export class AgentRunService {
     return this.all().filter((stored) => stored.owner === actor.id).slice(-500).reverse().map((stored) => json(stored.run));
   }
   /** Narrow host-side lookup. Scope by the trusted subject and fixed definition before paging. */
-  managedBusinessRuns(definition: { id: string; version: string }, actor: AgentActor, filter: { businessRunId?: string; input?: unknown } = {}):
+  managedBusinessRuns(definition: { id: string; version: string }, actor: AgentActor, filter: { businessRunId?: string; inputFieldEquals?: readonly [string,string] } = {}):
     Array<{ run: AgentRun; input: unknown; highWatermark: number }> {
     if (!actor.capabilities.includes("read")) fail("E_PERMISSION", "Agent read requires read authority");
     if (!this.adapters.get(`${definition.id}@${definition.version}`)?.managedOnly) fail("E_PERMISSION", "Business projection requires a managed definition");
     const conditions = ["owner=?", "json_extract(request,'$.definition.id')=?", "json_extract(request,'$.definition.version')=?"];
     const args = [actor.id, definition.id, definition.version];
     if (filter.businessRunId !== undefined) { conditions.push("json_extract(request,'$.correlation.businessRunId')=?"); args.push(filter.businessRunId); }
-    if (filter.input !== undefined) { conditions.push("json_extract(request,'$.input')=?"); args.push(canonical(filter.input)); }
+    if (filter.inputFieldEquals) {
+      const [field,value] = filter.inputFieldEquals;
+      if (!/^[a-zA-Z][a-zA-Z0-9_]{0,64}$/.test(field)) fail("E_VALIDATION", "Invalid business search field");
+      conditions.push("json_extract(request,?)=?"); args.push(`$.input.${field}`, value);
+    }
     const rows = this.db.prepare(`SELECT snapshot, json_extract(request,'$.input') AS input,
       (SELECT coalesce(max(sequence),0) FROM agent_event WHERE run_id=agent_run.id) AS high
       FROM agent_run WHERE ${conditions.join(" AND ")} ORDER BY rowid DESC LIMIT ${filter.businessRunId ? 1 : 100}`).all(...args) as
@@ -288,14 +301,83 @@ export class AgentRunService {
   }
   interactions(actor: AgentActor): AgentInteraction[] {
     if (!actor.capabilities.includes("read")) fail("E_PERMISSION", "Interaction read requires read authority");
-    const own = new Set(this.all().filter((stored) => stored.owner === actor.id).map((stored) => stored.run.agentRunId));
+    const own = new Set(this.all().filter((stored) => stored.owner === actor.id && !this.isManaged(stored)).map((stored) => stored.run.agentRunId));
     return (this.db.prepare("SELECT snapshot FROM agent_interaction").all() as Array<{ snapshot: string }>)
       .map((row) => JSON.parse(row.snapshot) as AgentInteraction).filter((interaction) => own.has(interaction.agentRunId))
       .map((interaction) => { if (interaction.state === "pending" && Date.parse(interaction.expiresAt) <= Date.now()) {
         interaction.state = "expired"; this.saveInteraction(interaction); this.waiters.get(interaction.id)?.reject(new Error("E_AGENT_INPUT_EXPIRED"));
       } return interaction; }).filter((interaction) => interaction.state === "pending").slice(-500);
   }
+  /** Managed pending records are obtained by their verified business owner, not via the generic action panel. */
+  managedPending(id: string, actor: AgentActor): AgentInteraction | undefined {
+    const stored = this.read(id, actor);
+    if (!this.isManaged(stored)) fail("E_PERMISSION", "Managed run required");
+    if (!["needs_input","needs_permission"].includes(stored.run.status)) return undefined;
+    const row = this.db.prepare("SELECT snapshot FROM agent_interaction WHERE run_id=? AND json_extract(snapshot,'$.state')='pending' ORDER BY rowid DESC LIMIT 1").get(id) as {snapshot:string} | undefined;
+    if (!row) return undefined;
+    const pending = JSON.parse(row.snapshot) as AgentInteraction;
+    return Date.parse(pending.expiresAt) > Date.now() ? pending : undefined;
+  }
+  private isManaged(stored: Stored): boolean {
+    return this.adapters.get(`${stored.run.definition.id}@${stored.run.definition.version}`)?.managedOnly === true;
+  }
+  private commandHash(id: string, command: ManagedRunCommand): string { return digest({id, command}); }
+  private receipt(stored: Stored, command: ManagedRunCommand): void {
+    this.db.prepare("INSERT INTO agent_managed_receipt VALUES (?,?,?,?)").run(stored.owner, command.commandId,
+      this.commandHash(stored.run.agentRunId, command), stored.run.revision);
+  }
+  /** Synchronous check; repeated after any await, including native confirmation. Replays cannot re-open an interaction. */
+  checkManagedCommand(id: string, command: ManagedRunCommand, actor: AgentActor): {accepted?:number; pending?: AgentInteraction} {
+    const stored = this.read(id, actor);
+    const grant = command.operation === "permit" ? "approve" : "control";
+    if (!this.isManaged(stored) || !actor.capabilities.includes(grant)) fail("E_PERMISSION", "Managed command lacks authority");
+    if (typeof command.commandId !== "string" || !identifier.test(command.commandId) || !Number.isSafeInteger(command.expectedRevision) || command.expectedRevision < 1)
+      fail("E_VALIDATION", "Invalid managed command identity/revision");
+    if (this.db.prepare("SELECT 1 FROM agent_run WHERE owner=? AND command_id=?").get(actor.id,command.commandId))
+      fail("E_CONFLICT", "Command identity already used for a different managed operation");
+    const row = this.db.prepare("SELECT hash, accepted_revision AS revision FROM agent_managed_receipt WHERE owner=? AND command_id=?")
+      .get(actor.id,command.commandId) as {hash:string;revision:number} | undefined;
+    if (row) {
+      if (row.hash !== this.commandHash(id, command)) fail("E_CONFLICT", "Command identity reused with different content");
+      return {accepted:row.revision};
+    }
+    if (stored.run.revision !== command.expectedRevision || terminal.has(stored.run.status) || stored.run.status === "cancelling")
+      fail("E_CONFLICT", "Stale revision or inactive managed run");
+    if (command.operation === "cancel") return {};
+    const pending = this.managedPending(id, actor), d = command.decision;
+    if (!d || typeof d.value !== "boolean" || !pending || pending.id !== d.requestId || pending.revision !== d.revision ||
+        pending.intentHash !== d.intentHash || pending.kind !== (command.operation === "answer" ? "input" : "permission"))
+      fail("E_CONFLICT", "Pending interaction no longer matches the requested decision");
+    const authority = this.options.authorize(stored.request,actor);
+    if (digest(authority.profile) !== digest(stored.run.profile) || stored.run.capabilities.some(cap => !authority.capabilities.includes(cap)))
+      fail("E_PERMISSION", "Agent authority/Profile changed while waiting for a decision");
+    return {pending};
+  }
+  resolveManaged(id: string, command: ManagedRunCommand, actor: AgentActor): number {
+    const check = this.checkManagedCommand(id,command,actor);
+    if (check.accepted !== undefined) return check.accepted;
+    if (!check.pending || !command.decision) fail("E_VALIDATION", "Managed response requires a pending decision");
+    const d = command.decision;
+    this.resolveInput({commandId:command.commandId,agentRunId:id,requestId:d.requestId,revision:d.revision,value:d.value},
+      actor, (stored) => this.receipt(stored,command));
+    return command.expectedRevision + 1;
+  }
+  async cancelManaged(id: string, command: ManagedRunCommand, actor: AgentActor): Promise<number> {
+    if (command.operation !== "cancel") fail("E_VALIDATION", "Managed cancellation command required");
+    const check = this.checkManagedCommand(id,command,actor);
+    if (check.accepted !== undefined) return check.accepted;
+    const stored = this.read(id,actor);
+    this.transaction(() => { this.change(stored,"cancelling"); this.receipt(stored,command); });
+    await this.cancelInternal(id,actor);
+    return stored.run.revision;
+  }
   provideInput(reply: AgentInputReply, actor: AgentActor): AgentInteraction {
+    fields(reply, ["commandId", "agentRunId", "requestId", "revision", "value"]);
+    const stored = this.read(reply.agentRunId, actor);
+    if (this.isManaged(stored)) fail("E_PERMISSION", "Managed run decisions require the owning business operation");
+    return this.resolveInput(reply,actor);
+  }
+  private resolveInput(reply: AgentInputReply, actor: AgentActor, consumed?: (stored:Stored) => void): AgentInteraction {
     fields(reply, ["commandId", "agentRunId", "requestId", "revision", "value"]);
     if (!Number.isSafeInteger(reply.revision) || reply.revision < 1 || !identifier.test(reply.requestId))
       fail("E_VALIDATION", "Invalid input request identity");
@@ -325,17 +407,23 @@ export class AgentRunService {
       this.db.prepare("UPDATE agent_interaction SET snapshot=?, response=?, command_id=?, response_hash=? WHERE id=?")
         .run(canonical(interaction), canonical(reply.value), reply.commandId, hash, interaction.id);
       this.change(stored, "running");
+      consumed?.(stored);
     });
     this.waiters.get(interaction.id)!.resolve(json(reply.value));
     return json(interaction);
   }
   async cancel(id: string, actor: AgentActor): Promise<AgentRun> {
+    const stored = this.read(id, actor);
+    if (this.isManaged(stored)) fail("E_PERMISSION", "Managed cancellation requires the owning business operation");
+    return this.cancelInternal(id,actor);
+  }
+  private async cancelInternal(id: string, actor: AgentActor): Promise<AgentRun> {
     if (!actor.capabilities.includes("control")) fail("E_PERMISSION", "Agent cancel requires control authority");
     const stored = this.read(id, actor);
     if (terminal.has(stored.run.status)) return stored.run;
-    this.change(stored, "cancelling");
+    if (stored.run.status !== "cancelling") this.change(stored, "cancelling");
     const children = this.all().filter((child) => child.run.parentRunId === id);
-    const childFlights = children.map((child) => this.cancel(child.run.agentRunId, actor));
+    const childFlights = children.map((child) => this.cancelInternal(child.run.agentRunId, actor));
     this.flights.get(id)?.controller.abort(new Error("E_AGENT_CANCELLED"));
     this.invalidateInputs(id);
     const flight = this.flights.get(id)?.done;
@@ -373,7 +461,7 @@ export class AgentRunService {
     this.closing = true;
     this.closeFlight = (async () => {
       for (const stored of this.all()) if (!terminal.has(stored.run.status))
-        await this.cancel(stored.run.agentRunId, { id: stored.owner, capabilities: ["read", "control"], human: false });
+        await this.cancelInternal(stored.run.agentRunId, { id: stored.owner, capabilities: ["read", "control"], human: false });
       for (const flight of this.flights.values()) if (flight.timeout) clearTimeout(flight.timeout);
       this.closed = true;
       this.capabilities.close();
@@ -404,7 +492,7 @@ export class AgentRunService {
     const actor: AgentActor = { id: owner, capabilities: ["read", "control"], human: false };
     let stored = this.read(id, actor);
     const adapter = this.adapters.get(`${stored.request.definition.id}@${stored.request.definition.version}`)!;
-    const expire = setTimeout(() => { if (!this.closed) void this.cancel(id, actor).catch(() => undefined); }, stored.run.budget.timeoutMs);
+    const expire = setTimeout(() => { if (!this.closed) void this.cancelInternal(id, actor).catch(() => undefined); }, stored.run.budget.timeoutMs);
     this.flights.get(id)!.timeout = expire;
     try {
       if (stored.run.status !== "queued" || controller.signal.aborted) return;
@@ -450,7 +538,7 @@ export class AgentRunService {
               } catch (error) {
                 if (policy === "all") {
                   delegationFailed = true;
-                  await Promise.allSettled([...children].map((childId) => this.cancel(childId, actor)));
+                  await Promise.allSettled([...children].map((childId) => this.cancelInternal(childId, actor)));
                   throw error;
                 }
                 outputs[index] = { status: "rejected", error: error instanceof Error ? error.message : "Agent child failed" };

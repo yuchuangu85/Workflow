@@ -30,6 +30,25 @@ Mounted GUI and CLI query the same owner. Their transports keep independent gran
 
 **Analysis backends.** By default no model receives ticket contents. Offline analysis is conservative: it handles a single supported Java crash log with verifiable fatal header, exception and source frame; it does not claim a business root cause, device reproduction, or general ANR diagnosis. A trusted operator may select a **local inference service** when starting the owner by setting both `MX_AGENT_FIX_MODEL_PROVIDER` (ID in `llm.providers`) and `MX_AGENT_FIX_MODEL_ORIGIN` (canonical origin, e.g. `http://127.0.0.1:12345`). The configured OpenAI-compatible API must use literal loopback, an explicit model, and the dedicated credential reference `vault://jira-fix-local-model`; provision only that model credential in the owner Vault. Both unset means offline. A partial, invalid, or changed binding never silently falls back. The service receives ticket text and supported logs for evidence-linked JSON stages; enable only for an approved **local** inference service, not a relay. No model tools, CLI provider or cloud fallback. Mapping, binary/archived evidence, ANR specialization and video are not enabled in this flow. Local fixture verification does not qualify any real model or Jira deployment.
 
+## Jira Fix M2
+
+M2 adds control over the same read-only analysis, **not** permission to repair or to write to Jira or Git.
+
+- **Attach / reconnect.** `jira-agent fix attach TASK_ID` follows a snapshot and paged events from the owner. In a TTY it shows the exact commands offered at the displayed revision; Ctrl-C or `detach` disconnects without cancelling. With `--json`, attach is an observer, like `fix watch`: stdout contains NDJSON frames `{taskId,snapshot,events}`. Persist `events.nextCursor` after processing each page, then pass `--after N`. A temporary disconnect after initial attachment retries **reads** within `--timeout-ms` (default five minutes); initial host absence, invalid cursors and authorization errors are not permission to retry writes. A cursor beyond the task's watermark is rejected: check the task ID and snapshot before starting a fresh read.
+- **Ordinary input.** Start with `--review` (API: `reviewBeforeFetch: true`) to enter `needs_input` **before** any evidence fetch. Omit it to keep the original start behavior. The option is part of the start command's idempotency check. `fix.answer` (`control`) may continue the read or stop it without downloading. This is not a model permission.
+- **Permission.** When local inference is configured, the host verifies the evidence and enters `needs_permission` before sending it. `fix.permit` needs the caller's `approve` grant **and** an explicit native decision in the desktop owner's window. Returning from the native dialog without deciding does not consume the request; confirming a denial stops the analysis. A headless owner (including an attached GUI) cannot attest either decision: the request stays pending until expiry or explicit cancellation. No CLI flag, TTY or generic AgentRun command provides attestation.
+- **Binding / conflicts.** Both responses require `{taskId,commandId,expectedRevision,requestId,requestRevision,intentHash,decision:boolean}`. Obtain these from the current snapshot (`revision`, `pending.requestId/revision/intentHash`); also inspect the prompt, expiry, `canRespond` and confirmation mode. Never substitute a fresh revision automatically. Pending decisions expire after 90 seconds or earlier if the parent run terminates. A stale version, consumed request or mismatched digest conflicts. Replaying an accepted command under the same authorized subject with identical content returns its stored receipt, not a second action. For a safe retry after response loss, scripts should choose `--command-id` **before** sending.
+- **Cancellation / restart.** `fix.cancel({taskId,commandId,expectedRevision})` needs `control`. Its receipt contains the accepted revision, not a rollback guarantee. Observe the terminal snapshot: `cancelling` is not `cancelled`, and unconfirmed termination is `interrupted`. Owner crash recovery invalidates old pending requests and never reruns this analysis automatically. A new attempt requires an explicit start with a new ID.
+
+```sh
+jira-agent fix start MX-123 --review --command-id analysis-01
+jira-agent fix attach TASK_ID                       # interactive terminal
+jira-agent fix show TASK_ID --json                   # inspect revision and pending binding
+jira-agent fix answer TASK_ID --revision N --request REQUEST_ID --request-revision R \
+  --intent DIGEST --decision yes --command-id answer-01
+jira-agent fix watch TASK_ID --after N --json         # N here is the last event cursor
+```
+
 ## Host Ownership
 
 One process owns each `MX_AGENT_HOME`. A running desktop application can serve external
@@ -52,9 +71,11 @@ available; remote MCP reads require an active/configured host. Giving either tra
 Existing recovery rules still preserve approvals and block unknown write outcomes.
 
 Desktop external access is read-only by default. Set `MX_AGENT_CLI_GRANTS` and
-`MX_AGENT_MCP_GRANTS` before launching the GUI to grant additional access. A second GUI
-or headless host on the same home fails with `E_CONFLICT`. There is no automatic
-takeover of a live owner. A definitely dead local PID can be reclaimed transactionally.
+`MX_AGENT_MCP_GRANTS` before launching the GUI to grant additional access. A second headless
+owner on the same home fails with `E_CONFLICT`. A desktop may attach to the existing owner
+with its own desktop grants; it cannot take over the live owner or lend a headless owner
+its native confirmation dialog. After owner replacement, reopen an attached desktop so it
+authenticates the new instance. A definitely dead local PID can be reclaimed transactionally.
 
 ## Transport and Permissions
 

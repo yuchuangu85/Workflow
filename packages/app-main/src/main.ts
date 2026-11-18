@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { TypedError } from "@jira/shared-ipc";
 import { FileSink, createLogger, runWithTrace, setSpanEmitter, withSpan } from "@jira/shared-telemetry";
 import { registerIpcHandlers } from "./handlers";
+import { confirmFixDecision } from "./jira-fix-confirmation";
 import { createElectronVaultKeyProtector } from "./electron-vault";
 import { cspFor } from "./renderer-security";
 import { agentHome, workspacePaths } from "@jira/core-config";
@@ -235,6 +236,12 @@ async function startApplication(): Promise<void> {
         logger.warn({ error, ...snapshot }, "Process memory report capture failed");
       }
     },
+    confirmFixPermission: (pending, decision) => confirmFixDecision(pending, decision, async options => {
+      const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+      if (!parent || parent.isDestroyed() || mcpShutdownStarted)
+        throw new TypedError("E_PERMISSION", "请打开宿主桌面窗口完成原生确认；待办未消费");
+      return dialog.showMessageBox(parent, options);
+    }),
     confirmMcpTool: async (request) => {
       const result = await dialog.showMessageBox({
         type: "warning", title: "MCP 工具调用审批",

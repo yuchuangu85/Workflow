@@ -132,3 +132,166 @@ describe("two-client Jira fix panel", () => {
     expect(screen.queryByTestId("fix-report")).toBeNull();
   });
 });
+
+describe("version-bound fix controls", () => {
+  const pending = {
+    requestId: "req-9",
+    revision: 2,
+    kind: "input" as const,
+    prompt: "Read this ticket?",
+    intentHash: "a".repeat(64),
+    humanOnly: false,
+    canRespond: true,
+    confirmation: "not-required" as const,
+    expiresAt: "2099-01-01T00:00:00Z",
+  };
+  it("opts into review, binds exact displayed intent, refreshes a race without replaying, and cancels only on click", async () => {
+    let stage = 0;
+    const snapshots = [
+      snap({ phase: "needs_input", revision: 4, highWatermark: 0, canCancel: true, pending }),
+      snap({ phase: "analyzing", revision: 6, highWatermark: 0, canCancel: true }),
+      snap({ phase: "cancelling", revision: 7, highWatermark: 0 }),
+    ];
+    const invoke = vi.fn<IpcBridge["invoke"]>(async (name) => {
+      if (name === "fix.list") return { ok: true, data: [row] };
+      if (name === "fix.start") return { ok: true, data: row };
+      if (name === "fix.snapshot") return { ok: true, data: snapshots[stage] };
+      if (name === "fix.answer") {
+        stage = 1;
+        return { ok: false, error: { code: "E_CONFLICT", message: "stale" } };
+      }
+      if (name === "fix.cancel") {
+        stage = 2;
+        return { ok: true, data: { acceptedRevision: 7 } };
+      }
+      throw new Error("Unspecified channel");
+    });
+    render(<JiraFixPanel bridge={{ invoke, on: () => () => {} }} ticketKey={row.ticketKey} />);
+    fireEvent.click(screen.getByTestId("fix-review"));
+    fireEvent.click(screen.getByTestId("fix-start"));
+    expect((await screen.findByTestId("fix-pending")).textContent).toContain(pending.prompt);
+    expect(invoke).toHaveBeenCalledWith("fix.start", {
+      ticketKey: row.ticketKey,
+      commandId: expect.any(String),
+      reviewBeforeFetch: true,
+    });
+    expect(screen.getByTestId("fix-revision").textContent).toBe("4");
+    fireEvent.click(screen.getByTestId("fix-answer-yes"));
+    expect((await screen.findByTestId("fix-control-error")).textContent).toContain("未自动重试");
+    expect(invoke).toHaveBeenCalledWith("fix.answer", {
+      taskId: row.taskId,
+      expectedRevision: 4,
+      requestId: pending.requestId,
+      requestRevision: pending.revision,
+      intentHash: pending.intentHash,
+      decision: true,
+      commandId: expect.any(String),
+    });
+    const cancel = await screen.findByTestId("fix-cancel");
+    expect(screen.queryByTestId("fix-pending")).toBeNull();
+    expect(screen.getByTestId("fix-revision").textContent).toBe("6");
+    expect(invoke.mock.calls.filter(([n]) => n === "fix.answer")).toHaveLength(1);
+    fireEvent.click(cancel);
+    expect(await screen.findByText("正在取消")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("fix.cancel", {
+      taskId: row.taskId,
+      expectedRevision: 6,
+      commandId: expect.any(String),
+    });
+    expect(screen.queryByTestId("fix-cancel")).toBeNull();
+  });
+
+  it.each([
+    ["unavailable", false],
+    ["owner-native", true],
+  ] as const)(
+    "permission with %s confirmation has no inferred authority",
+    async (confirmation, canRespond) => {
+      const invoke = vi.fn<IpcBridge["invoke"]>(async (name) => {
+        if (name === "fix.list") return { ok: true, data: [row] };
+        if (name === "fix.snapshot")
+          return {
+            ok: true,
+            data: snap({
+              phase: "needs_permission",
+              highWatermark: 0,
+              pending: {
+                ...pending,
+                kind: "permission",
+                confirmation,
+                canRespond,
+                humanOnly: true,
+              },
+            }),
+          };
+        if (name === "fix.permit")
+          return {
+            ok: false,
+            error: { code: "E_PERMISSION", message: "Native owner declined; pending" },
+          };
+        throw new Error("Unexpected control");
+      });
+      render(<JiraFixPanel bridge={{ invoke, on: () => () => {} }} />);
+      fireEvent.click(await screen.findByTestId("fix-open-" + row.taskId));
+      const button = (await screen.findByTestId("fix-permit-yes")) as HTMLButtonElement;
+      expect(button.disabled).toBe(!canRespond);
+      fireEvent.click(button);
+      const perms = invoke.mock.calls.filter(([n]) => n === "fix.permit");
+      if (!canRespond) {
+        expect(perms).toHaveLength(0);
+        return;
+      }
+      expect((await screen.findByTestId("fix-control-error")).textContent).toContain(
+        "Native owner declined",
+      );
+      expect(perms[0][1]).toEqual({
+        taskId: row.taskId,
+        expectedRevision: 1,
+        requestId: pending.requestId,
+        requestRevision: pending.revision,
+        intentHash: pending.intentHash,
+        decision: true,
+        commandId: expect.any(String),
+      });
+      expect((await screen.findByTestId("fix-pending")).textContent).toContain(pending.prompt);
+    },
+  );
+});
+
+it("recovers only a temporary read outage and retains consumed GUI history across a partial page drain", async () => {
+  vi.useFakeTimers();
+  let drop = true;
+  const invoke = vi.fn<IpcBridge["invoke"]>(async (name, payload) => {
+    if (name === "fix.list") return { ok: true, data: [row] };
+    if (name === "fix.snapshot")
+      return { ok: true, data: snap({ highWatermark: 2, phase: "interrupted" }) };
+    if (name === "fix.events") {
+      const { after } = payload as { after: number };
+      if (after === 1 && drop) {
+        drop = false;
+        return {
+          ok: false,
+          error: { code: "E_SERVER", detail: "host_unavailable", message: "offline" },
+        };
+      }
+      return {
+        ok: true,
+        data: { events: [event(after + 1)], nextCursor: after + 1, highWatermark: 2 },
+      };
+    }
+    throw new Error("No write on reconnect");
+  });
+  render(<JiraFixPanel bridge={{ invoke, on: () => () => {} }} />);
+  await tick(0);
+  fireEvent.click(screen.getByTestId("fix-open-" + row.taskId));
+  await tick(0);
+  expect(screen.getByRole("alert").textContent).toBe("offline");
+  await tick(2000);
+  expect(screen.getByTestId("fix-watermark").textContent).toBe("2");
+  expect(
+    invoke.mock.calls
+      .filter(([n]) => n === "fix.events")
+      .map(([, p]) => (p as { after: number }).after),
+  ).toEqual([0, 1, 1]);
+  expect(screen.getByTestId("fix-events").querySelectorAll("li")).toHaveLength(2);
+});

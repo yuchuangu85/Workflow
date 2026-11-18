@@ -22,6 +22,7 @@
     "dist:linux": "pnpm -r --if-present build && electron-builder --linux --config electron-builder.yml",
     "test:electron-smoke": "tsx e2e/electron-smoke.ts",
     "test:automation-smoke": "tsx e2e/task-automation-smoke.ts",
+    "test:fix-interaction-smoke": "tsx e2e/jira-fix-smoke.ts --interactions",
     "test:fix-smoke": "tsx e2e/jira-fix-smoke.ts",
     "test:external-smoke": "tsx e2e/external-api-smoke.ts",
     "test:skill-smoke": "tsx e2e/application-skill-smoke.ts"

@@ -558,3 +558,5 @@ MCP 与 CLI 即使获得 `approve` 也不自动成为 `human`，GUI payload 同�
 ## Jira Fix M1：跨端只读分析
 
 `fix.start`（control）与 `fix.list / fix.snapshot / fix.events`（read）注册在同一宿主；GUI preload 与外部操作目录使用相同校验。`taskId` 标识整项分析，`agentRunId` 标识本次执行，公开阶段事件按序号查询。请求不接收宿主文件路径、URL、模型命令或写操作。见[具体范围和权限](external-api-spec.md#jira-fix-m1)。
+
+M2 在这组通道上增加 `fix.answer / fix.cancel`（control）、`fix.permit`（approve + 桌面宿主原生确认）。快照返回当前版本、待办及本入口可用动作。终端 attach 不注册额外 IPC，也不取得控制权。见[参数绑定、回执和冲突语义](external-api-spec.md#jira-fix-m2)。

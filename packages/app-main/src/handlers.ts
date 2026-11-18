@@ -75,7 +75,7 @@ import type {
   McpServerConfig,
   TestConnectionResult,
 } from "@jira/mcp-client";
-import { filterFingerprint, toIpcError, TOPICS, TypedError } from "@jira/shared-ipc";
+import { filterFingerprint, toIpcError, TOPICS, TypedError, type AgentInteraction } from "@jira/shared-ipc";
 import type {
   CaseLibraryMetrics,
   DataLifecycleManualCleanupConfirmRequest,
@@ -3892,6 +3892,7 @@ export interface IpcRegistrationOptions {
   isTrustedDesktopTaskRead?: (event: unknown) => boolean;
   /** Host-native approval only; no renderer-supplied confirmation boolean. */
   confirmMcpTool?: ConfirmMcpTool;
+  confirmFixPermission?: (pending: AgentInteraction, decision: boolean) => Promise<boolean>;
   /** Host-native approval for destructive manual cleanup; absent hosts fail closed. */
   confirmManualCleanup?: ConfirmManualCleanup;
   selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
@@ -4502,7 +4503,7 @@ export function registerIpcHandlers(
     const external = currentExternalOperationAuthority();
     return { id: "workflow-local-user", capabilities: external?.grants ?? ["read", "control", "approve"], human: false };
   };
-  registerJiraFixHandlers(ipcMain, new JiraFixService(durableAgents, jiraFixModel), getLocalAgentActor);
+  registerJiraFixHandlers(ipcMain, new JiraFixService(durableAgents, jiraFixModel, options.confirmFixPermission), getLocalAgentActor);
   registerAgentRunHandlers(ipcMain, {
     catalog: () => { refreshProductionAgents(); return durableAgents.catalog(); },
     start: (request, actor) => { refreshProductionAgents(); return durableAgents.start(request, actor); },

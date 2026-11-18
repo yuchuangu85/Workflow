@@ -130,6 +130,7 @@ it("uses only explicitly pinned loopback inference, calls chat once with no tool
   );
   vi.stubGlobal("fetch", fetch);
   const selected = f.model()!;
+  expect(selected.displayLabel).toBe("fixture / test-model / " + f.origin);
   await expect(selected.invoke(request)).resolves.toEqual({ ok: true });
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(f.vault.get).toHaveBeenCalledExactlyOnceWith("jira-fix-local-model");

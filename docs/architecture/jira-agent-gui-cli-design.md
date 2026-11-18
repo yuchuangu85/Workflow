@@ -1,8 +1,10 @@
 # 以 jira-agent 为内核的 GUI / CLI 设计
 
-> 提案 · 2026-11-19 · 依据仓库基线 `e276948`。本文细化 [ADR-020](../adr/0020-modular-workflow-platform.md)，原有目标与分期保留；本次实际交付仅为下述 M1。不要求先建通用流程引擎。
+> 设计与实施记录 · 2026-11-19 · 原始方案依据仓库基线 `e276948`，细化 [ADR-020](../adr/0020-modular-workflow-platform.md)。M1、M2 已实现；M3、M4 仍是提案。不要求先建通用流程引擎。
 
-**M1 实现增量**：`fix.start/list/snapshot/events`、CLI 的 start/list/show/watch、工单详情与任务中心已接入。[实际支持范围与配置](../contracts/external-api-spec.md#jira-fix-m1)。M1 每个业务任务只有一次分析 AgentRun，任务 ID 与 AgentRun ID 分开；用该次持久序号投影业务进度，不建立第二份任务状态。后续多阶段才需要跨运行的任务级事件序列。下文的 attach、写操作及自然语言会话仍为提案。
+**M1 实现增量**：`fix.start/list/snapshot/events`、CLI 的 start/list/show/watch、工单详情与任务中心已接入。[实际支持范围与配置](../contracts/external-api-spec.md#jira-fix-m1)。每个业务任务只有一次分析 AgentRun，任务 ID 与 AgentRun ID 分开；用该次持久序号投影进度，不建立第二份任务状态。后续多阶段才需要跨运行的任务级事件序列。
+
+**M2 实现增量**：终端 `fix attach` 和 GUI 详情读取同一待办与事件，`fix.answer/permit/cancel` 进入宿主的版本校验与回执。待办限于读取前的可选询问，以及向已绑定本机模型发送证据前的原生许可。没有修复待办或 Jira/Git 写操作；自然语言会话也未开放。[控制参数、恢复和权限边界](../contracts/external-api-spec.md#jira-fix-m2)。
 
 ## 1. 先定义用户能做什么
 
@@ -40,7 +42,7 @@
 
 ## 4. 两端如何接续
 
-以下命令中 start/list/show/watch 已在 M1 实现，**attach 仍为拟议命令**。现有 `jira-agent task …`、`call agentRun.…` 和 stdio MCP 保持兼容。
+以下命令均已实现。`attach` 是终端呈现方式，不是执行操作。现有 `jira-agent task …` 和 stdio MCP 保持兼容；托管任务不能借用通用 Agent 命令来绕过业务校验。
 
 ```text
 jira-agent fix start MX-123 --json        → 接纳后立即返回 taskId，不等模型完成
@@ -88,3 +90,10 @@ jira-agent fix show TASK_ID               → 报告、证据引用、待办和�
 - CLI 发起、GUI 接入；GUI 发起后在附件读取中关闭窗口，CLI 继续跟踪，重新打开 GUI 核对报告。两个独立任务均停在 `analyzed`，每项 9 条连续事件，报告和证据摘要一致；共 2 次附件正文读取、0 次 Jira 写、0 次 Git 调用。同一命令 ID 重投未增加任务。
 - 可重定位 CLI 安装及未签名 macOS arm64 桌面包中的**只读内核**已分别验证。这不等于线上 Jira、真实模型效果、Windows/Linux 安装或签名发布验证。
 - 工作区测试与独立旧套件分开：`pnpm test` 覆盖 workspace 及新托管内核；独立 `jira-agent/test/run.mjs` 另有 5 个在改前源码可复现的失败（旧下载器 2 项、Skill 路由/模板 3 项）。不把它们算作 M1 通过，也不把它们误归为新增回归。
+
+### M2 本机验收记录（2026-11-19）
+
+- 构建后运行 `pnpm --filter @jira/app-main test:fix-interaction-smoke`：真实 Electron 和 CLI 连接同一临时 headless owner。GUI 和 CLI 在相同 revision 作答，只恢复一次；杀掉 attach 客户端后从游标 3 补读 8 条连续事件，报告与 GUI 一致。
+- 本机另用伪终端驱动构建后的 CLI：输入 `detach` 后任务仍在等待读取确认，重新 attach 输入 `answer no <revision>` 后任务停在 `blocked / E_FIX_STOPPED`。没有配置个人凭证。
+- 分别在等待回答和在途下载时取消，后者实际中止 HTTP。强杀 owner 后重新启动，原先运行中及等待中的任务按原 ID 显示 `interrupted`，未重读附件。配置模拟本机模型后，即使 CLI 有 `approve`，headless 仍不能代批。整个场景中模拟 Jira 附件正文共读取 4 次，模型请求、Jira 写入、Git 调用均为 0。M1 双向接续 smoke 也已重跑。
+- 原生弹窗的决定绑定、默认不消费、迟到或取消的处理另有自动化测试；这不等于真人点击、真实 Jira / 模型、打包签名或跨平台发布验收。

@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import type { Vault } from "@jira/core-config";
 import type { AuditWriter } from "@jira/core-storage";
+import { redactText } from "@jira/shared-telemetry";
 import { LlmClient } from "@jira/llm-client";
 import type { AgentProfileBinding } from "@jira/shared-ipc";
 import type { ManagedSkillRequest } from "@workflow/independent-jira-agent/managed";
@@ -68,7 +69,7 @@ export function createJiraFixLocalModel(
   audit: Pick<AuditWriter, "append">,
   vault: Pick<Vault, "get">,
 ):
-  | { profile: AgentProfileBinding; invoke: (request: ManagedSkillRequest) => Promise<unknown> }
+  | { profile: AgentProfileBinding; displayLabel: string; invoke: (request: ManagedSkillRequest) => Promise<unknown> }
   | undefined {
   const selected = binding(configFile);
   if (!selected) return undefined;
@@ -86,7 +87,11 @@ export function createJiraFixLocalModel(
       audit.append({ actor: "system", action: event.type, payload: event });
     },
   });
+  // Show only host configuration, never a URL path/query, free-form model string or credential.
+  const name = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(selected.spec.model) && !selected.spec.model.includes("://")
+    ? selected.spec.model : "(custom model)";
   return {
+    displayLabel: redactText(`${selected.spec.id} / ${name} / ${new URL(selected.spec.baseUrl).origin}`),
     profile: { id: "host-jira-fix-local-model", revision: 1, configHash: selected.hash },
     async invoke(request) {
       request.signal?.throwIfAborted();

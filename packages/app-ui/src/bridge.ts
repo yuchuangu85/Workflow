@@ -2,6 +2,9 @@
 import { isIpcEnvelope } from "@jira/shared-ipc";
 import type {
   FixTaskSummary,
+  FixCancelRequest,
+  FixDecisionRequest,
+  FixControlReceipt,
   FixSnapshot,
   FixEventPage,
   TaskAutomationView,
@@ -25,7 +28,7 @@ import type {
 export interface BridgeInvokeResult {
   ok: boolean;
   data?: unknown;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; detail?: string };
 }
 
 export interface IpcBridge {
@@ -55,10 +58,10 @@ async function safeInvoke(
     // Web/mock transport compatibility: only Electron production returns envelopes.
     return { ok: true, data };
   } catch (err) {
-    const e = err as { code?: string; message?: string };
+    const e = err as { code?: string; message?: string;detail?:string };
     return {
       ok: false,
-      error: { code: e.code ?? "E_INTERNAL", message: e.message ?? String(err) },
+      error: { code: e.code ?? "E_INTERNAL", message: e.message ?? String(err), ...(e.detail ? {detail:e.detail} : {}) },
     };
   }
 }
@@ -90,7 +93,7 @@ async function unwrap<T>(res: Promise<BridgeInvokeResult>): Promise<T> {
   const r = await res;
   if (!r.ok) {
     const err = new Error(r.error?.message ?? "IPC 调用失败");
-    (err as Error & { code?: string }).code = r.error?.code;
+    Object.assign(err, {code:r.error?.code,detail:r.error?.detail});
     throw err;
   }
   return r.data as T;
@@ -100,8 +103,11 @@ export function fixApi(bridge: IpcBridge) {
   return {
     list: (ticketKey?: string) =>
       unwrap<FixTaskSummary[]>(bridge.invoke("fix.list", ticketKey ? { ticketKey } : {})),
-    start: (ticketKey: string, commandId: string) =>
-      unwrap<FixTaskSummary>(bridge.invoke("fix.start", { ticketKey, commandId })),
+    start: (ticketKey: string, commandId: string, reviewBeforeFetch = false) =>
+      unwrap<FixTaskSummary>(bridge.invoke("fix.start", { ticketKey, commandId, ...(reviewBeforeFetch ? {reviewBeforeFetch:true} : {}) })),
+    cancel: (payload: FixCancelRequest) => unwrap<FixControlReceipt>(bridge.invoke("fix.cancel",payload)),
+    answer: (payload: FixDecisionRequest) => unwrap<FixControlReceipt>(bridge.invoke("fix.answer",payload)),
+    permit: (payload: FixDecisionRequest) => unwrap<FixControlReceipt>(bridge.invoke("fix.permit",payload)),
     snapshot: (taskId: string) => unwrap<FixSnapshot>(bridge.invoke("fix.snapshot", { taskId })),
     events: (taskId: string, after: number) =>
       unwrap<FixEventPage>(bridge.invoke("fix.events", { taskId, after, limit: 100 })),

@@ -275,6 +275,8 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "control",
     operations: [
+      ["fix.answer", "Respond only to an ordinary Jira analysis input at the observed revision, not a permission."],
+      ["fix.cancel", "Request cancellation of the exact Jira analysis task at the observed revision. Not rollback."],
       ["fix.start", "Analyze the selected ticket and its bounded text attachments locally. Never repair or write to Jira/Git."],
       ["agentRun.start", "Accept a versioned Agent command under host authorization and durable deduplication."],
       ["agentRun.cancel", "Cancel one owned Agent run and wait for bounded settlement."],
@@ -326,6 +328,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "approve",
     operations: [
+      ["fix.permit", "Respond to one bound Jira analysis permission; true approval requires native human confirmation."],
       ["agentRun.respondPermission", "Respond to an exact Agent permission request; human-only decisions still require independent host attestation."],
       [
         "task.approve",

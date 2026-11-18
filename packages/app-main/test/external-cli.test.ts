@@ -1358,3 +1358,250 @@ describe("read-only jira-fix flow commands", () => {
     expect(h.print).not.toHaveBeenCalled();
   });
 });
+
+describe("M2 attach and explicit controls", () => {
+  const pending = {
+    kind: "input",
+    requestId: "req-1",
+    revision: 1,
+    intentHash: "a".repeat(64),
+    expiresAt: "2099-01-01T00:00:00Z",
+    humanOnly: false,
+    canRespond: true,
+    confirmation: "not-required",
+    prompt: "Read ticket?",
+  };
+  const view = {
+    taskId: "t",
+    ticketKey: "MX-1",
+    revision: 3,
+    phase: "needs_input",
+    highWatermark: 1,
+    canCancel: true,
+    pending,
+  };
+  const event = (seq: number) => ({ schemaVersion: 1, taskId: "t", seq, type: "stage", at: "now" });
+  const args = [
+    "t",
+    "--request",
+    "req-1",
+    "--request-revision",
+    "1",
+    "--intent",
+    pending.intentHash,
+    "--revision",
+    "3",
+    "--decision",
+    "yes",
+    "--command-id",
+    "cmd-a",
+  ];
+
+  it("binds answer and permit exactly as observed; cannot accept auth/confirm override fields", async () => {
+    const h = harness();
+    for (const action of ["answer", "permit"]) {
+      await h.run(["fix", action, ...args]);
+      expect(h.client.call).toHaveBeenLastCalledWith("fix." + action, {
+        taskId: "t",
+        commandId: "cmd-a",
+        expectedRevision: 3,
+        requestId: "req-1",
+        requestRevision: 1,
+        intentHash: pending.intentHash,
+        decision: true,
+      });
+    }
+    await h.run(["fix", "start", "MX-1", "--review", "--command-id", "start-a"]);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.start", {
+      ticketKey: "MX-1",
+      commandId: "start-a",
+      reviewBeforeFetch: true,
+    });
+    await h.run(["fix", "cancel", "t", "--revision", "3", "--command-id", "cmd-c"]);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.cancel", {
+      taskId: "t",
+      expectedRevision: 3,
+      commandId: "cmd-c",
+    });
+    await expect(h.run(["fix", "answer", ...args, "--human"])).rejects.toThrow("Unknown option");
+    await expect(h.run(["fix", "cancel", "t"])).rejects.toThrow("--revision");
+    await expect(
+      h.run(["fix", "answer", "t", "--revision", "3", "--decision", "maybe"]),
+    ).rejects.toThrow("--decision");
+    expect(h.client.call).toHaveBeenCalledTimes(4);
+  });
+
+  it("refreshes on a stale command; never resubmits using a new revision", async () => {
+    const h = harness();
+    h.client.call
+      .mockRejectedValueOnce(Object.assign(new Error("race"), { code: "E_CONFLICT" }))
+      .mockResolvedValueOnce({ ...view, revision: 5 });
+    await expect(h.run(["fix", "answer", ...args])).rejects.toThrow("race");
+    expect(h.client.call.mock.calls.map(([name]) => name)).toEqual(["fix.answer", "fix.snapshot"]);
+    expect(JSON.parse(h.print.mock.calls[0][0])).toMatchObject({
+      error: "E_CONFLICT",
+      snapshot: { revision: 5 },
+    });
+  });
+
+  it("after printing page one, a temporary read disconnect resumes at its committed cursor", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    let dropped = false;
+    h.client.call.mockImplementation(async (name, args) => {
+      if (name === "fix.snapshot") return { ...view, phase: "interrupted", highWatermark: 2 };
+      if (name !== "fix.events") throw new Error("No mutation from watcher");
+      if (args.after === 1 && !dropped) {
+        dropped = true;
+        throw Object.assign(new Error("offline"), { code: "E_SERVER", detail: "host_unavailable" });
+      }
+      const seq = Number(args.after) + 1;
+      return { events: [event(seq)], nextCursor: seq, highWatermark: 2 };
+    });
+    const p = h.run(["fix", "attach", "t", "--json", "--interval-ms", "1"]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await p).toBe(true);
+    expect(
+      h.client.call.mock.calls.filter(([n]) => n === "fix.events").map(([, v]) => v.after),
+    ).toEqual([0, 1, 1]);
+    expect(h.print.mock.calls.map(([line]) => JSON.parse(line).events.events[0].seq)).toEqual([
+      1, 2,
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["E_NOT_FOUND", "E_PERMISSION", "E_SERVER", "E_VALIDATION"])(
+    "never retries a service %s without a transient transport marker",
+    async (code) => {
+      const h = harness();
+      h.client.call
+        .mockResolvedValueOnce(view)
+        .mockRejectedValueOnce(Object.assign(new Error("service refusal"), { code }));
+      await expect(h.run(["fix", "attach", "t"])).rejects.toThrow("service refusal");
+      expect(h.client.call).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("TTY shortcuts only send the displayed binding for an explicitly typed decision, detach alone is read-only", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    let line: ((v: string) => void) | undefined;
+    const close = vi.fn();
+    h.options.attachKeys = (callback) => {
+      line = callback;
+      return close;
+    };
+    h.client.call.mockImplementation(async (name) =>
+      name === "fix.snapshot"
+        ? view
+        : name === "fix.events"
+          ? { events: [event(1)], nextCursor: 1, highWatermark: 1 }
+          : { acceptedRevision: 4 },
+    );
+    const result = h.run(["fix", "attach", "t", "--interval-ms", "50"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.print.mock.calls.map(([s]) => s).join("\n")).toContain("Type: answer yes 3");
+    for (const invalid of ["", "yes", "permit yes 3", "answer yes 2", "cancel", "cancel 2"])
+      line!(invalid);
+    expect(h.client.call).toHaveBeenCalledTimes(2);
+    line!("answer yes 3");
+    line!("answer yes 3");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.client.call.mock.calls.filter(([s]) => s === "fix.answer")).toHaveLength(1);
+    expect(h.client.call.mock.calls.at(-1)?.[1]).toMatchObject({
+      taskId: "t",
+      expectedRevision: 3,
+      requestId: "req-1",
+      requestRevision: 1,
+      intentHash: pending.intentHash,
+      decision: true,
+      commandId: expect.any(String),
+    });
+    line!("detach");
+    expect(await result).toBe(true);
+    expect(close).toHaveBeenCalledOnce();
+    expect(h.client.call.mock.calls.map(([s]) => s)).not.toContain("fix.cancel");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("non-TTY attach displays pending metadata and report, never fabricates native confirmation", async () => {
+    const h = harness();
+    h.client.call
+      .mockResolvedValueOnce({
+        ...view,
+        phase: "blocked",
+        report: "blocked at native permission",
+        pending: {
+          ...pending,
+          kind: "permission",
+          humanOnly: true,
+          canRespond: false,
+          confirmation: "unavailable",
+        },
+      })
+      .mockResolvedValueOnce({ events: [event(1)], nextCursor: 1, highWatermark: 1 });
+    await h.run(["fix", "attach", "t"]);
+    const printed = h.print.mock.calls.map(([line]) => line).join("\n");
+    expect(printed).toContain("Read-only observation");
+    expect(printed).toContain("Cannot respond from this entry");
+    expect(printed).toContain("blocked at native permission");
+    expect(h.client.call.mock.calls.map(([s]) => s)).toEqual(["fix.snapshot", "fix.events"]);
+  });
+});
+
+it.each(["permit", "cancel"] as const)(
+  "TTY %s requires its own offered revision and never claims human attestation",
+  async (action) => {
+    vi.useFakeTimers();
+    const h = harness();
+    let write: ((line: string) => void) | undefined;
+    h.options.attachKeys = (callback) => {
+      write = callback;
+      return () => undefined;
+    };
+    const snapshot = {
+      taskId: "t",
+      ticketKey: "MX-1",
+      revision: 7,
+      highWatermark: 0,
+      phase: "needs_permission",
+      canCancel: true,
+      pending: {
+        requestId: "p",
+        revision: 2,
+        intentHash: "abc",
+        kind: "permission",
+        canRespond: true,
+        humanOnly: true,
+        confirmation: "owner-native",
+        expiresAt: "2099-01-01T00:00:00Z",
+        prompt: "Local owner must confirm",
+      },
+    };
+    h.client.call.mockImplementation(async (name) =>
+      name === "fix.snapshot"
+        ? snapshot
+        : name === "fix.events"
+          ? { events: [], nextCursor: 0, highWatermark: 0 }
+          : { acceptedRevision: 8 },
+    );
+    const attached = h.run(["fix", "attach", "t"]);
+    await vi.advanceTimersByTimeAsync(0);
+    write!(action === "permit" ? "permit no 6" : "cancel 6");
+    expect(h.client.call).toHaveBeenCalledTimes(2);
+    write!(action === "permit" ? "permit no 7" : "cancel 7");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.client.call.mock.calls.at(-1)!.slice(0, 2)).toEqual([
+      "fix." + action,
+      {
+        taskId: "t",
+        expectedRevision: 7,
+        commandId: expect.any(String),
+        ...(action === "permit"
+          ? { requestId: "p", requestRevision: 2, intentHash: "abc", decision: false }
+          : {}),
+      },
+    ]);
+    write!("q");
+    expect(await attached).toBe(true);
+  },
+);

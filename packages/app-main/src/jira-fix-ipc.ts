@@ -5,6 +5,9 @@ import {
   MAX_IPC_PAYLOAD_BYTES,
   MAX_IPC_RESPONSE_BYTES,
   TypedError,
+  type FixControlReceipt,
+  type FixCancelRequest,
+  type FixDecisionRequest,
   type FixTaskSummary,
   type FixSnapshot,
   type FixEventPage,
@@ -21,8 +24,23 @@ const obj = (properties: Record<string, unknown>, required: string[]) => ({
   required,
   additionalProperties: false,
 });
+const revision = { ...integer, minimum: 1 };
+const change = { taskId: id, commandId: id, expectedRevision: revision };
+const response = {
+  ...change,
+  requestId: id,
+  requestRevision: revision,
+  intentHash: { type: "string", pattern: "^[a-f0-9]{64}$", maxLength: 64 },
+  decision: { type: "boolean" },
+};
 export const FIX_OPERATION_SCHEMAS = {
-  "fix.start": obj({ ticketKey: key, commandId: id }, ["ticketKey", "commandId"]),
+  "fix.start": obj({ ticketKey: key, commandId: id, reviewBeforeFetch: { type: "boolean" } }, [
+    "ticketKey",
+    "commandId",
+  ]),
+  "fix.cancel": obj(change, Object.keys(change)),
+  "fix.answer": obj(response, Object.keys(response)),
+  "fix.permit": obj(response, Object.keys(response)),
   "fix.list": obj({ ticketKey: key }, []),
   "fix.snapshot": obj({ taskId: id }, ["taskId"]),
   "fix.events": obj(
@@ -32,9 +50,12 @@ export const FIX_OPERATION_SCHEMAS = {
 };
 interface FixOperations {
   start(
-    p: { ticketKey: string; commandId: string },
+    p: { ticketKey: string; commandId: string; reviewBeforeFetch?: boolean },
     actor: AgentActor,
   ): FixTaskSummary | Promise<FixTaskSummary>;
+  answer(p: FixDecisionRequest, actor: AgentActor): FixControlReceipt | Promise<FixControlReceipt>;
+  permit(p: FixDecisionRequest, actor: AgentActor): FixControlReceipt | Promise<FixControlReceipt>;
+  cancel(p: FixCancelRequest, actor: AgentActor): FixControlReceipt | Promise<FixControlReceipt>;
   list(p: { ticketKey?: string }, actor: AgentActor): FixTaskSummary[] | Promise<FixTaskSummary[]>;
   snapshot(p: { taskId: string }, actor: AgentActor): FixSnapshot | Promise<FixSnapshot>;
   events(
@@ -50,7 +71,7 @@ export function registerJiraFixHandlers(
   const ajv = new Ajv({ strict: false });
   function register<K extends keyof FixOperations>(
     name: K,
-    grant: "control" | "read",
+    grant: "control" | "approve" | "read",
     call: (payload: Parameters<FixOperations[K]>[0], actor: AgentActor) => unknown,
   ) {
     const channel = `fix.${name}` as const;
@@ -68,6 +89,9 @@ export function registerJiraFixHandlers(
     });
   }
   register("start", "control", (p, a) => service.start(p, a));
+  register("answer", "control", (p, a) => service.answer(p, a));
+  register("permit", "approve", (p, a) => service.permit(p, a));
+  register("cancel", "control", (p, a) => service.cancel(p, a));
   register("list", "read", (p, a) => service.list(p, a));
   register("snapshot", "read", (p, a) => service.snapshot(p, a));
   register("events", "read", (p, a) => service.events(p, a));
