@@ -1,6 +1,14 @@
 // 类型化 IPC 桥（S15/S16）：ticket / filter 域封装（IPC 契约 §5.3/§5.5）。
 import { isIpcEnvelope } from "@jira/shared-ipc";
 import type {
+  ConversationCreate,
+  ConversationList,
+  ConversationGet,
+  ConversationSend,
+  ConversationChange,
+  ConversationReceipt,
+  ConversationListPage,
+  ConversationView,
   FixTaskSummary,
   FixWritePlan, FixWriteExecuteRequest, FixWriteStatus, FixWriteStage,
   FixCancelRequest,
@@ -106,6 +114,11 @@ export function fixApi(bridge: IpcBridge) {
       unwrap<FixTaskSummary[]>(bridge.invoke("fix.list", ticketKey ? { ticketKey } : {})),
     start: (ticketKey: string, commandId: string, reviewBeforeFetch = false) =>
       unwrap<FixTaskSummary>(bridge.invoke("fix.start", { ticketKey, commandId, ...(reviewBeforeFetch ? {reviewBeforeFetch:true} : {}) })),
+    chatCreate: (p: ConversationCreate) => unwrap<ConversationReceipt>(bridge.invoke("conversation.create", p)),
+    chatList: (p: ConversationList) => unwrap<ConversationListPage>(bridge.invoke("conversation.list", p)),
+    chatGet: (p: ConversationGet) => unwrap<ConversationView>(bridge.invoke("conversation.get", p)),
+    chatSend: (p: ConversationSend) => unwrap<ConversationReceipt>(bridge.invoke("conversation.send", p)),
+    chatArchive: (p: ConversationChange) => unwrap<ConversationReceipt>(bridge.invoke("conversation.archive", p)),
     writePlan: (taskId:string,stage:FixWriteStage) => unwrap<FixWritePlan>(bridge.invoke("fix.writePlan",{taskId,stage})),
     writeStatus: (taskId:string) => unwrap<FixWriteStatus>(bridge.invoke("fix.writeStatus",{taskId})),
     writeExecute: (request:FixWriteExecuteRequest) => unwrap<FixWriteStatus>(bridge.invoke("fix.writeExecute",request)),

@@ -13,7 +13,7 @@
   "typesVersions": { "*": { "managed": ["dist/managed.d.ts"] } },
   "scripts": {
     "build": "node ../../scripts/build-managed-kernel.mjs",
-    "test": "node --test ../../jira-agent/test/managed.test.mjs"
+    "test": "node --test ../../jira-agent/test/managed.test.mjs ../../jira-agent/test/conversation-answer.test.mjs"
   },
   "files": ["dist"]
 }

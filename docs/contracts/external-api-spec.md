@@ -53,6 +53,11 @@ jira-agent fix watch TASK_ID --after N --json         # N here is the last event
 
 `fix.writePlan` / `fix.writeStatus`（read）与 `fix.writeExecute`（approve + owner 原生确认）在同一宿主校验；分析快照不等于写入回执。见[受控写操作、启用条件和恢复边界](jira-fix-controlled-writes.md)。
 
+## Jira Fix M4
+
+`conversation.create/list/get/send/archive` 共享会话账本。`list/get` 是分页查询；`create/send/archive` 使用 commandId 去重，send/archive 还需要准确的会话 expectedRevision。send 的接纳回执不代表已回答。模型线程与历史接续不同，聊天不授权或执行任务动作。见[命令参数、权限与恢复](jira-fix-conversations.md)。
+
+
 ## Host Ownership
 
 One process owns each `MX_AGENT_HOME`. A running desktop application can serve external

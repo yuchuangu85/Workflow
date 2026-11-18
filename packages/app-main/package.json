@@ -23,6 +23,7 @@
     "test:electron-smoke": "tsx e2e/electron-smoke.ts",
     "test:automation-smoke": "tsx e2e/task-automation-smoke.ts",
     "test:fix-interaction-smoke": "tsx e2e/jira-fix-smoke.ts --interactions",
+    "test:fix-conversation-smoke": "tsx e2e/jira-fix-conversation-smoke.ts",
     "test:fix-write-smoke": "tsx e2e/jira-fix-write-smoke.ts",
     "test:fix-smoke": "tsx e2e/jira-fix-smoke.ts",
     "test:external-smoke": "tsx e2e/external-api-smoke.ts",

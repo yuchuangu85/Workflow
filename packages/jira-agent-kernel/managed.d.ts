@@ -16,3 +16,15 @@ export function analyzePreparedEvidence(options:{
 export function validateRepairProposal(input:{rootCause:string;patch:string}):void | Promise<void>;
 export function generateRepairDiff(file:string,before:string,after:string):string | Promise<string>;
 export function inspectRepairDiff(patch:string,allowed:ReadonlySet<string>,readBase:(file:string)=>Promise<string>):Promise<Map<string,string>>;
+
+interface ChatEvidenceRef {kind:"evidence"|"report";id:string;sha256:string;quote?:string}
+interface ChatAnswer {text:string;citations:ChatEvidenceRef[];suggestedStage?:"repair"|"deliver"|"transition"}
+interface ChatInput {
+  question:string;
+  snapshot:{phase:string;ticketKey?:string;summary?:string;report?:string;evidence:{id:string;sha256:string}[];error?:{code:string}};
+  history?:{status:string;question:string;answer?:ChatAnswer}[];
+}
+interface ChatFactPlan {direct?:ChatAnswer;choices:{key:string;kind:string;text:string;citations:ChatEvidenceRef[]}[]}
+export function conversationAnswerPlan(input:ChatInput):ChatFactPlan|Promise<ChatFactPlan>;
+export function renderConversationAnswer(plan:ChatFactPlan,choices?:string[]):ChatAnswer|Promise<ChatAnswer>;
+export function offlineConversationAnswer(input:ChatInput):ChatAnswer|Promise<ChatAnswer>;

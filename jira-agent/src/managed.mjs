@@ -1,3 +1,4 @@
+export { conversationAnswerPlan, renderConversationAnswer, offlineConversationAnswer } from "./conversation-answer.mjs";
 export { validateRepairProposal, generateRepairDiff, inspectRepairDiff } from "./repair-proposal.mjs";
 import fs from "node:fs";
 import path from "node:path";

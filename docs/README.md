@@ -33,7 +33,7 @@
 | [分析流程状态图](architecture/analysis-flow-state-diagram.md)                 | 当前 N1-N16、日志 Agent、人工/自动门禁及暂停/接管/恢复语义。             |
 | [开发依赖图与验收索引](architecture/development-dependency-diagram.md)         | 原 S0~S22 依赖图、步骤验收、里程碑映射与阶段门禁；不另维护实现状态。    |
 | [对话式工单 Agent](architecture/conversation-agent-architecture.md)           | 可选会话入口、回合/引用/只读 Runtime、自有数据与公开交互投影。           |
-| [jira-agent 内核的 GUI / CLI 方案](architecture/jira-agent-gui-cli-design.md) | M1/M2 只读分析与接续，M3 宿主受控写（默认关闭）；[配置与适用边界](contracts/jira-fix-controlled-writes.md)。 |
+| [jira-agent 内核的 GUI / CLI 方案](architecture/jira-agent-gui-cli-design.md) | M1/M2 只读分析与接续，M3 [宿主受控写](contracts/jira-fix-controlled-writes.md)（默认关闭），M4 [持久只读会话](contracts/jira-fix-conversations.md)。 |
 
 ## 设计
 

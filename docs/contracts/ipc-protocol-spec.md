@@ -559,6 +559,11 @@ MCP 与 CLI 即使获得 `approve` 也不自动成为 `human`，GUI payload 同�
 
 `fix.writePlan` / `fix.writeStatus`（read）与 `fix.writeExecute`（approve + owner 原生确认）在同一宿主校验；分析快照不等于写入回执。见[受控写操作、启用条件和恢复边界](jira-fix-controlled-writes.md)。
 
+## Jira Fix M4
+
+`conversation.create/list/get/send/archive` 共享会话账本。`list/get` 是分页查询；`create/send/archive` 使用 commandId 去重，send/archive 还需要准确的会话 expectedRevision。send 的接纳回执不代表已回答。模型线程与历史接续不同，聊天不授权或执行任务动作。见[命令参数、权限与恢复](jira-fix-conversations.md)。
+
+
 ## Jira Fix M1：跨端只读分析
 
 `fix.start`（control）与 `fix.list / fix.snapshot / fix.events`（read）注册在同一宿主；GUI preload 与外部操作目录使用相同校验。`taskId` 标识整项分析，`agentRunId` 标识本次执行，公开阶段事件按序号查询。请求不接收宿主文件路径、URL、模型命令或写操作。见[具体范围和权限](external-api-spec.md#jira-fix-m1)。

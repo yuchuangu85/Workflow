@@ -8,6 +8,7 @@ import {
 } from "@jira/shared-ipc";
 import { fixApi, type IpcBridge } from "../bridge";
 import { agentRunDisplay } from "../agent-run-api";
+import { JiraFixConversation } from "./JiraFixConversation";
 import { JiraFixWriteReview } from "./JiraFixWriteReview";
 import { StatusBadge } from "./StatusBadge";
 
@@ -379,6 +380,7 @@ function FixDetail({
               ))}
             </ol>
           </details>
+          <JiraFixConversation api={api} taskId={taskId} />
           <JiraFixWriteReview api={api} taskId={taskId} />
         </>
       )}

@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { FIX_WRITE_STAGES, type FixWriteStage, type FixWriteStatus, type FixWritePlan } from "@jira/shared-ipc";
+import { FIX_WRITE_STAGES, type FixWriteStage, type FixWriteStatus, type ConversationView, type FixWritePlan } from "@jira/shared-ipc";
+import { renderConversation, selectConversation } from "./conversation-cli-view";
 import { createFixFollower, transportDown, type AttachKeys } from "./fix-follow";
 import type { ExternalMcpTool } from "./external-mcp";
 import { EXTERNAL_OPERATIONS } from "./external-operations";
@@ -26,6 +27,12 @@ export const EXTERNAL_CLI_HELP = `External host commands (JSON output by default
   operations [--json]
   call <operation> [--input <file|-> | --params '<json-object>'] [--json]
   host status|stop [--json]
+  chat create <task-id> [--mode evidence|local-model] [--command-id ID] [--json]
+  chat list <task-id> [--before N] [--limit 1..20] [--json]
+  chat select <task-id>                       (read-only terminal selector)
+  chat show <conversation-id> [--before N] [--limit 1..20] [--text | --json]
+  chat send <conversation-id> --question TEXT --revision N [--use-history] [--command-id ID] [--json]
+  chat archive <conversation-id> --revision N [--command-id ID] [--json]
   fix start <key> [--review] [--command-id <id>] [--json]
   fix list [--ticket <key>] [--json]
   fix show <id> [--json]
@@ -73,6 +80,8 @@ export const EXTERNAL_CLI_HELP = `External host commands (JSON output by default
 Task creation defaults to manual execution. --execution supplies an explicit policy.
 Watch emits one JSON object per timeline page: { taskId, task, timeline }.
 Fix start is analysis-only: reads UTF-8 .log/.txt ticket attachments; no repair or Jira comments.
+Chat send returns an acceptance receipt, not an answer; use chat show to read the turn.
+Follow-ups need --use-history (new context, not native thread resume). Chat cannot approve or dispatch business writes.
 For safe retries, supply the same --command-id from the first request.
 Fix --review waits for an input decision before fetching. Attach is observational unless you issue
 a displayed, revision-bound command. Native-only permission decisions require an eligible owner.
@@ -85,8 +94,9 @@ Watch defaults: interval 1000 ms, timeout 300000 ms. Other operations use call.`
 type Flags = Record<string, string | true>;
 type Command =
   | { kind: "operations" }
+  | { kind: "chat-select"; taskId: string }
   | { kind: "host"; action: "status" | "stop" }
-  | { kind: "call"; name: string; payload: Record<string, unknown>; format?: "write-plan-text" }
+  | { kind: "call"; name: string; payload: Record<string, unknown>; format?: "write-plan-text" | "chat-text" }
   | {
       kind: "watch";
       domain: "task" | "fix" | "write-status";
@@ -269,6 +279,45 @@ function writeCommand(action: string, args: string[]): Command {
       Number.MAX_SAFE_INTEGER,
     ),
   });
+}
+
+function chatCommand(action: string, args: string[]): Command {
+  if (!["create", "list", "select", "show", "send", "archive"].includes(action))
+    throw new Error("Unknown chat subcommand: " + action);
+  const mutates = ["create", "send", "archive"].includes(action);
+  const page = ["list", "show"].includes(action);
+  const { positionals, flags } = parse(args, [
+    ...(page ? ["--before", "--limit"] : []), ...(mutates ? ["--command-id"] : []),
+    ...(action === "create" ? ["--mode"] : []), ...(action === "send" ? ["--question"] : []),
+    ...(action === "archive" || action === "send" ? ["--revision"] : []),
+  ], action === "send" ? ["--use-history"] : action === "show" ? ["--text"] : []);
+  arity(positionals, 1, 1, "chat " + action + " <id>");
+  const key = id(positionals[0], "id");
+  if (action === "select") {
+    if (flags["--json"]) throw new Error("Use chat list for non-interactive JSON");
+    return { kind: "chat-select", taskId: key };
+  }
+  const payload: Record<string, unknown> =
+    action === "create" || action === "list" ? { taskId: key } : { conversationId: key };
+  if (mutates) payload.commandId = id(text(flags, "--command-id") ?? randomUUID(), "--command-id");
+  if (action === "create" && flags["--mode"]) {
+    const mode = text(flags, "--mode");
+    if (mode !== "evidence" && mode !== "local-model") throw new Error("Unknown conversation mode");
+    payload.mode = mode;
+  }
+  if (page) {
+    if (flags["--before"]) payload.before = integer(text(flags, "--before"), "--before", 1, Number.MAX_SAFE_INTEGER);
+    if (flags["--limit"]) payload.limit = integer(text(flags, "--limit"), "--limit", 1, 20);
+  }
+  if (action === "archive" || action === "send")
+    payload.expectedRevision = integer(requireText(text(flags, "--revision"), "--revision"), "--revision", 1, Number.MAX_SAFE_INTEGER);
+  if (action === "send") {
+    payload.question = id(text(flags, "--question"), "--question", 2048);
+    if (flags["--use-history"]) payload.useHistory = true;
+  }
+  if (flags["--text"] && flags["--json"]) throw new Error("--text and --json are mutually exclusive");
+  return { kind: "call", name: "conversation." + (action === "show" ? "get" : action), payload,
+    ...(flags["--text"] ? {format:"chat-text" as const} : {}) };
 }
 
 function fixCommand(action: string, args: string[]): Command {
@@ -642,7 +691,7 @@ function command(args: string[], options: ExternalCliOptions): Command | undefin
           : {};
     return call(name, object(payload, "Operation arguments"));
   }
-  if (!["host", "task", "queue", "ticket", "application-skill", "fix"].includes(root))
+  if (!["host", "task", "queue", "ticket", "application-skill", "fix", "chat"].includes(root))
     return undefined;
   if (action === undefined) throw new Error(`Missing ${root} subcommand; see EXTERNAL_CLI_HELP`);
   if (root === "application-skill") return applicationSkillCommand(action, rest, options);
@@ -652,6 +701,7 @@ function command(args: string[], options: ExternalCliOptions): Command | undefin
     arity(positionals, 0, 0, `host ${action}`);
     return { kind: "host", action };
   }
+  if (root === "chat") return chatCommand(action, rest);
   if (root === "fix") return fixCommand(action, rest);
   if (root === "task") return taskCommand(action, rest, options);
   if (root === "queue") return queueCommand(action, rest);
@@ -860,12 +910,15 @@ export async function runExternalCli(
   const client =
     options.client ?? new (await import("./external-host")).ExternalHostClient(options.home, "cli");
   if (request.kind === "watch") await watch(client, request, options);
+  else if (request.kind === "chat-select")
+    await selectConversation(request.taskId, (n, p) => client.call(n, p, options.signal), options.print, options.attachKeys, options.signal);
   else if (request.kind === "host") print(await client[request.action](), options);
   else {
     try {
       const result=await (options.signal ? client.call(request.name, request.payload, options.signal)
         : client.call(request.name, request.payload));
       if(request.format==="write-plan-text") options.print(renderWritePlan(result as FixWritePlan));
+      else if (request.format === "chat-text") options.print(renderConversation(result as ConversationView));
       else print(result,options);
     } catch (err) {
       const code = (err as { code?: string })?.code;

@@ -2,6 +2,10 @@
 
 export const CHANNELS = {
   protocol: { version: "protocol.version" },
+  conversation: {
+    create: "conversation.create", list: "conversation.list", get: "conversation.get",
+    send: "conversation.send", archive: "conversation.archive",
+  },
   fix: { start: "fix.start", list: "fix.list", snapshot: "fix.snapshot", events: "fix.events",
     answer: "fix.answer", permit: "fix.permit", cancel: "fix.cancel",
     writePlan: "fix.writePlan", writeExecute: "fix.writeExecute", writeStatus: "fix.writeStatus" },

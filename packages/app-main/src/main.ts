@@ -236,6 +236,25 @@ async function startApplication(): Promise<void> {
         logger.warn({ error, ...snapshot }, "Process memory report capture failed");
       }
     },
+    confirmConversationModel: async approval => {
+      const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+      const remaining = Date.parse(approval.expiresAt) - Date.now();
+      if (!parent || parent.isDestroyed() || mcpShutdownStarted || approval.signal.aborted || !(remaining > 0)) return false;
+      const signal = AbortSignal.any([approval.signal, AbortSignal.timeout(remaining)]);
+      const result = await dialog.showMessageBox(parent, {
+        type: "warning", title: "只读 Jira 会话", message: "允许将此回合的数据发送到指定的本机模型？",
+        detail: [
+          `工单：${approval.ticketKey} · 任务：${approval.taskId}`,
+          `会话：${approval.conversationId} · 回合：${approval.turnId}`,
+          `目标：${approval.provider} / ${approval.model} · ${approval.origin}`,
+          `仅本轮问题、获准的有限历史（${approval.historyTurns} 轮）及公开分析依据；不含原始附件。不会执行工具或写入。`,
+          `载荷：${approval.payloadBytes} 字节 · SHA-256：${approval.payloadSha256}`,
+          `有效期至：${approval.expiresAt}`,
+        ].join("\n"),
+        buttons: ["不发送", "仅允许这一次"], defaultId: 0, cancelId: 0, noLink: true, signal,
+      });
+      return result.response === 1 && !signal.aborted && !mcpShutdownStarted;
+    },
     confirmFixWrite: async plan => {
       const parent=BrowserWindow.getFocusedWindow()??BrowserWindow.getAllWindows()[0];
       const remaining=Date.parse(plan.expiresAt??"")-Date.now();

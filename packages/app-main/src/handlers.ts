@@ -176,7 +176,9 @@ import { AgentService } from "./agent-service";
 import { AgentRunService, type AgentAdapter } from "./agent-run-service";
 import { registerAgentRunHandlers } from "./agent-run-ipc";
 import { createJiraFixEvidenceLoader } from "./jira-fix-evidence";
-import { registerJiraFixHandlers, registerJiraFixWriteHandlers } from "./jira-fix-ipc";
+import { JiraFixConversationService } from "./jira-fix-conversation-service";
+import { createJiraFixConversationAnswer, type ConversationModelApproval } from "./jira-fix-conversation-answer";
+import { registerConversationHandlers, registerJiraFixHandlers, registerJiraFixWriteHandlers } from "./jira-fix-ipc";
 import { loadWritePolicy, type BoundPolicy } from "./jira-fix-write-policy";
 import { createJiraFixWriteRuntime } from "./jira-fix-write-runtime";
 import { JiraFixWriteService } from "./jira-fix-write-service";
@@ -3895,6 +3897,7 @@ export interface IpcRegistrationOptions {
   isTrustedDesktopTaskRead?: (event: unknown) => boolean;
   /** Host-native approval only; no renderer-supplied confirmation boolean. */
   confirmMcpTool?: ConfirmMcpTool;
+  confirmConversationModel?: (approval: ConversationModelApproval) => Promise<boolean>;
   confirmFixWrite?: (plan:FixWritePlan)=>Promise<boolean>;
   confirmFixPermission?: (pending: AgentInteraction, decision: boolean) => Promise<boolean>;
   /** Host-native approval for destructive manual cleanup; absent hosts fail closed. */
@@ -4540,6 +4543,12 @@ export function registerIpcHandlers(
     catch { return undefined; }
   });
   registerJiraFixHandlers(ipcMain, fixes, getLocalAgentActor);
+  const conversations = new JiraFixConversationService({
+    file: path.join(paths.root, "jira-fix-conversations.sqlite"),
+    snapshot: (taskId, actor) => fixes.snapshot({ taskId }, actor),
+    ...createJiraFixConversationAnswer({ configFile, audit, vault: mcpVault, confirm: options.confirmConversationModel }),
+  });
+  registerConversationHandlers(ipcMain, conversations, getLocalAgentActor);
   const fixWrites=new JiraFixWriteService({file:path.join(paths.root,"jira-fix-writes.sqlite"),
     snapshot:(taskId,actor)=>fixes.snapshot({taskId},actor),confirm:options.confirmFixWrite,
     port:createJiraFixWriteRuntime({home:fs.realpathSync.native(paths.root),checkSite:checkFixSite,jira:b=>pinnedJira(b,"jira-fix-write-token")})});
@@ -5280,6 +5289,7 @@ export function registerIpcHandlers(
     resume: () => scheduler.resume(),
     close: async () => {
       logs.close();
+      await conversations.close();
       await fixWrites.close();
       await durableAgents?.close();
       await skillExecutions.close();

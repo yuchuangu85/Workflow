@@ -1,4 +1,4 @@
-import { FIX_OPERATION_SCHEMAS } from "./jira-fix-ipc";
+import { CONVERSATION_SCHEMAS, FIX_OPERATION_SCHEMAS } from "./jira-fix-ipc";
 import Ajv from "ajv";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AGENT_RUN_OPERATION_SCHEMAS } from "./agent-run-ipc";
@@ -58,6 +58,7 @@ const skillRun = object({ id: skillIdentifier }, ["id"]);
 const schemas: Record<string, Schema> = {
   ...AGENT_RUN_OPERATION_SCHEMAS,
   ...FIX_OPERATION_SCHEMAS,
+  ...CONVERSATION_SCHEMAS,
   "applicationSkill.list": object(),
   "applicationSkill.listProviders": object(),
   "applicationSkill.saveProvider": {
@@ -194,6 +195,8 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "read",
     operations: [
+      ["conversation.list", "List conversations for the exact Jira analysis task."],
+      ["conversation.get", "Read the conversation and a bounded page of its recorded turns."],
       ["fix.list", "List previously accepted analysis-only Jira tasks."],
       ["fix.writePlan", "Preview one bounded write stage, its exact actions, patch scope and blockers. No approval or effect dispatch."],
       ["fix.writeStatus", "Read persisted per-effect receipts and unknown outcome barriers; no retry."],
@@ -277,6 +280,9 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "control",
     operations: [
+      ["conversation.create", "Open a persistent read-only conversation bound to an existing task."],
+      ["conversation.send", "Accept a question at the observed revision. No business actions or approvals."],
+      ["conversation.archive", "Archive an idle conversation, never its Jira task."],
       ["fix.answer", "Respond only to an ordinary Jira analysis input at the observed revision, not a permission."],
       ["fix.cancel", "Request cancellation of the exact Jira analysis task at the observed revision. Not rollback."],
       ["fix.start", "Analyze the selected ticket and its bounded text attachments locally. Never repair or write to Jira/Git."],

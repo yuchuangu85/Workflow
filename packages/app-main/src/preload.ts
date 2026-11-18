@@ -4,6 +4,11 @@ import { contextBridge, ipcRenderer } from "electron";
 
 const CHANNELS = new Set([
   "protocol.version",
+  "conversation.create",
+  "conversation.list",
+  "conversation.get",
+  "conversation.send",
+  "conversation.archive",
   "fix.start",
   "fix.list",
   "fix.snapshot",

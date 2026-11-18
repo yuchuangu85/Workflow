@@ -6,6 +6,8 @@ import {
   MAX_IPC_RESPONSE_BYTES,
   TypedError,
   FIX_WRITE_STAGES,
+  type ConversationChange, type ConversationCreate, type ConversationGet, type ConversationList,
+  type ConversationSend,
   type FixWritePlanRequest,
   type FixWriteExecuteRequest,
   type FixWriteStatusRequest,
@@ -19,6 +21,7 @@ import {
   type FixEventPage,
 } from "@jira/shared-ipc";
 import type { AgentActor } from "./agent-run-service";
+import type { JiraFixConversationService } from "./jira-fix-conversation-service";
 import type { IpcMainHandlePort } from "./ipc-security";
 
 const id = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$", maxLength: 256 };
@@ -84,14 +87,24 @@ export interface FixWriteOperations {
   ): FixWriteStatus | Promise<FixWriteStatus>;
   status(input: FixWriteStatusRequest, actor: AgentActor): FixWriteStatus | Promise<FixWriteStatus>;
 }
-function registrar(port: IpcMainHandlePort, getActor: (event: unknown) => AgentActor) {
+const page = { before: revision, limit: { type: "integer", minimum: 1, maximum: 20 } };
+const conversation = { conversationId: id, commandId: id, expectedRevision: revision };
+export const CONVERSATION_SCHEMAS = {
+  "conversation.create": obj({ taskId: id, commandId: id, mode: { enum: ["evidence", "local-model"] } }, ["taskId", "commandId"]),
+  "conversation.list": obj({ taskId: id, ...page }, ["taskId"]),
+  "conversation.get": obj({ conversationId: id, ...page }, ["conversationId"]),
+  "conversation.send": obj({ ...conversation, question: { type: "string", minLength: 1, maxLength: 2048, pattern: "\\S" }, useHistory: { type: "boolean" } },
+    [...Object.keys(conversation), "question"]),
+  "conversation.archive": obj(conversation, Object.keys(conversation)),
+};
+function registrar<N extends string>(port: IpcMainHandlePort, getActor: (event: unknown) => AgentActor, schemas: Record<N, object>) {
   const ajv = new Ajv({ strict: false });
   return function register<P>(
-    name: keyof typeof FIX_OPERATION_SCHEMAS,
+    name: N,
     grant: "control" | "approve" | "read",
     call: (payload: P, actor: AgentActor) => unknown,
   ) {
-    const valid = ajv.compile(FIX_OPERATION_SCHEMAS[name]);
+    const valid = ajv.compile(schemas[name]);
     port.handle(name, async (event, input) => {
       assertIpcPayloadSchema(input);
       assertJsonSize(input, MAX_IPC_PAYLOAD_BYTES, "Jira Fix request");
@@ -111,7 +124,7 @@ export function registerJiraFixWriteHandlers(
   ops: FixWriteOperations,
   getActor: (event: unknown) => AgentActor,
 ) {
-  const register = registrar(port, getActor);
+  const register = registrar(port, getActor, FIX_OPERATION_SCHEMAS);
   register<FixWritePlanRequest>("fix.writePlan", "read", (p, a) => ops.plan(p, a));
   register<FixWriteExecuteRequest>("fix.writeExecute", "approve", (p, a) => {
     if (!a.capabilities.includes("read"))
@@ -125,7 +138,7 @@ export function registerJiraFixHandlers(
   service: FixOperations,
   getActor: (event: unknown) => AgentActor,
 ) {
-  const handle = registrar(port, getActor);
+  const handle = registrar(port, getActor, FIX_OPERATION_SCHEMAS);
   function register<K extends keyof FixOperations>(
     name: K,
     grant: "control" | "approve" | "read",
@@ -140,4 +153,19 @@ export function registerJiraFixHandlers(
   register("list", "read", (p, a) => service.list(p, a));
   register("snapshot", "read", (p, a) => service.snapshot(p, a));
   register("events", "read", (p, a) => service.events(p, a));
+}
+
+/** The bridge can propose questions, not answer them, supply history, resume a provider or dispatch a business command. */
+export function registerConversationHandlers(
+  port: IpcMainHandlePort,
+  service: Pick<JiraFixConversationService,
+    "create" | "list" | "get" | "send" | "archive">,
+  getActor: (event: unknown) => AgentActor,
+) {
+  const register = registrar(port, getActor, CONVERSATION_SCHEMAS);
+  register<ConversationCreate>("conversation.create", "control", (p, a) => service.create(p, a));
+  register<ConversationList>("conversation.list", "read", (p, a) => service.list(p, a));
+  register<ConversationGet>("conversation.get", "read", (p, a) => service.get(p, a));
+  register<ConversationSend>("conversation.send", "control", (p, a) => service.send(p, a));
+  register<ConversationChange>("conversation.archive", "control", (p, a) => service.archive(p, a));
 }
