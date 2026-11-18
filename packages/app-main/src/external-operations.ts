@@ -1,3 +1,4 @@
+import { FIX_OPERATION_SCHEMAS } from "./jira-fix-ipc";
 import Ajv from "ajv";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AGENT_RUN_OPERATION_SCHEMAS } from "./agent-run-ipc";
@@ -56,6 +57,7 @@ const skillInvocation = {
 const skillRun = object({ id: skillIdentifier }, ["id"]);
 const schemas: Record<string, Schema> = {
   ...AGENT_RUN_OPERATION_SCHEMAS,
+  ...FIX_OPERATION_SCHEMAS,
   "applicationSkill.list": object(),
   "applicationSkill.listProviders": object(),
   "applicationSkill.saveProvider": {
@@ -192,6 +194,9 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "read",
     operations: [
+      ["fix.list", "List previously accepted analysis-only Jira tasks."],
+      ["fix.snapshot", "Read one Jira analysis snapshot and report without starting work."],
+      ["fix.events", "Read ordered public stage events after a cursor."],
       ["agentRun.catalog", "Read host-registered Agent adapter versions, schemas and proven capabilities."],
       ["agentRun.list", "List the current principal's durable Agent runs without executing them."],
       ["agentRun.get", "Read one authorized Agent run and terminal result; never replay execution."],
@@ -270,6 +275,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "control",
     operations: [
+      ["fix.start", "Analyze the selected ticket and its bounded text attachments locally. Never repair or write to Jira/Git."],
       ["agentRun.start", "Accept a versioned Agent command under host authorization and durable deduplication."],
       ["agentRun.cancel", "Cancel one owned Agent run and wait for bounded settlement."],
       ["agentRun.provideInput", "Respond to ordinary Agent input; this operation never grants permission approval."],

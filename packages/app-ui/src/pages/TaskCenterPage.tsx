@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { taskApi } from "../bridge";
 import type { IpcBridge, TaskGroup, TaskView } from "../bridge";
 import type { TaskQueueSnapshot } from "@jira/shared-ipc";
+import { JiraFixPanel } from "../components/JiraFixPanel";
 import { StatusBadge } from "../components/StatusBadge";
 import {
   jiraStatusTone,
@@ -173,6 +174,7 @@ export function TaskCenterPage({ bridge, onOpenFlow, onOpenTicket }: Props): JSX
           </table>
         </div>
       )}
+      <JiraFixPanel bridge={bridge} />
     </section>
   );
 }

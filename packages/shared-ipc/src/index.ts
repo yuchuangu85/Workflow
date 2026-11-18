@@ -9,3 +9,5 @@ export * from "./local-agent";
 export * from "./security";
 export * from "./task-execution";
 export * from "./agent-run";
+export * from "./jira-fix";
+export * from "./fix-event-page";

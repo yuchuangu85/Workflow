@@ -175,6 +175,10 @@ import {
 import { AgentService } from "./agent-service";
 import { AgentRunService, type AgentAdapter } from "./agent-run-service";
 import { registerAgentRunHandlers } from "./agent-run-ipc";
+import { createJiraFixEvidenceLoader } from "./jira-fix-evidence";
+import { registerJiraFixHandlers } from "./jira-fix-ipc";
+import { createJiraFixLocalModel } from "./jira-fix-model";
+import { activeJiraFixProfile, createJiraFixAdapter, JiraFixService } from "./jira-fix-service";
 import { createLegacyAgentPort } from "./legacy-agent-port";
 import { projectTaskEffectReceipts } from "./legacy-effect-receipts";
 import { createProductionAgentAdapters } from "./production-agent-adapters";
@@ -4450,9 +4454,20 @@ export function registerIpcHandlers(
   const productionAdapters = createProductionAgentAdapters({ agents: () => agents.list(), resolveProfile: resolveAgentProfile,
     createProvider: (profile, snapshot) => createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root), workflowGatewayRuntime });
   const skillToolAgent = createProductionToolAgent(applicationSkills);
+  const jiraFixModel = () => createJiraFixLocalModel(configFile, audit, mcpVault);
+  const jiraFixAdapter = createJiraFixAdapter({
+    model: jiraFixModel,
+    workRoot: path.join(paths.root, "jira-fix-staging"),
+    loadEvidence: createJiraFixEvidenceLoader(
+      () => createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
+        createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress),
+      () => Math.min(dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? Infinity,
+        dataLifecycle.budgetLimits("attachmentConfirmationBytes").softLimit ?? Infinity,
+        dataLifecycle.budgetLimits("attachmentBytes").softLimit ?? Infinity)),
+  });
   const durableAgents = new AgentRunService({
     file: path.join(paths.root, "agent-runs.sqlite"),
-    adapters: [mcpApprovalAdapter, skillToolAgent.adapter, createManagerAgentAdapter(), ...legacyAgents.adapters, ...productionAdapters],
+    adapters: [jiraFixAdapter, mcpApprovalAdapter, skillToolAgent.adapter, createManagerAgentAdapter(), ...legacyAgents.adapters, ...productionAdapters],
     capabilityHandlers: skillToolAgent.handlers,
     businessReceipts: ({ agentRunId, businessRunId, attempt }) => projectTaskEffectReceipts({
       agentRunId, businessTaskId: businessRunId, effects: taskDao.effects(businessRunId, attempt),
@@ -4461,6 +4476,8 @@ export function registerIpcHandlers(
     authorize: (request) => {
       // Neither the request's goal nor its input supplies execution authority.
       // The legacy adapter separately requires an exact, live host-only binding.
+      if (request.definition.id === jiraFixAdapter.id)
+        return { profile: activeJiraFixProfile(jiraFixModel), capabilities: ["read"] };
       if (request.definition.id === mcpApprovalAdapter.id && request.profile.id === "host-policy")
         return { profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" }, capabilities: ["read"] };
       if (request.profile.id === "legacy-host")
@@ -4481,6 +4498,11 @@ export function registerIpcHandlers(
       if (!productionDefinitions.has(key)) { durableAgents.registerAdapter(adapter); productionDefinitions.add(key); }
     }
   };
+  const getLocalAgentActor = () => {
+    const external = currentExternalOperationAuthority();
+    return { id: "workflow-local-user", capabilities: external?.grants ?? ["read", "control", "approve"], human: false };
+  };
+  registerJiraFixHandlers(ipcMain, new JiraFixService(durableAgents, jiraFixModel), getLocalAgentActor);
   registerAgentRunHandlers(ipcMain, {
     catalog: () => { refreshProductionAgents(); return durableAgents.catalog(); },
     start: (request, actor) => { refreshProductionAgents(); return durableAgents.start(request, actor); },
@@ -4489,11 +4511,7 @@ export function registerIpcHandlers(
     interactions: (actor) => durableAgents.interactions(actor), provideInput: (reply, actor) => durableAgents.provideInput(reply, actor),
     artifact: (id, handle, actor) => durableAgents.artifact(id, handle, actor),
   }, {
-    actor: () => {
-      const external = currentExternalOperationAuthority();
-      return { id: "workflow-local-user", capabilities: external?.grants ?? ["read", "control", "approve"],
-        human: false };
-    },
+    actor: getLocalAgentActor,
     ...(options.confirmMcpTool ? { confirmPermission: async (interaction, reply) => options.confirmMcpTool!({
       serverId: "workflow-agent", tool: interaction.id,
       argumentsJson: JSON.stringify({ prompt: interaction.prompt, response: reply.value, runId: interaction.agentRunId }),

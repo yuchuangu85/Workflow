@@ -114,6 +114,9 @@ importers:
       '@naria2/node':
         specifier: ^0.1.2
         version: 0.1.2(supports-color@7.2.0)
+      '@workflow/independent-jira-agent':
+        specifier: workspace:*
+        version: link:../jira-agent-kernel
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -233,6 +236,8 @@ importers:
       vitest:
         specifier: ^3.0.0
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.7.0)(jsdom@25.0.1(supports-color@7.2.0))(supports-color@7.2.0)(tsx@4.23.12)
+
+  packages/jira-agent-kernel: {}
 
   packages/jira-client:
     dependencies:

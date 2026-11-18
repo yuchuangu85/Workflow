@@ -1,6 +1,9 @@
 // 类型化 IPC 桥（S15/S16）：ticket / filter 域封装（IPC 契约 §5.3/§5.5）。
 import { isIpcEnvelope } from "@jira/shared-ipc";
 import type {
+  FixTaskSummary,
+  FixSnapshot,
+  FixEventPage,
   TaskAutomationView,
   TaskExecutionOptions,
   TaskQueueResponse,
@@ -91,6 +94,18 @@ async function unwrap<T>(res: Promise<BridgeInvokeResult>): Promise<T> {
     throw err;
   }
   return r.data as T;
+}
+
+export function fixApi(bridge: IpcBridge) {
+  return {
+    list: (ticketKey?: string) =>
+      unwrap<FixTaskSummary[]>(bridge.invoke("fix.list", ticketKey ? { ticketKey } : {})),
+    start: (ticketKey: string, commandId: string) =>
+      unwrap<FixTaskSummary>(bridge.invoke("fix.start", { ticketKey, commandId })),
+    snapshot: (taskId: string) => unwrap<FixSnapshot>(bridge.invoke("fix.snapshot", { taskId })),
+    events: (taskId: string, after: number) =>
+      unwrap<FixEventPage>(bridge.invoke("fix.events", { taskId, after, limit: 100 })),
+  };
 }
 
 export interface AppApi {

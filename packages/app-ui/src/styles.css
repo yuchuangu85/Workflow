@@ -2592,3 +2592,8 @@ button.archive-item.selected {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.fix-report {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

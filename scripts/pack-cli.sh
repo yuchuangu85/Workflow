@@ -16,7 +16,7 @@ NPX_NPM_CACHE="$TEMP_ROOT/npx-npm-cache"
 NPX_DIR="$TEMP_ROOT/npx-workdir"
 CLI_HOME="$TEMP_ROOT/home"
 NPM_USERCONFIG="$TEMP_ROOT/npmrc"
-PKGS=(shared-ipc shared-telemetry core-config core-storage data-lifecycle mcp-client jira-client source-index llm-client agent-runtime task-core skill-runtime skill-engine report-engine duplicate-detector toolbox upgrade-manager app-main)
+PKGS=(shared-ipc shared-telemetry core-config core-storage data-lifecycle mcp-client jira-client source-index llm-client agent-runtime task-core skill-runtime skill-engine report-engine duplicate-detector toolbox upgrade-manager jira-agent-kernel app-main)
 
 cleanup() {
   local status=$?
@@ -223,6 +223,7 @@ for (const entry of fs.readdirSync(packageDir, { recursive: true })) {
   }
 }
 NODE_VERIFY_PACKAGE
+node "$ROOT/scripts/verify-managed-package.mjs" "$VERIFY_EXTRACT/package"
 
 RELOCATED_TARBALL="$RELOCATED/jira-app-main-$CLI_VERSION.tgz"
 cp "$APP_TARBALL" "$RELOCATED_TARBALL"

@@ -1,0 +1,19 @@
+{
+  "name": "@workflow/independent-jira-agent",
+  "description": "Only the managed read-only projection of the independent Jira agent",
+  "version": "0.1.0",
+  "private": true,
+  "exports": {
+    "./managed": {
+      "types": "./dist/managed.d.ts",
+      "import": "./dist/src/managed.mjs",
+      "require": "./dist/managed.cjs"
+    }
+  },
+  "typesVersions": { "*": { "managed": ["dist/managed.d.ts"] } },
+  "scripts": {
+    "build": "node ../../scripts/build-managed-kernel.mjs",
+    "test": "node --test ../../jira-agent/test/managed.test.mjs"
+  },
+  "files": ["dist"]
+}

@@ -1294,3 +1294,67 @@ describe("durable task watch", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+describe("read-only jira-fix flow commands", () => {
+  it("reuses explicit command IDs and maps list/show to the same host projection", async () => {
+    const h = harness();
+    for (let i = 0; i < 2; i++) await h.run(["fix", "start", "MX-1", "--command-id", "retry-1"]);
+    const expected = ["fix.start", { ticketKey: "MX-1", commandId: "retry-1" }];
+    expect(h.client.call.mock.calls).toEqual([expected, expected]);
+    await h.run(["fix", "start", "MX-2"]);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.start", {
+      ticketKey: "MX-2", commandId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    await h.run(["fix","list"]);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.list", {});
+    await h.run(["fix","list","--ticket","MX-1"]);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.list", { ticketKey: "MX-1" });
+    await h.run(["fix","show","t"]);
+    expect(h.client.call).toHaveBeenLastCalledWith("fix.snapshot", { taskId: "t" });
+  });
+
+  it.each([
+    ["start", "MX-1", "--command-id", " "], ["watch", "t", "--after", "-1"],
+    ["show", "t", "--repair"], ["start", "MX-1", "--grants", "configure"], ["cancel", "t"],
+  ])("rejects invalid or side-effecting input %s", async (...args) => {
+    const h = harness();
+    await expect(h.run(["fix", ...args])).rejects.toThrow();
+    expect(h.client.call).not.toHaveBeenCalled();
+  });
+
+  it("drains a terminal snapshot in sequence, resuming after an explicit cursor", async () => {
+    const h = harness();
+    const snapshot = { taskId: "t", phase: "blocked", highWatermark: 3, error: { code: "NO_LOG", message: "No logs" } };
+    h.client.call.mockImplementation(async (name, payload) => {
+      if (name === "fix.snapshot") return snapshot;
+      if (name !== "fix.events") throw new Error("Unexpected call");
+      const seq = Number(payload.after) + 1;
+      return { events: [{ schemaVersion: 1, taskId: "t", seq, type: "stage", at: "now" }],
+        nextCursor: seq, highWatermark: 3 };
+    });
+    await h.run(["fix", "watch", "t", "--after", "1", "--json"]);
+    const frames = h.print.mock.calls.map(([line]) => JSON.parse(line));
+    expect(frames.map(f => f.events.nextCursor)).toEqual([2, 3]);
+    expect(frames.at(-1)).toMatchObject({ taskId: "t", snapshot, events: { highWatermark: 3 } });
+    expect(h.client.call.mock.calls.map(([name]) => name)).toEqual(["fix.snapshot", "fix.events", "fix.events"]);
+  });
+
+  it("detaching a watcher cancels only its read, never a task", async () => {
+    const h = harness();
+    const controller = new AbortController();
+    h.options.signal = controller.signal;
+    h.client.call.mockImplementation(() => new Promise(() => undefined));
+    const pending = h.run(["fix", "watch", "t"]);
+    controller.abort(new Error("detached"));
+    await expect(pending).rejects.toThrow("detached");
+    expect(h.client.call.mock.calls.map(([name]) => name)).toEqual(["fix.snapshot"]);
+    expect(h.client.call.mock.calls[0][2]?.aborted).toBe(true);
+  });
+
+  it("rejects a cursor from a different/newer observation instead of inventing completion", async () => {
+    const h = harness();
+    h.client.call.mockResolvedValue({ taskId: "t", highWatermark: 1, phase: "analyzed" });
+    await expect(h.run(["fix", "watch","t","--after","2"])).rejects.toThrow("beyond");
+    expect(h.print).not.toHaveBeenCalled();
+  });
+});

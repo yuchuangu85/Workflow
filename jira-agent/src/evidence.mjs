@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileHash, localFile, requireValue } from "./io.mjs";
+import { fileHash, localFile, requireValue } from "./evidence-io.mjs";
 
 export async function countLines(file) {
   let count = 0;

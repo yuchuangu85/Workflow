@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { pinFixEventPage, type FixEventPage } from "@jira/shared-ipc";
 import type { ExternalMcpTool } from "./external-mcp";
 import { EXTERNAL_OPERATIONS } from "./external-operations";
 
@@ -23,6 +24,10 @@ export const EXTERNAL_CLI_HELP = `External host commands (JSON output by default
   operations [--json]
   call <operation> [--input <file|-> | --params '<json-object>'] [--json]
   host status|stop [--json]
+  fix start <key> [--command-id <id>] [--json]
+  fix list [--ticket <key>] [--json]
+  fix show <id> [--json]
+  fix watch <id> [--after N] [--interval-ms 1..60000] [--timeout-ms 1..86400000] [--json]
   task create <key> [--execution <policy-file|->] [--json]
   task list [--group active|human|done|failed|all] [--ticket <key>] [--json]
   task get|pause|resume|retry|take-over <id> [--json]
@@ -58,6 +63,9 @@ export const EXTERNAL_CLI_HELP = `External host commands (JSON output by default
 --input - reads JSON from stdin. --params is inline JSON; --json takes no value.
 Task creation defaults to manual execution. --execution supplies an explicit policy.
 Watch emits one JSON object per timeline page: { taskId, task, timeline }.
+Fix start is analysis-only: reads UTF-8 .log/.txt ticket attachments; no repair or Jira comments.
+For safe retries, supply the same --command-id from the first request.
+Fix watch emits NDJSON: { taskId, snapshot, events }. Detaching does not cancel the analysis.
 Watch defaults: interval 1000 ms, timeout 300000 ms. Other operations use call.`;
 
 type Flags = Record<string, string | true>;
@@ -65,7 +73,14 @@ type Command =
   | { kind: "operations" }
   | { kind: "host"; action: "status" | "stop" }
   | { kind: "call"; name: string; payload: Record<string, unknown> }
-  | { kind: "watch"; taskId: string; intervalMs: number; timeoutMs: number };
+  | {
+      kind: "watch";
+      domain: "task" | "fix";
+      taskId: string;
+      after: number;
+      intervalMs: number;
+      timeoutMs: number;
+    };
 
 function parse(
   args: string[],
@@ -174,6 +189,50 @@ function keys(positionals: string[], usage: string): string[] {
   return positionals.map((key) => id(key, "ticket key"));
 }
 
+function watchCommand(domain: "fix" | "task", args: string[]): Command {
+  const { positionals, flags } = parse(args, [
+    "--interval-ms",
+    "--timeout-ms",
+    ...(domain === "fix" ? ["--after"] : []),
+  ]);
+  arity(positionals, 1, 1, `${domain} watch <id>`);
+  return {
+    kind: "watch",
+    domain,
+    taskId: id(positionals[0], "task id"),
+    after: integer(text(flags, "--after"), "--after", 0, Number.MAX_SAFE_INTEGER) ?? 0,
+    intervalMs: integer(text(flags, "--interval-ms"), "--interval-ms", 1, 60_000) ?? 1_000,
+    timeoutMs: integer(text(flags, "--timeout-ms"), "--timeout-ms", 1, 86_400_000) ?? 300_000,
+  };
+}
+
+function fixCommand(action: string, args: string[]): Command {
+  if (action === "watch") return watchCommand("fix", args);
+  if (action === "list") {
+    const { positionals, flags } = parse(args, ["--ticket"]);
+    arity(positionals, 0, 0, "fix list [--ticket <key>]");
+    const ticketKey = text(flags, "--ticket");
+    return call(
+      "fix.list",
+      ticketKey === undefined ? {} : { ticketKey: id(ticketKey, "ticket key") },
+    );
+  }
+  if (action === "start") {
+    const { positionals, flags } = parse(args, ["--command-id"]);
+    arity(positionals, 1, 1, "fix start <key> [--command-id <id>]");
+    return call("fix.start", {
+      ticketKey: id(positionals[0], "ticket key"),
+      commandId: id(text(flags, "--command-id") ?? randomUUID(), "--command-id <id>"),
+    });
+  }
+  if (action === "show") {
+    const { positionals } = parse(args);
+    arity(positionals, 1, 1, "fix show <id>");
+    return call("fix.snapshot", { taskId: id(positionals[0], "task id") });
+  }
+  throw new Error(`Unknown fix subcommand: ${action}`);
+}
+
 function taskCommand(
   action: string,
   args: string[],
@@ -230,16 +289,7 @@ function taskCommand(
     if (limit !== undefined) payload.limit = limit;
     return call("task.timeline.get", payload);
   }
-  if (action === "watch") {
-    const { positionals, flags } = parse(args, ["--interval-ms", "--timeout-ms"]);
-    arity(positionals, 1, 1, "task watch <id>");
-    return {
-      kind: "watch",
-      taskId: id(positionals[0], "task id"),
-      intervalMs: integer(text(flags, "--interval-ms"), "--interval-ms", 1, 60_000) ?? 1_000,
-      timeoutMs: integer(text(flags, "--timeout-ms"), "--timeout-ms", 1, 86_400_000) ?? 300_000,
-    };
-  }
+  if (action === "watch") return watchCommand("task", args);
   if (action === "abort") {
     const { positionals, flags } = parse(args, ["--reason"]);
     arity(positionals, 1, 1, `task ${action} <id>`);
@@ -492,7 +542,8 @@ function command(args: string[], options: ExternalCliOptions): Command | undefin
           : {};
     return call(name, object(payload, "Operation arguments"));
   }
-  if (!["host", "task", "queue", "ticket", "application-skill"].includes(root)) return undefined;
+  if (!["host", "task", "queue", "ticket", "application-skill", "fix"].includes(root))
+    return undefined;
   if (action === undefined) throw new Error(`Missing ${root} subcommand; see EXTERNAL_CLI_HELP`);
   if (root === "application-skill") return applicationSkillCommand(action, rest, options);
   if (root === "host") {
@@ -501,6 +552,7 @@ function command(args: string[], options: ExternalCliOptions): Command | undefin
     arity(positionals, 0, 0, `host ${action}`);
     return { kind: "host", action };
   }
+  if (root === "fix") return fixCommand(action, rest);
   if (root === "task") return taskCommand(action, rest, options);
   if (root === "queue") return queueCommand(action, rest);
   return ticketCommand(action, rest);
@@ -536,6 +588,74 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+type WatchRead = (name: string, payload: Record<string, unknown>) => Promise<unknown>;
+type WatchPoll = (
+  invoke: WatchRead,
+  taskId: string,
+  cursor: number,
+  options: ExternalCliOptions,
+) => Promise<{ cursor: number; terminal: boolean }>;
+
+const pollFix: WatchPoll = async (invoke, taskId, cursor, options) => {
+  const snapshot = object(await invoke("fix.snapshot", { taskId }), "Fix snapshot");
+  const watermark = snapshot.highWatermark;
+  if (
+    snapshot.taskId !== taskId ||
+    typeof watermark !== "number" ||
+    !Number.isSafeInteger(watermark) ||
+    cursor > watermark
+  ) {
+    throw new Error("Invalid fix snapshot or --after cursor beyond its highWatermark");
+  }
+  do {
+    const page = await invoke("fix.events", { taskId, after: cursor, limit: 100 });
+    const events = pinFixEventPage(taskId, cursor, watermark, page as FixEventPage);
+    print({ taskId, snapshot, events }, options);
+    cursor = events.nextCursor;
+  } while (cursor < watermark);
+  return {
+    cursor,
+    terminal: ["analyzed", "blocked", "failed", "cancelled", "interrupted"].includes(
+      String(snapshot.phase),
+    ),
+  };
+};
+
+const pollTask: WatchPoll = async (invoke, taskId, cursor, options) => {
+  // Read state first so a terminal observation is followed by its durable timeline drain.
+  const task = object(await invoke("task.get", { taskId }), "Task watch state");
+  for (;;) {
+    const timeline = object(
+      await invoke("task.timeline.get", { taskId, afterId: cursor, limit: 500 }),
+      "Task timeline",
+    );
+    const { items, nextCursor, highWatermark } = timeline;
+    if (
+      !Array.isArray(items) ||
+      !Number.isSafeInteger(nextCursor) ||
+      !Number.isSafeInteger(highWatermark) ||
+      (nextCursor as number) < cursor ||
+      (highWatermark as number) < (nextCursor as number) ||
+      ((nextCursor as number) === cursor && (highWatermark as number) > cursor)
+    ) {
+      throw new Error(
+        "Invalid task timeline response: expected a progressing durable cursor and highWatermark",
+      );
+    }
+    print({ taskId, task, timeline }, options);
+    cursor = nextCursor as number;
+    if (cursor >= (highWatermark as number)) break;
+  }
+  const terminal = ["DONE", "FAILED", "ABORTED"];
+  return {
+    cursor,
+    terminal:
+      terminal.includes(String(task.phase)) ||
+      terminal.includes(String(task.status)) ||
+      task.queueState === "ABORTED",
+  };
+};
+
 async function watch(
   client: ExternalCliClient,
   request: Extract<Command, { kind: "watch" }>,
@@ -553,44 +673,13 @@ async function watch(
     if (controller.signal.aborted) return Promise.reject(abortReason(controller.signal));
     return abortable(client.call(name, payload, controller.signal), controller.signal);
   };
-  let cursor = 0;
+  const poll = request.domain === "fix" ? pollFix : pollTask;
+  let cursor = request.after;
   try {
     for (;;) {
-      // Read task state first so a terminal observation is followed by its durable timeline drain.
-      const task = object(await invoke("task.get", { taskId: request.taskId }), "Task watch state");
-      for (;;) {
-        const timeline = object(
-          await invoke("task.timeline.get", {
-            taskId: request.taskId,
-            afterId: cursor,
-            limit: 500,
-          }),
-          "Task timeline",
-        );
-        const { items, nextCursor, highWatermark } = timeline;
-        if (
-          !Array.isArray(items) ||
-          !Number.isSafeInteger(nextCursor) ||
-          !Number.isSafeInteger(highWatermark) ||
-          (nextCursor as number) < cursor ||
-          (highWatermark as number) < (nextCursor as number) ||
-          ((nextCursor as number) === cursor && (highWatermark as number) > cursor)
-        ) {
-          throw new Error(
-            "Invalid task timeline response: expected a progressing durable cursor and highWatermark",
-          );
-        }
-        print({ taskId: request.taskId, task, timeline }, options);
-        cursor = nextCursor as number;
-        if (cursor >= (highWatermark as number)) break;
-      }
-      const terminal = ["DONE", "FAILED", "ABORTED"];
-      if (
-        terminal.includes(String(task.phase)) ||
-        terminal.includes(String(task.status)) ||
-        task.queueState === "ABORTED"
-      )
-        return;
+      const next = await poll(invoke, request.taskId, cursor, options);
+      if (next.terminal) return;
+      cursor = next.cursor;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await abortable(

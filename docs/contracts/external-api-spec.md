@@ -17,6 +17,19 @@ The external stdio MCP server and CLI use the same application handlers, TaskReg
 Agents, task approvals, TaskEffects and audit records as the desktop GUI. They do not
 implement another repair or log-download path.
 
+## Jira Fix M1
+
+`jira-fix@1` is opt-in, local-hosted analysis. It does not start the legacy task workflow.
+Mounted GUI and CLI query the same owner. Their transports keep independent grants.
+
+- `fix.start({ticketKey, commandId})` requires `control` and `read`. It returns a durable task summary, not a successful analysis. Retrying with the same subject/key and payload reuses the first task; a different ticket conflicts. The host chooses the source, evidence and analysis backend; no client paths, credentials, provider settings or write tools are accepted.
+- `fix.list({ticketKey?})` returns the most recent 100 matching summaries. `fix.snapshot({taskId})` returns phase, revision, event high-water mark and available report/digests or bounded error. `fix.events({taskId, after?, limit?})` returns events, nextCursor and highWatermark; these three operations require only `read`. A client follows via snapshot plus durable events, not by rerunning the agent. A watch reaching a terminal phase is not necessarily a successful analysis (inspect `phase`).
+- `analyzed` means the analysis stage completed; `blocked` means a prerequisite was not satisfied. No worktree, Git commit, push, Jira comment, transition or repair approval is part of this flow. Unsettled runs at owner restart become interrupted, not replayed. No multi-turn chat, attach shell or write actions in M1.
+
+**Evidence scope.** On explicit start the owner reads the exact Jira ticket and its live attachment inventory via its configured Jira REST reader. All attachments must be non-empty UTF-8 `.log` / `.txt` files, at most 8, 256 KiB each, 512 KiB total, also subject to the host's smaller download/confirmation budgets. Mixed/unsupported files block the run before analysis; never follow ticket-body links or take client-supplied paths. Bytes are checked against inventory length, hashed and staged privately. Normal completion, errors and cancellation clean up the temporary stage; a hard process kill may leave a private staging directory. Public reports contain verified references and fixed diagnostic categories rather than raw log content. Missing or locked Jira credentials block rather than downgrade the Vault. Desktop can use its existing OS-protected Vault; attaching a desktop to a headless owner does not unlock that owner's Vault.
+
+**Analysis backends.** By default no model receives ticket contents. Offline analysis is conservative: it handles a single supported Java crash log with verifiable fatal header, exception and source frame; it does not claim a business root cause, device reproduction, or general ANR diagnosis. A trusted operator may select a **local inference service** when starting the owner by setting both `MX_AGENT_FIX_MODEL_PROVIDER` (ID in `llm.providers`) and `MX_AGENT_FIX_MODEL_ORIGIN` (canonical origin, e.g. `http://127.0.0.1:12345`). The configured OpenAI-compatible API must use literal loopback, an explicit model, and the dedicated credential reference `vault://jira-fix-local-model`; provision only that model credential in the owner Vault. Both unset means offline. A partial, invalid, or changed binding never silently falls back. The service receives ticket text and supported logs for evidence-linked JSON stages; enable only for an approved **local** inference service, not a relay. No model tools, CLI provider or cloud fallback. Mapping, binary/archived evidence, ANR specialization and video are not enabled in this flow. Local fixture verification does not qualify any real model or Jira deployment.
+
 ## Host Ownership
 
 One process owns each `MX_AGENT_HOME`. A running desktop application can serve external

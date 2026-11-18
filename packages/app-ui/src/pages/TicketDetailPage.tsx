@@ -6,6 +6,7 @@ import type { TaskView } from "../bridge";
 import type { TicketDetail } from "../types";
 import { DuplicatePanel } from "../components/DuplicatePanel";
 import { RichText } from "../components/RichText";
+import { JiraFixPanel } from "../components/JiraFixPanel";
 import { StatusBadge } from "../components/StatusBadge";
 import { TaskExecutionDialog } from "../components/TaskExecutionDialog";
 import { useTranslation } from "react-i18next";
@@ -269,6 +270,8 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
           <p style={{ color: "#888", fontSize: 12 }}>状态驱动按钮与时间线缩略见流程页（S17）。</p>
         </aside>
       </div>
+
+      <JiraFixPanel key={ticketKey} bridge={bridge} ticketKey={ticketKey} />
 
       {showDup && (
         <DuplicatePanel

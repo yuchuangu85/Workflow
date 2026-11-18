@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.5" },
+  "exports": { "./managed": "./src/managed.mjs" },
   "bin": { "jira-fix-agent": "bin/jira-agent.mjs" },
   "scripts": {
     "test": "node test/run.mjs",

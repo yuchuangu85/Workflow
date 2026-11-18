@@ -122,3 +122,11 @@ node jira-agent/bin/jira-agent.mjs transition /absolute/run-dir --confirm --test
 ## 验证
 
 `skills/` 下的适配器和技能脚本全部为 Python（3.9+，仅标准库），宿主 CLI 为 Node。`node test/run.mjs` 运行全部测试，其中会调用 `test/*.test.py`；也可单独执行 `python -B test/download.test.py`、`python -B test/jira-adapters.test.py` 等。具体本次结果见 [VERIFICATION.md](VERIFICATION.md)。离线测试用临时 Git 仓库、真实子进程和 mock Jira，不声明企业 Jira、私有 mapping、真实模型或真机验收已经完成。
+
+## Workflow 托管只读分析（与独立 CLI 分开）
+
+宿主从 `@workflow/independent-jira-agent/managed` 调用 `analyzePreparedEvidence`。该入口与独立 `run` 共用证据、引用与重建校验，但只接受宿主为本次工单准备的 UTF-8 证据（ID、内容与 SHA-256）；不再次下载，不读取此目录的 `config.json`，不调用独立命令，更无修复、提交、评论或走单权限。安装包仅包含显式允许的分析模块与只读指令。
+
+默认离线能力限于单份日志中可核验的 Java Fatal 头、相邻异常类型与源码栈帧。只有「FATAL EXCEPTION」字样、ANR、混淆日志、混合/不完整输入不能冒充完整诊断。宿主可注入绑定后的只读结构化模型，执行 inspect、crash/general 和 reconstruct；需要 mapping、decode、ANR、视频等尚未绑定的能力即停止。公开结果仅含受限类别、已验证的证据编号/行范围、摘要及能力边界，不含模型自由文本或原始日志。报告不是设备复现或业务根因确认。
+
+托管证据只暂存于宿主私有目录；正常完成、错误或显式取消均清理。进程被强杀不保证运行清理代码。库与发行包的本地 fixture 不需要访问真实 Jira、模型账号或任何在线写接口。

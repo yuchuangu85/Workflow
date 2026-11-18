@@ -2,6 +2,7 @@
 
 export const CHANNELS = {
   protocol: { version: "protocol.version" },
+  fix: { start: "fix.start", list: "fix.list", snapshot: "fix.snapshot", events: "fix.events" },
   agentRun: {
     catalog: "agentRun.catalog", list: "agentRun.list", start: "agentRun.start",
     get: "agentRun.get", events: "agentRun.events", cancel: "agentRun.cancel",

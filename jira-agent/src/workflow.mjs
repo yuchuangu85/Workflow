@@ -2,11 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { directory, fileHash, hash, inside, localFile, readJson, requireValue, runProcess, ticketKey, writeJson } from "./io.mjs";
-import { artifactRefs, countLines, registerFiles, reportMarkdown, validateAnalysis, validateInspection, verifyFiles } from "./evidence.mjs";
+import { countLines, registerFiles, reportMarkdown, verifyFiles } from "./evidence.mjs";
 import { SkillRunner } from "./skills.mjs";
 import { sampleVideo } from "./video.mjs";
 import { fileURLToPath } from "node:url";
-import { crashContext } from "./crash.mjs";
+import { analyzeRegisteredEvidence } from "./analysis.mjs";
 import { readSigningCredentials } from "./config.mjs";
 
 const git = (args, cwd, signal) => runProcess("git", args, { cwd, signal });
@@ -99,65 +99,50 @@ export async function execute(config, key, { runner, signal } = {}) {
       state.artifacts.push(...await registerFiles(runDir, prepared.files, config.limits));
     }
     state.artifacts.push(...await sampleVideo(config, state.artifacts, runDir, signal));
-    const inspection = await call("inspect", {});
-    await verifyFiles(state.artifacts);
-    await validateInspection(inspection, state.artifacts);
-    state.inspection = inspection;
-    for (const build of inspection.builds) {
-      let mapping;
-      if (build.mappingRequired) {
-        mapping = await call("mapping", { build, proguard: config.proguard, limits: config.limits });
-        for (const field of ["packageName", "versionName", "versionCode", "buildId"]) requireValue(mapping.identity[field] === build[field], `mapping APK ${field} 不匹配`);
-        requireValue(mapping.provenance.trim(), "mapping 缺少来源信息");
-        const registered = await registerFiles(runDir, [{ path: mapping.mappingPath }], config.limits, "mapping");
-        state.artifacts.push(...registered);
-      }
-      if (build.mappingRequired || build.decodeRequired) {
-        const decoded = await call("decode", { build, mapping });
-        requireValue(decoded.logs.length > 0, "解码 Skill 没有产生日志");
-        const originals = new Set();
-        for (const log of decoded.logs) {
-          requireValue(build.logPaths.includes(log.originalPath) && log.path !== log.originalPath && !originals.has(log.originalPath), "解码输出必须对应本 build 的唯一原始日志，且不得覆盖原件");
-          originals.add(log.originalPath);
-          requireValue(log.lineMap.length > 0, "解码日志缺少原始行映射");
-          requireValue(!build.mappingRequired || ["retrace", "decrypt"].includes(log.method), "需要 mapping 的日志不能以 plain/unpack 冒充还原");
-          const decodedLines = await countLines(localFile(runDir, log.path));
-          const originalLines = await countLines(localFile(runDir, log.originalPath));
-          for (const map of log.lineMap) requireValue(map.decodedStart <= map.decodedEnd && map.originalStart <= map.originalEnd && map.decodedEnd <= decodedLines && map.originalEnd <= originalLines, "解码行映射超出实际日志范围");
+    await analyzeRegisteredEvidence(state, {
+      call, limits: config.limits,
+      prepareBuilds: async inspection => {
+        for (const build of inspection.builds) {
+          let mapping;
+          if (build.mappingRequired) {
+            mapping = await call("mapping", { build, proguard: config.proguard, limits: config.limits });
+            for (const field of ["packageName", "versionName", "versionCode", "buildId"]) requireValue(mapping.identity[field] === build[field], `mapping APK ${field} 不匹配`);
+            requireValue(mapping.provenance.trim(), "mapping 缺少来源信息");
+            const registered = await registerFiles(runDir, [{ path: mapping.mappingPath }], config.limits, "mapping");
+            state.artifacts.push(...registered);
+          }
+          if (build.mappingRequired || build.decodeRequired) {
+            const decoded = await call("decode", { build, mapping });
+            requireValue(decoded.logs.length > 0, "解码 Skill 没有产生日志");
+            const originals = new Set();
+            for (const log of decoded.logs) {
+              requireValue(build.logPaths.includes(log.originalPath) && log.path !== log.originalPath && !originals.has(log.originalPath), "解码输出必须对应本 build 的唯一原始日志，且不得覆盖原件");
+              originals.add(log.originalPath);
+              requireValue(log.lineMap.length > 0, "解码日志缺少原始行映射");
+              requireValue(!build.mappingRequired || ["retrace", "decrypt"].includes(log.method), "需要 mapping 的日志不能以 plain/unpack 冒充还原");
+              const decodedLines = await countLines(localFile(runDir, log.path));
+              const originalLines = await countLines(localFile(runDir, log.originalPath));
+              for (const map of log.lineMap) requireValue(map.decodedStart <= map.decodedEnd && map.originalStart <= map.originalEnd && map.decodedEnd <= decodedLines && map.originalEnd <= originalLines, "解码行映射超出实际日志范围");
+            }
+            requireValue(build.logPaths.every(file => originals.has(file)), "没有处理该 build 的全部日志");
+            state.artifacts.push(...await registerFiles(runDir, decoded.logs, config.limits, "log"));
+          }
+          await verifyFiles(state.artifacts);
         }
-        requireValue(build.logPaths.every(file => originals.has(file)), "没有处理该 build 的全部日志");
-        state.artifacts.push(...await registerFiles(runDir, decoded.logs, config.limits, "log"));
-      }
-      await verifyFiles(state.artifacts);
-    }
-    let sourceContext;
-    if (config.sourceRoot) {
-      const root = directory(config.sourceRoot);
-      sourceContext = { root, baseCommit: (await git(["rev-parse", "HEAD"], root, signal)).stdout.trim() };
-    }
-    for (const role of [...new Set(inspection.categories), ...(inspection.videoPaths.length ? ["video"] : [])]) {
-      if (role === "anr" && !config.skills.anr?.command) {
-        requireValue(config.anrRoot && fs.existsSync(path.join(config.anrRoot, "AGENTS.md")), "llm-anr 依赖缺失；配置固定上游源码与真实 anr 适配器，禁止通用提示冒充 ANR Agent");
-        throw new Error("llm-anr 尚未绑定真实 anr command 适配器");
-      }
-      const context = role === "crash" ? await crashContext(state.artifacts) : undefined;
-      const result = await call(role, { inspection, previousAnalyses: state.analyses, sourceRoot: sourceContext?.root, source: sourceContext, crashContext: context });
-      state.artifacts.push(...await validateAnalysis(result, state.artifacts, runDir, config.limits, { video: role === "video" }));
-      await verifyFiles(state.artifacts);
-      state.analyses.push({ role, result });
-    }
-    requireValue(state.analyses.some(item => item.result.hypotheses.length > 0 || item.result.videoEvidence.length > 0), "没有得到任何有依据的问题分析");
-    state.reconstruction = await call("reconstruct", { analyses: state.analyses, inspection });
-    const refs = artifactRefs(state.analyses);
-    requireValue(state.reconstruction.scenario.timeline.length > 0, "场景没有证据时间线");
-    for (const event of state.reconstruction.scenario.timeline) requireValue(event.evidenceRefs.length > 0 && event.evidenceRefs.every(ref => refs.has(ref)), "场景时间线引用未核验的证据");
-    // An observed video scene is not a reproduced bug on a controlled device.
-    if (state.reconstruction.reproduction.status === "observed") {
-      state.reconstruction.reproduction.status = "hypothesis";
-      state.reconstruction.reproduction.limitations.push("场景可能已在证据中观测，但本运行未证明真实设备复现，复现模型仍为待验证假设");
-    }
-    state.analysisSource = sourceContext;
-    await verifyFiles(state.artifacts);
+      },
+      resolveSource: async () => {
+        if (config.sourceRoot) {
+          const root = directory(config.sourceRoot);
+          return { root, baseCommit: (await git(["rev-parse", "HEAD"], root, signal)).stdout.trim() };
+        }
+      },
+      assertRole: role => {
+        if (role === "anr" && !config.skills.anr?.command) {
+          requireValue(config.anrRoot && fs.existsSync(path.join(config.anrRoot, "AGENTS.md")), "llm-anr 依赖缺失；配置固定上游源码与真实 anr 适配器，禁止通用提示冒充 ANR Agent");
+          throw new Error("llm-anr 尚未绑定真实 anr command 适配器");
+        }
+      },
+    });
     state.status = "analyzed";
     state.stage = "await_repair_confirm";
     state.analyzedAt = new Date().toISOString();

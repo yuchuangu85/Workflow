@@ -66,6 +66,7 @@ if [ "$TARGET" = "mac" ]; then
     echo "  检查 @naria2/node 是否为 app-main 生产依赖，以及打包是否包含 node_modules。" >&2
     exit 1
   fi
+  node "$ROOT/scripts/verify-managed-package.mjs" "$APP/Contents/Resources/app" --desktop
   echo "✓ aria2 二进制已入包：${ARIA2#"$APP/"}"
   echo "✓ 应用：$APP"
 fi

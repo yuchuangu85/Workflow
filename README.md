@@ -46,6 +46,24 @@ bash scripts/pack-cli.sh
 
 应用设置的“通用”模块支持简体中文与 English 即时切换，语言偏好保存在本地并在下次启动时恢复。渲染层使用 `i18next` + `react-i18next`，语言资源位于 `packages/app-ui/src/i18n/locales/`；新增文案时必须同时补齐 `zh-CN.json` 与 `en.json`。
 
+## 同一份 jira-agent 分析：GUI 和 CLI（M1）
+
+工单详情的 **只读故障分析** 会创建一项独立分析任务，不运行原有自动修复流程。可在**任务中心**打开同一任务并查看阶段、报告、证据 SHA-256 或阻塞原因。CLI 与 GUI 必须连接相同的 `MX_AGENT_HOME`；两边按 **taskId** 接续，不按 Jira 单号猜测任务。
+
+```bash
+# 首选：配置好 Jira 的桌面作为宿主，启动桌面前设置 MX_AGENT_CLI_GRANTS=control。
+# 或在单独终端运行 headless；仅在宿主已有可用的受托凭证时才能读取 Jira。
+MX_AGENT_DESKTOP_GRANTS=control jira-agent host start --allow control
+
+# 另一个终端（已安装 CLI；源码 checkout 可用 pnpm dev:cli 代替 jira-agent）
+jira-agent fix start MX-123 --command-id mx-123-analysis-01
+jira-agent fix list --ticket MX-123
+jira-agent fix watch TASK_ID --after 0 --json
+jira-agent fix show TASK_ID
+```
+
+同一工单与同一命令 ID 的重投返回原任务；新一轮分析应使用新命令 ID。`start` 只表示接纳，最终以 `phase` 为准。`blocked` 表示证据、授权或能力不满足，不是“未发现问题”。不支持聊天、修复、提交、评论或走单；关闭附着窗口不取消 headless 任务。可处理的证据及可选本机模型配置见 [M1 契约](docs/contracts/external-api-spec.md#jira-fix-m1)。
+
 ## CLI 用法
 
 CLI 和外部 MCP 与 GUI 复用任务运行时、日志 Agent 和门禁。先打开 GUI，或在独立终端启动持久宿主；默认只读，写入权限需显式授予。GUI 的外部授权通过启动前的 `MX_AGENT_CLI_GRANTS` / `MX_AGENT_MCP_GRANTS` 设置。完整参数、自动任务策略、MCP 客户端配置及安全边界见 [外部 API 与 CLI 契约](docs/contracts/external-api-spec.md)。

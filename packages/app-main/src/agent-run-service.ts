@@ -24,6 +24,8 @@ export interface AgentAdapterContext {
   agentRunId: string;
   signal: AbortSignal;
   capabilities: readonly string[];
+  /** A trusted adapter may emit declared public stage names only, never free-form input. */
+  progress(stage: string): void;
   requestInput(request: AgentInteractionRequest): Promise<unknown>;
   delegate(requests: AgentRequest[], failurePolicy: "all" | "settled"): Promise<unknown[]>;
   artifact(type: string, content: unknown): AgentArtifactRef;
@@ -35,6 +37,9 @@ export interface AgentAdapter {
   version: string;
   /** Host definition policy; a request cannot override it. */
   parallelizable?: boolean;
+  /** Business-managed definitions are not startable via public AgentPort or delegation. */
+  managedOnly?: boolean;
+  progressStages?: readonly string[];
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
   capabilities: { cancel: boolean; input: boolean; permission: boolean; resume: boolean; steer: boolean };
@@ -127,6 +132,8 @@ export class AgentRunService {
       CREATE TABLE IF NOT EXISTS agent_run (id TEXT PRIMARY KEY, owner TEXT NOT NULL, command_id TEXT NOT NULL,
         root_id TEXT NOT NULL, depth INTEGER NOT NULL, hash TEXT NOT NULL, request TEXT NOT NULL, snapshot TEXT NOT NULL,
         UNIQUE(owner, command_id));
+      CREATE INDEX IF NOT EXISTS agent_managed_business_lookup ON agent_run
+        (owner,json_extract(request,'$.definition.id'),json_extract(request,'$.definition.version'),json_extract(request,'$.correlation.businessRunId'));
       CREATE TABLE IF NOT EXISTS agent_event (run_id TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL,
         PRIMARY KEY(run_id, sequence));
       CREATE TABLE IF NOT EXISTS agent_interaction (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, snapshot TEXT NOT NULL,
@@ -153,17 +160,24 @@ export class AgentRunService {
       fail("E_VALIDATION", "Duplicate/invalid adapter or missing cancellation contract");
     if (adapter.capabilities.resume || adapter.capabilities.steer)
       fail("E_VALIDATION", "This AgentPort does not implement resume/steer; capability cannot be advertised");
+    if ((adapter.progressStages?.length ?? 0) > 64 || adapter.progressStages?.some((stage) => !/^[a-z][a-z0-9.-]{0,63}$/.test(stage)))
+      fail("E_VALIDATION", "Invalid public progress stage");
     ajv.compile(adapter.inputSchema); ajv.compile(adapter.outputSchema);
     this.adapters.set(key, adapter);
   }
-  catalog(): unknown[] { return [...this.adapters.values()].map(({ id, version, parallelizable, capabilities, inputSchema, outputSchema }) =>
+  catalog(): unknown[] { return [...this.adapters.values()].filter((adapter) => !adapter.managedOnly).map(({ id, version, parallelizable, capabilities, inputSchema, outputSchema }) =>
     json({ id, version, parallelizable: parallelizable !== false, capabilities, inputSchema, outputSchema, inputSchemaVersion: 1, outputSchemaVersion: 1 })); }
   start(request: AgentRequest, actor: AgentActor): AgentRun { return this.accept(request, actor); }
-  private accept(request: AgentRequest, actor: AgentActor, parent?: Stored): AgentRun {
+  /** Only a host business service, never a public handler, may create a managed run. */
+  startManaged(request: AgentRequest, actor: AgentActor): AgentRun { return this.accept(request, actor, undefined, true); }
+  private accept(request: AgentRequest, actor: AgentActor, parent?: Stored, managed = false): AgentRun {
     if (this.closing) fail("E_CONFLICT", "Agent owner is closing");
     if (!actor.capabilities.includes("control")) fail("E_PERMISSION", "Agent start requires control authority");
     validateRequest(request);
     request = json(request);
+    const adapter = this.adapters.get(`${request.definition.id}@${request.definition.version}`);
+    if ((adapter?.managedOnly === true) !== managed)
+      fail("E_PERMISSION", "Use the owning business operation for managed Agent definitions");
     const hash = digest(request);
     const existing = this.db.prepare("SELECT id FROM agent_run WHERE owner=? AND command_id=?").get(actor.id, request.commandId) as { id: string } | undefined;
     if (existing) {
@@ -171,7 +185,6 @@ export class AgentRunService {
       if (stored.hash !== hash || stored.run.parentRunId !== parent?.run.agentRunId) fail("E_CONFLICT", "Command identity reused with different content/parent");
       return json(stored.run);
     }
-    const adapter = this.adapters.get(`${request.definition.id}@${request.definition.version}`);
     if (!adapter) fail("E_VALIDATION", "Agent definition/runtime adapter version is not host registered");
     const validate = ajv.compile(adapter.inputSchema);
     if (!validate(request.input)) fail("E_VALIDATION", `Agent input schema: ${ajv.errorsText(validate.errors)}`);
@@ -250,6 +263,21 @@ export class AgentRunService {
   list(actor: AgentActor): AgentRun[] {
     if (!actor.capabilities.includes("read")) fail("E_PERMISSION", "Agent read requires read authority");
     return this.all().filter((stored) => stored.owner === actor.id).slice(-500).reverse().map((stored) => json(stored.run));
+  }
+  /** Narrow host-side lookup. Scope by the trusted subject and fixed definition before paging. */
+  managedBusinessRuns(definition: { id: string; version: string }, actor: AgentActor, filter: { businessRunId?: string; input?: unknown } = {}):
+    Array<{ run: AgentRun; input: unknown; highWatermark: number }> {
+    if (!actor.capabilities.includes("read")) fail("E_PERMISSION", "Agent read requires read authority");
+    if (!this.adapters.get(`${definition.id}@${definition.version}`)?.managedOnly) fail("E_PERMISSION", "Business projection requires a managed definition");
+    const conditions = ["owner=?", "json_extract(request,'$.definition.id')=?", "json_extract(request,'$.definition.version')=?"];
+    const args = [actor.id, definition.id, definition.version];
+    if (filter.businessRunId !== undefined) { conditions.push("json_extract(request,'$.correlation.businessRunId')=?"); args.push(filter.businessRunId); }
+    if (filter.input !== undefined) { conditions.push("json_extract(request,'$.input')=?"); args.push(canonical(filter.input)); }
+    const rows = this.db.prepare(`SELECT snapshot, json_extract(request,'$.input') AS input,
+      (SELECT coalesce(max(sequence),0) FROM agent_event WHERE run_id=agent_run.id) AS high
+      FROM agent_run WHERE ${conditions.join(" AND ")} ORDER BY rowid DESC LIMIT ${filter.businessRunId ? 1 : 100}`).all(...args) as
+      Array<{ snapshot: string; input: string; high: number }>;
+    return rows.map((row) => ({ run: JSON.parse(row.snapshot), input: JSON.parse(row.input), highWatermark: row.high }));
   }
   events(id: string, cursor: number, actor: AgentActor): { events: AgentRunEvent[]; nextCursor: number } {
     this.read(id, actor);
@@ -386,6 +414,13 @@ export class AgentRunService {
       this.change(stored, "running");
       const context: AgentAdapterContext = {
         agentRunId: id, signal: controller.signal, capabilities: Object.freeze([...stored.run.capabilities]),
+        progress: (stage) => {
+          if (!adapter.progressStages?.includes(stage)) fail("E_VALIDATION", "Undeclared Agent progress stage");
+          if (controller.signal.aborted || this.closed) fail("E_CONFLICT", "Inactive Agent progress");
+          const latest = this.read(id, actor);
+          if (latest.run.status !== "running") fail("E_CONFLICT", "Inactive Agent progress");
+          this.change(latest, "running", undefined, `stage.${stage}`);
+        },
         requestInput: (request) => this.requestInput(id, request, adapter, controller.signal),
         delegate: async (requests, policy) => {
           if (!Array.isArray(requests) || requests.length > stored.run.budget.maxCalls || (policy !== "all" && policy !== "settled")) fail("E_VALIDATION", "Invalid delegation");
@@ -535,12 +570,12 @@ export class AgentRunService {
   private saveInteraction(interaction: AgentInteraction): void {
     this.db.prepare("UPDATE agent_interaction SET snapshot=? WHERE id=?").run(canonical(interaction), interaction.id);
   }
-  private change(stored: Stored, status: AgentRun["status"], error?: AgentRun["error"]): void {
+  private change(stored: Stored, status: AgentRun["status"], error?: AgentRun["error"], eventType: string = status): void {
     const write = () => {
       stored.run.status = status; stored.run.revision++; stored.run.updatedAt = new Date().toISOString();
       if (error) stored.run.error = error;
       this.db.prepare("UPDATE agent_run SET snapshot=? WHERE id=?").run(canonical(stored.run), stored.run.agentRunId);
-      this.append(stored, status);
+      this.append(stored, eventType);
     };
     if (this.db.isTransaction) write(); else this.transaction(write);
   }
