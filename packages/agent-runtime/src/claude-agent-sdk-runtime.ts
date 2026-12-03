@@ -35,6 +35,7 @@ interface ClaudeSdkMessage {
   claude_code_version?: string;
   apiKeySource?: string;
   apiProvider?: string;
+  tool_use_result?: unknown;
   message?: {
     content?: Array<{
       type?: string;
@@ -43,6 +44,7 @@ interface ClaudeSdkMessage {
       id?: string;
       input?: Record<string, unknown>;
       tool_use_id?: string;
+      is_error?: boolean;
       content?: unknown;
     }>;
   };
@@ -65,6 +67,30 @@ interface ClaudeSdkMessage {
   permissionMode?: string;
 }
 
+function hasReadableLogText(content: unknown): boolean {
+  const texts = typeof content === "string" ? [content] : Array.isArray(content)
+    ? content.flatMap(block => block?.type === "text" && typeof block.text === "string" ? [block.text] : [])
+    : [];
+  return texts.some(text => text.trim().length > 0) && texts.every(text =>
+    !text.includes("\0") && !/^[ \t]*(?:\d+\t)?%TSD-Header/u.test(text),
+  );
+}
+
+function nativeLogPage(value: unknown, approvedFile: string) {
+  const result = value as { type?: unknown; file?: {
+    filePath?: unknown; content?: unknown; startLine?: unknown; numLines?: unknown;
+  } } | undefined;
+  const file = result?.file;
+  if (result?.type !== "text" || file?.filePath !== approvedFile || typeof file.content !== "string" ||
+      typeof file.startLine !== "number" || !Number.isSafeInteger(file.startLine) || file.startLine < 1 ||
+      typeof file.numLines !== "number" || file.numLines < 1 || Buffer.byteLength(file.content) > 256 * 1024 ||
+      !hasReadableLogText(file.content)) return undefined;
+  const lines = file.content.split(/\r\n?|\n/);
+  if (lines.length === file.numLines + 1 && lines.at(-1) === "") lines.pop();
+  if (lines.length !== file.numLines) return undefined;
+  return { file: approvedFile, startLine: file.startLine, lines };
+}
+
 interface ClaudeQuery {
   [Symbol.asyncIterator](): AsyncIterator<ClaudeSdkMessage>;
   close(): void;
@@ -75,6 +101,7 @@ interface ClaudeQueryOptions {
   cwd?: string;
   resume?: string;
   model?: string;
+  maxTurns?: number;
   outputFormat?: { type: "json_schema"; schema: unknown };
   settingSources: ClaudeSettingSource[];
   strictMcpConfig: true;
@@ -87,7 +114,7 @@ interface ClaudeQueryOptions {
   plugins: [];
   hooks: Partial<Record<string, HookCallbackMatcher[]>>;
   skills: string[];
-  persistSession: true;
+  persistSession: boolean;
   env: Record<string, string>;
   canUseTool: (
     toolName: string,
@@ -355,7 +382,8 @@ function validateStartupContract(
   const expected = input.workflowGateway
     ? gatewayConfig(input.workflowGateway, input.purpose)
     : { servers: {}, tools: [] };
-  const expectedPermissionMode = input.purpose === "conversation" ? "default" : "dontAsk";
+  if (input.approvedLogFiles) expected.tools = ["Read"];
+  const expectedPermissionMode = input.purpose === "conversation" || input.approvedLogFiles ? "default" : "dontAsk";
   if (message.permissionMode && message.permissionMode !== expectedPermissionMode) {
     throw new Error("E_CLAUDE_EFFECTIVE_CONFIG_DENIED");
   }
@@ -490,12 +518,22 @@ export function buildClaudeQueryOptions(
   ) => Promise<void>,
 ): ClaudeQueryOptions {
   const conversation = input.purpose === "conversation";
+  const logRead = input.approvedLogFiles !== undefined;
+  if (input.privateSession && (conversation || input.workflowGateway || input.threadId || input.workingDirectory ||
+    input.sandboxMode !== "read-only" || hasHostExtensions(options))) {
+    throw new Error("E_AGENT_RUNTIME_PRIVATE_SESSION_SCOPE_INVALID");
+  }
+  if (logRead && (conversation || input.workflowGateway || input.threadId ||
+    input.sandboxMode !== "read-only" || hasHostExtensions(options) || !input.approvedLogFiles?.length ||
+    input.approvedLogFiles.some(file => !path.isAbsolute(file) || path.normalize(file) !== file))) {
+    throw new Error("E_AGENT_RUNTIME_LOG_READ_SCOPE_INVALID");
+  }
   assertAuth(options.auth);
   const configuredSources = [...(options.settingSources ?? ["project"])] as string[];
   if (configuredSources.some((source) => source !== "project"))
     throw new Error("E_CLAUDE_SETTING_SOURCE_DENIED");
   assertConversationExtensions(input, options);
-  const sources = conversation ? [] : configuredSources;
+  const sources = conversation || logRead || input.privateSession ? [] : configuredSources;
   if (input.sandboxMode === "workspace-write" && !options.allowWriteSandbox) {
     throw new Error("E_AGENT_RUNTIME_WRITE_SANDBOX_DENIED");
   }
@@ -505,14 +543,32 @@ export function buildClaudeQueryOptions(
   const gateway = input.workflowGateway
     ? gatewayConfig(input.workflowGateway, input.purpose)
     : { servers: {}, tools: [] };
-  const allowedTools = gateway.tools;
+  const allowedTools = logRead ? ["Read"] : gateway.tools;
+  const logFileVersions = new Map(input.approvedLogFiles?.map(file => {
+    const stat = fs.lstatSync(file, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || path.relative(file, fs.realpathSync(file))) {
+      throw new Error("E_AGENT_RUNTIME_LOG_READ_SCOPE_INVALID");
+    }
+    return [file, [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")] as const;
+  }));
+  const toolAllowed = (name: string, value: unknown): boolean => {
+    if (!allowedTools.includes(name)) return false;
+    if (!logRead) return true;
+    const file = (value as { file_path?: unknown } | undefined)?.file_path;
+    if (typeof file !== "string" || !logFileVersions.has(file)) return false;
+    try {
+      const stat = fs.lstatSync(file, { bigint: true });
+      return stat.isFile() && stat.nlink === 1n && !path.relative(file, fs.realpathSync(file)) &&
+        logFileVersions.get(file) === [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    } catch { return false; }
+  };
   const canUseTool = async (
     toolName: string,
     toolInput: Record<string, unknown>,
     permissionOptions: { signal: AbortSignal },
   ) => {
     const allowed =
-      allowedTools.includes(toolName) &&
+      toolAllowed(toolName, toolInput) &&
       !permissionOptions.signal.aborted &&
       !controller.signal.aborted;
     try {
@@ -533,7 +589,7 @@ export function buildClaudeQueryOptions(
   const conversationToolGuard: HookCallback = async (hookInput, _toolUseId, hookOptions) => {
     if (
       hookInput.hook_event_name === "PreToolUse" &&
-      allowedTools.includes(hookInput.tool_name) &&
+      toolAllowed(hookInput.tool_name, hookInput.tool_input) &&
       !hookOptions.signal.aborted &&
       !controller.signal.aborted
     )
@@ -556,7 +612,7 @@ export function buildClaudeQueryOptions(
         hookEventName: "PreToolUse",
         permissionDecision: "deny",
         permissionDecisionReason:
-          "Only host-scoped read Gateway tools are available to conversations.",
+          "Only host-approved read operations are allowed for this run.",
       },
     };
   };
@@ -565,26 +621,27 @@ export function buildClaudeQueryOptions(
     ...(input.workingDirectory ? { cwd: input.workingDirectory } : {}),
     ...(input.threadId ? { resume: input.threadId } : {}),
     ...(options.model ? { model: options.model } : {}),
+    ...(logRead ? { maxTurns: 32 } : {}),
     ...(input.outputSchema
       ? { outputFormat: { type: "json_schema", schema: input.outputSchema } }
       : {}),
     settingSources: sources as ClaudeSettingSource[],
     strictMcpConfig: true,
     mcpServers: gateway.servers,
-    permissionMode: conversation ? "default" : "dontAsk",
+    permissionMode: conversation || logRead ? "default" : "dontAsk",
     permissionPrompts: "host",
-    tools: conversation ? [] : gateway.tools,
-    ...(gateway.tools.length > 0 ? { allowedTools: [] } : {}),
+    tools: conversation ? [] : allowedTools,
+    ...(allowedTools.length > 0 ? { allowedTools: logRead ? ["Read"] : [] } : {}),
     disallowedTools: [
       ...DISALLOWED_TOOLS,
       ...(conversation ? ["Read", "Glob", "Grep", "LS", "NotebookRead", "Skill", "TodoWrite"] : []),
     ],
     plugins: [],
-    hooks: conversation
+    hooks: conversation || logRead
       ? { PreToolUse: [{ hooks: [conversationToolGuard] }] }
       : assertHostHooks(options.hostHooks, options.allowHostHooks),
     skills: options.skills ? [...options.skills] : [],
-    persistSession: true,
+    persistSession: !logRead && !input.privateSession,
     env: buildEnv(options.auth!, configDirectory),
     canUseTool,
   };
@@ -626,6 +683,8 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
     let finalResponse = "";
     let usage: AgentRuntimeUsage | undefined;
     let lastResult: ClaudeSdkMessage | undefined;
+    const readsById = new Map<string, string>();
+    const successfulReads = new Set<string>();
     try {
       const metadata = this.metadata(input, sdkVersion);
       await this.emitRequired(input, {
@@ -686,7 +745,7 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
           if (threadId !== emittedThreadId) {
             emittedThreadId = threadId;
             await this.emitThread(input, threadId);
-            this.persistSessionBinding(input, threadId);
+            if (!input.approvedLogFiles && !input.privateSession) this.persistSessionBinding(input, threadId);
           }
         }
         if (message.claude_code_version) sdkVersion = message.claude_code_version;
@@ -694,7 +753,7 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
           validateStartupContract(message, input, this.options);
         }
         for (const block of message.message?.content ?? []) {
-          if (message.type === "assistant" && block.type === "text" && block.text) {
+          if (!input.approvedLogFiles && !input.privateSession && message.type === "assistant" && block.type === "text" && block.text) {
             finalResponse += block.text;
             await this.emit(input, {
               type: "item",
@@ -706,6 +765,10 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
             });
           }
           if (block.type === "tool_use" && block.name) {
+            const file = block.input?.file_path;
+            if (block.id && block.name === "Read" && typeof file === "string" && input.approvedLogFiles?.includes(file)) {
+              readsById.set(block.id, file);
+            }
             await this.emitRequired(input, {
               type: "item",
               taskId: input.taskId,
@@ -716,6 +779,15 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
             });
           }
           if (block.type === "tool_result" && message.type === "user") {
+            const file = readsById.get(block.tool_use_id ?? "");
+            if (file && block.is_error !== true && hasReadableLogText(block.content)) {
+              successfulReads.add(file);
+              if (input.onLogReadPage && message.message?.content?.length === 1) {
+                const page = nativeLogPage(message.tool_use_result, file);
+                if (page) input.onLogReadPage(page);
+              }
+            }
+            if (file) readsById.delete(block.tool_use_id!);
             await this.emitRequired(input, {
               type: "item",
               taskId: input.taskId,
@@ -746,9 +818,11 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
           if (threadId && threadId !== emittedThreadId) {
             emittedThreadId = threadId;
             await this.emitThread(input, threadId);
-            this.persistSessionBinding(input, threadId);
+            if (!input.approvedLogFiles && !input.privateSession) this.persistSessionBinding(input, threadId);
           }
-          if (typeof message.result === "string") finalResponse = message.result;
+          if ((input.approvedLogFiles || input.privateSession) && message.structured_output !== undefined)
+            finalResponse = JSON.stringify(message.structured_output);
+          else if (typeof message.result === "string") finalResponse = message.result;
           else if (message.structured_output !== undefined)
             finalResponse = JSON.stringify(message.structured_output);
           usage = usageOf(message);
@@ -804,6 +878,7 @@ export class ClaudeAgentSdkRuntime implements AgentRuntimeProvider {
         runId: input.runId,
         ...(threadId ? { threadId } : {}),
         finalResponse,
+        ...(input.approvedLogFiles ? { readLogFiles: [...successfulReads] } : {}),
         ...(usage ? { usage } : {}),
         metadata: this.metadata(input, sdkVersion),
       };

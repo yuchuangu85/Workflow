@@ -94,6 +94,7 @@ for (const { dir, source, json } of packages) {
   if (fs.existsSync(path.join(source, "schema"))) fs.cpSync(path.join(source, "schema"), path.join(destination, "schema"), { recursive: true });
   if (json.name === "@jira/app-main") {
     fs.cpSync(path.join(source, "resources", "builtin-skills"), path.join(destination, "resources", "builtin-skills"), { recursive: true });
+    fs.cpSync(path.join(source, "resources", "jira-agent-skills"), path.join(destination, "resources", "jira-agent-skills"), { recursive: true });
   }
 
   json.private = false;
@@ -107,7 +108,7 @@ for (const { dir, source, json } of packages) {
     }
   }
   json.files = fs.existsSync(path.join(destination, "schema")) ? ["dist", "schema"] : ["dist"];
-  if (json.name === "@jira/app-main") json.files.push("resources/builtin-skills");
+  if (json.name === "@jira/app-main") json.files.push("resources/builtin-skills", "resources/jira-agent-skills");
   if (json.name === "@jira/app-main") json.bundleDependencies = Object.keys(json.dependencies ?? {}).sort();
   fs.writeFileSync(path.join(destination, "package.json"), JSON.stringify(json, null, 2) + "\n");
 }
@@ -214,6 +215,14 @@ for (const entry of fs.readdirSync(builtinSource, { recursive: true })) {
   const packedFile = path.join(builtinPacked, entry);
   if (!fs.existsSync(packedFile) || !fs.readFileSync(sourceFile).equals(fs.readFileSync(packedFile))) {
     throw new Error(`packed bundle omits or changes builtin Skill resource: ${entry}`);
+  }
+}
+const canonicalSource = path.join(root, "packages", "app-main", "resources", "jira-agent-skills", "jira-log-downloader");
+const canonicalPacked = path.join(packageDir, "resources", "jira-agent-skills", "jira-log-downloader");
+for (const entry of ["SKILL.md", "scripts/jira_log_downloader.py", "manifest.json"]) {
+  const target = path.join(canonicalPacked, entry);
+  if (!fs.existsSync(target) || !fs.readFileSync(path.join(canonicalSource, entry)).equals(fs.readFileSync(target))) {
+    throw new Error(`packed bundle omits or changes canonical download Skill: ${entry}`);
   }
 }
 for (const entry of fs.readdirSync(packageDir, { recursive: true })) {

@@ -8,7 +8,7 @@ import type { LlmConfig, LlmProvider } from "./types";
 export type ProviderProfileSource = "native-config" | "imported-profile" | "local-proxy";
 
 /** Model transport is deliberately independent from Agent Runtime. */
-export type ModelTransport = "http" | "openai-compatible" | "anthropic" | "cli" | "none";
+export type ModelTransport = NonNullable<LlmProvider["protocol"]> | "http" | "cli" | "none";
 
 export type AgentRuntimeKind = "none" | "in-process" | "codex-sdk" | "claude-agent-sdk";
 
@@ -74,7 +74,7 @@ export interface ProviderProfileSnapshot {
 }
 
 export interface ProviderProfileSnapshotService {
-  capture(): ProviderProfileSnapshot;
+  capture(): ProviderProfileSnapshot | undefined;
 }
 
 export interface ProviderProfileSnapshotOptions {
@@ -200,12 +200,13 @@ function profileFromNative(provider: LlmProvider): ProviderProfileDraft {
   const transport: ModelTransport =
     provider.kind === "cli"
       ? "cli"
-      : provider.protocol === "anthropic"
-        ? "anthropic"
-        : provider.protocol === "openai-compatible"
-          ? "openai-compatible"
-          : "http";
+      : provider.protocol === "anthropic" ||
+          provider.protocol === "openai-compatible" ||
+          provider.protocol === "openai-responses"
+        ? provider.protocol
+        : "http";
   const metadata: Record<string, string> = {};
+  if (provider.credentialScheme) metadata.credentialScheme = provider.credentialScheme;
   if (provider.timeoutMs !== undefined) metadata.timeoutMs = String(provider.timeoutMs);
   if (provider.maxTokens !== undefined) metadata.maxTokens = String(provider.maxTokens);
   if (provider.temperature !== undefined) metadata.temperature = String(provider.temperature);
@@ -249,6 +250,10 @@ export function nativeProviderProfiles(config?: LlmConfig): ProviderProfileDraft
 export function llmProviderFromProfile(profile: ProviderProfile): LlmProvider {
   if (profile.runtime !== "none" || profile.transport === "none") {
     throw new TypedError("E_VALIDATION", "Agent Runtime Profile 不能作为 Model Transport 使用");
+  }
+  const credentialScheme = profile.metadata?.credentialScheme;
+  if (credentialScheme !== undefined && (credentialScheme !== "bearer" || profile.transport !== "anthropic")) {
+    throw new TypedError("E_VALIDATION", "Profile credential scheme does not match its transport");
   }
   if (profile.transport === "cli") {
     const command = profile.metadata?.command;
@@ -308,9 +313,13 @@ export function llmProviderFromProfile(profile: ProviderProfile): LlmProvider {
   return {
     id: profile.id,
     kind: "api",
-    protocol: profile.transport === "anthropic" ? "anthropic" : "openai-compatible",
+    protocol:
+      profile.transport === "anthropic" || profile.transport === "openai-responses"
+        ? profile.transport
+        : "openai-compatible",
     ...(profile.endpoint ? { baseUrl: profile.endpoint } : {}),
     ...(profile.credentialRef ? { apiKey: profile.credentialRef } : {}),
+    ...(credentialScheme ? { credentialScheme } : {}),
     ...(profile.providerName ? { provider: profile.providerName } : {}),
     ...(profile.model ? { model: profile.model } : {}),
     ...(profile.sdkVersion ? { sdkVersion: profile.sdkVersion } : {}),

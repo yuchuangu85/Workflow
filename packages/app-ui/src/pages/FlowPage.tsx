@@ -1,15 +1,20 @@
 // 分析流程可视化页（UI 分册 §7）：流程管道（4 阶段 16 节点七态）+ 记录流 + 节点详情 + 审批弹窗。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { TaskAutomationView } from "@jira/shared-ipc";
+import { DEFAULT_REPORT_EXPORT_FORMAT } from "@jira/shared-ipc";
+import type { JiraTaskAnalysisView, ReportExportFormat, TaskAutomationView } from "@jira/shared-ipc";
 import type { IpcBridge, TaskRecordView, TaskTimelinePage } from "../bridge";
 import { useTranslation } from "react-i18next";
 import { appApi, reportApi, taskApi } from "../bridge";
 import type { TaskView } from "../bridge";
 import { StatusBadge } from "../components/StatusBadge";
+import { DeliveryWorkflowPanel } from "../components/DeliveryWorkflowPanel";
+import { RepairWorkflowPanel } from "../components/RepairWorkflowPanel";
+import { TaskAiProgressStatus } from "../components/TaskAiProgressStatus";
 import { WorkflowReceipts } from "../components/WorkflowReceipts";
 import type { BadgeTone } from "../components/StatusBadge";
 import { RichText } from "../components/RichText";
+import { ReportPreviewDialog } from "../components/ReportPreviewDialog";
 import { looksLikeHtml } from "../rich-text";
 import { toolLoopStatusBadge } from "../task-status";
 
@@ -18,6 +23,7 @@ interface Props {
   taskId: string;
   onBack: () => void;
   onConfigureSources?: () => void;
+  onTicketContextChange?: (context: { taskId: string; ticketKey: string | undefined }) => void;
 }
 
 const STAGES: Array<{ title: string; nodes: string[] }> = [
@@ -39,6 +45,16 @@ const STAGES: Array<{ title: string; nodes: string[] }> = [
     nodes: ["N13 标记已解决", "N14 人工验证", "N15 走单确认(G4)", "N16 同步走单"],
   },
 ];
+
+const ANALYSIS_STATUS_TONES: Record<JiraTaskAnalysisView["status"], BadgeTone> = {
+  pending: "gray",
+  running: "blue",
+  completed: "green",
+  blocked: "orange",
+  interrupted: "red",
+};
+
+const ANALYSIS_GATES = new Set(["LOG_DOWNLOAD_DECISION", "LOG_DOWNLOAD_CONFIRMATION", "LOG_DOWNLOAD", "LOG_ANALYSIS"]);
 
 type NodeState = "pending" | "running" | "done" | "waiting" | "failed" | "paused" | "aborted";
 
@@ -164,8 +180,10 @@ function InspectorValue({ value, path, bridge }: { value: unknown; path: string;
   return <span className="inspector-text">{String(value)}</span>;
 }
 
-function LogAgentFeedback({ output, logLocation }: Pick<TaskView, "output" | "logLocation">): JSX.Element | null {
+function LogAgentFeedback({ output, logLocation, bridge }: Pick<TaskView, "output" | "logLocation"> & { bridge: IpcBridge }): JSX.Element | null {
   const { t } = useTranslation();
+  const [openError, setOpenError] = useState("");
+  useEffect(() => { setOpenError(""); }, [logLocation?.directory]);
   const candidate = output.logAgent;
   const status = isRecord(candidate) && candidate.agentId === "log-download-agent" ? candidate.status : undefined;
   const agent = isRecord(candidate) && (
@@ -178,11 +196,29 @@ function LogAgentFeedback({ output, logLocation }: Pick<TaskView, "output" | "lo
   if (!agent && !logLocation) return null;
   const tone = status === "cancelled" ? "gray" : status === "completed" ? "green" : status === "manual_required" ? "orange" : "blue";
 
+  const openLogFolder = async (): Promise<void> => {
+    if (!logLocation || logLocation.temporary || !logLocation.directory.trim()) return;
+    setOpenError("");
+    try {
+      await appApi(bridge).openPath(logLocation.directory);
+    } catch (err) {
+      setOpenError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
     <section className="flow-log-agent" role="status" aria-label={t(agent ? "flow.logAgent.title" : "flow.logAgent.path")}>
       {agent && <>
         <strong>{t("flow.logAgent.title")}</strong>
         <StatusBadge text={t(`flow.logAgent.status.${status}`)} tone={tone} />
+        {agent.skill === "jira-log-downloader" && <span>{t("flow.logAgent.skill", { skill: agent.skill })}</span>}
+        {typeof agent.stage === "string" && agent.stage && <span>{t("flow.logAgent.stage", { stage: agent.stage })}</span>}
+        {(["filesCompleted", "totalFiles", "bytesDownloaded", "totalBytes"] as const).map((field) => {
+          const value = agent[field];
+          return typeof value === "number" && Number.isFinite(value) && value >= 0 ? (
+            <span key={field}>{t(`flow.logAgent.${field}`, { value })}</span>
+          ) : null;
+        })}
         {typeof agent.attachmentCount === "number" && Number.isSafeInteger(agent.attachmentCount) && agent.attachmentCount >= 0 && (
           <span>{t("flow.logAgent.attachmentCount", { count: agent.attachmentCount })}</span>
         )}
@@ -195,8 +231,12 @@ function LogAgentFeedback({ output, logLocation }: Pick<TaskView, "output" | "lo
           <strong>{t("flow.logAgent.path")}</strong>
           <code>{logLocation.directory}</code>
           {logLocation.temporary && <span className="muted">{t("flow.logAgent.temporary")}</span>}
+          {logLocation.temporary === false && logLocation.directory.trim() && (
+            <button type="button" onClick={() => { void openLogFolder(); }}>{t("flow.logAgent.openFolder")}</button>
+          )}
         </div>
       )}
+      {openError && <p role="alert">{t("flow.logAgent.openFolderError", { error: openError })}</p>}
       {logLocation === null && status === "completed" && output.logDownloadMode === "automatic" && output.logDownloadStorage !== "configured" && (
         <p className="flow-log-agent-reason muted">{t("flow.logAgent.cleaned")}</p>
       )}
@@ -204,7 +244,13 @@ function LogAgentFeedback({ output, logLocation }: Pick<TaskView, "output" | "lo
   );
 }
 
-export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props): JSX.Element {
+export function FlowPage({
+  bridge,
+  taskId,
+  onBack,
+  onConfigureSources,
+  onTicketContextChange,
+}: Props): JSX.Element {
   const { t } = useTranslation();
   const tasks = useMemo(() => taskApi(bridge), [bridge]);
   const app = useMemo(() => appApi(bridge), [bridge]);
@@ -214,8 +260,10 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [source, setSource] = useState("全部");
+  const [showReportPreview, setShowReportPreview] = useState(false);
   const [showExport, setShowExport] = useState(false);
-  const [exportFormat, setExportFormat] = useState<"md" | "html">("md");
+  const [exportFormat, setExportFormat] = useState<ReportExportFormat | null>(null);
+  const exportConfigRequest = useRef(0);
   const [exportName, setExportName] = useState("");
   const [exportResult, setExportResult] = useState("");
   const [exportedReportPath, setExportedReportPath] = useState("");
@@ -224,6 +272,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const takeoverPending = useRef(false);
   /** Highest durable audit_event.id already merged into the record stream. */
   const timelineCursor = useRef(0);
+  const snapshotVersion = useRef(0);
 
   const mergeTimelineRecords = useCallback((items: readonly RecordItem[]): void => {
     if (items.length === 0) return;
@@ -260,17 +309,23 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     [tasks, taskId],
   );
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (strict = false) => {
+    const version = ++snapshotVersion.current;
     try {
       const [v, replay] = await Promise.all([tasks.get(taskId), readTimeline(timelineCursor.current)]);
+      if (version !== snapshotVersion.current) {
+        if (strict) throw new Error(t("flow.delivery.refreshSuperseded"));
+        return;
+      }
       setView(v);
       mergeTimelineRecords(replay.items);
       timelineCursor.current = Math.max(timelineCursor.current, replay.cursor);
       setError("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (version === snapshotVersion.current) setError(err instanceof Error ? err.message : String(err));
+      if (strict) throw err;
     }
-  }, [tasks, taskId, readTimeline, mergeTimelineRecords]);
+  }, [tasks, taskId, readTimeline, mergeTimelineRecords, t]);
 
   /**
    * Subscribe before reading the initial high-watermark. Events that land while either initial
@@ -279,6 +334,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   useEffect(() => {
     let active = true;
     let initialized = false;
+    const version = ++snapshotVersion.current;
     const buffered = new Map<number, RecordItem>();
     const acceptTimeline = (payload: unknown): void => {
       const event = payload as { taskId?: unknown; record?: unknown };
@@ -295,7 +351,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         const [v, initial] = await Promise.all([tasks.get(taskId), readTimeline()]);
         const replay = await readTimeline(initial.cursor);
         if (!active) return;
-        setView(v);
+        if (version === snapshotVersion.current) setView(v);
         mergeTimelineRecords([...initial.items, ...buffered.values(), ...replay.items]);
         timelineCursor.current = Math.max(timelineCursor.current, initial.cursor, replay.cursor);
         initialized = true;
@@ -307,6 +363,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
 
     return () => {
       active = false;
+      snapshotVersion.current++;
       offTimeline();
     };
   }, [bridge, taskId, tasks, readTimeline, mergeTimelineRecords]);
@@ -338,6 +395,36 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     return () => offs.forEach((off) => off());
   }, [bridge, taskId, refresh]);
 
+  // Attached desktop hosts currently proxy RPC but do not relay the owner's events.
+  // Keep push delivery primary; only that explicit transport mode needs snapshot recovery.
+  const repair = view?.output.repairWorkflow;
+  const repairStatus = repair?.status;
+  useEffect(() => {
+    const repairActive = repairStatus === "planning" || repairStatus === "applying";
+    if (!repairActive && (!view?.live || ["DONE", "FAILED"].includes(view.phase) || view.status === "ABORTED")) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const recover = async (): Promise<void> => {
+      if (!active) return;
+      await refresh();
+      if (active) timer = setTimeout(() => void recover(), 2000);
+    };
+    void bridge.invoke("protocol.version", {}).then((result) => {
+      if (active && result.ok && (result.data as { eventMode?: string })?.eventMode === "snapshot") {
+        timer = setTimeout(() => void recover(), 2000);
+      }
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [bridge, refresh, repairStatus, view?.live, view?.phase, view?.status]);
+
+  const ticketKey = view?.taskId === taskId ? view.ticketKey : undefined;
+  useEffect(() => {
+    onTicketContextChange?.({ taskId, ticketKey });
+  }, [onTicketContextChange, taskId, ticketKey]);
+
   if (!view) {
     return (
       <section className="page">
@@ -352,13 +439,23 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   }
 
   const isQueued = view.queueState === "QUEUED";
+  const analysis = view.output.analysisWorkflow;
+  const logAnalysis = analysis?.result ?? view.output.logAnalysisResult;
+  const analysisTerminal = analysis?.status === "completed" || analysis?.status === "blocked" || analysis?.status === "interrupted";
+  const logProgress = view.output.logAnalysisProgress;
+  const repairProgress = view.output.repairProgress;
+  const pending = view.pending && (!analysis || ANALYSIS_GATES.has(view.pending.gate))
+    ? view.pending
+    : null;
   const nodeState = (node: string): NodeState => {
     const idx = STAGES.flatMap((s) => s.nodes).indexOf(node);
     if (view.status === "ABORTED" && idx === view.nodeIndex) return "aborted";
     if (view.phase === "FAILED" && idx === view.nodeIndex) return "failed";
     if (view.status === "PAUSED" && idx === view.nodeIndex) return "paused";
-    if (view.pending && idx === view.nodeIndex) return "waiting";
-    if (idx < view.nodeIndex || view.phase === "DONE") return "done";
+    if (analysis?.status === "interrupted" && idx === view.nodeIndex) return "aborted";
+    if (analysis?.status === "blocked" && idx === view.nodeIndex) return "failed";
+    if (pending && idx === view.nodeIndex) return "waiting";
+    if (idx < view.nodeIndex || (analysis ? analysis.status === "completed" : view.phase === "DONE")) return "done";
     // 队列尚未领取执行槽位时，当前节点不能误标为 running。
     if (isQueued && idx === view.nodeIndex) return "pending";
     if (idx === view.nodeIndex) return "running";
@@ -369,11 +466,11 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
   const flowStatusLabel = view.status === "ABORTED" ? "中止" : isQueued ? t("排队中") : view.phase;
   const flowStatusTone =
     isQueued ? "purple" : view.phase === "FAILED" || view.status === "ABORTED" ? "red" : view.status === "PAUSED" ? "yellow" : "blue";
-  const taskFinished = view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
-  const automation = view.output.automation;
+  const taskFinished = analysisTerminal || view.phase === "DONE" || view.phase === "FAILED" || view.status === "ABORTED";
+  const automation = analysis ? undefined : view.output.automation;
   const policy = automation?.policy;
   const taskRecoveryState = recoveryState(view.output);
-  const toolLoopStatus = toolLoopStatusBadge(view.output);
+  const toolLoopStatus = analysis ? null : toolLoopStatusBadge(view.output);
   const recoveryActionsBlocked = taskRecoveryState !== null;
   const canContinue =
     view.live &&
@@ -402,7 +499,34 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
     }
   };
 
+  const openExport = async (ticketKey: string): Promise<void> => {
+    const request = ++exportConfigRequest.current;
+    setShowExport(true);
+    setExportResult("");
+    setExportedReportPath("");
+    setExportFormat(null);
+    setExportName("");
+
+    const format = await reports.getConfig().then(({ format }) => format, () => DEFAULT_REPORT_EXPORT_FORMAT);
+    if (request !== exportConfigRequest.current) return;
+    setExportFormat(format);
+    setExportName(ticketKey + "-analysis-report." + format);
+  };
+
+  const selectExportFormat = (ticketKey: string, format: ReportExportFormat): void => {
+    // An explicit override wins even if the saved default is still being read.
+    ++exportConfigRequest.current;
+    setExportFormat(format);
+    setExportName(ticketKey + "-analysis-report." + format);
+  };
+
+  const closeExport = (): void => {
+    ++exportConfigRequest.current;
+    setShowExport(false);
+  };
+
   const doExport = async (): Promise<void> => {
+    if (!exportFormat) return;
     try {
       const res = await reports.export({
         taskId,
@@ -413,7 +537,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
       setExportedReportPath(res.path);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-      setShowExport(false);
+      closeExport();
     }
   };
 
@@ -462,13 +586,15 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
         <h2 style={{ margin: 0 }}>
           {view.ticketKey} {t("分析流程")}
         </h2>
-        <StatusBadge text={flowStatusLabel} tone={flowStatusTone} />
+        {(!analysis || isQueued || view.status === "PAUSED" || view.status === "ABORTED") && (
+          <StatusBadge text={flowStatusLabel} tone={flowStatusTone} />
+        )}
         {toolLoopStatus && <StatusBadge text={toolLoopStatus.label} tone={toolLoopStatus.tone} />}
         {view.lastError && view.status !== "ABORTED" && (
           <span className="error-message">{view.lastError}</span>
         )}
         <span className="toolbar-spacer">
-          {view.live && view.status === "RUNNING" && (
+          {view.live && (!analysis || !taskFinished) && view.status === "RUNNING" && (
             <button onClick={() => void runTaskAction(() => tasks.pause(taskId))}>
               ⏸ {t("暂停")}
             </button>
@@ -478,33 +604,97 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               ▶ {t("继续执行")}
             </button>
           )}
-          {view.live && view.status !== "ABORTED" && (
+          {view.live && (!analysis || !taskFinished) && view.status !== "ABORTED" && (
             <button onClick={() => void runTaskAction(() => tasks.abort(taskId))}>
               ⏹ {t("中止")}
             </button>
           )}
-          {view.live &&
+          {!analysis && view.live &&
             !recoveryActionsBlocked &&
             (view.phase === "FAILED" || view.status === "ABORTED") && (
               <button onClick={() => void runTaskAction(() => tasks.retry(taskId))}>
                 {t("重试")}
               </button>
             )}
+          <button onClick={() => setShowReportPreview(true)}>{t("flow.report.view")}</button>
           <button
-            onClick={() => {
-              setShowExport(true);
-              setExportResult("");
-              setExportedReportPath("");
-              setExportName(view.ticketKey + "-analysis-report." + exportFormat);
-            }}
+            onClick={() => void openExport(view.ticketKey)}
           >
             ⤓ 导出报告
           </button>
         </span>
       </div>
       {error && <p className="error-message">{error}</p>}
+      {analysis && (
+        <section className="task-automation" aria-label={t("execution.analysisOnly")}>
+          <div className="task-automation-heading" role="status">
+            <strong>{t("execution.analysisOnly")}</strong>
+            <StatusBadge text={t(`flow.analysis.status.${analysis.status}`)} tone={ANALYSIS_STATUS_TONES[analysis.status]} />
+            {!logProgress && analysis.stage && <span>{t("flow.analysis.stage")}: {analysis.stage}</span>}
+            {pending && !analysisTerminal && <span>{t("execution.gate")}: {pending.gate}</span>}
+          </div>
+          {logProgress && <TaskAiProgressStatus progress={logProgress} />}
+          {analysis.reason && <p>{analysis.reason}</p>}
+          {analysis.result && (
+            <>
+              <StatusBadge text={t(`flow.analysis.result.${analysis.result.mode}`)} tone="gray" />
+              {analysis.result.summary && <p>{analysis.result.summary}</p>}
+              {analysis.result.categories.length > 0 && <p>{t("flow.analysis.categories", { categories: analysis.result.categories.join(", ") })}</p>}
+              <p>{t("flow.analysis.evidence", { count: new Set(analysis.result.evidence.map(file => file.fileName)).size })}</p>
+            </>
+          )}
+        </section>
+      )}
+      {!analysis && logProgress && (
+        <section className="task-automation" aria-label={t("flow.activity.logTitle")}>
+          <strong>{t("flow.activity.logTitle")}</strong>
+          <TaskAiProgressStatus progress={logProgress} />
+        </section>
+      )}
+      {!analysis && repairProgress && (
+        <section className="task-automation" aria-label={t("flow.activity.repairTitle")}>
+          <strong>{t("flow.activity.repairTitle")}</strong>
+          <TaskAiProgressStatus progress={((view.nodeIndex >= 4 && view.nodeIndex <= 8) || repairProgress.stage === "validatePatch") && (view.phase === "FAILED" || view.status === "ABORTED")
+            ? { stage: view.phase === "FAILED" ? "failed" : "interrupted", previousStage: repairProgress.stage }
+            : repairProgress} />
+        </section>
+      )}
+      {logAnalysis && (!analysis || logAnalysis.evidence.some(ref => ref.line !== undefined)) && (
+        <section className="task-automation" aria-label={t("flow.analysis.logFindings")}>
+          <div className="task-automation-heading"><strong>{t("flow.analysis.logFindings")}</strong></div>
+          {!analysis && <p>{logAnalysis.summary}</p>}
+          {logAnalysis.evidence.some(ref => ref.line !== undefined) && (
+            <ul>
+              {logAnalysis.evidence.filter(ref => ref.line !== undefined).map((ref, index) => (
+                <li key={`${ref.id}-${index}`} style={{ overflowWrap: "anywhere" }}>
+                  <code>{ref.fileName}:{ref.line}</code>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+      {view.taskId === taskId && analysis?.status === "completed" && (
+        <RepairWorkflowPanel
+          key={taskId}
+          bridge={bridge}
+          taskId={taskId}
+          workflow={view.output.repairWorkflow}
+          onRefresh={refresh}
+        />
+      )}
+      {view.taskId === taskId && analysis?.status === "completed" && repair?.status === "verified" && repair.plan && (
+        <DeliveryWorkflowPanel
+          key={JSON.stringify([taskId, repair.plan.id])}
+          bridge={bridge}
+          taskId={taskId}
+          planId={repair.plan.id}
+          workflow={view.output.deliveryWorkflow}
+          onRefresh={() => refresh(true)}
+        />
+      )}
       <WorkflowReceipts bridge={bridge} taskId={taskId} />
-      <section className="task-automation" aria-label={t("execution.mode")}>
+      {!analysis && <section className="task-automation" aria-label={t("execution.mode")}>
         <div className="task-automation-heading">
           <strong>{t("execution.mode")}</strong>
           <StatusBadge text={t(automation?.mode === "automatic" ? "execution.automatic" : "execution.manual")} tone={automation?.mode === "automatic" ? "blue" : "gray"} />
@@ -535,8 +725,8 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
             {policy.jira.fixVersions?.length ? <div>{t("execution.fixVersions")}: {policy.jira.fixVersions.join(", ")}</div> : null}
           </> : t("execution.notGranted")}</dd>
         </dl>}
-      </section>
-      <LogAgentFeedback output={view.output} logLocation={view.logLocation} />
+      </section>}
+      <LogAgentFeedback output={view.output} logLocation={view.logLocation} bridge={bridge} />
       {taskRecoveryState === "checking" && (
         <p role="status" className="muted">
           正在核对任务恢复状态，暂不可继续或审批
@@ -550,7 +740,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
 
       {/* 流程管道：4 阶段 16 节点 */}
       <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-        {STAGES.map((stage) => (
+        {(analysis ? STAGES.slice(0, 1) : STAGES).map((stage) => (
           <div
             key={stage.title}
             className="card stage-card"
@@ -595,20 +785,21 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
       </div>
 
       {/* 任务门禁嵌入流程页：不使用遮罩弹窗，节点/记录/证据始终可查看。 */}
-      {view.pending && view.live && !recoveryActionsBlocked && (
+      {pending && view.live && !analysisTerminal && !recoveryActionsBlocked && (
         <FlowConfirmationCard
-          key={view.pending.approvalId}
+          key={pending.approvalId}
           bridge={bridge}
           taskId={taskId}
-          pending={view.pending}
+          pending={pending}
+          analysisOnly={Boolean(analysis)}
           onDone={() => void refresh()}
           onConfigureSources={onConfigureSources}
         />
       )}
-      {view.pending && !view.live && (
+      {pending && !view.live && !analysisTerminal && (
         <div className="card" role="status" style={{ marginBottom: 16 }}>
           <strong>
-            已保存的审批状态：{savedPendingTitle}（{view.pending.gate}）
+            已保存的审批状态：{savedPendingTitle}（{pending.gate}）
           </strong>
           <p className="muted">任务主进程已重启；当前仅展示已保存的流程检查点，不能继续处理。</p>
         </div>
@@ -662,7 +853,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
       </div>
 
       {/* DONE 总结页（主设计 N18：时间线/Agent 消耗/commit/Jira 新状态） */}
-      {view.phase === "DONE" && (
+      {!analysis && view.phase === "DONE" && (
         <div
           className="success-message"
           style={{
@@ -686,6 +877,9 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
       )}
 
       {/* 导出对话框（UI §7.5：格式单选/文件名默认 <JIRA-KEY>/路径） */}
+      {showReportPreview && (
+        <ReportPreviewDialog bridge={bridge} taskId={taskId} onClose={() => setShowReportPreview(false)} />
+      )}
       {showExport && (
         <div
           className="modal-backdrop"
@@ -707,10 +901,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
                   type="radio"
                   name="fmt"
                   checked={exportFormat === "md"}
-                  onChange={() => {
-                    setExportFormat("md");
-                    setExportName(view.ticketKey + "-analysis-report.md");
-                  }}
+                  onChange={() => selectExportFormat(view.ticketKey, "md")}
                 />
                 Markdown
               </label>
@@ -719,10 +910,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
                   type="radio"
                   name="fmt"
                   checked={exportFormat === "html"}
-                  onChange={() => {
-                    setExportFormat("html");
-                    setExportName(view.ticketKey + "-analysis-report.html");
-                  }}
+                  onChange={() => selectExportFormat(view.ticketKey, "html")}
                 />
                 HTML（自包含单文件）
               </label>
@@ -731,6 +919,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               文件名:
               <input
                 value={exportName}
+                disabled={!exportFormat}
                 onChange={(e) => setExportName(e.target.value)}
                 aria-label="导出文件名"
                 style={{ width: "100%" }}
@@ -739,9 +928,10 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
             <p style={{ color: "#888", fontSize: 12 }}>
               默认保存到 ~/.mx-jira-agent/reports/&lt;单号&gt;/（可另存为任意目录）
             </p>
+            {!exportFormat && <p role="status">正在读取默认导出格式…</p>}
             {exportResult && <p className="success-message">{exportResult}</p>}
             <div className="modal-actions">
-              <button onClick={() => setShowExport(false)}>关闭</button>
+              <button onClick={closeExport}>关闭</button>
               {exportedReportPath ? (
                 <>
                   <button
@@ -755,7 +945,7 @@ export function FlowPage({ bridge, taskId, onBack, onConfigureSources }: Props):
               ) : (
                 <button
                   className="primary"
-                  disabled={!exportName.trim()}
+                  disabled={!exportFormat || !exportName.trim()}
                   onClick={() => void doExport()}
                 >
                   导出
@@ -777,31 +967,6 @@ interface DownloadSourceView {
   size?: number;
 }
 
-type LogDownloadPhase = "queued" | "downloading" | "done" | "failed";
-
-interface LogDownloadState {
-  jobId?: string;
-  phase: LogDownloadPhase;
-  percent: number;
-  message: string;
-}
-
-interface TaskProgressEvent {
-  jobId?: unknown;
-  phase?: unknown;
-  percent?: unknown;
-  message?: unknown;
-}
-
-function isHttpUrl(rawUrl: string): boolean {
-  try {
-    const protocol = new URL(rawUrl).protocol;
-    return protocol === "http:" || protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 function filenameFromUrl(rawUrl: string): string {
   try {
     const pathname = new URL(rawUrl).pathname;
@@ -820,72 +985,13 @@ function formatFileSize(bytes: number | undefined): string {
 }
 
 function LogDownloadSources({
-  bridge,
   sources,
   attachmentScanWarning,
 }: {
-  bridge: IpcBridge;
   sources: DownloadSourceView[];
   attachmentScanWarning?: string;
 }): JSX.Element | null {
-  const [downloads, setDownloads] = useState<Record<string, LogDownloadState>>({});
-  const jobSourceKeys = useRef<Record<string, string>>({});
-  const pendingProgress = useRef<Record<string, TaskProgressEvent>>({});
-
-  const sourceKey = (source: DownloadSourceView, index: number): string =>
-    `${source.kind ?? "source"}-${source.attachmentId ?? source.url ?? source.name ?? index}`;
-
-  useEffect(() => {
-    const off = bridge.on("task.progress", (payload) => {
-      const event = payload as TaskProgressEvent;
-      if (typeof event.jobId !== "string") return;
-      const key = jobSourceKeys.current[event.jobId];
-      if (!key) {
-        pendingProgress.current[event.jobId] = event;
-        return;
-      }
-      setDownloads((previous) => ({ ...previous, [key]: progressState(event, previous[key]) }));
-    });
-    return off;
-  }, [bridge]);
-
-  const startDownload = async (source: DownloadSourceView, key: string): Promise<void> => {
-    if (!source.url || !isHttpUrl(source.url)) return;
-    setDownloads((previous) => ({
-      ...previous,
-      [key]: { phase: "queued", percent: 0, message: "等待下载" },
-    }));
-    try {
-      const result = await bridge.invoke("download.start", {
-        url: source.url,
-        filename: source.name?.trim() || filenameFromUrl(source.url),
-      });
-      if (!result.ok) {
-        throw new Error(result.error?.message ?? "下载启动失败");
-      }
-      const jobId = (result.data as { jobId?: unknown } | undefined)?.jobId;
-      if (typeof jobId !== "string" || !jobId) throw new Error("下载任务未返回 jobId");
-      jobSourceKeys.current[jobId] = key;
-      setDownloads((previous) => {
-        const state = previous[key] ?? { phase: "queued", percent: 0, message: "等待下载" };
-        const event = pendingProgress.current[jobId];
-        delete pendingProgress.current[jobId];
-        return {
-          ...previous,
-          [key]: event ? progressState(event, { ...state, jobId }) : { ...state, jobId },
-        };
-      });
-    } catch (err) {
-      setDownloads((previous) => ({
-        ...previous,
-        [key]: {
-          phase: "failed",
-          percent: 0,
-          message: err instanceof Error ? err.message : String(err),
-        },
-      }));
-    }
-  };
+  const { t } = useTranslation();
 
   if (sources.length === 0 && !attachmentScanWarning) return null;
   const sourceLabel = (source: DownloadSourceView): string => {
@@ -897,14 +1003,12 @@ function LogDownloadSources({
     <div aria-label="待下载日志来源" style={{ marginTop: 12 }}>
       <strong>发现的待下载日志来源</strong>
       <p className="muted" style={{ margin: "4px 0" }}>
-        支持直接下载 http(s) 日志来源；压缩包下载完成后解压出 .log、.txt 或 .gz，再回到此流程继续。
+        {t("flow.logAgent.sourcesGuidance")}
       </p>
       {sources.length > 0 && (
         <ul style={{ margin: "6px 0", paddingLeft: 20 }}>
           {sources.map((source, index) => {
-            const key = sourceKey(source, index);
-            const state = downloads[key];
-            const active = state?.phase === "queued" || state?.phase === "downloading";
+            const key = `${source.kind ?? "source"}-${source.attachmentId ?? source.url ?? source.name ?? index}`;
             return (
               <li key={key}>
                 <strong>{sourceLabel(source)}</strong>：{source.name ?? (source.url ? filenameFromUrl(source.url) : "未命名文件")}
@@ -915,39 +1019,7 @@ function LogDownloadSources({
                     <a href={source.url} target="_blank" rel="noreferrer">
                       打开下载链接
                     </a>
-                    {isHttpUrl(source.url) && (
-                      <>
-                        {" · "}
-                        <button
-                          type="button"
-                          disabled={active}
-                          onClick={() => void startDownload(source, key)}
-                        >
-                          {active ? "下载中…" : state?.phase === "done" ? "再次下载" : "下载日志"}
-                        </button>
-                      </>
-                    )}
                   </>
-                )}
-                {state && (
-                  <span style={{ display: "block", marginTop: 4 }}>
-                    {state.phase === "done" ? (
-                      <span className="success-message">下载完成：{state.message}</span>
-                    ) : state.phase === "failed" ? (
-                      <span className="error-message">下载失败：{state.message}</span>
-                    ) : (
-                      <span>
-                        {state.phase === "queued" ? "等待下载" : `下载中 ${state.percent}%`}
-                        {state.phase === "downloading" && state.message ? ` · ${state.message}` : ""}
-                        <progress
-                          aria-label={`下载进度：${source.name ?? filenameFromUrl(source.url ?? "")}`}
-                          max={100}
-                          value={state.percent}
-                          style={{ display: "block", width: 220, marginTop: 3 }}
-                        />
-                      </span>
-                    )}
-                  </span>
                 )}
               </li>
             );
@@ -959,22 +1031,6 @@ function LogDownloadSources({
   );
 }
 
-function progressState(event: TaskProgressEvent, current: LogDownloadState | undefined): LogDownloadState {
-  const previous = current ?? { phase: "queued" as const, percent: 0, message: "等待下载" };
-  const phase = event.phase === "done" || event.phase === "failed" || event.phase === "downloading"
-    ? event.phase
-    : previous.phase;
-  const percent = typeof event.percent === "number" && Number.isFinite(event.percent)
-    ? Math.min(100, Math.max(0, event.percent))
-    : previous.percent;
-  return {
-    jobId: previous.jobId,
-    phase,
-    percent,
-    message: typeof event.message === "string" ? event.message : previous.message,
-  };
-}
-
 function formatByteCount(bytes: number | undefined): string {
   if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return "大小未知";
   return `${(bytes / 1024 ** 2).toFixed(1)} MiB（${bytes.toLocaleString()} bytes）`;
@@ -984,6 +1040,7 @@ function FlowConfirmationCard(props: {
   bridge: IpcBridge;
   taskId: string;
   pending: NonNullable<TaskView["pending"]>;
+  analysisOnly: boolean;
   onDone: () => void;
   onConfigureSources?: () => void;
 }): JSX.Element {
@@ -996,6 +1053,7 @@ function FlowConfirmationCard(props: {
     prefill?: { targetStatus?: string; resolution?: string; comment?: string };
     reason?: string;
     downloadDir?: string;
+    existingLogs?: { entryCount: number };
     agentDownloaded?: boolean;
     agentRetry?: boolean;
     plan?: string;
@@ -1023,6 +1081,9 @@ function FlowConfirmationCard(props: {
     [k: string]: unknown;
   };
   const agentDownloaded = p.agentDownloaded === true;
+  const existingLogCount = p.existingLogs?.entryCount;
+  const hasExistingLogs = props.pending.gate === "LOG_DOWNLOAD_DECISION"
+    && typeof existingLogCount === "number" && existingLogCount > 0;
   // 走单 skill 预填（主设计 §13.2：G4 弹窗默认值由走单 skill 提供，人工可修改本次参数）。
   const prefillTransitionId =
     p.transitions?.find((t) => t.name === p.prefill?.targetStatus)?.id ?? "";
@@ -1107,7 +1168,7 @@ function FlowConfirmationCard(props: {
     >
       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "baseline" }}>
         <h3 style={{ margin: 0 }}>
-          {p.title ?? props.pending.gate}（{props.pending.gate}）
+          {hasExistingLogs ? t("flow.logDownload.existingTitle") : (p.title ?? props.pending.gate)}（{props.pending.gate}）
         </h3>
         <span className="gate-hint">等待人工处理</span>
       </div>
@@ -1144,7 +1205,9 @@ function FlowConfirmationCard(props: {
           </div>
         ) : props.pending.gate === "LOG_DOWNLOAD_DECISION" ? (
           <div>
-            <p>{p.reason ?? "请确认当前问题是否需要下载并分析日志。"}</p>
+            <p>{hasExistingLogs
+              ? t("flow.logDownload.existingGuidance")
+              : (p.reason ?? "请确认当前问题是否需要下载并分析日志。")}</p>
             {p.attachmentAdmission && (
               <div aria-label="自动下载附件清单">
                 <p>
@@ -1164,7 +1227,6 @@ function FlowConfirmationCard(props: {
               </div>
             )}
             <LogDownloadSources
-              bridge={props.bridge}
               sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
               attachmentScanWarning={p.attachmentScanWarning}
             />
@@ -1188,7 +1250,6 @@ function FlowConfirmationCard(props: {
               </>
             )}
             <LogDownloadSources
-              bridge={props.bridge}
               sources={Array.isArray(p.downloadSources) ? p.downloadSources : []}
               attachmentScanWarning={p.attachmentScanWarning}
             />
@@ -1392,17 +1453,17 @@ function FlowConfirmationCard(props: {
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void decide("approve", { mode: "download" })}
+                onClick={() => void decide("approve", { mode: hasExistingLogs ? "redownload" : "download" })}
               >
-                下载日志并分析
+                {hasExistingLogs ? t("flow.logDownload.redownload") : "下载日志并分析"}
               </button>
               <button
                 type="button"
                 className="primary"
                 disabled={busy}
-                onClick={() => void decide("approve", { mode: "skip" })}
+                onClick={() => void decide("approve", { mode: hasExistingLogs ? "reuse" : "skip" })}
               >
-                已处理，继续下一步
+                {hasExistingLogs ? t("flow.logDownload.reuse") : props.analysisOnly ? t("flow.analysis.skipDownload") : "已处理，继续下一步"}
               </button>
             </>
           ) : props.pending.gate === "LOG_DOWNLOAD_CONFIRMATION" ? (
@@ -1420,7 +1481,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "skip" })}
               >
-                不需要日志，直接源码定位
+                {props.analysisOnly ? t("flow.analysis.skipDownload") : "不需要日志，直接源码定位"}
               </button>
             </>
           ) : props.pending.gate === "LOG_DOWNLOAD" ? (
@@ -1447,7 +1508,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "skip" })}
               >
-                不需要日志，直接源码定位
+                {props.analysisOnly ? t("flow.analysis.skipDownload") : "不需要日志，直接源码定位"}
               </button>
             </>
           ) : props.pending.gate === "LOG_ANALYSIS" ? (
@@ -1465,7 +1526,7 @@ function FlowConfirmationCard(props: {
                 disabled={busy}
                 onClick={() => void decide("approve", { mode: "skip" })}
               >
-                不分析日志，直接源码定位
+                {props.analysisOnly ? t("flow.analysis.skipAnalysis") : "不分析日志，直接源码定位"}
               </button>
             </>
           ) : props.pending.gate === "ROUTE_CONFIRM" ? (

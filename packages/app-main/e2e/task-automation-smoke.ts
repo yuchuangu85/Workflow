@@ -1,4 +1,5 @@
 /// <reference lib="dom" />
+import { mainMenu, openMainNavigation } from "./main-navigation";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -248,7 +249,7 @@ async function run(): Promise<void> {
     assert.equal(page.url(), pathToFileURL(rendererEntry).href);
     await page.evaluate(() => localStorage.setItem("mx.language", "en"));
     await page.reload();
-    await page.getByRole("navigation").waitFor();
+    await mainMenu(page).waitFor();
     assert.deepEqual(await ipc(page, "protocol.version", {}), { transport: "electron", version: "v1" });
     const repos = await ipc<Array<{ id: string; path: string }>>(page, "repo.list", {});
     assert.equal(repos.length, 1);
@@ -356,7 +357,7 @@ async function run(): Promise<void> {
     assert.equal(task.output.automation?.state, "failed");
     assert.deepEqual(task.output.automation?.policy, execution);
     assert.equal(task.output._automationAuthorization, undefined, "private authority leaked over IPC");
-    await page.getByRole("navigation").locator("button").filter({ hasText: text("nav.tasks") }).click();
+    await (await openMainNavigation(page)).getByRole("button", { name: text("nav.tasks"), exact: true }).click();
     await page.locator("tr").filter({ hasText: ticketKey }).getByRole("button", { name: /^View$/i }).click();
     await page.getByRole("heading", { name: new RegExp(ticketKey) }).waitFor();
     const mode = page.getByRole("region", { name: text("execution.mode"), exact: true });

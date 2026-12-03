@@ -62,6 +62,13 @@ export function parseTaskExecution(value: unknown): TaskExecutionOptions {
     if (Object.keys(input).some((key) => key !== "mode")) invalid("人工模式不能携带自动授权");
     return { mode: "manual" };
   }
+  if (input.mode === "analysis-only") {
+    if (Object.keys(input).some((key) => key !== "mode" && key !== "commandId")) invalid("只读分析不能携带授权或写入配置");
+    if (input.commandId !== undefined && (typeof input.commandId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.commandId))) {
+      invalid("只读分析命令标识无效");
+    }
+    return { mode: "analysis-only", ...(typeof input.commandId === "string" ? { commandId: input.commandId } : {}) };
+  }
   if (input.mode !== "automatic") invalid("无效的任务执行模式");
   const repositoryId = text(input.repositoryId, "源码仓库", 200);
   const branch = text(input.branch, "修复分支", 200);
@@ -124,7 +131,7 @@ export async function captureTaskAutomation(
   now = Date.now(),
 ): Promise<TaskAutomationAuthorization | undefined> {
   const policy = parseTaskExecution(value);
-  if (policy.mode === "manual") return undefined;
+  if (policy.mode !== "automatic") return undefined;
   const repository = repositories.find((item) => item.id === policy.repositoryId);
   if (!repository) invalid("自动执行授权的源码仓库不可用");
   let sourcePath: string;

@@ -25,6 +25,7 @@ interface Props {
   /** 开始分析后跳转流程页。 */
   onStartTask: (taskId: string) => void;
   memoryDegraded?: boolean;
+  active?: boolean;
 }
 
 type GroupKey = "all" | "human" | "active" | "done" | "failed";
@@ -88,7 +89,7 @@ function mergePulledRows(current: SearchResult[], issues: PullResult["issues"]):
   return [...byKey.values()];
 }
 
-export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = false }: Props): JSX.Element {
+export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = false, active = true }: Props): JSX.Element {
   const { t } = useTranslation();
   const tickets = useMemo(() => ticketApi(bridge), [bridge]);
   const tasks = useMemo(() => taskApi(bridge), [bridge]);
@@ -126,12 +127,12 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
   // 开始分析：创建任务后跳流程页。失败必须显式报错——原来 .then 没有 .catch，
   // 未配置 Jira 之类的 reject 会被静默吞掉，界面表现就是"点了没反应"。
   const startTask = useCallback(
-    async (key: string): Promise<void> => {
+    async (key: string, analysisOnly = false): Promise<void> => {
       setStarting(key);
       setError("");
       setNotice("");
       try {
-        const { taskId } = await tasks.create(key);
+        const { taskId } = await tasks.create(key, analysisOnly ? { mode: "analysis-only" } : undefined);
         onStartTask(taskId);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -294,19 +295,30 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
   }, [selected, tasks, t]);
 
   useEffect(() => {
-    let active = true;
-    void bridge.invoke("jiraMcp.getConfig", {}).then((result) => {
-      if (!active) return;
-      if (result.ok) {
-        setJiraMcpConfigured(Boolean((result.data as { configured?: boolean }).configured));
-      } else {
-        setJiraMcpConfigured(false);
+    if (!active) return;
+    let disposed = false;
+    let revision = 0;
+    const refresh = async (): Promise<void> => {
+      const current = ++revision;
+      try {
+        const result = await bridge.invoke("jiraMcp.getConfig", {});
+        if (disposed || current !== revision) return;
+        setJiraMcpConfigured(
+          result.ok && Boolean((result.data as { configured?: boolean }).configured),
+        );
+      } catch {
+        if (!disposed && current === revision) setJiraMcpConfigured(false);
       }
-    });
-    return () => {
-      active = false;
     };
-  }, [bridge]);
+    // The list stays mounted while MCP settings are edited; re-read on return without
+    // discarding its rows, query or selection. Connection changes also invalidate the gate.
+    const unsubscribe = bridge.on("mcp.status_changed", () => void refresh());
+    void refresh();
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [bridge, active]);
 
   // 增量拉取：按当前条件循环分页直到 finished（UI §5.2），进度经 ticket.pulled 事件。
   const startPull = useCallback(async () => {
@@ -696,6 +708,9 @@ export function TicketListPage({ bridge, onOpen, onStartTask, memoryDegraded = f
                   onClick={() => void startTask(r.key)}
                 >
                   {starting === r.key ? t("启动中…") : t("开始")}
+                </button>
+                <button disabled={starting === r.key} onClick={() => void startTask(r.key, true)}>
+                  {t("execution.analysisOnly")}
                 </button>
                 <button disabled={starting === r.key} onClick={() => setAutomaticKey(r.key)}>
                   {t("execution.automaticAction")}

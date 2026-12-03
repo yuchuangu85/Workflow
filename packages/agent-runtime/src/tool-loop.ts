@@ -322,6 +322,14 @@ function normalizeLimit(value: number | undefined, fallback: number): number {
   return Math.max(1, Math.floor(value));
 }
 
+/** Shared effective limits for execution and host-visible budget guidance. */
+export function resolveToolLoopLimits(options: Pick<ToolLoopRunOptions, "maxTurns" | "maxCallsPerTool">) {
+  return {
+    maxTurns: normalizeLimit(options.maxTurns, DEFAULT_MAX_TURNS),
+    maxCallsPerTool: normalizeLimit(options.maxCallsPerTool, DEFAULT_MAX_CALLS_PER_TOOL),
+  };
+}
+
 function validTurn(turn: AgentTurn): string | undefined {
   if (!turn || typeof turn !== "object") return "Provider 未返回 Agent Turn";
   if (typeof turn.assistantText !== "string") return "Agent Turn 缺少 assistantText";
@@ -618,8 +626,7 @@ export function interruptedToolCallEvents(
 }
 
 export async function runToolLoop(options: ToolLoopRunOptions): Promise<ToolLoopRunResult> {
-  const maxTurns = normalizeLimit(options.maxTurns, DEFAULT_MAX_TURNS);
-  const maxCallsPerTool = normalizeLimit(options.maxCallsPerTool, DEFAULT_MAX_CALLS_PER_TOOL);
+  const { maxTurns, maxCallsPerTool } = resolveToolLoopLimits(options);
   const context: ToolLoopExecutionContext = {
     runId: options.runId,
     ...(options.taskId ? { taskId: options.taskId } : {}),

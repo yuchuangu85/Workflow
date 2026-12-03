@@ -184,6 +184,10 @@
             "root": {
               "type": "string",
               "default": "~/.mx-jira-agent/reports"
+            },
+            "format": {
+              "type": "string",
+              "enum": ["md", "html"]
             }
           }
         },
@@ -388,7 +392,7 @@
             "properties": {
               "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
               "kind": { "enum": ["api", "cli"] },
-              "protocol": { "enum": ["openai-compatible", "anthropic"] },
+              "protocol": { "enum": ["openai-compatible", "openai-responses", "anthropic"] },
               "sdkVersion": { "type": "string" },
               "cliVersion": { "type": "string" },
               "cliInputFormat": { "enum": ["text", "messages-json"] },
@@ -412,7 +416,7 @@
                 "then": {
                   "properties": { "apiKey": {} },
                   "required": ["apiKey"],
-                  "anyOf": [{ "properties": { "baseUrl": {} }, "required": ["baseUrl"] }, { "properties": { "protocol": { "const": "anthropic" } }, "required": ["protocol"] }]
+                  "anyOf": [{ "properties": { "baseUrl": {} }, "required": ["baseUrl"] }, { "properties": { "protocol": { "enum": ["anthropic", "openai-responses"] } }, "required": ["protocol"] }]
                 }
               },
               {

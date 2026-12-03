@@ -302,6 +302,7 @@ describe("LlmClient Tool Call protocol", () => {
           kind: "api",
           protocol: "openai-compatible",
           baseUrl: base + "/slow/openai/v1",
+          timeoutMs: 25,
         },
         { id: "working", kind: "api", protocol: "openai-compatible", baseUrl: base + "/openai/v1" },
       ],
@@ -311,7 +312,6 @@ describe("LlmClient Tool Call protocol", () => {
     const fallback = await timed.nextToolTurn(initialMessages(), tools, {
       runId: "run-timeout",
       turn: 1,
-      timeoutMs: 10,
       retries: 0,
     });
     expect(fallback).toMatchObject({ providerId: "working", fallbackUsed: ["slow"] });

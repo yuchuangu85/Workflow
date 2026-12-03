@@ -190,6 +190,9 @@ export class CodexSdkRuntime implements AgentRuntimeProvider {
   }
 
   async execute(input: AgentRuntimeInput): Promise<AgentRuntimeResult> {
+    if (input.approvedLogFiles !== undefined) {
+      throw new Error("E_CODEX_SCOPED_LOG_READ_UNSUPPORTED");
+    }
     input = prepareRuntimeInput(this, input);
     const existing = this.activeRuns.get(input.runId);
     if (existing) throw new Error("E_AGENT_RUNTIME_DUPLICATE_RUN");

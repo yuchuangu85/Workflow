@@ -263,7 +263,7 @@ export function claimApplicationHost(
                 let data: unknown;
                 socket.setTimeout(0);
                 if (request.method === "status") data = status();
-                else if (request.method === "list") data = registry.list(effective);
+                else if (request.method === "list") data = registry.list(effective, actor);
                 else if (request.method === "stop") {
                   if (actor !== "cli" || kind !== "headless" || !onStop)
                     throw new TypedError(

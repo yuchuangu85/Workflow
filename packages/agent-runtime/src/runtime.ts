@@ -152,6 +152,12 @@ export interface AgentRuntimeInput {
   threadId?: string;
   sandboxMode?: AgentRuntimeSandboxMode;
   workingDirectory?: string;
+  /** Host-only exact file grants for the Claude log-analysis lane. Never accepts renderer/model input. */
+  approvedLogFiles?: readonly string[];
+  /** Verified native Read pages for the host's evidence pipeline. Never persisted as runtime events. */
+  onLogReadPage?: (page: { file: string; startLine: number; lines: readonly string[] }) => void;
+  /** The task may contain private evidence. Start a fresh session without a transcript or resume binding. */
+  privateSession?: boolean;
   outputSchema?: unknown;
   workflowGateway?: WorkflowToolGateway;
   /** Host-frozen, non-secret Provider/Profile identity for execute and resume. */
@@ -165,6 +171,8 @@ export interface AgentRuntimeResult {
   runId: string;
   threadId?: string;
   finalResponse: string;
+  /** Successful native reads; no tool body or transcript. */
+  readLogFiles?: readonly string[];
   usage?: AgentRuntimeUsage;
   metadata?: AgentRuntimeMetadata;
   errorCode?: string;

@@ -3,6 +3,78 @@ import type { LlmClient } from "@jira/llm-client";
 import type { Agent, AgentContext, AgentExecutionOptions, AgentResult, Analyzer } from "./types";
 import { validateResult, validateResultShape } from "./validate";
 
+/**
+ * Host-owned structured-output schema for runtime Agents. Keep this in sync with
+ * validateResultShape: the provider must be constrained before its response reaches
+ * the strict parser, while runtime provenance remains host-injected.
+ */
+export const AGENT_RESULT_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["agentId", "hypotheses", "suspects", "confidence", "evidenceRefs"],
+  properties: {
+    agentId: { type: "string", minLength: 1 },
+    hypotheses: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "statement", "confidence", "evidenceRefs", "excluded"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+          statement: { type: "string", minLength: 1 },
+          confidence: { type: "number", minimum: 0, maximum: 1 },
+          evidenceRefs: { type: "array", items: { type: "string", minLength: 1 } },
+          excluded: { type: "boolean" },
+        },
+      },
+    },
+    suspects: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["repoId", "file", "line", "hitBy", "score", "evidence"],
+        properties: {
+          repoId: { type: "string", minLength: 1 },
+          file: { type: "string", minLength: 1 },
+          line: { type: "integer", minimum: 1 },
+          symbol: { type: "string" },
+          hitBy: { type: "string", enum: ["symbol", "semantic", "blame"] },
+          score: { type: "number", minimum: 0, maximum: 1 },
+          evidence: { type: "string", minLength: 1 },
+        },
+      },
+    },
+    planDraft: {
+      type: "object",
+      additionalProperties: false,
+      required: ["strategy", "summary", "rootCause", "files", "risk", "testPlan"],
+      properties: {
+        strategy: { type: "string", minLength: 1 },
+        summary: { type: "string", minLength: 1 },
+        rootCause: { type: "string", minLength: 1 },
+        files: { type: "array", items: { type: "string", minLength: 1 } },
+        risk: { type: "string", minLength: 1 },
+        testPlan: { type: "string", minLength: 1 },
+        patch: { type: "string" },
+      },
+    },
+    handoffRequest: {
+      type: "object",
+      additionalProperties: false,
+      required: ["toAgentId", "reason", "payload"],
+      properties: {
+        toAgentId: { type: "string", minLength: 1 },
+        reason: { type: "string", minLength: 1 },
+        payload: {},
+      },
+    },
+    confidence: { type: "number", minimum: 0, maximum: 1 },
+    evidenceRefs: { type: "array", items: { type: "string", minLength: 1 } },
+  },
+} as const;
+
 const OUTPUT_CONTRACT = `输出契约（严格 JSON，不得增加顶层字段）：
 {"agentId":"<id>","hypotheses":[{"id":"H1","statement":"根因假设","confidence":0.9,"evidenceRefs":["summary"],"excluded":false}],"suspects":[{"repoId":"","file":"","line":1,"symbol":"","hitBy":"symbol","score":0.9,"evidence":""}],"planDraft":{"strategy":"A","summary":"","rootCause":"","files":[],"risk":"","testPlan":"","patch":"<unified diff>"},"confidence":0.9,"evidenceRefs":["summary"]}
 分析或 handoff 可以返回空 suspects 并省略 planDraft；repair 输出由更严格边界校验。所有数组字段仍必须显式提供。

@@ -26,6 +26,34 @@ describe("工单中心 Jira MCP 必填门禁", () => {
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "批量导入" }).disabled).toBe(true);
   });
 
+  it("MCP 状态变化时重读 Jira 配置，移除服务器后重新阻断远程查询", async () => {
+    let configured = true;
+    let statusChanged: (() => void) | undefined;
+    const unsubscribe = vi.fn();
+    const bridge: IpcBridge = {
+      invoke: vi.fn(async (channel: string) => {
+        if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured } };
+        return { ok: true, data: [] };
+      }),
+      on: (topic, listener) => {
+        if (topic === "mcp.status_changed") {
+          statusChanged = () => listener({});
+          return unsubscribe;
+        }
+        return () => undefined;
+      },
+    };
+    const { unmount } = render(<TicketListPage bridge={bridge} onOpen={vi.fn()} onStartTask={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("自然语言查询"), { target: { value: "登录问题" } });
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "MCP 自然语言查询" }).disabled).toBe(false));
+    configured = false;
+    await act(async () => statusChanged?.());
+    expect(await screen.findByText("需要配置 Jira MCP")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "MCP 自然语言查询" }).disabled).toBe(true);
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
   it("批量导入把勾选工单送到主进程并回显导入结果", async () => {
     const invoke = vi.fn(async (channel: string) => {
       if (channel === "jiraMcp.getConfig") return { ok: true, data: { configured: true } };
@@ -636,6 +664,7 @@ describe("工单列表开始分析", () => {
   async function queryThenClickStart(
     createResult: BridgeInvokeResult,
     onStartTask = vi.fn(),
+    action = "开始",
   ): Promise<IpcBridge["invoke"]> {
     const invoke = vi.fn(async (channel: string): Promise<BridgeInvokeResult> => {
       if (channel === "task.create") return createResult;
@@ -654,7 +683,7 @@ describe("工单列表开始分析", () => {
     });
     await waitFor(() => expect(queryButton.disabled).toBe(false));
     fireEvent.click(queryButton);
-    fireEvent.click(await screen.findByRole("button", { name: "开始" }));
+    fireEvent.click(await screen.findByRole("button", { name: action }));
     return invoke;
   }
 
@@ -664,6 +693,19 @@ describe("工单列表开始分析", () => {
 
     await waitFor(() => expect(onStartTask).toHaveBeenCalledWith("task-1"));
     expect(invoke).toHaveBeenCalledWith("task.create", { key: "LAUNCHER-22976" });
+  });
+
+  it("只读入口显式创建分析任务，并使用新任务 ID 导航", async () => {
+    const onStartTask = vi.fn();
+    const invoke = await queryThenClickStart(
+      { ok: true, data: { taskId: "analysis-task" } }, onStartTask, "Jira Agent 分析（只读）",
+    );
+
+    await waitFor(() => expect(onStartTask).toHaveBeenCalledWith("analysis-task"));
+    expect(invoke).toHaveBeenCalledWith("task.create", {
+      key: "LAUNCHER-22976", execution: { mode: "analysis-only", commandId: expect.any(String) },
+    });
+    expect(invoke).not.toHaveBeenCalledWith("fix.start", expect.anything());
   });
 
   it("启动中禁用按钮，避免重复建任务", async () => {

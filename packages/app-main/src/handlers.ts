@@ -75,7 +75,15 @@ import type {
   McpServerConfig,
   TestConnectionResult,
 } from "@jira/mcp-client";
-import { filterFingerprint, toIpcError, TOPICS, TypedError, type FixWritePlan, type AgentInteraction } from "@jira/shared-ipc";
+import {
+  filterFingerprint,
+  toIpcError,
+  TOPICS,
+  TypedError,
+  type FixWritePlan,
+  type AgentInteraction,
+} from "@jira/shared-ipc";
+import { DEFAULT_REPORT_EXPORT_FORMAT, type ReportExportConfig, type ReportExportFormat } from "@jira/shared-ipc";
 import type {
   CaseLibraryMetrics,
   DataLifecycleManualCleanupConfirmRequest,
@@ -177,13 +185,25 @@ import { AgentRunService, type AgentAdapter } from "./agent-run-service";
 import { registerAgentRunHandlers } from "./agent-run-ipc";
 import { createJiraFixEvidenceLoader } from "./jira-fix-evidence";
 import { JiraFixConversationService } from "./jira-fix-conversation-service";
-import { createJiraFixConversationAnswer, type ConversationModelApproval } from "./jira-fix-conversation-answer";
-import { registerConversationHandlers, registerJiraFixHandlers, registerJiraFixWriteHandlers } from "./jira-fix-ipc";
+import {
+  createJiraFixConversationAnswer,
+  type ConversationModelApproval,
+} from "./jira-fix-conversation-answer";
+import {
+  registerConversationHandlers,
+  registerJiraFixHandlers,
+  registerJiraFixWriteHandlers,
+} from "./jira-fix-ipc";
 import { loadWritePolicy, type BoundPolicy } from "./jira-fix-write-policy";
 import { createJiraFixWriteRuntime } from "./jira-fix-write-runtime";
 import { JiraFixWriteService } from "./jira-fix-write-service";
+import { TaskJiraDelivery, type TaskDeliveryApproval } from "./task-jira-delivery";
+import { createTaskReleaseRuntime } from "./task-release";
+import { createTaskDeliveryAdapters, loadTaskDeliveryPolicy } from "./task-delivery-adapters";
 import { createJiraFixLocalModel } from "./jira-fix-model";
 import { activeJiraFixProfile, createJiraFixAdapter, JiraFixService } from "./jira-fix-service";
+import { createDelegatedLogAnalysis, logAnalysisRuntime, selectLogAnalysisProfile } from "./task-jira-analysis";
+import { TaskJiraRepair, type TaskRepairApproval, type TaskRepairView } from "./task-jira-repair";
 import { createLegacyAgentPort } from "./legacy-agent-port";
 import { projectTaskEffectReceipts } from "./legacy-effect-receipts";
 import { createProductionAgentAdapters } from "./production-agent-adapters";
@@ -195,17 +215,55 @@ import {
   LocalFirstSkillCatalogProvider,
   LocalSkillRootProvider,
 } from "./agent-skill-catalog";
-import { createConfiguredAgentToolLoopFromFile } from "./configured-agent-tool-loop";
-import { JiraLogDownloader } from "./jira-log-downloader";
+import {
+  createConfiguredAgentToolLoop,
+  createConfiguredAgentToolLoopFromFile,
+  type ConfiguredAgentNativeTools,
+} from "./configured-agent-tool-loop";
+import { AiSettingsService, registerAiSettingsHandlers } from "./ai-settings";
+import { TicketChatService, registerTicketChatHandlers } from "./ticket-chat";
+import { JiraDownloadSkill } from "./jira-download-skill";
 import { AppMainWorkflowGatewayRuntime } from "./workflow-gateway-runtime";
 import { ensureBuiltinApplicationSkills } from "./builtin-application-skills";
 import { createApplicationSkillServices } from "./application-skill-services";
 import { ApplicationSkillImporter } from "./application-skill-import";
-import { ApplicationSkillExecutionService, registerApplicationSkillExecutionHandlers } from "./application-skill-execution";
-import { applicationSkillProviderStore, createApplicationSkillSdkProvider, saveApplicationSkillProvider } from "./application-skill-provider";
+import {
+  ApplicationSkillExecutionService,
+  registerApplicationSkillExecutionHandlers,
+} from "./application-skill-execution";
+import {
+  applicationSkillProviderStore,
+  createApplicationSkillSdkProvider,
+  saveApplicationSkillProvider,
+} from "./application-skill-provider";
 import { ExecValidationRunner, GitRepairWorkspace } from "./repair-runtime";
-import type { AgentExecutionService } from "./agent-service";
+import type { AgentExecutionService, AgentToolLoopOptions } from "./agent-service";
 import type { RepairWorkspace, ValidationCommand, ValidationRunner } from "./repair-runtime";
+
+export interface SelectedAgentToolLoopResolution {
+  currentSelectedId(): string | null;
+  ownsProfile(id: unknown): id is string;
+  create(profileId: string, configHash?: string): AgentToolLoopOptions | undefined;
+}
+
+/**
+ * Resolve the host-owned Agent Tool Loop without weakening profile authority.
+ * A persisted task snapshot wins; only a missing snapshot may consult the
+ * current selected AI connection. Non-Workflow profiles retain the legacy
+ * configured loop (if any) instead of borrowing their credentials.
+ */
+export function resolveSelectedAgentToolLoop(
+  profile: { profileId: string; configHash?: string } | undefined,
+  configuredToolLoop: AgentToolLoopOptions | undefined,
+  resolution: SelectedAgentToolLoopResolution,
+): AgentToolLoopOptions | undefined {
+  if (profile && !resolution.ownsProfile(profile.profileId)) return configuredToolLoop;
+  const profileId = profile?.profileId ?? resolution.currentSelectedId();
+  if (!profileId) return configuredToolLoop;
+  const loop = resolution.create(profileId, profile?.configHash);
+  if (!loop) throw new TypedError("E_AUTH", "无法加载任务选定的 AI 连接");
+  return loop;
+}
 
 export interface CaseLibraryHandlersDeps {
   cases: Pick<CaseDao, "metrics">;
@@ -652,7 +710,12 @@ export interface TicketHandlersDeps {
   /** 事件推送（ticket.pulled / task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
   /** Host-owned sanitized direct attachment target audit. */
-  onEgress?: (event: { type: "download.egress"; target: string; method: "GET"; path: string }) => void;
+  onEgress?: (event: {
+    type: "download.egress";
+    target: string;
+    method: "GET";
+    path: string;
+  }) => void;
 }
 
 /** aria2 下载器最小契约（供 handler 依赖注入与单测替身）。 */
@@ -684,7 +747,12 @@ export interface DownloadHandlersDeps {
   /** 进度事件推送（task.progress）。 */
   onEvent?: (topic: string, payload: unknown) => void;
   /** Host-owned sanitized direct-download target audit. */
-  onEgress?: (event: { type: "download.egress"; target: string; method: "GET"; path: string }) => void;
+  onEgress?: (event: {
+    type: "download.egress";
+    target: string;
+    method: "GET";
+    path: string;
+  }) => void;
 }
 
 /** URL 文件名推断：取路径末段并做 basename 防穿越；空则回退到时间戳名。 */
@@ -792,10 +860,7 @@ export function createDownloadHandlers(deps: DownloadHandlersDeps) {
               await resp.body.cancel().catch(() => undefined);
               throw new TypedError("E_PAYLOAD_TOO_LARGE", "下载超过 2 GiB 大小上限");
             }
-            const temporary = path.join(
-              root,
-              `.download-${process.pid}-${randomUUID()}.part`,
-            );
+            const temporary = path.join(root, `.download-${process.pid}-${randomUUID()}.part`);
             const writer = fs.createWriteStream(temporary, { flags: "wx", mode: 0o600 });
             const reader = resp.body.getReader();
             const throttle = createTransferThrottle({ maxBytesPerSecond });
@@ -1182,8 +1247,12 @@ export function createTicketHandlers(deps: TicketHandlersDeps) {
       if (!payload || typeof payload !== "object" || Array.isArray(payload))
         throw new TypedError("E_VALIDATION", "Jira 回执查询载荷必须是对象");
       const p = payload as Record<string, unknown>;
-      if (Object.keys(p).some(key => key !== "idempotencyKey") || typeof p.idempotencyKey !== "string" ||
-          !p.idempotencyKey.trim() || p.idempotencyKey.length > 1024)
+      if (
+        Object.keys(p).some((key) => key !== "idempotencyKey") ||
+        typeof p.idempotencyKey !== "string" ||
+        !p.idempotencyKey.trim() ||
+        p.idempotencyKey.length > 1024
+      )
         throw new TypedError("E_VALIDATION", "Jira 回执查询只接受有效 idempotencyKey");
       return requireWorkflow().operationReceipt(p.idempotencyKey);
     },
@@ -1683,6 +1752,10 @@ function auditRecordText(row: AuditRow): string {
     if (typeof payload.node === "string") {
       if (row.action === "node.started") return `${payload.node} 开始`;
       if (row.action === "node.finished") return `${payload.node} 完成`;
+      if (row.action === "jira.analysis.progress") {
+        const analysis = payload as { stage?: string; status?: string };
+        return `Jira Agent ${analysis.stage ?? analysis.status ?? "analysis"}`;
+      }
       return payload.node;
     }
     if (typeof payload.gate === "string") return `${row.action}：${payload.gate}`;
@@ -1749,6 +1822,8 @@ function publicTaskOutput(output: Record<string, unknown>): Record<string, unkno
   delete publicOutput._logArtifactDirectory;
   delete publicOutput._logArtifact;
   delete publicOutput._savedLogArtifact;
+  delete publicOutput._logFolderDigest;
+  delete publicOutput._jiraRepair;
   delete publicOutput._automationAuthorization;
   // Shared output contains stable artifact names only. Desktop locations use a separate trusted
   // projection, including checkpoints from older versions that stored absolute log filenames.
@@ -1764,6 +1839,9 @@ function publicPendingPayload(payload: unknown): unknown {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
   const safe = { ...(payload as Record<string, unknown>) };
   delete safe.downloadDir;
+  if (safe.existingLogs && typeof safe.existingLogs === "object") {
+    safe.existingLogs = { entryCount: (safe.existingLogs as { entryCount?: unknown }).entryCount };
+  }
   return safe;
 }
 
@@ -1891,13 +1969,9 @@ export function readConfiguredSourceRepositories(configFile: string): SourceRepo
 /** 设置页的本地源码路径配置。复用 AppConfig.repositories，不把业务源码混入 workspace.root。 */
 export function createRepoHandlers(deps: {
   configFile: string;
-  selectDirectory?: () => Promise<string | null>;
   sourceIndex?: Pick<SourceIndexHandlers, "list">;
 }) {
   return {
-    async selectDirectory(): Promise<string | null> {
-      return deps.selectDirectory ? await deps.selectDirectory() : null;
-    },
     list() {
       return deps.sourceIndex?.list() ?? readConfiguredSourceRepositories(deps.configFile);
     },
@@ -1960,7 +2034,19 @@ type TaskQueueRegistry = TaskRegistry & {
   queueSnapshot(): TaskQueueSnapshot;
 };
 
-export function createTaskHandlers(deps: TaskHandlersDeps) {
+export function createTaskHandlers(
+  deps: TaskHandlersDeps & {
+    repairView?: TaskJiraRepair["view"];
+    deliveryView?: TaskJiraDelivery["view"];
+  },
+) {
+  const withRepairView = (taskId: string, view: TaskView) => {
+    const current = view.output.repairWorkflow as TaskRepairView | undefined;
+    if (current && deps.repairView) view.output.repairWorkflow = deps.repairView(taskId, current);
+    const delivery = deps.deliveryView?.(taskId);
+    if (delivery) view.output.deliveryWorkflow = delivery;
+    return view;
+  };
   const queueRegistry = deps.registry as TaskQueueRegistry;
   const requireRunner = (taskId: string): TaskRunner => {
     const r = deps.registry.get(taskId);
@@ -1973,12 +2059,17 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       const p = (payload ?? {}) as { key?: string; execution?: unknown };
       if (!p.key) throw new TypedError("E_VALIDATION", "缺少工单 key");
       const runner = await deps.registry.create(p.key, p.execution);
-      deps.audit.append({
-        actor: "human",
-        action: "task.created",
-        taskId: runner.state.id,
-        payload: { ticket: p.key },
-      });
+      if (
+        !runner.output.analysisWorkflow ||
+        !deps.audit.query({ taskId: runner.state.id, action: "task.created", limit: 1 }).length
+      ) {
+        deps.audit.append({
+          actor: "human",
+          action: "task.created",
+          taskId: runner.state.id,
+          payload: { ticket: p.key },
+        });
+      }
       return { taskId: runner.state.id };
     },
     /** 批量入队：逐项返回结果，保留输入顺序与重复项。 */
@@ -2073,19 +2164,30 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
       const runner = deps.registry.get(p.taskId);
       if (runner) {
-        const view = toView(runner, deps.tickets);
+        const view = withRepairView(p.taskId, toView(runner, deps.tickets));
         if (options?.includeLogLocation) {
           view.logLocation = runner.logLocation;
-          if (view.pending?.gate === "LOG_DOWNLOAD" && view.pending.payload && typeof view.pending.payload === "object" && !Array.isArray(view.pending.payload)) {
-            view.pending = { ...view.pending, payload: { ...view.pending.payload, downloadDir: runner.manualLogDirectory } };
+          if (
+            view.pending?.gate === "LOG_DOWNLOAD" &&
+            view.pending.payload &&
+            typeof view.pending.payload === "object" &&
+            !Array.isArray(view.pending.payload)
+          ) {
+            view.pending = {
+              ...view.pending,
+              payload: { ...view.pending.payload, downloadDir: runner.manualLogDirectory },
+            };
           }
         }
         return view;
       }
       const row = deps.tasks.get(p.taskId);
       if (!row) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
-      const view = rowToView(row, deps.tickets);
-      if (options?.includeLogLocation) view.logLocation = savedTaskLogLocation(decodeCheckpointObject(row.output_json)._savedLogArtifact);
+      const view = withRepairView(p.taskId, rowToView(row, deps.tickets));
+      if (options?.includeLogLocation)
+        view.logLocation = savedTaskLogLocation(
+          decodeCheckpointObject(row.output_json)._savedLogArtifact,
+        );
       return view;
     },
     /** Read-only public projection, including tasks that never called an Agent. */
@@ -2093,15 +2195,29 @@ export function createTaskHandlers(deps: TaskHandlersDeps) {
       if (!payload || typeof payload !== "object" || Array.isArray(payload))
         throw new TypedError("E_VALIDATION", "回执查询载荷必须是对象");
       const p = payload as Record<string, unknown>;
-      if (Object.keys(p).some(key => !["taskId", "cursor", "limit"].includes(key)) ||
-          typeof p.taskId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(p.taskId) ||
-          (p.cursor !== undefined && (!Number.isSafeInteger(p.cursor) || (p.cursor as number) < 0)) ||
-          (p.limit !== undefined && (!Number.isInteger(p.limit) || (p.limit as number) < 1 || (p.limit as number) > 100)))
-        throw new TypedError("E_VALIDATION", "回执查询只接受有效任务 id、非负安全整数 cursor 与 1 到 100 的 limit");
+      if (
+        Object.keys(p).some((key) => !["taskId", "cursor", "limit"].includes(key)) ||
+        typeof p.taskId !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(p.taskId) ||
+        (p.cursor !== undefined && (!Number.isSafeInteger(p.cursor) || (p.cursor as number) < 0)) ||
+        (p.limit !== undefined &&
+          (!Number.isInteger(p.limit) || (p.limit as number) < 1 || (p.limit as number) > 100))
+      )
+        throw new TypedError(
+          "E_VALIDATION",
+          "回执查询只接受有效任务 id、非负安全整数 cursor 与 1 到 100 的 limit",
+        );
       if (!deps.tasks.get(p.taskId)) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
-      const page = deps.tasks.effectPage(p.taskId, p.cursor as number | undefined, p.limit as number | undefined);
-      return { receipts: projectTaskEffectReceipts({ businessTaskId: p.taskId, effects: page.effects }),
-        nextCursor: page.nextCursor, hasMore: page.hasMore };
+      const page = deps.tasks.effectPage(
+        p.taskId,
+        p.cursor as number | undefined,
+        p.limit as number | undefined,
+      );
+      return {
+        receipts: projectTaskEffectReceipts({ businessTaskId: p.taskId, effects: page.effects }),
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+      };
     },
     /** 兼容记录流：新页面应使用带 durable cursor 的 timeline。 */
     records(payload: unknown): TaskRecordView[] {
@@ -2476,13 +2592,11 @@ export function createSkillHandlers(deps: SkillHandlersDeps) {
 }
 
 // —— S19 报告导出 handlers（IPC 契约 §5.6 report.export，主设计 N18/UI §7.5）——
-export interface ReportConfigView {
-  root: string;
-  configured: boolean;
-}
+export type ReportConfigView = ReportExportConfig;
 
 export interface ReportHandlersDeps {
-  registry: TaskRegistry;
+  registry: Pick<TaskRegistry, "get">;
+  repairView?: TaskJiraRepair["view"];
   audit: AuditWriter;
   tasks?: TaskDao;
   tickets?: TicketDao;
@@ -2493,14 +2607,28 @@ export interface ReportHandlersDeps {
   selectDirectory?: () => Promise<string | null>;
 }
 
-function configuredReportRoot(configFile?: string): string | undefined {
-  if (!configFile) return undefined;
-  const root = readAppConfig(configFile).workspace?.reports?.root;
-  return typeof root === "string" && root.trim() ? path.resolve(root.trim()) : undefined;
+function reportConfigView(configFile: string | undefined, defaultRoot: string): ReportConfigView {
+  const settings = configFile ? readAppConfig(configFile).workspace?.reports : undefined;
+  const root = settings?.root?.trim();
+  return {
+    root: root ? path.resolve(root) : defaultRoot,
+    configured: Boolean(root),
+    format: settings?.format ?? DEFAULT_REPORT_EXPORT_FORMAT,
+  };
 }
 
 export function readConfiguredReportRoot(configFile: string, defaultRoot: string): string {
-  return configuredReportRoot(configFile) ?? defaultRoot;
+  return reportConfigView(configFile, defaultRoot).root;
+}
+
+export function readConfiguredReportFormat(configFile: string): ReportExportFormat {
+  return reportConfigView(configFile, "").format;
+}
+
+export function resolveReportFormat(value: unknown, fallback: ReportExportFormat): ReportExportFormat {
+  if (value === undefined) return fallback;
+  if (value === "md" || value === "html") return value;
+  throw new TypedError("E_VALIDATION", "报告格式仅支持 Markdown 或 HTML");
 }
 
 function validateReportRoot(value: unknown): string {
@@ -2520,10 +2648,6 @@ function validateReportRoot(value: unknown): string {
   return root;
 }
 
-function resolveReportRoot(deps: ReportHandlersDeps): string {
-  return configuredReportRoot(deps.configFile) ?? deps.reportsRoot;
-}
-
 export function buildReportData(runner: TaskRunner, audit: AuditWriter): ReportData {
   const o = runner.output;
   const rows = audit.query({ taskId: runner.state.id, limit: 200 });
@@ -2540,6 +2664,7 @@ export function buildReportData(runner: TaskRunner, audit: AuditWriter): ReportD
       lastError: publicTaskError(runner.state.lastError),
     },
     ticket: o.ticket as Record<string, unknown> | undefined,
+    readOnlyAnalysis: o.analysisWorkflow as ReportData["readOnlyAnalysis"],
     evidence: o.evidence as Record<string, unknown> | undefined,
     hypotheses: (o.hypotheses as string[] | undefined) ?? [],
     suspects: o.suspects as unknown[] | undefined,
@@ -2596,6 +2721,8 @@ export function buildReportDataFromDb(
           reporter: ticketRow.reporter,
         }
       : undefined,
+    readOnlyAnalysis: decodeCheckpointObject(taskRow.output_json)
+      .analysisWorkflow as ReportData["readOnlyAnalysis"],
     hypotheses: [],
     timeline: rows.map((r) => ({
       ts: r.ts,
@@ -2900,29 +3027,59 @@ export function createDiagHandlers(deps: DiagHandlersDeps) {
 }
 
 export function createReportHandlers(deps: ReportHandlersDeps) {
+  const reportDataForTask = (taskId: string): ReportData => {
+    const runner = deps.registry.get(taskId);
+    const data = runner
+      ? buildReportData(runner, deps.audit)
+      : deps.tasks && deps.tickets
+        ? buildReportDataFromDb(taskId, deps.tasks, deps.tickets, deps.audit)
+        : null;
+    if (!data) throw new TypedError("E_NOT_FOUND", "任务不存在: " + taskId);
+    if (data.readOnlyAnalysis && deps.repairView) {
+      const stored = (
+        runner?.output ?? decodeCheckpointObject(deps.tasks?.get(taskId)?.output_json)
+      ).repairWorkflow as TaskRepairView | undefined;
+      data.repairValidation = deps.repairView(taskId, stored);
+    }
+    return data;
+  };
+
   return {
+    preview(payload: unknown): { markdown: string } {
+      const { taskId } = (payload ?? {}) as { taskId?: unknown };
+      if (typeof taskId !== "string" || !taskId.trim()) {
+        throw new TypedError("E_VALIDATION", "缺少任务 id");
+      }
+      return { markdown: renderMarkdown(reportDataForTask(taskId)) };
+    },
     getConfig(): ReportConfigView {
-      return {
-        root: resolveReportRoot(deps),
-        configured: configuredReportRoot(deps.configFile) !== undefined,
-      };
+      return reportConfigView(deps.configFile, deps.reportsRoot);
     },
     async selectDirectory(): Promise<string | null> {
       return deps.selectDirectory ? await deps.selectDirectory() : null;
     },
     saveConfig(payload: unknown): ReportConfigView {
       if (!deps.configFile) {
-        throw new TypedError("E_INTERNAL", "当前运行环境不支持保存报告导出路径");
+        throw new TypedError("E_INTERNAL", "当前运行环境不支持保存报告设置");
       }
-      const nextRoot = validateReportRoot((payload as { root?: unknown } | undefined)?.root);
+      const p = payload as { root?: unknown; format?: unknown } | undefined;
+      if (p?.root === undefined && p?.format === undefined) {
+        throw new TypedError("E_VALIDATION", "请提供报告导出路径或格式");
+      }
+      const nextRoot = p.root === undefined ? undefined : validateReportRoot(p.root);
+      const nextFormat = p.format === undefined ? undefined : resolveReportFormat(p.format, DEFAULT_REPORT_EXPORT_FORMAT);
       updateAppConfig(deps.configFile, (config) => ({
         ...config,
         workspace: {
           ...config.workspace,
-          reports: { ...config.workspace?.reports, root: nextRoot },
+          reports: {
+            ...config.workspace?.reports,
+            ...(nextRoot !== undefined ? { root: nextRoot } : {}),
+            ...(nextFormat !== undefined ? { format: nextFormat } : {}),
+          },
         },
       }));
-      return { root: nextRoot, configured: true };
+      return reportConfigView(deps.configFile, deps.reportsRoot);
     },
     /** 导出报告（UI §7.5）：格式单选、文件名默认 <JIRA-KEY>、默认目录 reports/<key>/。 */
     export(payload: unknown): { path: string; fileName: string } {
@@ -2933,17 +3090,14 @@ export function createReportHandlers(deps: ReportHandlersDeps) {
         destDir?: string;
       };
       if (!p.taskId) throw new TypedError("E_VALIDATION", "缺少任务 id");
-      const runner = deps.registry.get(p.taskId);
-      const data = runner ? buildReportData(runner, deps.audit) :
-        deps.tasks && deps.tickets ? buildReportDataFromDb(p.taskId, deps.tasks, deps.tickets, deps.audit) : null;
-      if (!data) throw new TypedError("E_NOT_FOUND", "任务不存在: " + p.taskId);
-      const format = p.format === "html" ? "html" : "md";
+      const settings = reportConfigView(deps.configFile, deps.reportsRoot);
+      const format = resolveReportFormat(p.format, settings.format);
+      const data = reportDataForTask(p.taskId);
       const fileName = sanitizeFileName(
         p.fileName ?? "",
         defaultReportFileName(data.ticketKey, format),
       );
-      const configuredRoot = resolveReportRoot(deps);
-      const lexicalRoot = path.resolve(configuredRoot);
+      const lexicalRoot = path.resolve(settings.root);
       let allowedRoot = lexicalRoot;
       try {
         allowedRoot = fs.realpathSync(lexicalRoot);
@@ -3776,22 +3930,101 @@ export function createJiraMcpHandlers(deps: {
   store: JiraMcpConfigStore;
   source: JiraTicketSource;
   mcpStore: McpConfigStore;
+  onChanged?: () => void;
 }) {
   return {
-    getConfig(): { configured: boolean; config: JiraMcpConfig | null } {
-      const config = deps.store.load();
-      const configured =
-        config !== null &&
-        deps.mcpStore.load().config.servers.some((server) => server.id === config.serverId);
-      return { configured, config };
+    getConfig(): {
+      configured: boolean;
+      config: (JiraMcpConfig & { siteUrl: string }) | null;
+    } {
+      const binding = deps.store.load();
+      const server = binding
+        ? deps.mcpStore.load().config.servers.find((item) => item.id === binding.serverId)
+        : undefined;
+      return {
+        configured: binding !== null && server !== undefined,
+        config: binding
+          ? { ...binding, siteUrl: server?.headers?.["X-JIRA-URL"]?.trim() ?? "" }
+          : null,
+      };
     },
     saveConfig(payload: unknown): { ok: true; config: JiraMcpConfig } {
-      const draft = payload as Partial<JiraMcpConfig>;
-      const exists = deps.mcpStore
-        .load()
-        .config.servers.some((server) => server.id === draft.serverId);
-      if (!exists) throw new TypedError("E_VALIDATION", "所选 Jira MCP 服务器不存在");
-      return { ok: true, config: deps.store.save(payload) };
+      const draft = (payload ?? {}) as Partial<JiraMcpConfig> & { siteUrl?: unknown };
+      if (draft.version !== 1 || typeof draft.serverId !== "string" || !draft.serverId.trim()) {
+        throw new TypedError("E_VALIDATION", "Jira MCP 配置无效");
+      }
+      const serverId = draft.serverId.trim();
+      const snapshot = deps.mcpStore.load();
+      if (snapshot.source === "fallback") {
+        throw new TypedError("E_VALIDATION", "不能修改回退配置；请先修复 MCP 配置文件");
+      }
+      const server = snapshot.config.servers.find((item) => item.id === serverId);
+      if (!server) throw new TypedError("E_VALIDATION", "所选 Jira MCP 服务器不存在");
+
+      const hasSiteUrl = Object.prototype.hasOwnProperty.call(draft, "siteUrl");
+      let siteUrl: string | undefined;
+      if (hasSiteUrl) {
+        if (typeof draft.siteUrl !== "string" || !draft.siteUrl.trim()) {
+          throw new TypedError("E_VALIDATION", "Jira 站点地址不能为空");
+        }
+        siteUrl = draft.siteUrl.trim();
+        let site: URL;
+        try {
+          site = new URL(siteUrl);
+        } catch {
+          throw new TypedError("E_VALIDATION", "Jira 站点地址必须是有效的 HTTPS 地址");
+        }
+        if (
+          !/^https:\/\//i.test(siteUrl) ||
+          /[\s\\?#]/.test(siteUrl) ||
+          siteUrl.split("/")[2]?.includes("@") ||
+          site.protocol !== "https:" ||
+          !site.hostname ||
+          site.username ||
+          site.password ||
+          site.search ||
+          site.hash
+        ) {
+          throw new TypedError(
+            "E_VALIDATION",
+            "Jira 站点地址必须是无用户信息、查询参数或片段的 HTTPS 地址",
+          );
+        }
+        let transportUrl: URL | undefined;
+        try {
+          transportUrl = server.url ? new URL(server.url) : undefined;
+        } catch {
+          // A non-URL transport cannot be the HTTPS site URL.
+        }
+        if (transportUrl && site.href.replace(/\/$/, "") === transportUrl.href.replace(/\/$/, "")) {
+          throw new TypedError("E_VALIDATION", "Jira 站点地址不能等于 MCP 传输地址");
+        }
+      }
+
+      if (siteUrl !== undefined) {
+        deps.mcpStore.upsertServer({
+          ...server,
+          headers: { ...server.headers, "X-JIRA-URL": siteUrl },
+        });
+      }
+      let config: JiraMcpConfig;
+      try {
+        config = deps.store.save({ version: 1, serverId: server.id });
+      } catch (error) {
+        if (siteUrl !== undefined) {
+          try {
+            deps.mcpStore.upsertServer(server);
+          } catch {
+            throw new TypedError(
+              "E_SERVER",
+              "保存 Jira MCP 配置失败，且站点地址回滚失败；请检查配置文件",
+            );
+          }
+        }
+        throw error;
+      }
+      deps.onChanged?.();
+      return { ok: true, config };
     },
     async test(): Promise<{ ok: true; count: number; total: number }> {
       const page = await deps.source.searchPage("ORDER BY updated DESC", {
@@ -3898,14 +4131,15 @@ export interface IpcRegistrationOptions {
   /** Host-native approval only; no renderer-supplied confirmation boolean. */
   confirmMcpTool?: ConfirmMcpTool;
   confirmConversationModel?: (approval: ConversationModelApproval) => Promise<boolean>;
-  confirmFixWrite?: (plan:FixWritePlan)=>Promise<boolean>;
+  confirmFixWrite?: (plan: FixWritePlan) => Promise<boolean>;
   confirmFixPermission?: (pending: AgentInteraction, decision: boolean) => Promise<boolean>;
+  confirmTaskJiraRepair?: (approval: TaskRepairApproval) => Promise<boolean>;
+  confirmTaskJiraDelivery?: (approval: TaskDeliveryApproval) => Promise<boolean>;
   /** Host-native approval for destructive manual cleanup; absent hosts fail closed. */
   confirmManualCleanup?: ConfirmManualCleanup;
   selectMcpExportPath?: (suggestedFileName: string) => Promise<string | null>;
   selectDataBackupExportDirectory?: (suggestedName: string) => Promise<string | null>;
   selectDataBackupImportDirectory?: () => Promise<string | null>;
-  selectSourceDirectory?: () => Promise<string | null>;
   selectSkillDirectory?: () => Promise<string | null>;
   selectAgentDirectory?: () => Promise<string | null>;
   selectReportDirectory?: () => Promise<string | null>;
@@ -3958,6 +4192,23 @@ function readConfiguredMcpSkillCatalogServerId(configFile: string): string | und
   }
 }
 
+const WORKFLOW_PROFILE_SCOPE = {
+  permissions: ["read"],
+  // Dynamic Skills are separately snapshotted by ApplicationSkillActivationService.
+  mcpTools: [
+    "source.read",
+    "source.search",
+    "source.list",
+    "jira.getIssue",
+    "jira.search",
+    "jira.getAttachment",
+    "jira.listLogAttachments",
+    "jira.downloadLogs",
+  ],
+  skillIds: [],
+  externalDataBoundary: { jira: true, logs: true, source: true, network: false },
+};
+
 function createProviderProfileSnapshotService(
   configFile: string,
   profilesFile: string,
@@ -3971,21 +4222,7 @@ function createProviderProfileSnapshotService(
     return {
       capture: () =>
         store.createSnapshot(llm.default, {
-          permissions: ["read"],
-          // The task starts with the host's read-only Gateway surface. Dynamic Skills
-          // remain separately snapshotted by ApplicationSkillActivationService.
-          mcpTools: [
-            "source.read",
-            "source.search",
-            "source.list",
-            "jira.getIssue",
-            "jira.search",
-            "jira.getAttachment",
-            "jira.listLogAttachments",
-            "jira.downloadLogs",
-          ],
-          skillIds: [],
-          externalDataBoundary: { jira: true, logs: true, source: true, network: false },
+          ...WORKFLOW_PROFILE_SCOPE,
           fallback: llm.fallback,
         }),
     };
@@ -4059,24 +4296,104 @@ export function registerIpcHandlers(
   const mcpVault = new FileVault(paths.vaultDir, { keyProtector: options.vaultKeyProtector });
   const allowStdio = readAllowMcpStdio(paths.userConfigFile);
   const audit = new AuditWriter(db);
+  const profilesFile = path.join(paths.root, "provider-profiles.json");
+  const aiSettings = new AiSettingsService({
+    profilesFile,
+    selectionFile: path.join(paths.root, "ai-selection.json"),
+    vault: mcpVault,
+    allowedOrigins: () => {
+      const configured = readAppConfig(paths.userConfigFile).llm?.allowedExternalOrigins;
+      return configured ?? undefined;
+    },
+    onLlmAudit: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
+    onLlmUsage: (event) => audit.append({ actor: "system", action: "llm.usage", payload: event }),
+  });
+  registerAiSettingsHandlers(ipcMain, aiSettings);
+  const ticketChat = new TicketChatService({
+    file: path.join(paths.root, "ticket-chat", "history.sqlite"),
+    models: () => {
+      const { profiles, selectedId } = aiSettings.get();
+      return {
+        selectedId,
+        models: profiles.map(({ id, name, agent, model }) => ({ id, name, agent, model })),
+      };
+    },
+    resolve: (id, override) => {
+      const profile = aiSettings.get().profiles.find((item) => item.id === id);
+      if (!profile) throw new TypedError("E_NOT_FOUND", "所选 AI 连接已删除或不可用");
+      const model = override ?? profile.model;
+      const client = aiSettings.client(id, { model, timeoutMs: 90_000 });
+      return {
+        model,
+        agent: profile.agent,
+        connectionName: profile.name,
+        generate: async ({ messages, signal, requestId, onDelta }) =>
+          (await client.streamChat(messages, { signal, requestId, onDelta })).content,
+      };
+    },
+  });
+  registerTicketChatHandlers(ipcMain, ticketChat);
   const agentRunHost: { service?: AgentRunService } = {};
   const mcpApprovalAdapter: AgentAdapter = {
-    id: "workflow-mcp-permission", version: "1",
+    id: "workflow-mcp-permission",
+    version: "1",
     capabilities: { cancel: true, input: true, permission: true, resume: false, steer: false },
-    inputSchema: { type: "object", required: ["serverId", "tool", "argumentsJson", "payloadHash"], additionalProperties: false,
-      properties: { serverId: { type: "string" }, tool: { type: "string" }, argumentsJson: { type: "string" }, payloadHash: { type: "string" } } },
-    outputSchema: { type: "object", required: ["approved"], additionalProperties: false, properties: { approved: { type: "boolean" } } },
+    inputSchema: {
+      type: "object",
+      required: ["serverId", "tool", "argumentsJson", "payloadHash"],
+      additionalProperties: false,
+      properties: {
+        serverId: { type: "string" },
+        tool: { type: "string" },
+        argumentsJson: { type: "string" },
+        payloadHash: { type: "string" },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      required: ["approved"],
+      additionalProperties: false,
+      properties: { approved: { type: "boolean" } },
+    },
     execute: async (request, context) => {
-      const input = request.input as { serverId: string; tool: string; argumentsJson: string; payloadHash: string };
-      const pending = context.requestInput({ kind: "permission", humanOnly: true,
-        prompt: `MCP ${input.serverId} / ${input.tool}\n${input.argumentsJson}`, schema: { type: "boolean" }, intentHash: input.payloadHash });
+      const input = request.input as {
+        serverId: string;
+        tool: string;
+        argumentsJson: string;
+        payloadHash: string;
+      };
+      const pending = context.requestInput({
+        kind: "permission",
+        humanOnly: true,
+        prompt: `MCP ${input.serverId} / ${input.tool}\n${input.argumentsJson}`,
+        schema: { type: "boolean" },
+        intentHash: input.payloadHash,
+      });
       if (options.confirmMcpTool && agentRunHost.service) {
-        const responder = { id: "workflow-local-user", capabilities: ["read", "approve"], human: true };
-        const interaction = agentRunHost.service.interactions(responder).find((item) => item.agentRunId === context.agentRunId);
-        if (interaction) void options.confirmMcpTool(input).then((approved) => {
-          agentRunHost.service!.provideInput({ agentRunId: context.agentRunId, requestId: interaction.id,
-            revision: interaction.revision, commandId: `native-${interaction.id}`, value: approved }, responder);
-        }).catch(() => undefined); // A closed/consumed dialog never grants permission or replays the call.
+        const responder = {
+          id: "workflow-local-user",
+          capabilities: ["read", "approve"],
+          human: true,
+        };
+        const interaction = agentRunHost.service
+          .interactions(responder)
+          .find((item) => item.agentRunId === context.agentRunId);
+        if (interaction)
+          void options
+            .confirmMcpTool(input)
+            .then((approved) => {
+              agentRunHost.service!.provideInput(
+                {
+                  agentRunId: context.agentRunId,
+                  requestId: interaction.id,
+                  revision: interaction.revision,
+                  commandId: `native-${interaction.id}`,
+                  value: approved,
+                },
+                responder,
+              );
+            })
+            .catch(() => undefined); // A closed/consumed dialog never grants permission or replays the call.
       }
       const approved = await pending;
       return { approved: approved === true };
@@ -4091,38 +4408,60 @@ export function registerIpcHandlers(
     },
     audit: (action, payload) => audit.append({ actor: "human", action, payload }),
   });
-  const auditDownloadEgress = (event: { type: "download.egress"; target: string; method: "GET"; path: string }) =>
-    audit.append({ actor: "system", action: event.type, payload: event });
+  const auditDownloadEgress = (event: {
+    type: "download.egress";
+    target: string;
+    method: "GET";
+    path: string;
+  }) => audit.append({ actor: "system", action: event.type, payload: event });
   const mcpManager = new McpManager(mcpStore, {
     resolveSecret: (entry) => mcpVault.get(entry),
     allowStdio,
     quotaStore: new SqliteMcpQuotaStore(db),
-    onEgress: (event) =>
-      audit.append({ actor: "system", action: event.type, payload: event }),
-    authorizeToolCall: createMcpToolAuthorizer(async (request) => {
-      const durableAgents = agentRunHost.service;
-      if (!durableAgents) return false;
-      const actor = { id: "workflow-local-user", capabilities: ["read", "control"], human: false };
-      const run = durableAgents.start({ schemaVersion: 1, commandId: `mcp-permission-${randomUUID()}`,
-        goal: "Approve the exact upstream MCP invocation", definition: { id: mcpApprovalAdapter.id, version: "1" },
-        profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" },
-        inputSchemaVersion: 1, outputSchemaVersion: 1, input: request,
-        budget: { maxCalls: 1, maxDepth: 0, maxParallel: 1, timeoutMs: 300_000 } }, actor);
-      const result = await durableAgents.wait(run.agentRunId, actor);
-      return result.status === "completed" && (result.result as { approved?: boolean })?.approved === true;
-    }, ({ action, record }) => {
-      audit.append({
-        actor:
-          action === "approval.approved" || action === "approval.rejected" ? "human" : "system",
-        action,
-        payload: {
-          approvalId: record?.approvalId,
-          kind: record?.kind,
-          payloadHash: record?.payloadHash,
-          status: record?.status,
-        },
-      });
-    }),
+    onEgress: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
+    authorizeToolCall: createMcpToolAuthorizer(
+      async (request) => {
+        const durableAgents = agentRunHost.service;
+        if (!durableAgents) return false;
+        const actor = {
+          id: "workflow-local-user",
+          capabilities: ["read", "control"],
+          human: false,
+        };
+        const run = durableAgents.start(
+          {
+            schemaVersion: 1,
+            commandId: `mcp-permission-${randomUUID()}`,
+            goal: "Approve the exact upstream MCP invocation",
+            definition: { id: mcpApprovalAdapter.id, version: "1" },
+            profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" },
+            inputSchemaVersion: 1,
+            outputSchemaVersion: 1,
+            input: request,
+            budget: { maxCalls: 1, maxDepth: 0, maxParallel: 1, timeoutMs: 300_000 },
+          },
+          actor,
+        );
+        const result = await durableAgents.wait(run.agentRunId, actor);
+        return (
+          result.status === "completed" &&
+          (result.result as { approved?: boolean })?.approved === true
+        );
+      },
+      ({ action, record }) => {
+        audit.append({
+          actor:
+            action === "approval.approved" || action === "approval.rejected" ? "human" : "system",
+          action,
+          payload: {
+            approvalId: record?.approvalId,
+            kind: record?.kind,
+            payloadHash: record?.payloadHash,
+            status: record?.status,
+          },
+        });
+      },
+    ),
   });
   mcpManager.on("syncFailed", () => {
     broadcast("mcp.status_changed", { state: "FAILED", reason: "config_sync_failed" });
@@ -4136,19 +4475,21 @@ export function registerIpcHandlers(
       );
   };
   // Health is owned by the unified Scheduler; retain only config watching here.
-  if (options.background !== false) void mcpManager
-    .startWatching()
-    .catch(() =>
-      broadcast("mcp.status_changed", { state: "FAILED", reason: "config_watch_failed" }),
-    );
+  if (options.background !== false)
+    void mcpManager
+      .startWatching()
+      .catch(() =>
+        broadcast("mcp.status_changed", { state: "FAILED", reason: "config_watch_failed" }),
+      );
   // 遗留明文 Token 迁移进 vault（异步不阻塞装配；迁移写盘后 sync 会按 diff 重建受影响连接）。
-  if (options.background !== false) void migrateBuiltinHeaderSecrets(mcpStore, mcpVault)
-    .then((done) => {
-      if (done.length > 0) syncMcp();
-    })
-    .catch(() =>
-      broadcast("mcp.status_changed", { state: "FAILED", reason: "credential_migration_failed" }),
-    );
+  if (options.background !== false)
+    void migrateBuiltinHeaderSecrets(mcpStore, mcpVault)
+      .then((done) => {
+        if (done.length > 0) syncMcp();
+      })
+      .catch(() =>
+        broadcast("mcp.status_changed", { state: "FAILED", reason: "credential_migration_failed" }),
+      );
   if (options.background !== false) syncMcp();
   const jiraMcpStore = new JiraMcpConfigStore(path.join(paths.root, "jira-mcp.json"));
   const jiraMcpSource = options.jiraMcpSource ?? new JiraMcpTicketSource(jiraMcpStore, mcpManager);
@@ -4212,7 +4553,6 @@ export function registerIpcHandlers(
   });
   const repo = createRepoHandlers({
     configFile,
-    selectDirectory: options.selectSourceDirectory,
     sourceIndex,
   });
   const defaultDownloadRoot = path.join(os.homedir(), "Downloads");
@@ -4347,31 +4687,62 @@ export function registerIpcHandlers(
     store: skillStore,
     selectDirectory: options.selectSkillDirectory,
   });
-  const providerProfile = createProviderProfileSnapshotService(
-    configFile,
-    path.join(paths.root, "provider-profiles.json"),
-  );
+  const legacyProviderProfile = createProviderProfileSnapshotService(configFile, profilesFile);
+  const providerProfile: ProviderProfileSnapshotService = {
+    capture: () => {
+      const id = aiSettings.selectedId();
+      if (!id) return legacyProviderProfile?.capture();
+      aiSettings.llm(id); // Fail closed if the selected connection or its egress authorization is gone.
+      return applicationSkillProviderStore(profilesFile).createSnapshot(id, WORKFLOW_PROFILE_SCOPE);
+    },
+  };
   const toolResultTokensBudget = { get: undefined as (() => number | undefined) | undefined };
   const applicationSkills = createApplicationSkillServices(configFile, paths.workspaces);
-  const applicationSkillNativeJiraDownloader = effectiveJira
-    ? new JiraLogDownloader({
-        jira: effectiveJira,
-        downloadRoot: downloadRootResolver,
-        maxBytesPerSecond: () => dataLifecycle.budgetLimits("attachmentBytesPerSecond").softLimit,
-      })
-    : undefined;
+  const jiraDownloadSkill = new JiraDownloadSkill({
+    jira: () =>
+      createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
+      createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress),
+    credentials: async () => {
+      const current = readAppConfig(configFile);
+      if (current.jira?.instanceUrl) {
+        return {
+          baseUrl: current.jira.instanceUrl,
+          token: await mcpVault.get("jira-pat"),
+          ...(current.jira.auth?.type === "basic" ? { username: current.jira.auth.email } : {}),
+        };
+      }
+      const binding = jiraMcpStore.load();
+      const server = mcpStore.load().config.servers.find((item) => item.id === binding?.serverId);
+      const baseUrl = server?.headers?.["X-JIRA-URL"];
+      const tokenRef = server?.headers?.["X-JIRA-TOKEN"];
+      const entry = tokenRef ? parseVaultRef(tokenRef) : null;
+      if (!baseUrl || !entry) throw new TypedError("E_AUTH", "请先在设置中配置 Jira 站点和 Token");
+      return { baseUrl, token: await mcpVault.get(entry) };
+    },
+    downloadRoot: downloadRootResolver,
+    artifactRoot: path.join(paths.root, "attachments"),
+    limits: () => ({
+      maxFileBytes: dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? 2 * 1024 ** 3,
+      maxTotalBytes: dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? 2 * 1024 ** 3,
+      timeoutMs: 300_000,
+    }),
+  });
+  const applicationSkillNativeJiraDownloader = jiraDownloadSkill;
+  const nativeTools: ConfiguredAgentNativeTools = {
+    applicationSkills,
+    onLlmAudit: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
+    onLlmUsage: (event) => audit.append({ actor: "system", action: "llm.usage", payload: event }),
+    maxToolResultTokens: () => toolResultTokensBudget.get?.(),
+    jiraLogDownloader: applicationSkillNativeJiraDownloader,
+    toolbox,
+  };
+  // Keep legacy config assembly defensive at startup. Settings-managed profiles are
+  // resolved lazily below, so a stale selectedId cannot prevent the host from starting.
   const configuredToolLoop = createConfiguredAgentToolLoopFromFile(
     configFile,
     mcpVault,
     paths.workspaces,
-    {
-      applicationSkills,
-      onLlmAudit: (event) => audit.append({ actor: "system", action: event.type, payload: event }),
-      onLlmUsage: (event) => audit.append({ actor: "system", action: "llm.usage", payload: event }),
-      maxToolResultTokens: () => toolResultTokensBudget.get?.(),
-      jiraLogDownloader: applicationSkillNativeJiraDownloader,
-      toolbox,
-    },
+    nativeTools,
   );
   const localSkillCatalog = new LocalSkillRootProvider(new SkillRootStore(configFile), {
     snapshotsRoot: paths.workspaces,
@@ -4383,23 +4754,40 @@ export function registerIpcHandlers(
       ? [new AgentSkillLoaderMcpProvider(mcpManager, { serverId: mcpSkillCatalogServerId })]
       : [],
   );
-  const workflowGatewayRuntime = configuredToolLoop?.workflowGatewayRuntime ?? new AppMainWorkflowGatewayRuntime({
-    toolbox: toolbox.ports, skills: applicationSkills.activation, python: applicationSkills.runner,
-  });
+  const workflowGatewayRuntime =
+    configuredToolLoop?.workflowGatewayRuntime ??
+    new AppMainWorkflowGatewayRuntime({
+      toolbox: toolbox.ports,
+      skills: applicationSkills.activation,
+      python: applicationSkills.runner,
+    });
   const agents = new AgentService(paths.agents, path.join(paths.root, "agents-state.json"), {
     applicationSkills,
     applicationSkillNativeJiraDownloader,
     applicationSkillProviderProfile: (input) => {
       const llm = readAppConfig(configFile).llm;
-      const selected = input.profileId ?? llm?.default;
+      const selected = input.profileId ?? aiSettings.selectedId() ?? llm?.default;
       if (!selected) return undefined;
-      const store = applicationSkillProviderStore(path.join(paths.root, "provider-profiles.json"), llm);
+      const store = applicationSkillProviderStore(
+        path.join(paths.root, "provider-profiles.json"),
+        llm,
+      );
       const profile = store.get(selected);
       if (!profile) throw new TypedError("E_NOT_FOUND", "Agent Profile 不存在");
-      if ((input.profileRevision !== undefined && input.profileRevision !== profile.revision) || (input.profileConfigHash && input.profileConfigHash !== profile.configHash)) throw new TypedError("E_CONFLICT", "Agent Profile 在任务排队后已变化");
+      if (
+        (input.profileRevision !== undefined && input.profileRevision !== profile.revision) ||
+        (input.profileConfigHash && input.profileConfigHash !== profile.configHash)
+      )
+        throw new TypedError("E_CONFLICT", "Agent Profile 在任务排队后已变化");
       return store.createSnapshot(selected, {
         permissions: ["read"],
-        mcpTools: ["skill.catalog", "skill.load", "skill.read", "python.run", "jira.downloadSkillLogs"],
+        mcpTools: [
+          "skill.catalog",
+          "skill.load",
+          "skill.read",
+          "python.run",
+          "jira.downloadSkillLogs",
+        ],
         skillIds: [input.skillId],
         externalDataBoundary: { jira: true, logs: true, source: false, network: false },
         fallback: { enabled: false, providerIds: [], requireExplicitApproval: true },
@@ -4407,7 +4795,10 @@ export function registerIpcHandlers(
     },
     applicationSkillRuntimeProvider: async (snapshot) => {
       const llm = readAppConfig(configFile).llm;
-      const store = applicationSkillProviderStore(path.join(paths.root, "provider-profiles.json"), llm);
+      const store = applicationSkillProviderStore(
+        path.join(paths.root, "provider-profiles.json"),
+        llm,
+      );
       const profile = store.get(snapshot.profileId);
       if (!profile) throw new TypedError("E_NOT_FOUND", "Agent Profile 不存在");
       return createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root);
@@ -4429,6 +4820,21 @@ export function registerIpcHandlers(
         payload: event,
       }),
     ...(configuredToolLoop ? { toolLoop: configuredToolLoop } : {}),
+    resolveToolLoop: (profile) =>
+      resolveSelectedAgentToolLoop(profile, configuredToolLoop, {
+        currentSelectedId: () => aiSettings.selectedId(),
+        ownsProfile: aiSettings.owns.bind(aiSettings),
+        create: (profileId, configHash) => {
+          const llm = aiSettings.llm(profileId, configHash);
+          return createConfiguredAgentToolLoop(
+            { ...readAppConfig(configFile), llm },
+            configFile,
+            mcpVault,
+            paths.workspaces,
+            nativeTools,
+          );
+        },
+      }),
     workflowGatewayRuntime,
   });
   const taskDao = new TaskDao(db);
@@ -4445,68 +4851,125 @@ export function registerIpcHandlers(
         throw new TypedError("E_TASK_STATE", "副作用轮次检查点无效");
       return attempt;
     },
-    profile: (input) => input.providerProfileSnapshot
-      ? { id: input.providerProfileSnapshot.profileId, revision: input.providerProfileSnapshot.profileRevision,
-          configHash: input.providerProfileSnapshot.configHash }
-      : { id: "legacy-host", revision: 1, configHash: "legacy-host-bound" },
+    profile: (input) =>
+      input.providerProfileSnapshot
+        ? {
+            id: input.providerProfileSnapshot.profileId,
+            revision: input.providerProfileSnapshot.profileRevision,
+            configHash: input.providerProfileSnapshot.configHash,
+          }
+        : { id: "legacy-host", revision: 1, configHash: "legacy-host-bound" },
   });
   const resolveAgentProfile = (id: string) => {
-    const store = applicationSkillProviderStore(path.join(paths.root, "provider-profiles.json"), readAppConfig(configFile).llm);
+    const store = applicationSkillProviderStore(
+      path.join(paths.root, "provider-profiles.json"),
+      readAppConfig(configFile).llm,
+    );
     const profile = store.get(id);
-    if (!profile?.enabled) throw new TypedError("E_PERMISSION", "Explicit Agent Profile is unavailable");
-    return { profile, snapshot: store.createSnapshot(id, { permissions: ["read"],
-      mcpTools: ["jira.getIssue", "jira.search", "jira.getAttachment"], skillIds: [],
-      externalDataBoundary: { jira: true, logs: false, source: false, network: false },
-      fallback: { enabled: false, providerIds: [], requireExplicitApproval: true } }) };
+    if (!profile?.enabled)
+      throw new TypedError("E_PERMISSION", "Explicit Agent Profile is unavailable");
+    return {
+      profile,
+      snapshot: store.createSnapshot(id, {
+        permissions: ["read"],
+        mcpTools: ["jira.getIssue", "jira.search", "jira.getAttachment"],
+        skillIds: [],
+        externalDataBoundary: { jira: true, logs: false, source: false, network: false },
+        fallback: { enabled: false, providerIds: [], requireExplicitApproval: true },
+      }),
+    };
   };
-  const productionAdapters = createProductionAgentAdapters({ agents: () => agents.list(), resolveProfile: resolveAgentProfile,
-    createProvider: (profile, snapshot) => createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root), workflowGatewayRuntime });
+  const productionAdapters = createProductionAgentAdapters({
+    agents: () => agents.list(),
+    resolveProfile: resolveAgentProfile,
+    createProvider: (profile, snapshot) =>
+      createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root),
+    workflowGatewayRuntime,
+  });
   const skillToolAgent = createProductionToolAgent(applicationSkills);
   const jiraFixModel = () => createJiraFixLocalModel(configFile, audit, mcpVault);
-  const budgetForEvidence = () => Math.min(dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? Infinity,
-    dataLifecycle.budgetLimits("attachmentConfirmationBytes").softLimit ?? Infinity,
-    dataLifecycle.budgetLimits("attachmentBytes").softLimit ?? Infinity);
+  const budgetForEvidence = () =>
+    Math.min(
+      dataLifecycle.budgetLimits("attachmentBytes").hardLimit ?? Infinity,
+      dataLifecycle.budgetLimits("attachmentConfirmationBytes").softLimit ?? Infinity,
+      dataLifecycle.budgetLimits("attachmentBytes").softLimit ?? Infinity,
+    );
   const defaultEvidence = createJiraFixEvidenceLoader(
-    () => createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
-      createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress), budgetForEvidence);
-  function checkFixSite(b:BoundPolicy) {
-    const cfg=loadAppConfig(configFile);
-    if(cfg.source!=="loaded" || cfg.warnings.length || cfg.config.jira?.instanceUrl?.replace(/\/$/,"")!==b.p.site ||
-       cfg.config.jira?.deployment!=="cloud")
-      throw new TypedError("E_PERMISSION","M3 需要显式配置并固定到同一 Jira Cloud 站点");
+    () =>
+      createConfiguredJiraRestClient(configFile, mcpVault, jiraEffectsDir, auditJiraEgress) ??
+      createMcpJiraRestClient(jiraMcpStore, mcpStore, mcpVault, jiraEffectsDir, auditJiraEgress),
+    budgetForEvidence,
+  );
+  function checkFixSite(b: BoundPolicy) {
+    const cfg = loadAppConfig(configFile);
+    if (
+      cfg.source !== "loaded" ||
+      cfg.warnings.length ||
+      cfg.config.jira?.instanceUrl?.replace(/\/$/, "") !== b.p.site ||
+      cfg.config.jira?.deployment !== "cloud"
+    )
+      throw new TypedError("E_PERMISSION", "M3 需要显式配置并固定到同一 Jira Cloud 站点");
     return cfg.config.jira;
   }
-  function pinnedJira(b:BoundPolicy, entry:"jira-pat"|"jira-fix-write-token") {
-    const config=checkFixSite(b);
-    let credentialHash:string|undefined;
-    return new JiraRestClient({baseUrl:b.p.site,deployment:"cloud",auth:config.auth??{type:"bearer"},
-      onEgress:auditJiraEgress,idempotencyDir:jiraEffectsDir,
-      tokenProvider:async()=>{
-        if(loadWritePolicy().binding!==b.binding || JSON.stringify(checkFixSite(b).auth)!==JSON.stringify(config.auth))
-          throw new TypedError("E_PERMISSION","Jira 写策略或身份已变化");
-        const token=await mcpVault.get(entry);
-        const hash=createHash("sha256").update(token).digest("hex");
-        if(credentialHash && hash!==credentialHash)throw new TypedError("E_PERMISSION","本次核验期间凭证已轮换");
-        credentialHash=hash;
+  function pinnedJira(
+    b: BoundPolicy,
+    entry: "jira-pat" | "jira-fix-write-token",
+    readPolicy = loadWritePolicy,
+  ) {
+    const config = checkFixSite(b);
+    let credentialHash: string | undefined;
+    return new JiraRestClient({
+      baseUrl: b.p.site,
+      deployment: "cloud",
+      auth: config.auth ?? { type: "bearer" },
+      onEgress: auditJiraEgress,
+      idempotencyDir: jiraEffectsDir,
+      tokenProvider: async () => {
+        if (
+          readPolicy().binding !== b.binding ||
+          JSON.stringify(checkFixSite(b).auth) !== JSON.stringify(config.auth)
+        )
+          throw new TypedError("E_PERMISSION", "Jira 写策略或身份已变化");
+        const token = await mcpVault.get(entry);
+        const hash = createHash("sha256").update(token).digest("hex");
+        if (credentialHash && hash !== credentialHash)
+          throw new TypedError("E_PERMISSION", "本次核验期间凭证已轮换");
+        credentialHash = hash;
         return token;
-      }});
+      },
+    });
   }
   const jiraFixAdapter = createJiraFixAdapter({
-    model: jiraFixModel, workRoot: path.join(paths.root, "jira-fix-staging"),
-    loadEvidence:(ticket,signal,binding)=>{
-      if(!binding) return defaultEvidence(ticket,signal);
-      const b=loadWritePolicy();
-      if(b.binding!==binding || b.p.ticketKey!==ticket) throw new TypedError("E_PERMISSION","M3 任务的证据来源已变化");
-      return createJiraFixEvidenceLoader(()=>pinnedJira(b,"jira-pat"),budgetForEvidence)(ticket,signal);
-    }
+    model: jiraFixModel,
+    workRoot: path.join(paths.root, "jira-fix-staging"),
+    loadEvidence: (ticket, signal, binding) => {
+      if (!binding) return defaultEvidence(ticket, signal);
+      const b = loadWritePolicy();
+      if (b.binding !== binding || b.p.ticketKey !== ticket)
+        throw new TypedError("E_PERMISSION", "M3 任务的证据来源已变化");
+      return createJiraFixEvidenceLoader(() => pinnedJira(b, "jira-pat"), budgetForEvidence)(
+        ticket,
+        signal,
+      );
+    },
   });
   const durableAgents = new AgentRunService({
     file: path.join(paths.root, "agent-runs.sqlite"),
-    adapters: [jiraFixAdapter, mcpApprovalAdapter, skillToolAgent.adapter, createManagerAgentAdapter(), ...legacyAgents.adapters, ...productionAdapters],
+    adapters: [
+      jiraFixAdapter,
+      mcpApprovalAdapter,
+      skillToolAgent.adapter,
+      createManagerAgentAdapter(),
+      ...legacyAgents.adapters,
+      ...productionAdapters,
+    ],
     capabilityHandlers: skillToolAgent.handlers,
-    businessReceipts: ({ agentRunId, businessRunId, attempt }) => projectTaskEffectReceipts({
-      agentRunId, businessTaskId: businessRunId, effects: taskDao.effects(businessRunId, attempt),
-    }),
+    businessReceipts: ({ agentRunId, businessRunId, attempt }) =>
+      projectTaskEffectReceipts({
+        agentRunId,
+        businessTaskId: businessRunId,
+        effects: taskDao.effects(businessRunId, attempt),
+      }),
     authorizeCapability: (intent) => skillToolAgent.authorize(intent),
     authorize: (request) => {
       // Neither the request's goal nor its input supplies execution authority.
@@ -4514,60 +4977,139 @@ export function registerIpcHandlers(
       if (request.definition.id === jiraFixAdapter.id)
         return { profile: activeJiraFixProfile(jiraFixModel), capabilities: ["read"] };
       if (request.definition.id === mcpApprovalAdapter.id && request.profile.id === "host-policy")
-        return { profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" }, capabilities: ["read"] };
+        return {
+          profile: { id: "host-policy", revision: 1, configHash: "mcp-permission-v1" },
+          capabilities: ["read"],
+        };
       if (request.profile.id === "legacy-host")
-        return { profile: { id: "legacy-host", revision: 1, configHash: "legacy-host-bound" }, capabilities: ["read"] };
-      if (request.definition.id === skillToolAgent.adapter.id && request.profile.id === "host-skill-policy")
-        return { profile: { id: "host-skill-policy", revision: 1, configHash: "declared-skill-v1" }, capabilities: ["read", "skill.runTool"] };
+        return {
+          profile: { id: "legacy-host", revision: 1, configHash: "legacy-host-bound" },
+          capabilities: ["read"],
+        };
+      if (
+        request.definition.id === skillToolAgent.adapter.id &&
+        request.profile.id === "host-skill-policy"
+      )
+        return {
+          profile: { id: "host-skill-policy", revision: 1, configHash: "declared-skill-v1" },
+          capabilities: ["read", "skill.runTool"],
+        };
       const snapshot = resolveAgentProfile(request.profile.id).snapshot;
       if (!snapshot) throw new TypedError("E_PERMISSION", "No host-approved Agent Profile");
-      return { profile: { id: snapshot.profileId, revision: snapshot.profileRevision, configHash: snapshot.configHash }, capabilities: ["read"] };
+      return {
+        profile: {
+          id: snapshot.profileId,
+          revision: snapshot.profileRevision,
+          configHash: snapshot.configHash,
+        },
+        capabilities: ["read"],
+      };
     },
   });
   agentRunHost.service = durableAgents;
-  const productionDefinitions = new Set(productionAdapters.map((adapter) => `${adapter.id}@${adapter.version}`));
+  const productionDefinitions = new Set(
+    productionAdapters.map((adapter) => `${adapter.id}@${adapter.version}`),
+  );
   const refreshProductionAgents = () => {
-    for (const adapter of createProductionAgentAdapters({ agents: () => agents.list(), resolveProfile: resolveAgentProfile,
-      createProvider: (profile, snapshot) => createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root), workflowGatewayRuntime })) {
+    for (const adapter of createProductionAgentAdapters({
+      agents: () => agents.list(),
+      resolveProfile: resolveAgentProfile,
+      createProvider: (profile, snapshot) =>
+        createApplicationSkillSdkProvider(profile, snapshot, mcpVault, paths.root),
+      workflowGatewayRuntime,
+    })) {
       const key = `${adapter.id}@${adapter.version}`;
-      if (!productionDefinitions.has(key)) { durableAgents.registerAdapter(adapter); productionDefinitions.add(key); }
+      if (!productionDefinitions.has(key)) {
+        durableAgents.registerAdapter(adapter);
+        productionDefinitions.add(key);
+      }
     }
   };
   const getLocalAgentActor = () => {
     const external = currentExternalOperationAuthority();
-    return { id: "workflow-local-user", capabilities: external?.grants ?? ["read", "control", "approve"], human: false };
+    return {
+      id: "workflow-local-user",
+      capabilities: external?.grants ?? ["read", "control", "approve"],
+      human: false,
+    };
   };
-  const fixes = new JiraFixService(durableAgents, jiraFixModel, options.confirmFixPermission, ticket => {
-    // A missing, invalid, or revoked opt-in never upgrades an analysis (including historical M1/M2 runs).
-    try { const b=loadWritePolicy(); checkFixSite(b); return b.p.ticketKey===ticket ? b.binding : undefined; }
-    catch { return undefined; }
-  });
+  const fixes = new JiraFixService(
+    durableAgents,
+    jiraFixModel,
+    options.confirmFixPermission,
+    (ticket) => {
+      // A missing, invalid, or revoked opt-in never upgrades an analysis (including historical M1/M2 runs).
+      try {
+        const b = loadWritePolicy();
+        checkFixSite(b);
+        return b.p.ticketKey === ticket ? b.binding : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+  );
   registerJiraFixHandlers(ipcMain, fixes, getLocalAgentActor);
   const conversations = new JiraFixConversationService({
     file: path.join(paths.root, "jira-fix-conversations.sqlite"),
     snapshot: (taskId, actor) => fixes.snapshot({ taskId }, actor),
-    ...createJiraFixConversationAnswer({ configFile, audit, vault: mcpVault, confirm: options.confirmConversationModel }),
+    ...createJiraFixConversationAnswer({
+      configFile,
+      audit,
+      vault: mcpVault,
+      confirm: options.confirmConversationModel,
+    }),
   });
   registerConversationHandlers(ipcMain, conversations, getLocalAgentActor);
-  const fixWrites=new JiraFixWriteService({file:path.join(paths.root,"jira-fix-writes.sqlite"),
-    snapshot:(taskId,actor)=>fixes.snapshot({taskId},actor),confirm:options.confirmFixWrite,
-    port:createJiraFixWriteRuntime({home:fs.realpathSync.native(paths.root),checkSite:checkFixSite,jira:b=>pinnedJira(b,"jira-fix-write-token")})});
-  registerJiraFixWriteHandlers(ipcMain,fixWrites,getLocalAgentActor);
-  registerAgentRunHandlers(ipcMain, {
-    catalog: () => { refreshProductionAgents(); return durableAgents.catalog(); },
-    start: (request, actor) => { refreshProductionAgents(); return durableAgents.start(request, actor); },
-    list: (actor) => durableAgents.list(actor), get: (id, actor) => durableAgents.get(id, actor),
-    events: (id, cursor, actor) => durableAgents.events(id, cursor, actor), cancel: (id, actor) => durableAgents.cancel(id, actor),
-    interactions: (actor) => durableAgents.interactions(actor), provideInput: (reply, actor) => durableAgents.provideInput(reply, actor),
-    artifact: (id, handle, actor) => durableAgents.artifact(id, handle, actor),
-  }, {
-    actor: getLocalAgentActor,
-    ...(options.confirmMcpTool ? { confirmPermission: async (interaction, reply) => options.confirmMcpTool!({
-      serverId: "workflow-agent", tool: interaction.id,
-      argumentsJson: JSON.stringify({ prompt: interaction.prompt, response: reply.value, runId: interaction.agentRunId }),
-      payloadHash: interaction.intentHash,
-    }) } : {}),
+  const writeLedger = path.join(paths.root, "jira-fix-writes.sqlite");
+  const fixWrites = new JiraFixWriteService({
+    file: writeLedger,
+    snapshot: (taskId, actor) => fixes.snapshot({ taskId }, actor),
+    confirm: options.confirmFixWrite,
+    port: createJiraFixWriteRuntime({
+      home: fs.realpathSync.native(paths.root),
+      checkSite: checkFixSite,
+      jira: (b) => pinnedJira(b, "jira-fix-write-token"),
+    }),
   });
+  registerJiraFixWriteHandlers(ipcMain, fixWrites, getLocalAgentActor);
+  registerAgentRunHandlers(
+    ipcMain,
+    {
+      catalog: () => {
+        refreshProductionAgents();
+        return durableAgents.catalog();
+      },
+      start: (request, actor) => {
+        refreshProductionAgents();
+        return durableAgents.start(request, actor);
+      },
+      list: (actor) => durableAgents.list(actor),
+      get: (id, actor) => durableAgents.get(id, actor),
+      events: (id, cursor, actor) => durableAgents.events(id, cursor, actor),
+      cancel: (id, actor) => durableAgents.cancel(id, actor),
+      interactions: (actor) => durableAgents.interactions(actor),
+      provideInput: (reply, actor) => durableAgents.provideInput(reply, actor),
+      artifact: (id, handle, actor) => durableAgents.artifact(id, handle, actor),
+    },
+    {
+      actor: getLocalAgentActor,
+      ...(options.confirmMcpTool
+        ? {
+            confirmPermission: async (interaction, reply) =>
+              options.confirmMcpTool!({
+                serverId: "workflow-agent",
+                tool: interaction.id,
+                argumentsJson: JSON.stringify({
+                  prompt: interaction.prompt,
+                  response: reply.value,
+                  runId: interaction.agentRunId,
+                }),
+                payloadHash: interaction.intentHash,
+              }),
+          }
+        : {}),
+    },
+  );
   const taskAgentExecution = options.agentExecution ?? legacyAgents.wrap(durableAgents);
   const skillExecutions = new ApplicationSkillExecutionService({
     directory: path.join(paths.root, "application-skill-runs"),
@@ -4576,23 +5118,55 @@ export function registerIpcHandlers(
     artifactsRoot: path.join(paths.root, "task-artifacts"),
     invocationCapabilities: (skillId) => {
       const entry = applicationSkills.activation.listSkills().find((skill) => skill.id === skillId);
-      return [...new Set(entry?.tools.flatMap((tool) => tool.capabilities ?? [tool.runtime && tool.runtime !== "python" ? "externalProcess" as const : "python" as const]) ?? [])];
+      return [
+        ...new Set(
+          entry?.tools.flatMap(
+            (tool) =>
+              tool.capabilities ?? [
+                tool.runtime && tool.runtime !== "python"
+                  ? ("externalProcess" as const)
+                  : ("python" as const),
+              ],
+          ) ?? [],
+        ),
+      ];
     },
     providers: () => {
       const llm = readAppConfig(configFile).llm;
-      const store = applicationSkillProviderStore(path.join(paths.root, "provider-profiles.json"), llm);
-      return { ...(llm?.default ? { defaultId: llm.default } : {}), providers: store.list().map(({ id, name, runtime, enabled }) => ({ id, name, runtime, enabled })) };
+      const store = applicationSkillProviderStore(
+        path.join(paths.root, "provider-profiles.json"),
+        llm,
+      );
+      const defaultId = aiSettings.selectedId() ?? llm?.default;
+      return {
+        ...(defaultId ? { defaultId } : {}),
+        providers: store
+          .list()
+          .map(({ id, name, runtime, enabled }) => ({ id, name, runtime, enabled })),
+      };
     },
     selectProvider: (requested) => {
       const llm = readAppConfig(configFile).llm;
-      const id = requested ?? llm?.default;
+      const id = requested ?? aiSettings.selectedId() ?? llm?.default;
       if (!id) return undefined;
-      return applicationSkillProviderStore(path.join(paths.root, "provider-profiles.json"), llm).resolveActive(id);
+      return applicationSkillProviderStore(
+        path.join(paths.root, "provider-profiles.json"),
+        llm,
+      ).resolveActive(id);
     },
-    saveProvider: (input) => saveApplicationSkillProvider(path.join(paths.root, "provider-profiles.json"), mcpVault, input),
-    importer: new ApplicationSkillImporter(configFile, path.join(paths.root, "imported-application-skills")),
+    saveProvider: (input) =>
+      saveApplicationSkillProvider(
+        path.join(paths.root, "provider-profiles.json"),
+        mcpVault,
+        input,
+      ),
+    importer: new ApplicationSkillImporter(
+      configFile,
+      path.join(paths.root, "imported-application-skills"),
+    ),
     invoke: (input) => agents.invokeApplicationSkill(input),
-    audit: (event) => audit.append({ actor: "system", action: event.action, taskId: event.runId, payload: event }),
+    audit: (event) =>
+      audit.append({ actor: "system", action: event.action, taskId: event.runId, payload: event }),
   });
   registerApplicationSkillExecutionHandlers(ipcMain, skillExecutions);
 
@@ -4843,13 +5417,50 @@ export function registerIpcHandlers(
     {
       tickets: deps.tickets,
       tasks: taskDao,
-      taskLogs,
       cases,
       audit,
       gate,
       // 显式 REST 优先；没有 REST 时复用 Jira MCP 的站点和 Vault Token，
       // 让 N1 取单与 N2 日志附件下载使用同一个有效 Jira 客户端。
       jira: effectiveJira,
+      jiraDownloadSkill,
+      readOnlyJiraAnalysis: createDelegatedLogAnalysis({
+        workRoot: path.join(paths.workspaces, "jira-log-analysis"),
+        target: input => {
+          const store = applicationSkillProviderStore(profilesFile);
+          const profile = selectLogAnalysisProfile(store.list(), aiSettings.selectedId() ?? readAppConfig(configFile).llm?.default,
+            input.providerProfileSnapshot);
+          const runtime = logAnalysisRuntime(profile);
+          if (runtime === "codex-sdk") {
+            if (!aiSettings.owns(profile.id) || profile.transport !== "openai-responses") {
+              throw new TypedError("E_AUTH", "Codex 日志分析需要在 AI 设置中配置支持工具调用的 OpenAI Responses 连接。");
+            }
+            return { id: profile.id,
+              createCodexClient: () => aiSettings.client(profile.id, { timeoutMs: 45_000, expectedHash: profile.configHash }),
+            };
+          }
+          if (profile.runtime === "none") {
+            if (!aiSettings.owns(profile.id) || profile.transport !== "anthropic" || profile.metadata?.credentialScheme === "bearer") {
+              throw new TypedError("E_AUTH", "所选 Claude API 连接与当前 Claude Agent SDK 的协议或认证方式不兼容。");
+            }
+            aiSettings.llm(profile.id, profile.configHash);
+          }
+          const snapshot = store.createSnapshot(profile.id, {
+            permissions: ["read"], mcpTools: [], skillIds: [],
+            externalDataBoundary: { jira: true, logs: true, source: false, network: false },
+            fallback: { enabled: false, providerIds: [], requireExplicitApproval: true },
+          });
+          return { id: profile.id,
+            create: async () => {
+              const current = applicationSkillProviderStore(profilesFile).get(profile.id);
+              if (!current || current.configHash !== profile.configHash) throw new TypedError("E_CONFLICT", "日志分析连接已变化，请重新开始分析。");
+              if (current.runtime === "none") aiSettings.llm(current.id, current.configHash);
+              // Bind the SDK to this exact compatible connection without changing its stored transport profile.
+              return createApplicationSkillSdkProvider({ ...current, runtime }, snapshot, mcpVault, paths.root);
+            },
+          };
+        },
+      }),
       // 仍保留 Jira MCP 取单兜底（例如 MCP 提供了非 REST 的取单能力）。
       ticketSource: jiraMcpSource,
       workflow,
@@ -4879,7 +5490,7 @@ export function registerIpcHandlers(
         repairWorkspace,
         workflow,
       }),
-      ...(providerProfile ? { providerProfile } : {}),
+      providerProfile,
       ...(options.localAgentSourcePreflight
         ? { localAgentSources: options.localAgentSourcePreflight }
         : {}),
@@ -4891,7 +5502,53 @@ export function registerIpcHandlers(
   );
   // 主进程重启后恢复未结束检查点：人工审批仍停在原节点，无 pending 的 RUNNING 任务转为暂停，等待流程页点击继续执行。
   if (options.background !== false) registry.restorePersisted();
+  const taskRepair: TaskJiraRepair = new TaskJiraRepair({
+    tasks: taskDao,
+    audit,
+    workRoot: path.join(paths.workspaces, "reviewed-repairs"),
+    repositories: () => readConfiguredSourceRepositories(configFile),
+    commands: () => options.validationCommands?.() ?? readConfiguredValidationCommands(configFile),
+    model: jiraFixModel,
+    confirm: options.confirmTaskJiraRepair,
+    deliveryStarted: (taskId): boolean => taskDelivery.started(taskId),
+    onChanged: (taskId) =>
+      broadcast("task.node", { taskId, nodeId: "Jira Agent 隔离验证", state: "progress" }),
+    updateLive: (taskId, checkpoint) => {
+      const runner = registry.get(taskId);
+      if (runner) {
+        runner.output._jiraRepair = checkpoint;
+        runner.output.repairWorkflow = checkpoint.view;
+      }
+    },
+  });
+  const taskDelivery: TaskJiraDelivery = new TaskJiraDelivery({
+    file: writeLedger,
+    source: taskRepair.deliverySource.bind(taskRepair),
+    adapters: createTaskDeliveryAdapters({
+      home: fs.realpathSync.native(paths.root),
+      policy: loadTaskDeliveryPolicy,
+      checkSite: checkFixSite,
+      jira: (b) => pinnedJira(b, "jira-fix-write-token", loadTaskDeliveryPolicy),
+    }),
+    release: createTaskReleaseRuntime({
+      checkSite: checkFixSite,
+      jira: b => pinnedJira(b, "jira-fix-write-token", loadTaskDeliveryPolicy),
+    }),
+    confirm: options.confirmTaskJiraDelivery,
+    onChanged: (taskId) =>
+      broadcast("task.node", { taskId, nodeId: "Jira Agent 第四期交付", state: "progress" }),
+  });
+  const requireDeliveryOwner = (event: unknown) => {
+    if (
+      currentExternalOperationAuthority() !== undefined ||
+      options.isTrustedDesktopTaskRead?.(event) !== true
+    ) {
+      throw new TypedError("E_PERMISSION", "第四期仅在桌面 owner 的可信窗口中操作");
+    }
+  };
   const task = createTaskHandlers({
+    repairView: taskRepair.view.bind(taskRepair),
+    deliveryView: taskDelivery.view.bind(taskDelivery),
     registry,
     tasks: taskDao,
     audit,
@@ -4958,6 +5615,7 @@ export function registerIpcHandlers(
 
   // S19 报告导出（默认目录 reports/<key>/，UI §7.5）。
   const report = createReportHandlers({
+    repairView: taskRepair.view.bind(taskRepair),
     registry,
     audit,
     tasks: taskDao,
@@ -4999,6 +5657,7 @@ export function registerIpcHandlers(
     store: jiraMcpStore,
     source: jiraMcpSource,
     mcpStore,
+    onChanged: syncMcp,
   });
   const caseLibrary = createCaseLibraryHandlers({ cases });
   const caseCleanup = createCaseCleanupHandlers({ cases, audit, dataBackup });
@@ -5037,10 +5696,13 @@ export function registerIpcHandlers(
   ipcMain.handle("task.resumeQueue", () => task.resumeQueue());
   ipcMain.handle("task.queueSnapshot", () => task.queueSnapshot());
   ipcMain.handle("task.list", (_e, payload: unknown) => task.list(payload));
-  ipcMain.handle("task.get", (event, payload: unknown) => task.get(payload, {
-    includeLogLocation: currentExternalOperationAuthority() === undefined &&
-      options.isTrustedDesktopTaskRead?.(event) === true,
-  }));
+  ipcMain.handle("task.get", (event, payload: unknown) =>
+    task.get(payload, {
+      includeLogLocation:
+        currentExternalOperationAuthority() === undefined &&
+        options.isTrustedDesktopTaskRead?.(event) === true,
+    }),
+  );
   ipcMain.handle("task.receipts", (_e, payload: unknown) => task.receipts(payload));
   ipcMain.handle("task.records", (_e, payload: unknown) => task.records(payload));
   ipcMain.handle("task.timeline.get", (_e, payload: unknown) => task.timeline(payload));
@@ -5049,11 +5711,24 @@ export function registerIpcHandlers(
   ipcMain.handle("task.abort", (_e, payload: unknown) => task.abort(payload));
   ipcMain.handle("task.resume", (_e, payload: unknown) => task.resume(payload));
   ipcMain.handle("task.approve", (_e, payload: unknown) => task.approve(payload));
+  ipcMain.handle("task.repairPlan", (_e, payload: unknown) => taskRepair.plan(payload));
+  ipcMain.handle("task.repairApply", (_e, payload: unknown) => taskRepair.apply(payload));
+  ipcMain.handle("task.deliveryPreview", (event, payload: unknown) => {
+    requireDeliveryOwner(event);
+    return taskDelivery.preview(payload);
+  });
+  ipcMain.handle("task.deliveryExecute", (event, payload: unknown) => {
+    requireDeliveryOwner(event);
+    return taskDelivery.execute(payload);
+  });
+  ipcMain.handle("task.deliveryReconcile", (event, payload: unknown) => {
+    requireDeliveryOwner(event);
+    return taskDelivery.reconcile(payload);
+  });
   ipcMain.handle("task.retry", (_e, payload: unknown) => task.retry(payload));
   ipcMain.handle("task.overrideRoute", (_e, payload: unknown) => task.overrideRoute(payload));
   ipcMain.handle("task.queueCounts", () => task.queueCounts());
   ipcMain.handle("repo.list", () => repo.list());
-  ipcMain.handle("repo.selectDirectory", () => repo.selectDirectory());
   ipcMain.handle("repo.add", (_e, payload: unknown) => repo.add(payload));
   ipcMain.handle("repo.remove", (_e, payload: unknown) => repo.remove(payload));
   registerSourceIndexIpcHandlers(ipcMain, sourceIndex);
@@ -5232,6 +5907,7 @@ export function registerIpcHandlers(
   ipcMain.handle("report.getConfig", () => report.getConfig());
   ipcMain.handle("report.saveConfig", (_e, payload: unknown) => report.saveConfig(payload));
   ipcMain.handle("report.selectDirectory", () => report.selectDirectory());
+  ipcMain.handle("report.preview", (_e, payload: unknown) => report.preview(payload));
   ipcMain.handle("report.export", (_e, payload: unknown) => report.export(payload));
   ipcMain.handle("archive.list", (_e, payload: unknown) => archive.list(payload));
   ipcMain.handle("archive.get", (_e, payload: unknown) => archive.get(payload));
@@ -5289,8 +5965,11 @@ export function registerIpcHandlers(
     resume: () => scheduler.resume(),
     close: async () => {
       logs.close();
+      await ticketChat.close();
       await conversations.close();
       await fixWrites.close();
+      await taskDelivery.close();
+      await taskRepair.close();
       await durableAgents?.close();
       await skillExecutions.close();
       await scheduler.stop();

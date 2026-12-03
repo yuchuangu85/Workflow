@@ -22,7 +22,34 @@ export interface AutomaticTaskExecution {
   };
 }
 
-export type TaskExecutionOptions = { mode: "manual" } | AutomaticTaskExecution;
+export type TaskExecutionOptions = { mode: "manual" } | { mode: "analysis-only"; commandId?: string } | AutomaticTaskExecution;
+
+export interface JiraTaskAnalysisResult {
+  summary: string;
+  report: string;
+  categories: string[];
+  evidence: Array<{ id: string; fileName: string; sha256?: string; lineCount?: number; line?: number }>;
+  mode: "offline" | "model";
+}
+
+export interface JiraTaskAnalysisView {
+  version: 1;
+  status: "pending" | "running" | "completed" | "blocked" | "interrupted";
+  stage?: string;
+  reason?: string;
+  result?: JiraTaskAnalysisResult;
+}
+
+/** Task-owned activity labels, without model transcripts or tool input/output. */
+export interface TaskAiProgress {
+  stage: string;
+  previousStage?: string;
+}
+
+export function advanceTaskAiProgress(current: TaskAiProgress | undefined, stage: string): TaskAiProgress {
+  if (current?.stage === stage) return current;
+  return { stage, ...(current ? { previousStage: current.stage } : {}) };
+}
 
 export interface TaskAutomationView {
   mode: "manual" | "automatic";

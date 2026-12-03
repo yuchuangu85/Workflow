@@ -3,6 +3,82 @@ import { describe, expect, it, vi } from "vitest";
 import type { IpcBridge } from "../src/bridge";
 import { SettingsPage } from "../src/pages/SettingsPage";
 
+describe("设置 > Jira MCP", () => {
+  it("读取并保存 Jira MCP 站点地址，不修改服务器 Token 配置", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "mcp.list") return { ok: true, data: [{ id: "mcp-jira", name: "Jira" }] };
+      if (channel === "jiraMcp.getConfig") {
+        return { ok: true, data: { configured: true, config: { version: 1, serverId: "mcp-jira", siteUrl: "https://old.example/" } } };
+      }
+      if (channel === "jiraMcp.saveConfig") return { ok: true, data: { ok: true } };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    render(<SettingsPage bridge={bridge} initialModule="jira-mcp" />);
+    expect(await screen.findByDisplayValue("https://old.example/")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Jira 站点地址"), { target: { value: "https://jira.example/" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存 Jira MCP 设置" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("jiraMcp.saveConfig", {
+      version: 1,
+      serverId: "mcp-jira",
+      siteUrl: "https://jira.example/",
+    }));
+    expect(await screen.findByText("Jira MCP 设置已保存；连接将按新地址重建。")).toBeTruthy();
+  });
+});
+
+describe("Jira MCP 设置边界", () => {
+  it("未配置时地址为空，不使用任何默认站点", async () => {
+    const bridge: IpcBridge = {
+      invoke: vi.fn(async (channel: string) => ({ ok: true, data: channel === "mcp.list" ? [] : { configured: false, config: null } })),
+      on: () => () => undefined,
+    };
+    render(<SettingsPage bridge={bridge} initialModule="jira-mcp" />);
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Jira 站点地址").disabled).toBe(false));
+    expect(screen.getByLabelText<HTMLInputElement>("Jira 站点地址").value).toBe("");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存 Jira MCP 设置" }).disabled).toBe(true);
+  });
+
+  it("切换服务器读取对应站点，保存后重新进入仍显示保存值", async () => {
+    let siteUrl = "https://initial.example/context";
+    const invoke = vi.fn(async (channel: string, payload: unknown) => {
+      if (channel === "mcp.list") return { ok: true, data: [{ id: "first" }, { id: "second" }] };
+      if (channel === "jiraMcp.getConfig") return { ok: true, data: { config: { version: 1, serverId: "first", siteUrl } } };
+      if (channel === "mcp.get") return { ok: true, data: { server: { headers: { "X-JIRA-URL": "https://second.example/jira" } } } };
+      if (channel === "jiraMcp.saveConfig") { siteUrl = (payload as { siteUrl: string }).siteUrl; return { ok: true, data: {} }; }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    const bridge: IpcBridge = { invoke, on: () => () => undefined };
+    const { unmount } = render(<SettingsPage bridge={bridge} initialModule="jira-mcp" />);
+    await screen.findByDisplayValue(siteUrl);
+    fireEvent.change(screen.getByLabelText("Jira MCP 服务器"), { target: { value: "second" } });
+    await screen.findByDisplayValue("https://second.example/jira");
+    fireEvent.change(screen.getByLabelText("Jira 站点地址"), { target: { value: "  https://custom.example/context  " } });
+    fireEvent.click(screen.getByRole("button", { name: "保存 Jira MCP 设置" }));
+    await screen.findByText("Jira MCP 设置已保存；连接将按新地址重建。");
+    expect(invoke).toHaveBeenCalledWith("jiraMcp.saveConfig", { version: 1, serverId: "second", siteUrl: "https://custom.example/context" });
+    unmount();
+    render(<SettingsPage bridge={bridge} initialModule="jira-mcp" />);
+    expect(await screen.findByDisplayValue("https://custom.example/context")).toBeTruthy();
+  });
+
+  it("保存失败明确展示原因，不伪报成功", async () => {
+    const bridge: IpcBridge = {
+      invoke: vi.fn(async (channel: string) => {
+        if (channel === "mcp.list") return { ok: true, data: [{ id: "jira" }] };
+        if (channel === "jiraMcp.getConfig") return { ok: true, data: { config: { serverId: "jira", siteUrl: "https://jira.example/" } } };
+        return { ok: false, error: { code: "E_VALIDATION", message: "站点地址无效" } };
+      }),
+      on: () => () => undefined,
+    };
+    render(<SettingsPage bridge={bridge} initialModule="jira-mcp" />);
+    await screen.findByDisplayValue("https://jira.example/");
+    fireEvent.click(screen.getByRole("button", { name: "保存 Jira MCP 设置" }));
+    expect(await screen.findByText("站点地址无效")).toBeTruthy();
+    expect(screen.queryByText("Jira MCP 设置已保存；连接将按新地址重建。")).toBeNull();
+  });
+});
+
 describe("设置 > 源码路径", () => {
   it("加载、添加和移除本地源码路径", async () => {
     const repositories = [{ id: "app", name: "主应用", path: "/src/app", enabled: true }];
@@ -70,71 +146,42 @@ describe("设置 > 源码路径", () => {
   });
 });
 
-describe("设置 > 日志下载与管理", () => {
-  it("保存下载路径，并使用显式复选框多选删除日志文件", async () => {
-    const files = [
-      {
-        id: "MX-1/app.bin",
-        ticketKey: "MX-1",
-        name: "app.bin",
-        relativePath: "MX-1/app.bin",
-        size: 12,
-        modifiedAt: "2026-08-26T00:00:00.000Z",
-      },
-      {
-        id: "MX-2/crash.log",
-        ticketKey: "MX-2",
-        name: "crash.log",
-        relativePath: "MX-2/crash.log",
-        size: 24,
-        modifiedAt: "2026-08-26T00:01:00.000Z",
-      },
-    ];
+describe("设置 > 日志下载路径", () => {
+  it("只配置下载路径和显示下载引擎，不再查询或管理日志列表", async () => {
     const invoke = vi.fn(async (channel: string, payload: unknown) => {
-      if (channel === "logDownload.getConfig") {
-        return { ok: true, data: { root: "/logs/current", configured: true } };
-      }
-      if (channel === "logDownload.list") return { ok: true, data: files };
-      if (channel === "logDownload.saveConfig") {
-        return { ok: true, data: { root: (payload as { root: string }).root, configured: true } };
-      }
-      if (channel === "logDownload.delete") {
-        return { ok: true, data: { deleted: (payload as { paths: string[] }).paths } };
-      }
+      if (channel === "logDownload.getConfig") return { ok: true, data: { root: "/logs/current", configured: true } };
+      if (channel === "download.engineStatus") return { ok: true, data: { engine: "builtin", aria2Available: false, description: "内置下载引擎" } };
+      if (channel === "logDownload.saveConfig") return { ok: true, data: { root: (payload as { root: string }).root, configured: true } };
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
     });
-    const bridge: IpcBridge = { invoke, on: () => () => undefined };
-    render(<SettingsPage bridge={bridge} initialModule="logs" />);
-
-    expect(await screen.findByText("app.bin")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("日志下载路径"), { target: { value: "/logs/new" } });
+    render(<SettingsPage bridge={{ invoke, on: () => () => undefined }} initialModule="logs" />);
+    expect(await screen.findByDisplayValue("/logs/current")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "日志下载路径" })).toBeTruthy();
+    expect(screen.getByText(/已下载的文件可在左侧「Jira 日志」中查看/)).toBeTruthy();
+    expect(screen.getByLabelText("下载引擎状态").textContent).toContain("内置下载引擎");
+    fireEvent.change(screen.getByRole("textbox", { name: "日志下载路径" }), { target: { value: "/logs/new" } });
     fireEvent.click(screen.getByRole("button", { name: "保存日志下载路径" }));
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("logDownload.saveConfig", { root: "/logs/new" }),
-    );
-
-    fireEvent.click(screen.getByLabelText("选择日志文件 MX-1/app.bin"));
-    fireEvent.click(screen.getByLabelText("选择日志文件 MX-2/crash.log"));
-    fireEvent.click(screen.getByRole("button", { name: "删除选中（2）" }));
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("logDownload.delete", {
-        paths: ["MX-1/app.bin", "MX-2/crash.log"],
-      }),
-    );
+    await screen.findByText("日志下载路径已保存");
+    expect(invoke).toHaveBeenCalledWith("logDownload.saveConfig", { root: "/logs/new" });
+    expect(invoke).not.toHaveBeenCalledWith("logDownload.list", expect.anything());
+    expect(screen.queryByLabelText("已下载日志文件")).toBeNull();
+    expect(screen.queryByRole("button", { name: "刷新日志列表" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /删除选中/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /日志下载与管理/ })).toBeNull();
   });
 });
 
 describe("设置 > 报告导出", () => {
-  it("加载、选择并保存报告导出路径", async () => {
+  it("加载并保存报告导出路径和默认格式", async () => {
     const invoke = vi.fn(async (channel: string, payload: unknown) => {
       if (channel === "report.getConfig") {
-        return { ok: true, data: { root: "/reports/current", configured: true } };
+        return { ok: true, data: { root: "/reports/current", configured: true, format: "md" } };
       }
       if (channel === "report.selectDirectory") return { ok: true, data: "/reports/selected" };
       if (channel === "report.saveConfig") {
         return {
           ok: true,
-          data: { root: (payload as { root: string }).root, configured: true },
+          data: { ...(payload as { root: string; format: string }), configured: true },
         };
       }
       return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
@@ -143,16 +190,35 @@ describe("设置 > 报告导出", () => {
     render(<SettingsPage bridge={bridge} initialModule="reports" />);
 
     const input = await screen.findByLabelText("报告导出路径");
-    expect((input as HTMLInputElement).value).toBe("/reports/current");
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe("/reports/current"));
+    const format = screen.getByRole<HTMLSelectElement>("combobox", { name: "默认导出格式" });
+    expect(format.value).toBe("md");
+    fireEvent.change(format, { target: { value: "html" } });
     fireEvent.click(screen.getByRole("button", { name: "选择报告目录…" }));
     await waitFor(() => expect((input as HTMLInputElement).value).toBe("/reports/selected"));
     expect(invoke).toHaveBeenCalledWith("report.selectDirectory", {});
 
-    fireEvent.click(screen.getByRole("button", { name: "保存报告导出路径" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存报告导出设置" }));
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("report.saveConfig", { root: "/reports/selected" }),
+      expect(invoke).toHaveBeenCalledWith("report.saveConfig", { root: "/reports/selected", format: "html" }),
     );
-    expect(await screen.findByText("报告导出路径已保存")).toBeTruthy();
+    expect(await screen.findByText("报告导出设置已保存")).toBeTruthy();
+  });
+
+  it("旧配置默认 HTML，保存格式不会配置未修改的默认目录", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "report.getConfig") return { ok: true, data: { root: "/reports/default", configured: false } };
+      if (channel === "report.saveConfig") return { ok: true, data: { root: "/reports/default", configured: false, format: "md" } };
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    render(<SettingsPage bridge={{ invoke, on: () => () => undefined }} initialModule="reports" />);
+    const format = screen.getByRole<HTMLSelectElement>("combobox", { name: "默认导出格式" });
+    await waitFor(() => expect(format.disabled).toBe(false));
+    expect(format.value).toBe("html");
+    fireEvent.change(format, { target: { value: "md" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存报告导出设置" }));
+    expect(await screen.findByText("报告导出设置已保存")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("report.saveConfig", { format: "md" });
   });
 });
 

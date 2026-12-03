@@ -1,10 +1,9 @@
 // Owner-only M3 Git port. No credential, remote URL, argv or path comes from public IPC.
 // The user's repository is only queried for immutable objects. All repairs and commits
 // live in a separate, shallow local repository and a sparse, disposable verification tree.
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -57,7 +56,7 @@ export interface FixGitCommit {
 }
 export class FixGitVerificationError extends Error {
   readonly code = "E_FIX_VERIFICATION";
-  constructor() {
+  constructor(readonly checks?: { index: number; passed: boolean }[]) {
     super("修复未通过受控验证；未提交。已准备的隔离工作区仅供检查。");
     this.name = "FixGitVerificationError";
   }
@@ -167,6 +166,43 @@ function utf8(buf: Buffer) {
   );
   return txt;
 }
+// Node's Unix mode/uid emulation cannot attest a Windows private directory. Create it
+// with an explicit DACL before writing anything; never alter an existing directory ACL.
+export function windowsPrivate(target: string, create = false): void {
+  const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = `
+$ErrorActionPreference = 'Stop'
+$target = $env:WORKFLOW_ACL_PATH
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$allowed = @($sid.Value, 'S-1-5-18', 'S-1-5-32-544')
+if ($env:WORKFLOW_ACL_CREATE -eq '1' -and -not [IO.Directory]::Exists($target)) {
+  $security = New-Object Security.AccessControl.DirectorySecurity
+  $security.SetOwner($sid)
+  $security.SetAccessRuleProtection($true, $false)
+  foreach ($s in $allowed) {
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $security.AddAccessRule($rule)
+  }
+  [void][IO.Directory]::CreateDirectory($target, $security)
+}
+$acl = Get-Acl -LiteralPath $target
+if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { exit 2 }
+$ownerRule = $false
+foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($rule.AccessControlType -eq 'Allow') {
+    if ($allowed -notcontains $rule.IdentityReference.Value) { exit 3 }
+    if ($rule.IdentityReference.Value -eq $sid.Value) { $ownerRule = $true }
+  }
+}
+if (-not $ownerRule) { exit 4 }
+`;
+  try {
+    execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")],
+      { env: { SystemRoot: process.env.SystemRoot, WORKFLOW_ACL_PATH: target, WORKFLOW_ACL_CREATE: create ? "1" : "0" },
+        timeout: 10_000, windowsHide: true, stdio: "ignore" });
+  } catch { throw new TypedError("E_PERMISSION", "隔离目录或验证密钥的 Windows ACL 未通过所有者检查"); }
+}
+
 const gitExe = () =>
   process.platform === "win32"
     ? path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "cmd", "git.exe")
@@ -176,11 +212,11 @@ const gitFlags = [
   "--no-optional-locks",
   "--no-replace-objects",
   "-c",
-  "core.hooksPath=" + os.devNull,
+  "core.hooksPath=" + "/dev/null",
   "-c",
   "core.fsmonitor=false",
   "-c",
-  "core.attributesFile=" + os.devNull,
+  "core.attributesFile=" + "/dev/null",
   "-c",
   "core.autocrlf=false",
   "-c",
@@ -236,7 +272,7 @@ function safeEnv(home: string): NodeJS.ProcessEnv {
     USERPROFILE: home,
     XDG_CONFIG_HOME: home,
     GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_ATTR_NOSYSTEM: "1",
     GIT_NO_REPLACE_OBJECTS: "1",
     GIT_NO_LAZY_FETCH: "1",
@@ -244,6 +280,19 @@ function safeEnv(home: string): NodeJS.ProcessEnv {
     GIT_ALLOW_PROTOCOL: "",
     LC_ALL: "C",
   };
+}
+
+export function checkFixGitAuthor(author: FixGitOptions["author"]) {
+  must(
+    typeof author?.name === "string" &&
+      author.name.length <= 80 &&
+      !!author.name.trim() &&
+      [...author.name].every(
+        (c) => c !== ">" && c !== "<" && c.charCodeAt(0) >= 32 && c.charCodeAt(0) !== 127,
+      ) &&
+      /^[\w.+-]+@[\w.-]+$/.test(author.email),
+    "Invalid fixed commit author",
+  );
 }
 
 export function createJiraFixGit(options: FixGitOptions) {
@@ -265,16 +314,7 @@ export function createJiraFixGit(options: FixGitOptions) {
     allow.size > 0 && allow.size === o.allowedFiles.length && allow.size <= 128,
     "Invalid source allowlist",
   );
-  must(
-    typeof o.author?.name === "string" &&
-      o.author.name.length <= 80 &&
-      !!o.author.name.trim() &&
-      [...o.author.name].every(
-        (c) => c !== ">" && c !== "<" && c.charCodeAt(0) >= 32 && c.charCodeAt(0) !== 127,
-      ) &&
-      /^[\w.+-]+@[\w.-]+$/.test(o.author.email),
-    "Invalid fixed commit author",
-  );
+  checkFixGitAuthor(o.author);
   must(
     Array.isArray(o.verification) && o.verification.length > 0 && o.verification.length <= 32,
     "Trusted validators required",
@@ -381,6 +421,26 @@ export function createJiraFixGit(options: FixGitOptions) {
     must(st.dev === repoStat.dev && st.ino === repoStat.ino, "Repository identity changed");
     return out(metadata, ["rev-parse", "--verify", "HEAD^{commit}"]);
   };
+  async function readBaseBlob(base: string, f: string) {
+    must(allow.has(rel(f)), "Path is outside reviewed scope");
+    const entry = await out(metadata, ["ls-tree", base, "--", f]);
+    must(/^100644 blob [0-9a-f]{40}\t/.test(entry) && entry.split("\t")[1] === f,
+      "Base path is not a regular non-executable tracked file");
+    return utf8(await g(metadata, ["cat-file", "blob", base + ":" + f]));
+  }
+  async function captureBase() {
+    const baseHead = await sourceHead();
+    const files: Array<{ path: string; text: string }> = [];
+    let total = 0;
+    for (const f of allow) {
+      const text = await readBaseBlob(baseHead, f);
+      total += Buffer.byteLength(text);
+      must(total <= 96 * 1024, "Selected source exceeds the repair proposal budget");
+      files.push({ path: f, text });
+    }
+    must((await sourceHead()) === baseHead, "Source HEAD changed while capturing review input");
+    return { baseHead, files, repositoryId, validatorHash: sha(canonical(validators.map(v => v.hash))) };
+  }
   async function analyze(input: FixGitReviewInput, checkHead = true) {
     const { taskId, ticketKey, rootCause, expectedBase } = input;
     must(
@@ -395,14 +455,7 @@ export function createJiraFixGit(options: FixGitOptions) {
       "Select exactly one proposal source",
     );
     if (checkHead) must((await sourceHead()) === expectedBase, "Source HEAD changed");
-    const blob = async (f: string) => {
-      const entry = await out(metadata, ["ls-tree", expectedBase, "--", f]);
-      must(
-        /^100644 blob [0-9a-f]{40}\t/.test(entry) && entry.split("\t")[1] === f,
-        "Base path is not a regular non-executable tracked file",
-      );
-      return utf8(await g(metadata, ["cat-file", "blob", expectedBase + ":" + f]));
-    };
+    const blob = (f: string) => readBaseBlob(expectedBase, f);
     let patch = input.patch;
     if (input.replacements) {
       must(
@@ -505,8 +558,15 @@ export function createJiraFixGit(options: FixGitOptions) {
       proof: path.join(root, "verified.json"),
     };
   }
-  function privateRoot() {
-    const root = fs.statSync(dir(workRoot));
+  function privateRoot(create = false) {
+    if (process.platform === "win32") {
+      if (create) dir(path.dirname(workRoot), true);
+      if (fs.lstatSync(workRoot, { throwIfNoEntry: false })) dir(workRoot);
+      windowsPrivate(workRoot, create);
+      dir(workRoot);
+      return;
+    }
+    const root = fs.statSync(dir(workRoot, create));
     must(
       process.getuid && root.uid === process.getuid() && (root.mode & 0o077) === 0,
       "Private repair root must be owner-only",
@@ -525,10 +585,9 @@ export function createJiraFixGit(options: FixGitOptions) {
     }
     const st = fs.lstatSync(keyPath),
       key = readFile(keyPath, 32);
-    must(
-      key.length === 32 && st.uid === process.getuid?.() && (st.mode & 0o077) === 0,
-      "Invalid owner verification key",
-    );
+    must(key.length === 32, "Invalid owner verification key");
+    if (process.platform === "win32") windowsPrivate(keyPath);
+    else must(st.uid === process.getuid?.() && (st.mode & 0o077) === 0, "Invalid owner verification key");
     const locationsId = [l.root, l.repo, l.checkout].map((p) => {
       const d = fs.statSync(dir(p));
       return [d.dev, d.ino];
@@ -668,13 +727,15 @@ export function createJiraFixGit(options: FixGitOptions) {
     r: FixGitReview,
     authorize: () => void,
     operationId: string,
+    checkpoint?: () => void,
+    onProgress?: (stage: "preparePatch" | "applyPatch" | "validatePatch") => void,
   ): Promise<FixGitVerified> {
     must(ident(operationId), "Invalid repair operation identity");
     const { validationSources } = await trusted(r),
       l = locations(r);
     checkAuthorization(authorize);
-    dir(workRoot, true);
-    privateRoot();
+    onProgress?.("preparePatch");
+    privateRoot(true);
     fs.mkdirSync(l.root, { mode: 0o700 }); // exclusive: never reuse a partial run
     fs.mkdirSync(l.checkout, { mode: 0o700 });
     await execute(
@@ -702,6 +763,8 @@ export function createJiraFixGit(options: FixGitOptions) {
       true,
     );
     exactRepo(l.repo);
+    checkpoint?.();
+    onProgress?.("applyPatch");
     await g(l.repo, ["update-ref", "--no-deref", "HEAD", r.baseHead]);
     await g(l.repo, ["read-tree", r.baseHead]);
     await verifyOnly(
@@ -727,8 +790,10 @@ export function createJiraFixGit(options: FixGitOptions) {
       });
     }
     await verifyContents(r, tree, validationSources);
+    onProgress?.("validatePatch");
     const verification: FixGitVerified["verification"] = [];
     for (const [index, v] of validators.entries()) {
+      checkpoint?.();
       const st = fs.statSync(v.exe);
       must(
         equal([st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs], v.identity),
@@ -772,6 +837,9 @@ export function createJiraFixGit(options: FixGitOptions) {
             v.timeout,
           ),
         );
+      } catch (error) {
+        if (error instanceof FixGitVerificationError) throw new FixGitVerificationError([...verification, { index, passed: false }]);
+        throw error;
       } finally {
         fs.rmSync(temp, { recursive: true, force: true });
       }
@@ -783,6 +851,7 @@ export function createJiraFixGit(options: FixGitOptions) {
         (await out(l.repo, ["rev-parse", "--verify", "HEAD"])) === r.baseHead,
       "HEAD changed during verification",
     );
+    checkpoint?.();
     const verified: FixGitVerified = {
       operationId,
       binding: r.binding,
@@ -803,9 +872,10 @@ export function createJiraFixGit(options: FixGitOptions) {
   async function reconcileRepair(
     r: FixGitReview,
     operationId: string,
+    checkHead = false,
   ): Promise<FixGitVerified | null> {
     must(ident(operationId), "Invalid repair operation identity");
-    const { validationSources } = await trusted(r, false),
+    const { validationSources } = await trusted(r, checkHead),
       l = locations(r);
     if (!fs.lstatSync(l.proof, { throwIfNoEntry: false })) return null;
     const stored = JSON.parse(readFile(l.proof, 16384).toString()) as {
@@ -845,9 +915,17 @@ export function createJiraFixGit(options: FixGitOptions) {
     v: FixGitVerified,
     operationId: string,
   ): Promise<FixGitCommit | null> {
-    const msg = message(r, operationId),
-      proof = await reconcileRepair(r, v.operationId);
+    const proof = await reconcileRepair(r, v.operationId);
     must(proof && equal(proof, v), "Verification proof mismatch");
+    return readCommitProof(r, proof, operationId);
+  }
+  async function inspectDelivery(r: FixGitReview, verificationOperation: string,
+    commitOperation: string, requireSourceHead: boolean) {
+    const proof = await reconcileRepair(r, verificationOperation, requireSourceHead);
+    return proof ? { proof, commit: await readCommitProof(r, proof, commitOperation) } : null;
+  }
+  async function readCommitProof(r: FixGitReview, v: FixGitVerified, operationId: string): Promise<FixGitCommit | null> {
+    const msg = message(r, operationId);
     const { repo } = locations(r),
       head = readFile(path.join(repo, "HEAD"), 128).toString().trimEnd();
     must(oid(head), "Isolated HEAD is not detached");
@@ -893,7 +971,10 @@ export function createJiraFixGit(options: FixGitOptions) {
     v: FixGitVerified,
     operationId: string,
     authorize: () => void,
+    authorizedAuthor?: FixGitOptions["author"],
   ): Promise<FixGitCommit> {
+    const author = authorizedAuthor ?? o.author;
+    checkFixGitAuthor(author);
     const msg = message(r, operationId),
       actual = await reconcileRepair(r, v.operationId);
     must(
@@ -908,10 +989,10 @@ export function createJiraFixGit(options: FixGitOptions) {
     checkAuthorization(authorize);
     const object = (
       await g(repo, ["commit-tree", v.tree, "-p", r.baseHead, "-F", "-"], msg, false, {
-        GIT_AUTHOR_NAME: o.author.name,
-        GIT_AUTHOR_EMAIL: o.author.email,
-        GIT_COMMITTER_NAME: o.author.name,
-        GIT_COMMITTER_EMAIL: o.author.email,
+        GIT_AUTHOR_NAME: author.name,
+        GIT_AUTHOR_EMAIL: author.email,
+        GIT_COMMITTER_NAME: author.name,
+        GIT_COMMITTER_EMAIL: author.email,
       })
     )
       .toString()
@@ -929,10 +1010,11 @@ export function createJiraFixGit(options: FixGitOptions) {
       canonical({ commit: target, mac: signed(target) }),
       { flag: "wx", mode: 0o600 },
     );
+    if (authorizedAuthor) checkAuthorization(authorize); // Fourth-phase permit must still be live.
     await g(repo, ["update-ref", "--no-deref", "HEAD", object, r.baseHead]);
     const receipt = await reconcileCommit(r, v, operationId);
     must(receipt && receipt.commitSha === object, "Commit read-back failed");
     return receipt;
   }
-  return { review, applyAndVerify, reconcileRepair, commit, reconcileCommit };
+  return { captureBase, review, applyAndVerify, reconcileRepair, commit, reconcileCommit, inspectDelivery };
 }

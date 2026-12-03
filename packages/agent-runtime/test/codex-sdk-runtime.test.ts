@@ -13,6 +13,14 @@ function completed(agentId = "agent-1") {
 }
 
 describe("CodexSdkRuntime", () => {
+  it("fails closed on exact-file log grants before starting the SDK", async () => {
+    const clientFactory = vi.fn();
+    const runtime = new CodexSdkRuntime({ clientFactory });
+    await expect(runtime.execute({ taskId: "task-1", runId: "run-1", agentId: "log-analysis",
+      prompt: "Read the approved log", sandboxMode: "read-only", approvedLogFiles: ["/approved.log"],
+    })).rejects.toThrow("E_CODEX_SCOPED_LOG_READ_UNSUPPORTED");
+    expect(clientFactory).not.toHaveBeenCalled();
+  });
   it("starts a read-only thread, passes task-scoped MCP config and records thread/usage events", async () => {
     const events: AgentRuntimeEvent[] = [];
     const startThread = vi.fn(() => ({

@@ -348,6 +348,8 @@ describe("external host source grants and framing", () => {
     const f = fixture();
     const run = vi.fn(() => ({ id: "skill-run-1" }));
     f.registry.handle("applicationSkill.listRuns", run);
+    const preview = vi.fn(() => ({ markdown: "# APP-1 report" }));
+    f.registry.handle("report.preview", preview);
     f.registry.handle("applicationSkill.cancelRun", run);
     f.registry.handle("internal.secret", run);
     await f.owner.listen(f.registry);
@@ -367,6 +369,15 @@ describe("external host source grants and framing", () => {
     await expect(call(event, { ...envelope, channel: "task.create" })).resolves.toMatchObject({ kind: "err", error: { code: "E_VALIDATION" } });
     await expect(handlers.get("applicationSkill.cancelRun")!(event, { ...envelope, channel: "applicationSkill.cancelRun", payload: { id: "skill-run-1" } }))
       .resolves.toMatchObject({ kind: "err", error: { code: "E_PERMISSION" } });
+    const request = { ...envelope, channel: "report.preview", payload: { taskId: "task-1" } };
+    await expect(handlers.get("report.preview")!(event, request)).resolves.toMatchObject({
+      kind: "res", data: { markdown: "# APP-1 report" },
+    });
+    await expect(handlers.get("report.preview")!(event, { ...request, payload: { taskId: "task-1", path: "/extra" } }))
+      .resolves.toMatchObject({ kind: "err", error: { code: "E_VALIDATION" } });
+    await expect(handlers.get("report.preview")!(undefined, request))
+      .resolves.toMatchObject({ kind: "err", error: { code: "E_PERMISSION" } });
+    expect(preview).toHaveBeenCalledTimes(1);
     expect(handlers.has("internal.secret")).toBe(false);
     expect(run).toHaveBeenCalledTimes(1);
   });

@@ -179,6 +179,14 @@ describe("main.ts 装配（S21）", () => {
       }),
     ).resolves.toMatchObject({ kind: "res", ok: true, meta: { traceId: "renderer-trace-1" } });
 
+    const selectSourceDirectory = map.get(CHANNELS.repo.selectDirectory) as typeof getState;
+    const selectedPath = path.join(mainHome, "source");
+    vi.mocked(electron.dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [selectedPath] });
+    await expect(selectSourceDirectory(trustedEvent, {
+      kind: "req", requestId: "owner-source-picker", channel: CHANNELS.repo.selectDirectory,
+      payload: {}, meta: { ts: Date.now() },
+    })).resolves.toMatchObject({ kind: "res", data: selectedPath });
+
     const previewHandler = map.get("dataLifecycle.manualCleanup.preview") as (
       event: unknown,
       request: unknown,
@@ -351,6 +359,29 @@ describe("main.ts shared host attachment", () => {
     expect(close).not.toHaveBeenCalled();
     await expect(new ExternalHostClient(f.home, "cli").status()).resolves.toMatchObject({ state: "ready", kind });
     close.mockRestore();
+  });
+
+  it.each(["headless", "desktop"] as const)("opens the local source directory picker when attached to a %s host", async (kind) => {
+    const { handlers, home } = await bootAttachedGui(false, kind);
+    const channel = CHANNELS.repo.selectDirectory;
+    await vi.waitFor(() => expect(handlers.has(channel)).toBe(true));
+    const select = handlers.get(channel)!;
+    const event = { sender: { id: 7 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+    const request = { kind: "req", channel, requestId: "gui-source-picker", payload: {}, meta: { ts: Date.now() } };
+    const selectedPath = path.join(home, "source");
+    const showOpenDialog = vi.mocked(electron.dialog.showOpenDialog);
+    showOpenDialog.mockReset().mockResolvedValue({ canceled: true, filePaths: [] });
+
+    await expect(select(undefined, request)).resolves.toMatchObject({ kind: "err", error: { code: "E_PERMISSION" } });
+    expect(showOpenDialog).not.toHaveBeenCalled();
+
+    showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [selectedPath] });
+    const selected = await select(event, request);
+    expect(selected, JSON.stringify(selected)).toMatchObject({ kind: "res", data: selectedPath });
+    expect(showOpenDialog).toHaveBeenCalledWith(expect.objectContaining({ properties: ["openDirectory", "createDirectory"] }));
+
+    showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] });
+    await expect(select(event, { ...request, requestId: "gui-source-picker-cancel" })).resolves.toMatchObject({ kind: "res", data: null });
   });
 
   it("shows an actionable error for old hosts without borrowing their CLI/MCP tokens", async () => {

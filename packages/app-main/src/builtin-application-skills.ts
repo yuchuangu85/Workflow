@@ -24,25 +24,26 @@ description: >
 
 # Jira Log Downloader
 
-通过 Workflow 宿主提供的受控原生接口下载 Jira 日志，不执行 Python 或其他本地脚本。
+通过 Workflow 宿主调用随应用打包的 jira-agent/skills/jira-log-downloader 受控 JSON 入口下载日志。
 
 ## 使用步骤
 
-1. 确认用户已提供 defect ID，例如 \`SOC17MT6878GL-7214\`；缺失时向用户询问。
+1. 确认用户已提供 defect ID；缺失时向用户询问。
 2. 调用 \`download_jira_logs\`，传入当前 Skill 的 \`activationId\` 和 \`defectId\`。
-3. 仅预览附件与日志链接时设置 \`listOnly: true\`。
-4. 用户明确允许下载超过 1 GB 的单个文件时，设置 \`allowLargeFiles: true\`。
-5. 默认解压归档；如用户只需原始压缩包，设置 \`extractArchives: false\`。
+3. 仅预览附件清单时设置 \`listOnly: true\`，预览不会开始下载。
+4. 用户明确允许超过 1 GB 的附件时设置 \`allowLargeFiles: true\`；宿主硬限额仍然有效。
+5. 受控入口保留原始附件，不设置自动解压参数。
 
 ## 宿主边界
 
-- Jira 地址和凭证由 Workflow 的 Jira REST 或 Jira MCP 配置提供。
-- 输出根目录由 Workflow 的日志下载设置提供，Skill 不能指定任意路径。
-- Skill 不能传入 URL、账号、Token、命令或脚本路径。
-- 下载结果写入 \`<MMDD>_<DEFECT-ID>\` 目录。
-- 工单 comment 中最新的“首次异常链接”优先；没有时回退到 description。
-- 支持 Jira 附件、普通 HTTPS 日志链接与 pan.tcl.com 分享链接。
-- 下载后的 ZIP、TAR、7z 等归档由宿主尝试安全递归解压；解压失败不会删除原文件。
+- 唯一下载实现是 jira-agent 的 jira-log-downloader Python Skill，使用 jira-agent.skill.v1 JSON 协议。
+- Jira 地址和 Vault 凭证由宿主读取最新设置并仅经子进程环境传入，不经命令行或模型传入。
+- 输出目录由宿主控制；Skill 不能指定任意地址、路径、Token 或命令。
+- 不回退 TypeScript 原生下载器、通用 URL 下载或位置参数 CLI。
+- 同源 HTTPS 日志和视频附件按精确清单及字节限额下载，保留原始附件、不自动解压。
+- 外链、T盘分享及其他不支持来源明确报告未完成，不冒充已下载，不执行替代下载。
+- 文件级状态、保存路径和未完成条目由宿主核验后展示；退出码为 0 不代表全部下载成功。
+
 `;
 
 export interface BuiltinApplicationSkillsResult {

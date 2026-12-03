@@ -250,30 +250,136 @@ describe("MCP JSON 配置 handler", () => {
 });
 
 describe("Jira MCP 配置 handler", () => {
-  it("只允许绑定已存在的 MCP 服务器并支持拨测", async () => {
+  function makeHandlers(options: { siteUrl?: string; onChanged?: () => void } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-jira-mcp-handler-"));
     const mcpStore = new McpConfigStore(path.join(dir, "mcp-servers.json"));
     mcpStore.save({
-      servers: [{ id: "jira-prod", enabled: true, transport: "http", url: "https://mcp.test" }],
+      servers: [
+        {
+          id: "selected",
+          enabled: true,
+          transport: "http",
+          url: "https://mcp.transport.invalid/context",
+          headers: { Authorization: "vault://jira-token", "X-Other": "keep" },
+          auth: "vault://jira-auth",
+          namespace: "jira",
+          toolPolicy: { mode: "allow", list: ["ticket.search"] },
+        },
+      ],
     });
     const store = new JiraMcpConfigStore(path.join(dir, "jira-mcp.json"));
     const source = {
       searchPage: vi.fn(async () => ({ issues: [], startAt: 0, total: 9, isLast: true })),
     } as unknown as JiraTicketSource;
-    const handlers = createJiraMcpHandlers({ store, source, mcpStore });
+    const handlers = createJiraMcpHandlers({
+      store,
+      source,
+      mcpStore,
+      onChanged: options.onChanged,
+    });
+    return { dir, mcpStore, store, handlers };
+  }
 
+  it("persists and reloads the selected Jira site URL without replacing MCP config", () => {
+    const first = makeHandlers();
+    first.handlers.saveConfig({
+      version: 1,
+      serverId: "selected",
+      siteUrl: " https://jira.one.invalid/team ",
+    });
+    expect(first.handlers.getConfig()).toMatchObject({
+      configured: true,
+      config: { serverId: "selected", siteUrl: "https://jira.one.invalid/team" },
+    });
+    expect(first.mcpStore.load().config.servers[0]).toMatchObject({
+      url: "https://mcp.transport.invalid/context",
+      headers: {
+        Authorization: "vault://jira-token",
+        "X-Other": "keep",
+        "X-JIRA-URL": "https://jira.one.invalid/team",
+      },
+      auth: "vault://jira-auth",
+      namespace: "jira",
+      toolPolicy: { mode: "allow", list: ["ticket.search"] },
+    });
+
+    const second = createJiraMcpHandlers({
+      store: new JiraMcpConfigStore(path.join(first.dir, "jira-mcp.json")),
+      source: {} as JiraTicketSource,
+      mcpStore: new McpConfigStore(path.join(first.dir, "mcp-servers.json")),
+    });
+    second.saveConfig({
+      version: 1,
+      serverId: "selected",
+      siteUrl: "https://jira.two.invalid/ctx",
+    });
+    expect(second.getConfig().config?.siteUrl).toBe("https://jira.two.invalid/ctx");
+  });
+
+  it("rejects invalid site URLs and does not write either config", () => {
+    for (const siteUrl of [
+      "",
+      "   ",
+      "http://jira.invalid",
+      "https://user:pass@jira.invalid",
+      "https://jira.invalid/path?x=1",
+      "https://jira.invalid/path#x",
+      "not a url",
+      "https://mcp.transport.invalid/context",
+    ]) {
+      const { store, mcpStore, handlers } = makeHandlers();
+      const beforeJira = store.load();
+      const beforeMcp = mcpStore.load().config;
+      expect(() => handlers.saveConfig({ version: 1, serverId: "selected", siteUrl })).toThrow();
+      expect(store.load()).toEqual(beforeJira);
+      expect(mcpStore.load().config).toEqual(beforeMcp);
+    }
+  });
+
+  it("preserves old saves and calls sync only after a successful save", () => {
+    const onChanged = vi.fn();
+    const { handlers, mcpStore } = makeHandlers({ onChanged });
+    handlers.saveConfig({ version: 1, serverId: "selected" });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(handlers.getConfig().config?.siteUrl).toBe("");
+    expect(mcpStore.load().config.servers[0].headers).toEqual({
+      Authorization: "vault://jira-token",
+      "X-Other": "keep",
+    });
     expect(() =>
       handlers.saveConfig({
         version: 1,
         serverId: "missing",
+        siteUrl: "https://jira.three.invalid",
       }),
     ).toThrow(/服务器不存在/);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
 
-    handlers.saveConfig({
-      version: 1,
-      serverId: "jira-prod",
-    });
-    expect(handlers.getConfig()).toMatchObject({ configured: true });
+  it("rejects fallback configuration without overwriting current bytes", () => {
+    const { handlers, dir, store } = makeHandlers();
+    const file = path.join(dir, "mcp-servers.json");
+    fs.writeFileSync(file, JSON.stringify({ version: 1, servers: "invalid current configuration" }), "utf8");
+    const before = fs.readFileSync(file, "utf8");
+    expect(() => handlers.saveConfig({ version: 1, serverId: "selected", siteUrl: "https://jira.new.invalid" })).toThrow(/回退配置/);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(store.load()).toBeNull();
+  });
+
+  it("restores the prior site header when binding persistence fails", () => {
+    const { handlers, mcpStore, store } = makeHandlers();
+    handlers.saveConfig({ version: 1, serverId: "selected", siteUrl: "https://jira.old.invalid" });
+    const before = mcpStore.load().config;
+    vi.spyOn(store, "save").mockImplementationOnce(() => { throw new Error("binding persistence failed"); });
+    expect(() => handlers.saveConfig({ version: 1, serverId: "selected", siteUrl: "https://jira.new.invalid" })).toThrow("binding persistence failed");
+    expect(mcpStore.load().config).toEqual(before);
+    expect(handlers.getConfig().config?.siteUrl).toBe("https://jira.old.invalid");
+  });
+
+  it("supports the existing probe after binding an existing server", async () => {
+    const { handlers } = makeHandlers();
+    expect(() => handlers.saveConfig({ version: 1, serverId: "missing" })).toThrow(/服务器不存在/);
+    handlers.saveConfig({ version: 1, serverId: "selected" });
     await expect(handlers.test()).resolves.toEqual({ ok: true, count: 0, total: 9 });
   });
 });

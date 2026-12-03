@@ -1,4 +1,5 @@
 /// <reference lib="dom" />
+import { mainMenu, openMainNavigation } from "./main-navigation";
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -93,7 +94,7 @@ async function launch() {
 async function pageFor(app: ElectronApplication) {
   const page = await app.firstWindow({ timeout: 20_000 });
   page.setDefaultTimeout(12_000);
-  await page.getByRole("navigation", { name: "主导航" }).waitFor();
+  await mainMenu(page).waitFor();
   assert.ok(
     page.url().startsWith("file://"),
     "Must load the production renderer, not a dev server",
@@ -101,7 +102,7 @@ async function pageFor(app: ElectronApplication) {
   return page;
 }
 async function clickTask(page: Page, taskId: string) {
-  await page.getByRole("button", { name: "任务中心", exact: true }).click();
+  await (await openMainNavigation(page)).getByRole("button", { name: "任务中心", exact: true }).click();
   await page.getByTestId("fix-open-" + taskId).click();
   assert.equal(await page.getByTestId("fix-task-id").textContent(), taskId);
 }

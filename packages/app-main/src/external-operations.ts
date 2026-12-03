@@ -9,6 +9,8 @@ import {
   MAX_IPC_PAYLOAD_BYTES,
   MAX_IPC_RESPONSE_BYTES,
   TypedError,
+  TICKET_CHAT_CHANNELS,
+  TICKET_CHAT_MAX_PROMPT,
 } from "@jira/shared-ipc";
 import type { IpcMainHandlePort } from "./ipc-security";
 import type { ExternalMcpTool } from "./external-mcp";
@@ -112,6 +114,8 @@ const schemas: Record<string, Schema> = {
     ["id", "handle"],
   ),
   "task.create": object({ key: string, execution: { type: "object" } }, ["key"]),
+  "task.repairPlan": object({ ...taskId, repositoryId: string, paths: { type: "array", minItems: 1, maxItems: 8, items: string }, commandId: string }, ["taskId", "repositoryId", "paths", "commandId"]),
+  "task.repairApply": object({ ...taskId, planId: string, commandId: string }, ["taskId", "planId", "commandId"]),
   "task.queue": object({ keys: strings }, ["keys"]),
   "task.list": object({ filter: object({ group: string, ticketKey: string }) }),
   "task.get": task,
@@ -174,10 +178,13 @@ const schemas: Record<string, Schema> = {
     "value",
   ]),
   "vault.delete": object({ entry: string }, ["entry"]),
-  "report.export": object({ ...taskId, format: { enum: ["md", "html"] }, fileName: string }, [
-    "taskId",
-    "format",
-  ]),
+  "report.getConfig": object(),
+  "report.saveConfig": {
+    ...object({ root: string, format: { enum: ["md", "html"] } }),
+    minProperties: 1,
+  },
+  "report.preview": task,
+  "report.export": object({ ...taskId, format: { enum: ["md", "html"] }, fileName: string }, ["taskId"]),
 };
 for (const name of [
   "pause",
@@ -191,10 +198,28 @@ for (const name of [
   schemas[`task.${name}`] = task;
 }
 
+const desktopTicketChat = new Set<string>(Object.values(TICKET_CHAT_CHANNELS));
+const ticketChatIdentity = { ticketKey: string, sessionId: string };
+Object.assign(schemas, {
+  [TICKET_CHAT_CHANNELS.models]: object(),
+  [TICKET_CHAT_CHANNELS.list]: object({ ticketKey: string }, ["ticketKey"]),
+  [TICKET_CHAT_CHANNELS.create]: object({ ticketKey: string }, ["ticketKey"]),
+  [TICKET_CHAT_CHANNELS.get]: object(ticketChatIdentity, ["ticketKey", "sessionId"]),
+  [TICKET_CHAT_CHANNELS.start]: object({ ...ticketChatIdentity, requestId: string, profileId: string,
+    content: { type: "string", maxLength: TICKET_CHAT_MAX_PROMPT }, model: string },
+    ["ticketKey", "sessionId", "requestId", "profileId", "content"]),
+  [TICKET_CHAT_CHANNELS.stop]: object({ ...ticketChatIdentity, requestId: string }, ["ticketKey", "sessionId", "requestId"]),
+  [TICKET_CHAT_CHANNELS.rename]: object({ ...ticketChatIdentity, title: string }, ["ticketKey", "sessionId", "title"]),
+  [TICKET_CHAT_CHANNELS.remove]: object(ticketChatIdentity, ["ticketKey", "sessionId"]),
+});
+
 const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> }> = [
   {
     grant: "read",
     operations: [
+      [TICKET_CHAT_CHANNELS.models, "List ticket-chat models for the attached desktop."],
+      [TICKET_CHAT_CHANNELS.list, "List chat sessions for the attached desktop."],
+      [TICKET_CHAT_CHANNELS.get, "Read the exact ticket chat for the attached desktop."],
       ["conversation.list", "List conversations for the exact Jira analysis task."],
       ["conversation.get", "Read the conversation and a bounded page of its recorded turns."],
       ["fix.list", "List previously accepted analysis-only Jira tasks."],
@@ -256,6 +281,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
       ["archive.list", "List archived tasks and reports."],
       ["archive.get", "Read an archived task report."],
       ["report.getConfig", "Read the report output configuration."],
+      ["report.preview", "View a task report in Markdown without exporting any file."],
       ["logs.query", "Query bounded structured application logs."],
       ["logDownload.list", "List acquired log artifacts."],
       ["logDownload.getConfig", "Read log-acquisition configuration."],
@@ -280,6 +306,11 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
   {
     grant: "control",
     operations: [
+      [TICKET_CHAT_CHANNELS.create, "Create a ticket chat for the attached desktop."],
+      [TICKET_CHAT_CHANNELS.start, "Start a model turn for the attached desktop."],
+      [TICKET_CHAT_CHANNELS.stop, "Stop a model turn for the attached desktop."],
+      [TICKET_CHAT_CHANNELS.rename, "Rename a ticket chat for the attached desktop."],
+      [TICKET_CHAT_CHANNELS.remove, "Remove a ticket chat for the attached desktop."],
       ["conversation.create", "Open a persistent read-only conversation bound to an existing task."],
       ["conversation.send", "Accept a question at the observed revision. No business actions or approvals."],
       ["conversation.archive", "Archive an idle conversation, never its Jira task."],
@@ -294,6 +325,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
         "Create a workflow task. Default manual; automatic execution also requires the automatic grant and an exact per-task policy.",
       ],
       ["task.queue", "Queue up to 100 tickets with per-ticket results."],
+      ["task.repairPlan", "Propose a bounded patch for completed analysis with native owner consent to send selected source to the configured local model."],
       ["task.pause", "Request pause at a safe task boundary."],
       ["task.resume", "Resume an actionable task through existing recovery checks."],
       [
@@ -312,7 +344,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
       ["ticket.import", "Import ticket data through the existing importer."],
       ["ticket.refreshStatus", "Refresh ticket status from Jira."],
       ["ticket.duplicate.find", "Start duplicate analysis."],
-      ["report.export", "Export a task report into the configured report root."],
+      ["report.export", "Export into the configured report root; uses the saved format (HTML by default) unless specified."],
       ["diag.export", "Create a local redacted diagnostic archive; no upload."],
       ["repo.sync", "Synchronize a configured repository."],
       ["index.build", "Build a configured source index."],
@@ -338,6 +370,7 @@ const groups: Array<{ grant: ExternalGrant; operations: Array<[string, string]> 
     operations: [
       ["fix.writeExecute", "Request the native owner to confirm one exact reviewed stage. Never push; no automatic replay."],
       ["fix.permit", "Respond to one bound Jira analysis permission; true approval requires native human confirmation."],
+      ["task.repairApply", "Request native owner confirmation for a reviewed patch, then verify only in isolation; no commits or Jira writes."],
       ["agentRun.respondPermission", "Respond to an exact Agent permission request; human-only decisions still require independent host attestation."],
       [
         "task.approve",
@@ -482,9 +515,10 @@ export class ExternalOperationRegistry implements IpcMainHandlePort {
     this.handlers.set(channel, listener);
   }
 
-  list(grants: readonly string[]): ExternalMcpTool[] {
+  list(grants: readonly string[], actor?: ExternalAuditActor): ExternalMcpTool[] {
     return EXTERNAL_OPERATIONS.filter(
-      (op) => grants.includes(op.grant) && this.handlers.has(op.name),
+      (op) => grants.includes(op.grant) && this.handlers.has(op.name) &&
+        (actor === "desktop" || !desktopTicketChat.has(op.name)),
     ).map(({ name, description, inputSchema, annotations }) => ({
       name,
       description,
@@ -501,7 +535,8 @@ export class ExternalOperationRegistry implements IpcMainHandlePort {
   ): Promise<unknown> {
     const operation = EXTERNAL_OPERATIONS.find((op) => op.name === name);
     const handler = this.handlers.get(name);
-    if (!operation || !handler) throw new TypedError("E_CHANNEL_UNKNOWN", `未公开的操作: ${name}`);
+    if (!operation || !handler || (desktopTicketChat.has(name) && actor !== "desktop"))
+      throw new TypedError("E_CHANNEL_UNKNOWN", `未公开的操作: ${name}`);
     if (!grants.includes(operation.grant))
       throw new TypedError("E_PERMISSION", `操作需要 ${operation.grant} 权限`);
     assertIpcPayloadSchema(input);
@@ -510,9 +545,15 @@ export class ExternalOperationRegistry implements IpcMainHandlePort {
       throw new TypedError("E_VALIDATION", ajv.errorsText(validators.get(name)!.errors));
     if (name === "task.create" && input.execution !== undefined) {
       const execution = input.execution as { mode?: unknown };
-      if (execution?.mode !== "manual" && !grants.includes("automatic")) {
+      if (execution?.mode !== "manual" && execution?.mode !== "analysis-only" && !grants.includes("automatic")) {
         throw new TypedError("E_PERMISSION", "自动执行需要 automatic 权限及逐任务授权策略");
       }
+    }
+    if (name === TICKET_CHAT_CHANNELS.get) {
+      // Active desktop streaming uses bounded snapshot reads; do not add two audit rows per poll.
+      const result = await handler(undefined, input);
+      assertJsonSize(result, MAX_IPC_RESPONSE_BYTES, "外部响应");
+      return result;
     }
     // Polling must not append to the very task timeline it is trying to drain.
     const targetTaskId = typeof input.taskId === "string" ? input.taskId : undefined;

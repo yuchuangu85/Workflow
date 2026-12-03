@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { TypedError, type FixSnapshot, type FixWriteStage } from "@jira/shared-ipc";
+import { windowsPrivate } from "./jira-fix-write-git";
 
 export const hashText = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 export class FixPolicyDenial extends TypedError {}
@@ -70,9 +71,85 @@ export function privateJson(file: string, limit = 128 * 1024): unknown {
     fs.closeSync(fd);
   }
 }
+export function taskDeliveryPrivateDirectory(dir: string, create = false): void {
+  if (!path.isAbsolute(dir) || (process.platform !== "win32" && process.getuid === undefined))
+    refuse("交付需要受支持的本机私有目录");
+  const canonical = (file: string) => fs.realpathSync.native(file) === path.normalize(file);
+  if (create && !fs.lstatSync(dir, { throwIfNoEntry: false })) {
+    if (!canonical(path.dirname(dir))) refuse("交付目录的上级必须是物理目录");
+    if (process.platform === "win32") windowsPrivate(dir, true);
+    else fs.mkdirSync(dir, { mode: 0o700 });
+  }
+  const d = fs.lstatSync(dir);
+  if (!d.isDirectory() || !canonical(dir)) refuse("交付目录必须是物理目录");
+  if (process.platform === "win32") windowsPrivate(dir);
+  else if (d.uid !== process.getuid?.() || (d.mode & 0o077) !== 0)
+    refuse("交付目录必须仅由当前所有者访问");
+}
+
+// The enclosing directory must already have passed the owner-only check above.
+export function readTaskDeliveryPrivateFile(file: string, limit: number): Buffer {
+  const before = fs.lstatSync(file);
+  const check = (st: fs.Stats) => {
+    if (
+      !st.isFile() ||
+      st.nlink !== 1 ||
+      st.size > limit ||
+      (process.platform !== "win32" && (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0))
+    )
+      refuse("交付输入必须是限长的所有者私有普通文件");
+  };
+  check(before);
+  if (fs.realpathSync.native(file) !== path.normalize(file)) refuse("交付输入不能通过链接访问");
+  if (process.platform === "win32") windowsPrivate(file);
+  const fd = fs.openSync(
+    file,
+    fs.constants.O_RDONLY |
+      (process.platform === "win32" ? 0 : fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK),
+  );
+  try {
+    const st = fs.fstatSync(fd);
+    check(st);
+    if (before.dev !== st.dev || before.ino !== st.ino) refuse("交付输入已变化");
+    const buf = Buffer.alloc(limit + 1);
+    let n = 0;
+    while (n < buf.length) {
+      const got = fs.readSync(fd, buf, n, buf.length - n, null);
+      if (!got) break;
+      n += got;
+    }
+    if (n > limit || n !== st.size) refuse("交付输入超出限额或已变化");
+    return buf.subarray(0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function loadWritePolicy(filename = process.env.MX_AGENT_FIX_WRITE_POLICY) {
   if (!filename) refuse("未配置本机受控写策略");
-  const p = privateJson(filename) as WritePolicy;
+  return bindWritePolicy(filename, privateJson(filename));
+}
+
+export function loadTaskDeliveryPolicy(
+  filename = process.env.MX_AGENT_TASK_DELIVERY_POLICY,
+): BoundPolicy {
+  if (!filename || !path.isAbsolute(filename)) refuse("未配置本机受控任务交付策略");
+  const physical = path.join(
+    fs.realpathSync.native(path.dirname(filename)),
+    path.basename(filename),
+  );
+  // Do not turn a policy directory alias into a trusted path.
+  if (physical !== path.normalize(filename)) refuse("任务交付策略必须位于物理目录");
+  taskDeliveryPrivateDirectory(path.dirname(physical));
+  const raw = readTaskDeliveryPrivateFile(physical, 128 * 1024);
+  return bindWritePolicy(
+    physical,
+    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
+  );
+}
+
+function bindWritePolicy(filename: string, policy: unknown) {
+  const p = policy as WritePolicy;
   const url = new URL(p.site);
   if (
     url.origin !== p.site ||
@@ -95,7 +172,10 @@ export function loadWritePolicy(filename = process.env.MX_AGENT_FIX_WRITE_POLICY
     refuse("不完整的工单、站点、独占或仓库写策略");
   const repo = fs.realpathSync.native(p.repository),
     dir = path.dirname(filename);
-  const within = (a: string, b: string) => b === a || b.startsWith(a + path.sep);
+  const within = (a: string, b: string) => {
+    const relative = path.relative(a, b);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  };
   if (within(repo, dir) || within(dir, repo))
     refuse("写策略、提案和发布回执目录必须与源码仓库分离");
   if (

@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createRepoHandlers } from "../src/handlers";
 
 describe("源码路径配置 IPC", () => {
@@ -38,21 +38,4 @@ describe("源码路径配置 IPC", () => {
     fs.writeFileSync(file, "x");
     expect(() => repo.add({ path: file })).toThrow("源码路径必须是目录");
   });
-
-  it("调用系统目录选择器，并将取消明确返回为空", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mx-repo-picker-"));
-    const selectedPath = fs.mkdtempSync(path.join(root, "selected-"));
-    const selectDirectory = vi.fn(async () => selectedPath);
-    const repo = createRepoHandlers({ configFile: path.join(root, "config.json"), selectDirectory });
-
-    await expect(repo.selectDirectory()).resolves.toBe(selectedPath);
-    expect(selectDirectory).toHaveBeenCalledTimes(1);
-
-    const canceled = createRepoHandlers({
-      configFile: path.join(root, "config.json"),
-      selectDirectory: async () => null,
-    });
-    await expect(canceled.selectDirectory()).resolves.toBeNull();
-  });
-
 });

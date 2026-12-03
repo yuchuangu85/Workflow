@@ -60,10 +60,11 @@ export function canTransition(from: TaskPhase, to: TaskPhase): boolean {
 }
 
 export class TaskFSM {
-  constructor(public state: TaskState) {}
+  constructor(public state: TaskState, private readonly analysisOnly = false) {}
 
   transition(to: TaskPhase, reason?: string): void {
-    if (!canTransition(this.state.phase, to)) {
+    const finishAnalysis = this.analysisOnly && this.state.phase === "LOGS_DOWNLOADED" && to === "DONE";
+    if (!finishAnalysis && !canTransition(this.state.phase, to)) {
       throw new TypedError("E_TASK_STATE", "非法相位迁移: " + this.state.phase + " → " + to);
     }
     this.state.phase = to;

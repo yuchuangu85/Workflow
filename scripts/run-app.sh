@@ -42,4 +42,8 @@ ELECTRON_ARGS=()
 if [[ "${MX_ELECTRON_UNSAFE:-0}" == "1" ]]; then
   ELECTRON_ARGS+=(--no-sandbox --disable-gpu --disable-crash-reporter)
 fi
-exec "$ELECTRON_BIN" "${ELECTRON_ARGS[@]}" --user-data-dir="$MX_AGENT_HOME/chromium-data" dist/main.js
+if ((${#ELECTRON_ARGS[@]})); then
+  exec "$ELECTRON_BIN" "${ELECTRON_ARGS[@]}" --user-data-dir="$MX_AGENT_HOME/chromium-data" dist/main.js
+else
+  exec "$ELECTRON_BIN" --user-data-dir="$MX_AGENT_HOME/chromium-data" dist/main.js
+fi

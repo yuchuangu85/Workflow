@@ -13,7 +13,9 @@ import { SkillStore } from "@jira/skill-engine";
 import {
   buildReportDataFromDb,
   createDiagHandlers,
+  readConfiguredReportFormat,
   readConfiguredSkillProviderIds,
+  resolveReportFormat,
 } from "./handlers";
 import * as pkg from "../package.json";
 import { ExternalHostClient } from "./external-host";
@@ -129,7 +131,7 @@ export function skillCommand(args: string[], print: (t: string) => void): void {
 // S19 CLI：jira-agent report export --format md|html --task <taskId> --name <文件名>（主设计 N18）。
 export function reportCommand(args: string[], print: (t: string) => void): void {
   if (args[0] !== "export") {
-    print("用法：jira-agent report export --format md|html --task <taskId> [--name <文件名>]");
+    print("用法：jira-agent report export --task <taskId> [--format md|html] [--name <文件名>]");
     return;
   }
   const get = (flag: string): string | undefined => {
@@ -141,9 +143,9 @@ export function reportCommand(args: string[], print: (t: string) => void): void 
     print("缺少 --task <taskId>");
     return;
   }
-  const format = get("--format") === "html" ? "html" : "md";
   const home = agentHome();
   const paths = workspacePaths(home);
+  const format = resolveReportFormat(get("--format"), readConfiguredReportFormat(paths.userConfigFile));
   const db = openDatabase(path.join(paths.root, "storage.db"));
   const tasks = new TaskDao(db);
   const tickets = new TicketDao(db);
@@ -280,11 +282,12 @@ export async function dispatch(args: string[], print: (text: string) => void = c
     return;
   }
   if (args[0] === "report") {
-    if (args[1] !== "export") throw new TypedError("E_VALIDATION", "用法：jira-agent report export --format md|html --task <id> [--name <file>]");
+    if (args[1] !== "export") throw new TypedError("E_VALIDATION", "用法：jira-agent report export --task <id> [--format md|html] [--name <file>]");
     const flags = commandFlags(args.slice(2), ["--task", "--format", "--name"], ["--json"]);
-    if (!flags.get("--task") || !["md", "html"].includes(flags.get("--format") ?? "md")) throw new TypedError("E_VALIDATION", "缺少任务 id 或报告格式无效");
+    const format = flags.get("--format");
+    if (!flags.get("--task") || (format !== undefined && format !== "md" && format !== "html")) throw new TypedError("E_VALIDATION", "缺少任务 id 或报告格式无效");
     print(JSON.stringify(await new ExternalHostClient(agentHome(), "cli").call("report.export", {
-      taskId: flags.get("--task"), format: flags.get("--format") ?? "md",
+      taskId: flags.get("--task"), ...(format !== undefined ? { format } : {}),
       ...(flags.has("--name") ? { fileName: flags.get("--name") } : {}),
     })));
     return;

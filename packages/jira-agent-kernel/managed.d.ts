@@ -6,13 +6,15 @@ export interface ManagedSkillRequest {
 }
 export interface ManagedAnalysis {
   summary:string; report:string; stages:ManagedStage[]; evidence:Omit<ManagedEvidence,"text">[];
+  categories: Array<"crash" | "general">; references: Array<{id:string;line:number}>;
 }
 export function analyzePreparedEvidence(options:{
   ticket:{key:string;title:string;description:string}; evidence:ManagedEvidence[];
   workRoot:string; signal?:AbortSignal; onProgress?:(stage:ManagedStage)=>void;
-  invoke?:(request:ManagedSkillRequest)=>Promise<unknown>;
+  invoke?:(request:ManagedSkillRequest)=>Promise<unknown>; crashOnly?:boolean;
 }):Promise<ManagedAnalysis>;
 
+export function loadManagedRepairInstructions(): string | Promise<string>;
 export function validateRepairProposal(input:{rootCause:string;patch:string}):void | Promise<void>;
 export function generateRepairDiff(file:string,before:string,after:string):string | Promise<string>;
 export function inspectRepairDiff(patch:string,allowed:ReadonlySet<string>,readBase:(file:string)=>Promise<string>):Promise<Map<string,string>>;

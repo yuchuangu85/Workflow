@@ -1,4 +1,6 @@
 // 与 schema/config.schema.json 对齐的配置类型（契约 config-schema-spec §2）。
+import type { ReportExportFormat } from "@jira/shared-ipc";
+
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
 export type ProviderKind = "api" | "cli";
 export type RepositoryKind = "local" | "remote";
@@ -16,7 +18,9 @@ export interface JiraConfig {
 export interface LlmProvider {
   id: string;
   kind: ProviderKind;
-  protocol?: "openai-compatible" | "anthropic";
+  protocol?: "openai-compatible" | "openai-responses" | "anthropic";
+  /** Host-created runtime providers may use bearer auth only for loopback Anthropic transport. */
+  credentialScheme?: "bearer";
   /** SDK version is metadata only; Agent SDK runtimes are not LLM providers. */
   sdkVersion?: string;
   cliVersion?: string;
@@ -92,7 +96,7 @@ export interface WorkspaceValidationCommand {
 export interface WorkspaceConfig {
   root?: string;
   downloads?: { root?: string };
-  reports?: { root?: string };
+  reports?: { root?: string; format?: ReportExportFormat };
   validation?: { commands?: WorkspaceValidationCommand[] };
 }
 

@@ -24,6 +24,19 @@ export interface JiraTicket {
   updatedAt: string;
 }
 
+/** Exact Cloud issue fields needed to authorize and verify a managed release. */
+export interface ManagedReleaseIssue {
+  key: string;
+  issueId: string;
+  issueTypeId: string;
+  issueType: string;
+  statusId: string;
+  statusName: string;
+  labels: string[];
+  syncOptionId: string | null;
+  assigneeAccountId: string | null;
+}
+
 export interface JiraComment {
   id: string;
   author: string;

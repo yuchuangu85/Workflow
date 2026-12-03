@@ -42,7 +42,7 @@ describe("主题设置", () => {
 
     expect(screen.getByRole("heading", { name: "通用" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "通知" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Jira MCP/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Jira MCP/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /数据与隐私/ }));
     expect(screen.getByRole("heading", { name: "数据与隐私" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "通用" })).toBeNull();

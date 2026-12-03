@@ -3,14 +3,16 @@
   "version": "0.1.0",
   "description": "Jira 故障自愈 Agent 桌面客户端",
   "author": "MX",
-  "engines": { "node": ">=22.5" },
+  "engines": {
+    "node": ">=22.5"
+  },
   "private": true,
   "main": "dist/main.js",
   "bin": {
     "jira-agent": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node ../../scripts/prepare-jira-download-skill.mjs && node ../../scripts/prepare-llm-anr.mjs && tsc",
     "dev:cli": "tsx src/cli.ts",
     "dev:electron": "npm run build && electron dist/main.js",
     "test": "vitest run",
@@ -26,8 +28,15 @@
     "test:fix-conversation-smoke": "tsx e2e/jira-fix-conversation-smoke.ts",
     "test:fix-write-smoke": "tsx e2e/jira-fix-write-smoke.ts",
     "test:fix-smoke": "tsx e2e/jira-fix-smoke.ts",
+    "test:task-jira-analysis-smoke": "tsx e2e/task-jira-analysis-smoke.ts",
+    "test:task-jira-repair-smoke": "tsx e2e/task-jira-repair-smoke.ts",
+    "test:task-jira-delivery-smoke": "tsx e2e/task-jira-repair-smoke.ts --delivery",
+    "test:task-jira-release-smoke": "tsx e2e/task-jira-repair-smoke.ts --release",
     "test:external-smoke": "tsx e2e/external-api-smoke.ts",
-    "test:skill-smoke": "tsx e2e/application-skill-smoke.ts"
+    "test:skill-smoke": "tsx e2e/application-skill-smoke.ts",
+    "test:jira-mcp-settings-smoke": "tsx e2e/jira-mcp-settings-smoke.ts",
+    "test:jira-download-skill-smoke": "tsx e2e/jira-download-skill-smoke.ts",
+    "test:log-browser-smoke": "tsx e2e/log-browser-smoke.ts"
   },
   "dependencies": {
     "@jira/agent-runtime": "workspace:*",
@@ -60,6 +69,7 @@
   },
   "files": [
     "dist/**/*",
-    "package.json"
+    "package.json",
+    "resources/jira-agent-skills/**/*"
   ]
 }

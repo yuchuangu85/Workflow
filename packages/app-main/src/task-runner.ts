@@ -6,9 +6,10 @@ import * as path from "path";
 import * as os from "os";
 import { createHash, randomUUID } from "node:crypto";
 import { RepositoryWriteLocks } from "./repository-write-lock";
-import { TOPICS, TypedError } from "@jira/shared-ipc";
+import { advanceTaskAiProgress, TOPICS, TypedError, type TaskAiProgress } from "@jira/shared-ipc";
 import type { ProviderProfileSnapshot, ProviderProfileSnapshotService } from "@jira/core-config";
-import type { TaskAutomationView } from "@jira/shared-ipc";
+import type { JiraTaskAnalysisView, TaskAutomationView } from "@jira/shared-ipc";
+import type { ReadOnlyAnalysis } from "./task-jira-analysis";
 import { createLogger } from "@jira/shared-telemetry";
 import { DEFAULT_BUDGET_RULES, evaluateBudget } from "@jira/data-lifecycle";
 import { currentAuditActor } from "@jira/core-storage";
@@ -16,19 +17,17 @@ import type {
   AuditWriter,
   CaseDao,
   TaskDao,
-  TaskLogDao,
-  TaskLogEvidenceInput,
-  TaskLogFileInput,
   TaskSessionRow,
   TicketDao,
 } from "@jira/core-storage";
 import type { JiraAttachment, JiraRestClient, JiraTicket } from "@jira/jira-client";
 import {
   arbitrate,
-  analyzeLogs,
   approvalPayloadHash,
   createTask,
   describeLogArtifacts,
+  isLogIdentity,
+  logFileIdentity,
   downloadLogs,
   verifyLogArtifacts,
   Pipeline,
@@ -39,7 +38,6 @@ import type {
   GateKind,
   GateManager,
   JiraWorkflowService,
-  LogAnalysisOptions,
   LogArtifactDescriptor,
   PipelineNode,
   TaskPhase,
@@ -54,6 +52,7 @@ import type { AgentExecutionInput, AgentExecutionService } from "./agent-service
 import { mergeRuntimeCheckpoint, runtimeIdentityHash, type BoundAgentRuntimeEvent,
   type RuntimeCheckpoint } from "./agent-runtime-checkpoint";
 import type { JiraTicketSource } from "./jira-mcp-source";
+import type { JiraDownloadSkillPort } from "./jira-download-skill";
 import type {
   PreparedRepairWorkspace,
   RepairCommit,
@@ -67,6 +66,7 @@ import { TaskEffects, type RecordTaskEffectApproval } from "./task-effects";
 import type { RecoveryCheckpoint, TaskRecoveryValidator } from "./task-recovery";
 import { LOG_ACQUISITION_AGENT_ID, type LogAcquisitionPorts, type LogAcquisitionResult } from "./log-acquisition-agent";
 import { savedTaskLogLocation, saveTaskLogFiles } from "./task-log-storage";
+import { clearTaskLogFolder, inspectTaskLogFolder } from "./task-log-directory";
 import {
   automationFilesAllowed,
   automationRepositoryCurrent,
@@ -527,13 +527,14 @@ export function findLogDownloadSources(
 export interface TaskRuntimeDeps {
   tickets: TicketDao;
   tasks: TaskDao;
-  /** Durable, task-scoped raw-log/evidence storage for Toolbox reads. */
-  taskLogs?: TaskLogDao;
   /** Redacted long-term case memory used by routing, arbitration, distillation, and governance. */
   cases?: CaseDao;
   audit: AuditWriter;
   gate: GateManager;
   jira?: JiraRestClient;
+  /** Host-owned deterministic downloader; configured failures never fall back to REST or an LLM. */
+  jiraDownloadSkill?: JiraDownloadSkillPort;
+  readOnlyJiraAnalysis?: ReadOnlyAnalysis;
   /**
    * 工单读取兜底源（Jira MCP）：未配置 REST 实例时用它把工单补进本地库，
    * 这样"开始分析"至少能建出任务卡，而不是在第一步就拒绝。
@@ -806,8 +807,8 @@ function privateLogArtifactFrom(value: unknown): LogArtifactDescriptor | null {
   const artifact = value as Partial<LogArtifactDescriptor>;
   if (
     typeof artifact.directory !== "string" ||
-    !Number.isSafeInteger(artifact.dev) ||
-    !Number.isSafeInteger(artifact.ino) ||
+    !isLogIdentity(artifact.dev) ||
+    !isLogIdentity(artifact.ino) ||
     !Array.isArray(artifact.files)
   ) {
     return null;
@@ -883,7 +884,8 @@ export class TaskRunner {
     if (!artifact || !isPrivateLogArtifactDirectory(artifact.directory, this.deps.attachmentArtifactRoot)) return null;
     try {
       const stat = fs.lstatSync(artifact.directory);
-      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== artifact.dev || stat.ino !== artifact.ino) return null;
+      const identity = logFileIdentity(artifact.directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || identity.dev !== artifact.dev || identity.ino !== artifact.ino) return null;
       return { directory: artifact.directory, temporary: true };
     } catch {
       return null;
@@ -898,18 +900,6 @@ export class TaskRunner {
       this.deps.attachmentDownloadBudget?.(key, observedBytes) ??
       evaluateBudget(DEFAULT_BUDGET_RULES[key], observedBytes)
     );
-  }
-
-  private logAnalysisOptions(): LogAnalysisOptions {
-    const configured = this.deps.logAnalysisBudgetLimits?.();
-    const bytes = configured?.logBytes ?? DEFAULT_BUDGET_RULES.logBytes;
-    const lines = configured?.logLines ?? DEFAULT_BUDGET_RULES.logLines;
-    return {
-      softMaxBytes: bytes.softLimit,
-      hardMaxBytes: bytes.hardLimit,
-      softMaxLines: lines.softLimit,
-      hardMaxLines: lines.hardLimit,
-    };
   }
 
   private createLogDownloadAdmission(attachments: JiraAttachment[]): LogDownloadAdmission {
@@ -1008,15 +998,17 @@ export class TaskRunner {
         const entry = fs.lstatSync(artifact.directory);
         const realPath = fs.realpathSync(artifact.directory);
         const target = fs.statSync(realPath);
+        const entryIdentity = logFileIdentity(artifact.directory);
+        const targetIdentity = logFileIdentity(realPath);
         if (
           entry.isSymbolicLink() ||
           !entry.isDirectory() ||
           !target.isDirectory() ||
           realPath !== artifact.directory ||
-          entry.dev !== artifact.dev ||
-          entry.ino !== artifact.ino ||
-          target.dev !== artifact.dev ||
-          target.ino !== artifact.ino
+          entryIdentity.dev !== artifact.dev ||
+          entryIdentity.ino !== artifact.ino ||
+          targetIdentity.dev !== artifact.dev ||
+          targetIdentity.ino !== artifact.ino
         ) {
           outcome = "identity_mismatch";
         } else {
@@ -1028,15 +1020,17 @@ export class TaskRunner {
           const moved = fs.lstatSync(tombstone);
           const movedRealPath = fs.realpathSync(tombstone);
           const movedTarget = fs.statSync(movedRealPath);
+          const movedIdentity = logFileIdentity(tombstone);
+          const movedTargetIdentity = logFileIdentity(movedRealPath);
           if (
             moved.isSymbolicLink() ||
             !moved.isDirectory() ||
             !movedTarget.isDirectory() ||
             movedRealPath !== tombstone ||
-            moved.dev !== artifact.dev ||
-            moved.ino !== artifact.ino ||
-            movedTarget.dev !== artifact.dev ||
-            movedTarget.ino !== artifact.ino
+            movedIdentity.dev !== artifact.dev ||
+            movedIdentity.ino !== artifact.ino ||
+            movedTargetIdentity.dev !== artifact.dev ||
+            movedTargetIdentity.ino !== artifact.ino
           ) {
             outcome = "identity_mismatch";
           } else {
@@ -1102,25 +1096,34 @@ export class TaskRunner {
     }
   }
 
-  private logDownloadDecisionPayload(input: {
+  private requestLogDownloadDecision(input: {
     sources: LogDownloadSource[];
     attachmentScanWarning?: string;
     attachmentAdmission?: LogDownloadAdmission;
     reason?: string;
-  }): Record<string, unknown> {
+  }): void {
     const { sources, attachmentScanWarning, attachmentAdmission, reason } = input;
-    return {
-      title: "是否下载日志",
+    const ticketKey = this.state.ticketKey;
+    const existing = inspectTaskLogFolder(this.downloadRoot(), ticketKey);
+    const existingLogs = existing ? { entryCount: existing.entryCount, digest: existing.digest } : undefined;
+    this.output.logDownloadSources = sources;
+    const payload = {
+      title: existingLogs ? "是否重新下载日志" : "是否下载日志",
+      ...(existingLogs === undefined ? {} : { existingLogs }),
       reason:
-        reason ??
-        "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。",
+        reason ?? (this.isReadOnlyAnalysis
+          ? "下载或复用经过核验的 Jira 日志进行只读分析；不选择日志则停止本任务。"
+          : "请确认当前问题是否需要下载并分析日志。可根据测试步骤推测原因的问题，可不下载日志并直接进入源码定位。"),
       downloadSources: sources,
       ...(attachmentScanWarning === undefined ? {} : { attachmentScanWarning }),
       ...(attachmentAdmission === undefined ? {} : { attachmentAdmission }),
     };
+    this.gateRequest("LOG_DOWNLOAD_DECISION", payload, existingLogs || attachmentAdmission
+      ? { ticketKey, ...(existingLogs ? { existingLogs } : {}), ...(attachmentAdmission ? { attachmentAdmission } : {}) }
+      : undefined);
   }
 
-  private async scanLogDownloadSources(): Promise<{
+  private async scanLogDownloadSources(canReuseExisting = false): Promise<{
     sources: LogDownloadSource[];
     attachmentScanWarning?: string;
     attachmentAdmission?: LogDownloadAdmission;
@@ -1128,78 +1131,29 @@ export class TaskRunner {
     const ticket = this.output.ticket as JiraTicket | undefined;
     let attachments: JiraAttachment[] = [];
     let attachmentScanWarning: string | undefined;
-    if (this.deps.jira) {
+    if (this.deps.jiraDownloadSkill || this.deps.jira) {
       try {
-        attachments = await this.deps.jira.listAttachments(this.state.ticketKey);
+        attachments = this.deps.jiraDownloadSkill
+          ? await this.deps.jiraDownloadSkill.inventory(this.state.ticketKey, this.activeRunAbortController?.signal)
+          : await this.deps.jira!.listAttachments(this.state.ticketKey);
       } catch (err) {
         attachmentScanWarning = "未能读取 Jira 附件列表；仍已展示工单描述中识别到的下载链接。";
         log.warn({ taskId: this.state.id, err }, "扫描日志附件失败");
       }
     }
-    return {
-      sources: findLogDownloadSources(ticket?.descriptionMd, attachments),
-      attachmentScanWarning,
-      ...(attachmentScanWarning === undefined
-        ? { attachmentAdmission: this.createLogDownloadAdmission(attachments) }
-        : {}),
-    };
-  }
-
-  /** Writes bounded, path-free log evidence after LogAnalyzer has accepted the task artifacts. */
-  private persistLogAnalysis(
-    result: Awaited<ReturnType<typeof analyzeLogs>>,
-    downloadDir: string,
-  ): void {
-    const taskLogs = this.deps.taskLogs;
-    if (!taskLogs) return;
-    const relativeFile = (file: string): string => {
-      const relative = path.relative(downloadDir, file).split(path.sep).join("/");
-      if (
-        !relative ||
-        relative.startsWith("../") ||
-        path.isAbsolute(relative) ||
-        relative.includes("\\")
-      )
-        throw new TypedError("E_VALIDATION", "日志文件不在任务下载目录内");
-      return relative;
-    };
-    const updatedAt = new Date().toISOString();
-    // LogAnalyzer owns the bounded representations. Never reread raw or gzip paths here: that would
-    // bypass aggregate logBytes/logLines sampling and can re-materialize unbounded content.
-    const files: TaskLogFileInput[] = result.retained.map((file) => ({
-      sourceFile: relativeFile(file.file),
-      content: file.content,
-      updatedAt,
-    }));
-    taskLogs.replaceTaskFiles(this.state.id, files);
-    const ts = updatedAt;
-    // Locations are emitted by LogAnalyzer while rescanning the bounded retained text with the same
-    // signal patterns. Do not guess provenance via substring search: a value can be contained in an
-    // earlier unrelated line or filename-like token.
-    const evidence: TaskLogEvidenceInput[] = result.evidenceLocations.map((location) => {
-      const sourceFile = relativeFile(location.file);
-      if (!Number.isSafeInteger(location.line) || location.line < 1) {
-        throw new TypedError("E_VALIDATION", "日志证据行号无效");
+    let attachmentAdmission: LogDownloadAdmission | undefined;
+    if (attachmentScanWarning === undefined) {
+      try {
+        attachmentAdmission = this.createLogDownloadAdmission(attachments);
+      } catch (error) {
+        if (!canReuseExisting || !(error instanceof TypedError)) throw error;
+        // Remote attachment policy may forbid downloading; it must not prevent local reuse.
+        attachmentScanWarning = error.message;
       }
-      const refHash = createHash("sha256")
-        .update(`${location.type}\0${location.value}\0${sourceFile}\0${location.line}`)
-        .digest("hex")
-        .slice(0, 24);
-      return {
-        type: location.type,
-        ref: `log:${location.type}:${refHash}`,
-        line: location.line,
-        sourceFile,
-        ts,
-        excerpt: location.value,
-        ...(location.type === "exception" ? { exceptionType: location.value } : {}),
-        ...(location.type === "error" ? { errorCode: location.value } : {}),
-      };
-    });
-    taskLogs.replaceTaskEvidence(this.state.id, evidence);
+    }
+    return { sources: findLogDownloadSources(ticket?.descriptionMd, attachments), attachmentScanWarning, attachmentAdmission };
   }
 
-  /** Recall at most three redacted cases. Raw logs, host paths, and user identity never enter case memory. */
   private recallCases(): Array<{
     id: string;
     category: string;
@@ -1729,7 +1683,7 @@ export class TaskRunner {
         this.reconcileApprovedRouteConfirmation(restoredApproval);
       }
     }
-    this.fsm = new TaskFSM(state);
+    this.fsm = new TaskFSM(state, this.isReadOnlyAnalysis);
     this.pipeline = new Pipeline(this.fsm, {
       nodes: this.buildNodes(),
       beforeNode: () => {
@@ -1942,7 +1896,9 @@ export class TaskRunner {
       typeof value === "number" && Number.isFinite(value) && value >= policy.minConfidence;
     const scopedPlan = (): boolean => automationFilesAllowed(policy, (this.output.plan as { files?: unknown } | undefined)?.files);
     if (pending.gate === "LOG_DOWNLOAD_DECISION") {
-      const admission = (pending.payload as { attachmentAdmission?: { requiresSecondConfirmation?: boolean } } | undefined)?.attachmentAdmission;
+      const request = pending.payload as { existingLogs?: unknown; attachmentAdmission?: { requiresSecondConfirmation?: boolean } } | undefined;
+      if (request?.existingLogs) return "当前 Jira 已有日志，清空或复用必须人工确认";
+      const admission = request?.attachmentAdmission;
       if (policy.logMode === "download" && admission?.requiresSecondConfirmation) return "日志附件超过自动下载确认阈值";
       return { payload: { mode: policy.logMode } };
     }
@@ -2219,6 +2175,7 @@ export class TaskRunner {
     if (!authorization) return;
     const runner = this.deps.validationRunner;
     if (!runner) throw new TypedError("E_AUTH", "未配置自动验证执行器");
+    this.recordAiProgress("repairProgress", "validatePatch");
     const result = await runner.run({
       taskId: this.state.id,
       cwd: workspace.workspace,
@@ -2239,20 +2196,23 @@ export class TaskRunner {
       payload: { passed: result.passed, commands: result.commands.map((command) => ({ command: command.command, args: command.args, exitCode: command.exitCode, durationMs: command.durationMs, logFile: command.logFile, passed: command.passed })) },
     });
     if (!result.passed) throw new TypedError("E_VALIDATION", "自动提交前验证命令失败");
+    this.recordAiProgress("repairProgress", "checksPassed");
   }
 
   private async acquireTaskLogs(
-    jira: JiraRestClient,
+    jira: JiraRestClient | undefined,
     admission: LogDownloadAdmission,
   ): Promise<{ nextPhase?: TaskPhase; waitingHuman?: boolean }> {
     if (this.output._logArtifact || (this.output.logAgent as { status?: unknown } | undefined)?.status === "downloading") {
       const reason = "日志下载 Agent 的上一轮执行已中断，请确认保留的日志或显式重新授权后重试";
-      this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "manual_required", reason };
+      this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), agentId: LOG_ACQUISITION_AGENT_ID, ...(this.deps.jiraDownloadSkill ? { skill: "jira-log-downloader" } : {}), status: "manual_required", reason };
       if (this.automationAuthorization) this.handoffAutomation(reason);
       this.gateRequest("LOG_DOWNLOAD", { title: "确认日志 Agent 恢复", reason, agentDownloaded: Boolean(this.output._logArtifact), agentRetry: true });
       return { waitingHuman: true };
     }
     const service = this.deps.agentExecution;
+    const skill = this.deps.jiraDownloadSkill;
+    const skillMetadata = skill ? { skill: "jira-log-downloader" } : {};
     const generation = this.runGeneration;
     const signal = this.activeRunAbortController?.signal;
     const marker = (this.output.approvedGates as Record<string, { approvalId?: string; payloadHash?: string; authorizationId?: string }> | undefined)?.LOG_DOWNLOAD_DECISION;
@@ -2274,10 +2234,16 @@ export class TaskRunner {
       if (issue) throw new TypedError("E_PERMISSION", issue);
     };
     let inventoryChanged = false;
+    let folderChanged = false;
+    let checkedDownloadFolder = false;
+    let replacementRoot: string | undefined;
     let storageFailureReason: string | undefined;
+    let incomplete = false;
     const currentAdmission = async (requestSignal?: AbortSignal): Promise<LogDownloadAdmission> => {
       authorize(requestSignal);
-      const attachments = await jira.listAttachments(this.state.ticketKey, { signal: requestSignal ?? signal });
+      const attachments = skill
+        ? await skill.inventory(this.state.ticketKey, requestSignal ?? signal)
+        : await jira!.listAttachments(this.state.ticketKey, { signal: requestSignal ?? signal });
       authorize(requestSignal);
       const current = this.createLogDownloadAdmission(attachments);
       if (!sameLogAttachmentInventory(current.inventory, admission.inventory)) {
@@ -2300,20 +2266,117 @@ export class TaskRunner {
         if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length || ids.some((id) => !current.inventory.some((item) => item.attachmentId === id))) {
           throw new TypedError("E_PERMISSION", "日志下载 Agent 请求了未授权附件");
         }
-        this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "downloading", attachmentCount: ids.length };
+        if (!checkedDownloadFolder) {
+          const downloadRoot = this.downloadRoot();
+          const ticketKey = this.state.ticketKey;
+          try {
+            const existing = inspectTaskLogFolder(downloadRoot, ticketKey);
+            if (existing?.digest !== this.output._logFolderDigest) {
+              throw new TypedError("E_GATE_REQUIRED", "当前 Jira 日志目录已有变化，请重新确认");
+            }
+            if (existing) {
+              authorize(requestSignal);
+              clearTaskLogFolder(downloadRoot, ticketKey, existing.digest);
+              replacementRoot = path.dirname(existing.directory);
+              delete this.output._logFolderDigest;
+              delete this.output._savedLogArtifact;
+              this.deps.audit.append({ actor: "system", action: "log_download.folder_cleared", taskId: this.state.id,
+                payload: { approvalId: marker?.approvalId, entryCount: existing.entryCount } });
+            }
+            checkedDownloadFolder = true;
+          } catch (error) {
+            folderChanged = error instanceof TypedError && error.code === "E_GATE_REQUIRED";
+            storageFailureReason = error instanceof TypedError && !folderChanged
+              ? error.message
+              : "无法清空当前 Jira 的日志目录，未启动下载。请检查目录后重试。";
+            throw error;
+          }
+        }
+        this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, ...skillMetadata, status: "downloading", attachmentCount: ids.length };
         this.persist();
-        const files = await downloadLogs(this.state.ticketKey, [...ids], {
-          jira,
-          destRoot: this.downloadRoot(),
-          artifactRoot: this.deps.attachmentArtifactRoot,
-          attachmentFileNames: Object.fromEntries(current.inventory.map((item) => [item.attachmentId, item.filename])),
-          maxBytesPerSecond: this.deps.attachmentDownloadBytesPerSecond?.(),
-          signal: requestSignal ?? signal,
-          authorize: () => authorize(requestSignal),
-        });
-        const directory = files.length > 0 ? path.dirname(files[0]!) : undefined;
-        if (!directory || files.some((file) => path.dirname(file) !== directory)) throw new TypedError("E_VALIDATION", "日志 Agent 下载缺少一致的私有 artifact");
-        const artifact = describeLogArtifacts(directory);
+        let files: string[];
+        let skillDirectory: string | undefined;
+        if (skill) {
+          authorize(requestSignal);
+          const root = this.deps.attachmentArtifactRoot ?? os.tmpdir();
+          fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+          if (fs.lstatSync(root).isSymbolicLink()) throw new TypedError("E_VALIDATION", "Skill artifact root must not be a symlink");
+          skillDirectory = fs.mkdtempSync(path.join(fs.realpathSync(root), PRIVATE_LOG_STAGING_PREFIX));
+          fs.chmodSync(skillDirectory, 0o700);
+          // Own staging before the subprocess can write. A failed receipt never authorizes its contents.
+          this.output._logArtifact = describeLogArtifacts(skillDirectory);
+          this.persist();
+          authorize(requestSignal);
+          const downloaded = await skill.download({
+            outputDir: skillDirectory,
+            ticketKey: this.state.ticketKey,
+            attachments: current.inventory.filter((item) => ids.includes(item.attachmentId))
+              .map(({ attachmentId, filename, sizeBytes }) => ({ attachmentId, filename, sizeBytes })),
+            signal: requestSignal ?? signal,
+            onProgress: (event) => {
+              authorize(requestSignal);
+              // Copy only public progress fields; never persist adapter paths or credentials.
+              const numeric: Record<string, number> = {};
+              for (const key of ["filesCompleted", "totalFiles", "bytesDownloaded", "totalBytes"] as const) {
+                if (Number.isFinite(event[key]) && event[key] >= 0) numeric[key] = event[key];
+              }
+              this.output.logAgent = {
+                ...(this.output.logAgent as Record<string, unknown>),
+                stage: event.stage, ...numeric,
+              };
+              this.persist();
+            },
+          });
+          if (downloaded.directory !== skillDirectory) throw new TypedError("E_VALIDATION", "Skill returned a different staging directory");
+          files = downloaded.files;
+          incomplete = downloaded.unavailable.length > 0;
+        } else {
+          files = await downloadLogs(this.state.ticketKey, [...ids], {
+            jira: jira!,
+            destRoot: this.downloadRoot(),
+            artifactRoot: this.deps.attachmentArtifactRoot,
+            attachmentFileNames: Object.fromEntries(current.inventory.map((item) => [item.attachmentId, item.filename])),
+            maxBytesPerSecond: this.deps.attachmentDownloadBytesPerSecond?.(),
+            signal: requestSignal ?? signal,
+            authorize: () => authorize(requestSignal),
+          });
+        }
+        let directory = files.length > 0 ? path.dirname(files[0]!) : undefined;
+        if (!directory || (skill && directory !== skillDirectory) || files.some((file) => path.dirname(file) !== directory)) throw new TypedError("E_VALIDATION", "日志 Agent 下载缺少一致的私有 artifact");
+        let artifact = describeLogArtifacts(directory);
+        if (skill) {
+          const completed = new Set(files.map((file) => path.basename(file)));
+          const verified = artifact.files.filter((file) => completed.has(file.relativePath));
+          if (completed.size !== files.length || verified.length !== files.length) {
+            throw new TypedError("E_VALIDATION", "Skill completed-file receipt does not match verified logs");
+          }
+          if (artifact.files.length !== verified.length) {
+            // Never ingest .partial-* or other unreceipted logs. Keep original staging as evidence.
+            authorize(requestSignal);
+            if (!isPrivateLogArtifactDirectory(artifact.directory, this.deps.attachmentArtifactRoot)) {
+              throw new TypedError("E_VALIDATION", "Skill staging is not a private artifact");
+            }
+            directory = fs.mkdtempSync(path.join(path.dirname(artifact.directory), PRIVATE_LOG_STAGING_PREFIX));
+            fs.chmodSync(directory, 0o700);
+            this.output._logArtifact = describeLogArtifacts(directory);
+            try {
+              for (const file of verified) {
+                authorize(requestSignal);
+                fs.copyFileSync(path.join(artifact.directory, file.relativePath), path.join(directory, file.relativePath), fs.constants.COPYFILE_EXCL);
+              }
+              artifact = describeLogArtifacts(directory);
+              this.output._logArtifact = artifact;
+              if (artifact.files.length !== verified.length || artifact.files.some((file) => !verified.some((source) =>
+                source.relativePath === file.relativePath && source.size === file.size && source.sha256 === file.sha256))) {
+                throw new TypedError("E_VALIDATION", "Skill completed files changed during isolation");
+              }
+              files = verified.map((file) => path.join(directory!, file.relativePath));
+            } catch (error) {
+              this.cleanupPrivateLogArtifacts("log_skill_isolation_failed");
+              throw error;
+            }
+          }
+        }
         this.output._logArtifact = artifact;
         try {
           authorize(requestSignal);
@@ -2322,7 +2385,7 @@ export class TaskRunner {
             this.output._savedLogArtifact = await saveTaskLogFiles({
               ticketKey: this.state.ticketKey,
               artifact,
-              downloadRoot: this.downloadRoot(),
+              downloadRoot: replacementRoot ?? this.downloadRoot(),
               signal: requestSignal ?? signal,
               authorize: () => authorize(requestSignal),
             });
@@ -2348,38 +2411,49 @@ export class TaskRunner {
         }
       },
     };
-    this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "running" };
+    this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, ...skillMetadata, status: "running" };
     this.persist();
     let result: LogAcquisitionResult | undefined;
     try {
       authorize(signal);
-      if (!service?.acquireLogs) throw new TypedError("E_AUTH", "日志下载 Agent 未配置");
-      const input = this.agentInput();
-      result = await service.acquireLogs({
-        taskId: input.taskId, ticket: input.ticket, evidence: input.evidence,
-        providerProfileSnapshot: input.providerProfileSnapshot,
-        onRuntimeEvent: async (event) => {
-          this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), runtime: event };
-          this.persist();
-          this.deps.audit.append({ actor: "agent", action: event.type.startsWith("egress.") ? event.type : "log.agent.runtime", taskId: this.state.id, payload: event });
-        },
-        onToolLoopEvent: async (event) => {
-          this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), lastEvent: event };
-          this.persist();
-          this.deps.audit.append({ actor: "agent", action: "log.agent.tool", taskId: this.state.id, payload: event });
-        },
-      }, ports, { signal });
+      if (skill) {
+        const ids = admission.inventory.map((item) => item.attachmentId);
+        const downloaded = await ports.download(ids, signal);
+        result = {
+          agentId: LOG_ACQUISITION_AGENT_ID, runId: `log-skill-${randomUUID()}`,
+          status: incomplete ? "manual_required" : "downloaded",
+          attachmentIds: ids, files: [...downloaded.files], receipt: downloaded.receipt,
+        };
+      } else {
+        if (!service?.acquireLogs) throw new TypedError("E_AUTH", "日志下载 Agent 未配置");
+        const input = this.agentInput();
+        result = await service.acquireLogs({
+          taskId: input.taskId, ticket: input.ticket, evidence: input.evidence,
+          providerProfileSnapshot: input.providerProfileSnapshot,
+          onRuntimeEvent: async (event) => {
+            this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), runtime: event };
+            this.persist();
+            this.deps.audit.append({ actor: "agent", action: event.type.startsWith("egress.") ? event.type : "log.agent.runtime", taskId: this.state.id, payload: event });
+          },
+          onToolLoopEvent: async (event) => {
+            this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), lastEvent: event };
+            this.persist();
+            this.deps.audit.append({ actor: "agent", action: "log.agent.tool", taskId: this.state.id, payload: event });
+          },
+        }, ports, { signal });
+      }
+      authorize(signal);
       if (signal?.aborted) throw new DOMException("Log acquisition cancelled", "AbortError");
       const receipt = this.output.logDownloadReceipt as { receipt?: unknown } | undefined;
       if (result.status === "downloaded" && result.receipt && result.receipt === receipt?.receipt) {
         this.privateLogArtifactOrThrow();
-        this.output.logAgent = { agentId: result.agentId, runId: result.runId, status: "completed", attachmentCount: result.attachmentIds.length };
+        this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), agentId: result.agentId, runId: result.runId, ...skillMetadata, status: "completed", attachmentCount: result.attachmentIds.length };
         this.persist();
         return { nextPhase: "LOGS_DOWNLOADED" };
       }
     } catch (error) {
       if (signal?.aborted || this.controlRequest === "abort") {
-        this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "cancelled", reason: "任务已中止，不会继续下载日志" };
+        this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), agentId: LOG_ACQUISITION_AGENT_ID, ...skillMetadata, status: "cancelled", reason: "任务已中止，不会继续下载日志" };
         this.persist();
         throw error;
       }
@@ -2392,17 +2466,125 @@ export class TaskRunner {
       E_LOG_ACQUISITION_PROTOCOL_INVALID: "日志下载 Agent 返回了无效的工具调用响应，流程尚未确认完成。请检查模型配置后重试（E_LOG_ACQUISITION_PROTOCOL_INVALID）",
       E_LOG_ACQUISITION_INCOMPLETE: "日志下载 Agent 尚未生成有效下载回执，请重试或手动提供日志（E_LOG_ACQUISITION_INCOMPLETE）",
     };
-    const reason = storageFailureReason ?? (result?.reason ? failureMessages[result.reason] ?? result.reason : undefined) ?? "日志下载 Agent 未完成，请重新确认授权或手动提供日志";
-    this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "manual_required", reason };
+    const skillFailureReason = skill
+      ? incomplete
+        ? "日志下载 Skill 仅保存了部分文件；未完成下载，请确认现有文件或显式重试。"
+        : "日志下载 Skill 未能完成；请显式重试或手动提供日志。"
+      : undefined;
+    const reason = storageFailureReason ?? skillFailureReason ?? (result?.reason ? failureMessages[result.reason] ?? result.reason : undefined) ?? "日志下载 Agent 未完成，请重新确认授权或手动提供日志";
+    this.output.logAgent = { ...(this.output.logAgent as Record<string, unknown>), agentId: LOG_ACQUISITION_AGENT_ID, ...(this.deps.jiraDownloadSkill ? { skill: "jira-log-downloader" } : {}), status: "manual_required", reason };
     if (this.automationAuthorization) this.handoffAutomation("日志下载 Agent 需要人工处理");
-    if (inventoryChanged || !marker?.approvalId || this.deps.gate.get(marker.approvalId)?.status !== "approved") {
-      const scan = await this.scanLogDownloadSources();
-      this.gateRequest("LOG_DOWNLOAD_DECISION", this.logDownloadDecisionPayload({ ...scan, reason: "日志附件清单或下载授权已变化，请重新确认" }));
+    if (folderChanged || inventoryChanged || !marker?.approvalId || this.deps.gate.get(marker.approvalId)?.status !== "approved") {
+      const scan = await this.scanLogDownloadSources(folderChanged || this.output._logFolderDigest !== undefined);
+      this.requestLogDownloadDecision({ ...scan, reason: folderChanged
+        ? "当前 Jira 日志目录已变化，请重新确认。" : "日志附件清单或下载授权已变化，请重新确认" });
     } else {
       this.gateRequest("LOG_DOWNLOAD", { title: "日志下载 Agent 需要人工处理", reason, logLocation: `任务日志目录：${this.state.ticketKey}`, agentDownloaded: Boolean(this.output._logArtifact), agentRetry: true });
     }
     this.persist();
     return { waitingHuman: true };
+  }
+
+  private get isReadOnlyAnalysis(): boolean {
+    return (this.output.analysisWorkflow as JiraTaskAnalysisView | undefined)?.version === 1;
+  }
+
+  private recordAiProgress(key: "logAnalysisProgress" | "repairProgress", stage: string): void {
+    const current = this.output[key] as TaskAiProgress | undefined;
+    const next = advanceTaskAiProgress(current, stage);
+    if (next === current) return;
+    this.output[key] = next;
+    this.persist();
+    this.emit("task.node", { taskId: this.state.id,
+      nodeId: key === "logAnalysisProgress" ? "N3 日志分析" : "Jira Agent 修复", state: "progress" });
+  }
+
+  private recordReadOnlyAnalysis(view: Omit<JiraTaskAnalysisView, "version">): void {
+    this.output.analysisWorkflow = { version: 1, ...view } satisfies JiraTaskAnalysisView;
+    const stage = view.status === "blocked" ? "failed" : view.status === "interrupted" ? "interrupted" : view.stage;
+    if (stage) this.output.logAnalysisProgress = advanceTaskAiProgress(this.output.logAnalysisProgress as TaskAiProgress | undefined, stage);
+    this.persist();
+    this.deps.audit.append({ actor: "system", action: "jira.analysis.progress", taskId: this.state.id,
+      payload: { status: view.status, stage: view.stage } });
+    if (view.status === "running") this.emit("task.node", { taskId: this.state.id, nodeId: "N3 日志分析", state: "progress" });
+  }
+
+  private async runReadOnlyAnalysis(): Promise<{ nextPhase: "DONE" }> {
+    const finish = { nextPhase: "DONE" } as const;
+    const files = (this.output.logFiles as string[] | undefined) ?? [];
+    if (!files.length || this.output.logAnalysisMode !== "analyze") {
+      this.recordReadOnlyAnalysis({ status: "blocked", reason: files.length
+        ? "用户未授权分析日志；任务已停止，未进入修复。"
+        : "没有可分析的已核验日志；任务已停止，未进入修复。" });
+      return finish;
+    }
+    const signal = this.activeRunAbortController!.signal;
+    try {
+      const { summary, report, categories, evidence, mode } = await this.delegateLogAnalysis(files, signal,
+        stage => this.recordReadOnlyAnalysis({ status: "running", stage }));
+      signal.throwIfAborted();
+      this.recordReadOnlyAnalysis({ status: "completed", stage: "report", result: { summary, report, categories, evidence, mode } });
+    } catch (error) {
+      if (signal.aborted) {
+        this.recordReadOnlyAnalysis({ status: "interrupted", reason: "分析已取消；不会自动重跑。" });
+        throw error;
+      }
+      this.recordReadOnlyAnalysis({ status: "blocked", reason: error instanceof TypedError ? error.message : "只读分析未完成；请检查日志和宿主运行日志。" });
+    } finally {
+      this.cleanupPrivateLogArtifacts("readonly_analysis_finished");
+    }
+    return finish;
+  }
+
+  private async delegateLogAnalysis(files: string[], signal: AbortSignal, onProgress: (stage: string) => void) {
+    if (!this.isReadOnlyAnalysis) this.recordAiProgress("logAnalysisProgress", "stage");
+    const strategy = this.deps.readOnlyJiraAnalysis;
+    const ticket = this.output.ticket as JiraTicket | undefined;
+    if (!strategy || !ticket || ticket.key !== this.state.ticketKey) {
+      throw new TypedError("E_AUTH", "未配置日志分析 Agent；Workflow 不会自行读取日志。");
+    }
+    const artifact = this.output.logDownloadMode === "automatic" ? this.privateLogArtifactOrThrow() : undefined;
+    const folder = artifact ? undefined : inspectTaskLogFolder(this.downloadRoot(), this.state.ticketKey);
+    if (!artifact && (!folder || files.some(file => !folder.logFiles.includes(file)) ||
+        typeof this.output._logFolderDigest !== "string" || folder.digest !== this.output._logFolderDigest)) {
+      throw new TypedError("E_VALIDATION", "分析日志目录或文件与审批时的快照不一致。");
+    }
+    if (artifact && files.some(file => !artifact.files.some(entry => entry.relativePath === file))) {
+      throw new TypedError("E_VALIDATION", "所选日志不属于已核验的下载产物。");
+    }
+    const directory = artifact?.directory ?? folder!.directory;
+    const ceiling = this.deps.logAnalysisBudgetLimits?.().logBytes.hardLimit;
+    if (ceiling !== undefined && files.reduce((sum, file) => sum + fs.statSync(path.join(directory, file)).size, 0) > ceiling) {
+      throw new TypedError("E_PAYLOAD_TOO_LARGE", `日志累计超过硬上限（${ceiling} bytes）`);
+    }
+    const result = await strategy({ taskId: this.state.id, attempt: this.runGeneration,
+      ticket: { key: ticket.key, title: ticket.title, description: ticket.descriptionMd },
+      directory, files, artifact, signal, onProgress: stage => {
+        if (!this.isReadOnlyAnalysis) this.recordAiProgress("logAnalysisProgress", stage);
+        onProgress(stage);
+      },
+      providerProfileSnapshot: this.output.providerProfileSnapshot as ProviderProfileSnapshot | undefined,
+    });
+    const routing = result.routingEvidence;
+    // Persist the report and file references, not raw log fields returned by an adapter.
+    return {
+      summary: result.summary,
+      report: result.report,
+      categories: result.categories,
+      mode: result.mode,
+      evidence: result.evidence.map(({ id, fileName, sha256, lineCount, line }) => ({
+        id, fileName, sha256, lineCount, line,
+      })),
+      routingEvidence: routing && {
+        summary: routing.summary,
+        refs: routing.refs,
+        exceptionType: routing.exceptionType,
+        keywords: routing.keywords,
+        errorCodes: routing.errorCodes,
+        stackFrames: routing.stackFrames,
+        source: routing.source,
+      },
+    };
   }
 
   private buildNodes(): PipelineNode[] {
@@ -2431,27 +2613,35 @@ export class TaskRunner {
         run: async () => {
           const downloadDecision = this.output.logDownloadDecision as string | undefined;
           if (downloadDecision === "skip") return { nextPhase: "LOGS_DOWNLOADED" };
-          if (downloadDecision !== "download") {
-            const { sources, attachmentScanWarning, attachmentAdmission } =
-              await this.scanLogDownloadSources();
-            // 候选来源随任务检查点保存，重启后仍能在人工确认卡里查看。
-            this.output.logDownloadSources = sources;
-            this.gateRequest(
-              "LOG_DOWNLOAD_DECISION",
-              this.logDownloadDecisionPayload({
-                sources,
-                attachmentScanWarning,
-                attachmentAdmission,
-              }),
-              attachmentAdmission === undefined
-                ? undefined
-                : { ticketKey: key, attachmentAdmission },
-            );
+          let existing: ReturnType<typeof inspectTaskLogFolder>;
+          try {
+            existing = inspectTaskLogFolder(this.downloadRoot(), key);
+          } catch (error) {
+            const reason = error instanceof TypedError ? error.message : "无法读取当前 Jira 日志目录，未启动下载";
+            this.output.logAgent = { agentId: LOG_ACQUISITION_AGENT_ID, status: "manual_required", reason };
+            this.gateRequest("LOG_DOWNLOAD", { title: "日志下载处理", reason, agentRetry: true });
+            return { waitingHuman: true };
+          }
+          if (existing && downloadDecision === "reuse" && existing.digest === this.output._logFolderDigest) {
+            this.output.logFiles = existing.logFiles;
+            this.output.logDownloadMode = "manual";
+            delete this.output._savedLogArtifact;
+            delete this.output.logAnalysisMode;
+            delete this.output.logSkipReason;
+            delete this.output.logAgent;
+            if (existing.logFiles.length === 0) {
+              this.output.logAnalysisMode = "skip";
+              this.output.logSkipReason = "保留已有目录；未发现可分析的日志，继续源码定位";
+            }
+            return { nextPhase: "LOGS_DOWNLOADED" };
+          }
+          if (downloadDecision !== "download" || existing?.digest !== this.output._logFolderDigest) {
+            this.requestLogDownloadDecision(await this.scanLogDownloadSources(existing !== null));
             return { waitingHuman: true };
           }
           // 附件下载只有 REST 能做（MCP 无附件接口）。用户已明确要求日志但无法自动下载时，
           // 仍可手动放入下载目录，或再次明确改为无需日志。
-          if (!this.deps.jira) {
+          if (!this.deps.jiraDownloadSkill && !this.deps.jira) {
             this.gateRequest("LOG_DOWNLOAD", {
               title: "日志下载处理",
               reason: "未配置 Jira 实例，未能自动下载日志附件。",
@@ -2460,7 +2650,9 @@ export class TaskRunner {
             });
             return { waitingHuman: true };
           }
-          const atts = await jira().listAttachments(key);
+          const atts = this.deps.jiraDownloadSkill
+            ? await this.deps.jiraDownloadSkill.inventory(key, this.activeRunAbortController?.signal)
+            : await jira().listAttachments(key);
           const attachmentAdmission = this.createLogDownloadAdmission(atts);
           const logIds = attachmentAdmission.inventory.map((attachment) => attachment.attachmentId);
           const sources = findLogDownloadSources(
@@ -2485,16 +2677,10 @@ export class TaskRunner {
             !approvedAdmission ||
             !sameLogAttachmentInventory(approvedAdmission.inventory, attachmentAdmission.inventory)
           ) {
-            this.gateRequest(
-              "LOG_DOWNLOAD_DECISION",
-              this.logDownloadDecisionPayload({
-                sources,
-                attachmentAdmission,
-                reason:
-                  "日志附件清单或大小已变化，请重新确认是否下载；主进程会只下载下方列出的精确附件。",
-              }),
-              { ticketKey: key, attachmentAdmission },
-            );
+            this.requestLogDownloadDecision({
+              sources, attachmentAdmission,
+              reason: "日志附件清单或大小已变化，请重新确认是否下载；主进程会只下载下方列出的精确附件。",
+            });
             return { waitingHuman: true };
           }
           const confirmedAdmission = logDownloadAdmissionFrom(this.output.logDownloadConfirmation);
@@ -2519,7 +2705,7 @@ export class TaskRunner {
             );
             return { waitingHuman: true };
           }
-          return this.acquireTaskLogs(jira(), attachmentAdmission);
+          return this.acquireTaskLogs(this.deps.jira, attachmentAdmission);
         },
       },
       // N3 日志分析（LOGS_DOWNLOADED → ANALYZING）：有日志也必须由人工确认才分析。
@@ -2530,28 +2716,28 @@ export class TaskRunner {
           const analysisMode = this.output.logAnalysisMode as string | undefined;
           if (files.length > 0 && analysisMode !== "analyze" && analysisMode !== "skip") {
             this.gateRequest("LOG_ANALYSIS", {
-              title: "是否分析日志",
-              reason:
-                "日志已准备完成。请确认是否使用日志分析；如测试步骤已足以推测原因，可跳过日志分析并直接进行源码定位。",
+              title: this.isReadOnlyAnalysis ? "是否开始只读分析" : "是否分析日志",
+              reason: this.isReadOnlyAnalysis
+                ? "分析已选日志并生成报告，不修改源码或 Jira；选择不分析则结束本任务。"
+                : "日志已准备完成。请确认是否使用日志分析；如测试步骤已足以推测原因，可跳过日志分析并直接进行源码定位。",
               logLocation: `任务日志目录：${key}`,
               fileCount: files.length,
             });
             return { waitingHuman: true };
           }
+          if (this.isReadOnlyAnalysis) return this.runReadOnlyAnalysis();
           if (files.length > 0 && analysisMode === "analyze") {
-            const automatic = this.output.logDownloadMode === "automatic";
-            const artifact = automatic ? this.privateLogArtifactOrThrow() : undefined;
-            const downloadDir = artifact?.directory ?? path.join(this.downloadRoot(), key);
+            const signal = this.activeRunAbortController!.signal;
             try {
-              const analysis = await analyzeLogs(downloadDir, {
-                ...this.logAnalysisOptions(),
-                ...(artifact === undefined ? {} : { _expectedArtifact: artifact }),
-              });
-              this.persistLogAnalysis(analysis, downloadDir);
-              this.output.evidence = analysis.evidence;
-            } finally {
-              if (artifact !== undefined) this.cleanupPrivateLogArtifacts("analysis_finished");
-            }
+              const { routingEvidence, ...result } = await this.delegateLogAnalysis(files, signal, () => {});
+              signal.throwIfAborted();
+              this.output.evidence = routingEvidence ?? { summary: result.summary, refs: result.evidence.map(ref => ref.id) };
+              this.output.logAnalysisResult = result;
+              this.recordAiProgress("logAnalysisProgress", "report");
+            } catch (error) {
+              this.recordAiProgress("logAnalysisProgress", signal.aborted ? "interrupted" : "failed");
+              throw error;
+            } finally { this.cleanupPrivateLogArtifacts("analysis_finished"); }
           } else {
             const ticket = this.output.ticket as JiraTicket | undefined;
             const testSteps = ticket?.descriptionMd?.trim();
@@ -2647,6 +2833,7 @@ export class TaskRunner {
           const route = this.output.route as { agents?: string[]; parallel?: string[] } | undefined;
           const agentIds = [...(route?.agents ?? []), ...(route?.parallel ?? [])];
           if (!agentIds.length) throw new TypedError("E_VALIDATION", "路由未返回 Agent");
+          this.recordAiProgress("repairProgress", "locateSource");
           const results = await this.analyzeAgents(
             this.agentInput(sourceRepository),
             [...new Set(agentIds)],
@@ -2685,6 +2872,7 @@ export class TaskRunner {
           const agentResult = this.output.agentResult as AgentResult | undefined;
           if (!sourceRepository || !agentResult)
             throw new TypedError("E_VALIDATION", "缺少源码仓库或 AgentResult");
+          this.recordAiProgress("repairProgress", "reviewPatch");
           const validated = validateAgentResult(agentResult, {
             repositoryId: sourceRepository.id,
             ticket: { key: this.state.ticketKey },
@@ -2723,6 +2911,7 @@ export class TaskRunner {
               evidenceRefs: validated.evidenceRefs,
             },
           });
+          this.recordAiProgress("repairProgress", "awaitPatchApproval");
           this.requestPlanApproval();
           return { nextPhase: "PLAN_READY", waitingHuman: true };
         },
@@ -2755,6 +2944,7 @@ export class TaskRunner {
               const authorize = this.approvedWriteGuard("G1");
               authorize();
               this.consumeApprovedGate("G1", this.planApprovalPayload(), recordApproval);
+              this.recordAiProgress("repairProgress", "preparePatch");
               const workspace = await repair.prepare({
                 taskId: this.state.id,
                 repository,
@@ -2769,6 +2959,7 @@ export class TaskRunner {
               this.persist();
               authorize();
               this.assertAutomaticWriteScope(workspace);
+              this.recordAiProgress("repairProgress", "applyPatch");
               const diff = await repair.applyPatch({ workspace, patch, allowedFiles: files, authorize });
               return { workspace, diff };
             },
@@ -2813,6 +3004,7 @@ export class TaskRunner {
           this.output.patch = diff;
           this.output.diffStat = diff.stat;
           this.output.fileChanges = diff.files;
+          this.recordAiProgress("repairProgress", "patchApplied");
           return { nextPhase: "FIXED" };
         },
       },
@@ -3004,6 +3196,7 @@ export class TaskRunner {
           const workspace = this.output.repairWorkspace as PreparedRepairWorkspace | undefined;
           const commands = this.automationAuthorization?.validationCommands ?? this.deps.validationCommands?.() ?? [];
           if (!runner || !workspace) throw new TypedError("E_AUTH", "未配置验证执行器或隔离工作区");
+          this.recordAiProgress("repairProgress", "validatePatch");
           const result = await runner.run({
             taskId: this.state.id,
             cwd: workspace.workspace,
@@ -3037,6 +3230,7 @@ export class TaskRunner {
             },
           });
           if (!result.passed) throw new TypedError("E_VALIDATION", "自动验证命令失败，不能进入 G4");
+          this.recordAiProgress("repairProgress", "awaitValidationReview");
           this.pending = {
             approvalId: "verify_" + this.state.id,
             gate: "VERIFY",
@@ -3141,7 +3335,8 @@ export class TaskRunner {
         retries: 0,
       },
     ];
-    return nodes;
+    // The read-only definition never contains any source, Git or Jira write node.
+    return this.isReadOnlyAnalysis ? nodes.slice(0, 3) : nodes;
   }
 
   start(): Promise<TaskState> {
@@ -3164,7 +3359,7 @@ export class TaskRunner {
             // Persist the terminal task state before any best-effort secondary side effect can
             // influence future routing or case recall.
             this.persist();
-            this.finalizeCompletedRouteState();
+            if (!this.isReadOnlyAnalysis) this.finalizeCompletedRouteState();
           }
           return this.state;
         } finally {
@@ -3179,6 +3374,14 @@ export class TaskRunner {
           if (this.state.phase === "FAILED") this.completeAutomation("failed");
           if (this.state.status === "ABORTED" && this.automationAuthorization) {
             this.handoffAutomation("任务已中止，自动执行授权已撤销", "taken-over");
+          }
+          if (this.isReadOnlyAnalysis && this.state.status === "ABORTED" &&
+            (this.output.analysisWorkflow as JiraTaskAnalysisView).status !== "interrupted") {
+            this.recordReadOnlyAnalysis({ status: "interrupted", reason: "任务已中止。" });
+          }
+          if (this.isReadOnlyAnalysis && this.state.phase === "FAILED" &&
+            (this.output.analysisWorkflow as JiraTaskAnalysisView).status === "pending") {
+            this.recordReadOnlyAnalysis({ status: "blocked", reason: "日志准备未完成；请查看任务记录。" });
           }
           if (this.isTerminal) this.cleanupPrivateLogArtifacts("terminal_state");
           this.persist();
@@ -3474,6 +3677,7 @@ export class TaskRunner {
       return;
     }
     this.cleanupPrivateLogArtifacts("abort");
+    if (this.isReadOnlyAnalysis) this.recordReadOnlyAnalysis({ status: "interrupted", reason: "任务已中止。" });
     this.fsm.abort(reason);
     this.queueState = "PAUSED_BY_USER";
     this.persist();
@@ -3623,30 +3827,41 @@ export class TaskRunner {
         throw new TypedError("E_VALIDATION", "请确认是否需要下载日志");
       }
       const mode = (payload as { mode?: unknown } | undefined)?.mode;
-      if (mode !== "download" && mode !== "skip") {
-        throw new TypedError("E_VALIDATION", "请选择“下载日志并分析”或“不需要日志，直接源码定位”");
+      const request = pending.payload as { existingLogs?: { digest?: unknown }; attachmentAdmission?: unknown } | undefined;
+      const existing = request?.existingLogs;
+      if (existing) {
+        if (source === "automation" || (mode !== "redownload" && mode !== "reuse") ||
+          typeof existing.digest !== "string" || !/^[a-f0-9]{64}$/.test(existing.digest)) {
+          throw new TypedError("E_VALIDATION", "请明确选择重新下载，或保留当前 Jira 的已有日志继续流程");
+        }
+      } else {
+        if (mode !== "download" && mode !== "skip") {
+          throw new TypedError("E_VALIDATION", "请选择“下载日志并分析”或“不需要日志，直接源码定位”");
+        }
       }
-      this.output.logDownloadDecision = mode;
-      const admission = logDownloadAdmissionFrom(
-        (pending.payload as { attachmentAdmission?: unknown } | undefined)?.attachmentAdmission,
-      );
-      if (mode === "download") {
+      const approved = this.approveGate(approvalId, note, undefined, source);
+      if (typeof existing?.digest === "string") this.output._logFolderDigest = existing.digest;
+      else delete this.output._logFolderDigest;
+      this.output.logDownloadDecision = mode === "redownload" ? "download" : mode;
+      const admission = logDownloadAdmissionFrom(request?.attachmentAdmission);
+      if (mode === "download" || mode === "redownload") {
         if (admission) this.output.logDownloadAdmission = admission;
         else delete this.output.logDownloadAdmission;
         delete this.output.logDownloadConfirmation;
       } else {
-        this.cleanupPrivateLogArtifacts("download_skipped");
+        this.cleanupPrivateLogArtifacts(mode === "reuse" ? "reuse_local_logs" : "download_skipped");
         delete this.output.logAgent;
         this.output.logFiles = [];
-        this.output.logDownloadMode = "skip";
-        this.output.logAnalysisMode = "skip";
-        this.output.logSkipReason = source === "automation"
-          ? "按本任务授权跳过日志；根据测试步骤/描述直接进入源码定位"
-          : "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+        if (mode === "skip") {
+          this.output.logDownloadMode = "skip";
+          this.output.logAnalysisMode = "skip";
+          this.output.logSkipReason = source === "automation"
+            ? "按本任务授权跳过日志；根据测试步骤/描述直接进入源码定位"
+            : "人工确认不需要日志；根据测试步骤/描述直接进入源码定位";
+        }
         delete this.output.logDownloadAdmission;
         delete this.output.logDownloadConfirmation;
       }
-      const approved = this.approveGate(approvalId, note, undefined, source);
       this.rememberApprovedGate("LOG_DOWNLOAD_DECISION", approvalId, approved.payloadHash, source);
       this.deps.audit.append({
         actor,
@@ -3678,6 +3893,7 @@ export class TaskRunner {
         this.output.logDownloadConfirmation = admission;
       } else {
         this.output.logDownloadDecision = "skip";
+        delete this.output._logFolderDigest;
         this.cleanupPrivateLogArtifacts("download_confirmation_skipped");
         this.output.logFiles = [];
         this.output.logDownloadMode = "skip";
@@ -3709,8 +3925,16 @@ export class TaskRunner {
       if (mode !== "analyze" && mode !== "skip") {
         throw new TypedError("E_VALIDATION", "请选择“分析日志”或“不分析日志，直接源码定位”");
       }
-      if (mode === "analyze") this.validatePendingPrivateLogArtifact();
-      else this.cleanupPrivateLogArtifacts("analysis_skipped");
+      if (mode === "analyze") {
+        this.validatePendingPrivateLogArtifact();
+        if (this.output.logDownloadMode !== "automatic") {
+          const folder = inspectTaskLogFolder(this.downloadRoot(), this.state.ticketKey);
+          if (!folder || (this.output.logDownloadDecision === "reuse" && folder.digest !== this.output._logFolderDigest)) {
+            throw new TypedError("E_VALIDATION", "所选日志目录已变化，请重新核对日志。");
+          }
+          this.output._logFolderDigest = folder.digest;
+        }
+      } else this.cleanupPrivateLogArtifacts("analysis_skipped");
       this.output.logAnalysisMode = mode;
       if (mode === "skip") {
         this.output.logSkipReason = "人工确认不分析日志；根据测试步骤/描述直接进入源码定位";
@@ -3736,7 +3960,7 @@ export class TaskRunner {
       if (mode === "retry" && (pending.payload as { agentRetry?: unknown } | undefined)?.agentRetry === true) {
         this.approveGate(approvalId, note, undefined, source);
         this.cleanupPrivateLogArtifacts("log_agent_explicit_retry");
-        for (const key of ["logAgent", "logDownloadDecision", "logDownloadAdmission", "logDownloadConfirmation", "logDownloadReceipt", "logFiles"]) delete this.output[key];
+        for (const key of ["_logFolderDigest", "logAgent", "logDownloadDecision", "logDownloadAdmission", "logDownloadConfirmation", "logDownloadReceipt", "logFiles"]) delete this.output[key];
         this.pending = null;
         await this.continuePipeline();
         return;
@@ -3783,6 +4007,7 @@ export class TaskRunner {
       });
       this.pending = null;
       // N2 等待期间 nodeIndex 保持在 1；在用户明确选择后才推进到 N3。
+      if (this.isReadOnlyAnalysis) this.fsm.transition("LOGS_DOWNLOADED", "日志处理已确认");
       this.fsm.state.nodeIndex += 1;
       await this.continuePipeline();
       return;
@@ -4139,6 +4364,7 @@ export class TaskRunner {
 
   retry(): void {
     this.requireRecoveryActionable("重试");
+    if (this.isReadOnlyAnalysis) throw new TypedError("E_TASK_STATE", "只读分析不会重放旧尝试；如需重试，请新建只读分析并重新确认日志。");
     assertLocalAgentSourcesCurrent(this.deps, {
       ticketKey: this.state.ticketKey,
       taskId: this.state.id,
@@ -4223,6 +4449,8 @@ export class TaskRunner {
     delete this.output.agentRuntime;
     delete this.output.agentRuntimeCheckpoints;
     delete this.output.agentAnalysis;
+    delete this.output.logAnalysisProgress;
+    delete this.output.repairProgress;
     if (providerProfileSnapshot) this.output.providerProfileSnapshot = providerProfileSnapshot;
     this.runGeneration += 1;
     this.output.runGeneration = this.runGeneration;
@@ -4695,11 +4923,23 @@ export class TaskRegistry {
       const state = taskStateFromRow(row, restoredQueueState);
       if (!state) continue;
       if (isAborted) state.status = "ABORTED";
+      const analysis = output.analysisWorkflow as JiraTaskAnalysisView | undefined;
+      // Do not replay an admitted download or model call after owner failure. Persisted
+      // pending approvals are safe to redisplay; N1 has no log/file or model effects.
+      if (analysis?.version === 1 && !pending && !isAborted && !isRetryableFailure && state.nodeIndex >= 1) {
+        if (state.nodeIndex === 2 && (analysis.status === "completed" || analysis.status === "blocked")) {
+          state.phase = "DONE";
+        } else {
+          output.analysisWorkflow = { version: 1, status: "interrupted", reason: "宿主重启；没有可安全续跑的检查点，未重新下载或调用模型。" } satisfies JiraTaskAnalysisView;
+          state.phase = "FAILED";
+          state.status = "PAUSED";
+        }
+      }
       const runner = new TaskRunner(this.runnerDeps, state, {
         restored: true,
         output,
         pending,
-        queueState: restoredQueueState,
+        queueState: state.status === "PAUSED" ? "PAUSED_BY_USER" : restoredQueueState,
       });
       this.runners.set(state.id, runner);
       if (pending?.gate === "ROUTE_CONFIRM" && runner.pending === null && runner.state.status === "RUNNING") {
@@ -4709,11 +4949,13 @@ export class TaskRegistry {
       runner.completeRouteConfirmationReconciliation();
       runner.validateRestoredPendingPrivateLogArtifact();
       const requiresPreflight =
+        analysis?.version !== 1 &&
         Boolean(this.runnerDeps.recoveryValidator) &&
         output.effectProtocolVersion === 1 &&
         (queueState === "QUEUED" || queueState === "RUNNING" || queueState === "WAITING_LOCK") &&
         !isRetryableFailure &&
-        !isAborted;
+        !isAborted &&
+        !runner.isTerminalState;
       if (requiresPreflight) {
         const recoveryGeneration = runner.beginRecoveryValidation();
         if (recoveryGeneration !== null)
@@ -4762,7 +5004,26 @@ export class TaskRegistry {
 
   private async createTask(ticketKey: string, execution?: unknown): Promise<TaskRunner> {
     const executionOptions = parseTaskExecution(execution);
-    assertLocalAgentSourcesCurrent(this.runnerDeps, { ticketKey });
+    const readOnly = executionOptions.mode === "analysis-only";
+    let stableId: string | undefined;
+    if (readOnly && executionOptions.commandId) {
+      stableId = `analysis_${createHash("sha256").update(JSON.stringify([ticketKey, executionOptions.commandId])).digest("hex")}`;
+      const live = this.runners.get(stableId);
+      if (live) return live;
+      const row = this.deps.tasks.get(stableId);
+      const persisted = row && taskStateFromRow(row, row.queue_state === "ABORTED" ? "PAUSED_BY_USER" : undefined);
+      if (row && persisted) {
+        if (row.queue_state === "ABORTED") persisted.status = "ABORTED";
+        return new TaskRunner(this.runnerDeps, persisted, { restored: true, output: parseOutput(row.output_json) });
+      }
+    }
+    if (readOnly) {
+      if (!/^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/.test(ticketKey) || ticketKey.length > 120)
+        throw new TypedError("E_VALIDATION", "无效的 Jira 工单号");
+      if (!this.runnerDeps.readOnlyJiraAnalysis || !this.runnerDeps.jiraDownloadSkill) {
+        throw new TypedError("E_TASK_STATE", "当前宿主未启用 Jira Agent 只读分析；未启动原任务流程。");
+      }
+    } else assertLocalAgentSourcesCurrent(this.runnerDeps, { ticketKey });
     if (!this.deps.tickets.get(ticketKey)) {
       // REST 实例优先；没配时退到 Jira MCP 取单，避免"只配了 MCP 就无法开始分析"。
       const source = this.deps.jira ?? this.deps.ticketSource;
@@ -4788,6 +5049,7 @@ export class TaskRegistry {
     if (existing?.isRunning)
       throw new TypedError("E_CONFLICT", "旧任务仍在等待节点结束: " + existing.state.id);
     const state = createTask(ticketKey);
+    if (stableId) state.id = stableId;
     const automation = executionOptions.mode === "automatic" ? await captureTaskAutomation(
       state.id,
       executionOptions,
@@ -4796,11 +5058,12 @@ export class TaskRegistry {
     ) : undefined;
     if (this.closing) throw new TypedError("E_TASK_STATE", "宿主正在关闭，任务未创建");
     if (existing) this.runners.delete(existing.state.id);
-    const providerProfileSnapshot = this.runnerDeps.providerProfile?.capture();
+    const providerProfileSnapshot = readOnly ? undefined : this.runnerDeps.providerProfile?.capture();
     const runner = new TaskRunner(this.runnerDeps, state, {
       queueState: "QUEUED",
       ...(automation ? { automation } : {}),
-      ...(providerProfileSnapshot ? { output: { providerProfileSnapshot } } : {}),
+      ...(readOnly ? { output: { analysisWorkflow: { version: 1, status: "pending" } satisfies JiraTaskAnalysisView } }
+        : providerProfileSnapshot ? { output: { providerProfileSnapshot } } : {}),
     });
     this.runners.set(state.id, runner);
     if (providerProfileSnapshot) {

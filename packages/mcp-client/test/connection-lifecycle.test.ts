@@ -177,4 +177,60 @@ describe("MCP connection generation and request contract", () => {
     f.deliver({ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: "stale" }] } });
     expect(connection.currentState).toBe("DISABLED");
   });
+  it("preserves the redacted tool failure reason without replaying the call", async () => {
+    const f = fixture();
+    const connection = new McpConnection(config, () => f.transport);
+    await connection.connect();
+    try {
+      let failure: Error | undefined;
+      const result = connection.callTool("read", { jql: "invalid" }).catch((error: Error) => {
+        failure = error;
+        throw error;
+      });
+      const rejected = expect(result).rejects.toMatchObject({
+        code: "E_SERVER",
+        message: expect.stringContaining("Invalid JQL: unknown priority"),
+      });
+      await Promise.resolve();
+      const calls = f.sent.filter((m) => "method" in m && m.method === "tools/call");
+      f.deliver({ jsonrpc: "2.0", id: (calls[0] as { id: number }).id, result: {
+        isError: true,
+        content: [{ type: "text", text: "Invalid JQL: unknown priority; Bearer sensitive-token-123456" }],
+      } });
+      await rejected;
+      expect(failure?.message).toContain("[REDACTED]");
+      expect(failure?.message).not.toContain("sensitive-token");
+      expect(f.sent.filter((m) => "method" in m && m.method === "tools/call")).toHaveLength(1);
+      expect(connection.currentState).toBe("READY");
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it.each([
+    { result: { isError: true, content: [{ type: "text", text: '{"message":"Jira returned 404","token":"plain-secret-value","url":"https://jira.example/rest/api/2/search?token=private"}' }] }, detail: "Jira returned 404" },
+    { result: { isError: true, content: [{ type: "text", text: "Invalid request; token=plain-secret-value; https://jira.example/private" }] }, detail: "Invalid request" },
+    { result: { isError: true, content: [{ type: "text", text: 'Denied; Authorization: Basic plain-secret-value; error {"token":"plain-secret-value"}' }] }, detail: "Denied" },
+    { result: { isError: true, content: [{ type: "image", data: "plain-secret-value", mimeType: "image/png" }] }, detail: "MCP 工具返回错误（不自动重放）" },
+  ])("keeps tool-error diagnostics bounded and redacted: $detail", async ({ result, detail }) => {
+    const f = fixture();
+    const connection = new McpConnection(config, () => f.transport);
+    await connection.connect();
+    try {
+      const outcome = connection.callTool("read").catch((error: unknown) => error);
+      await Promise.resolve();
+      const call = f.sent.find((m) => "method" in m && m.method === "tools/call")!;
+      f.deliver({ jsonrpc: "2.0", id: (call as { id: number }).id, result });
+      const error = await outcome;
+      expect(error).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(message).toContain(detail);
+      expect(message).not.toContain("plain-secret-value");
+      expect(message).not.toContain("https://");
+      expect(message.length).toBeLessThan(1100);
+    } finally {
+      await connection.close();
+    }
+  });
+
 });

@@ -1,5 +1,6 @@
 // Live desktop owner, shipped renderer, CLI and Git. HTTP, release signer, OS keychain and
 // native-dialog choices are disposable fixtures. No production approval hook or external account.
+import { mainMenu, openMainNavigation } from "./main-navigation";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
@@ -262,7 +263,7 @@ async function smoke(response: CommentResponse) {
     });
     const page = await app.firstWindow({ timeout: 20_000 });
     page.setDefaultTimeout(20_000);
-    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+    await mainMenu(page).waitFor();
     assert.ok(page.url().startsWith("file://"));
     await app.evaluate(({ dialog, safeStorage }) => {
       // Only this test process sees these stubs. No unconditional approval or real OS keychain I/O.
@@ -349,7 +350,7 @@ async function smoke(response: CommentResponse) {
     await arm(app, "G1", 0);
     await assert.rejects(execute(repair, "denied-repair"));
     assert.ok(!(await status()).receipts.some((r) => r.status === "completed"));
-    await page.getByRole("button", { name: "任务中心", exact: true }).click();
+    await (await openMainNavigation(page)).getByRole("button", { name: "任务中心", exact: true }).click();
     await page.getByTestId("fix-open-" + taskId).click();
     await page.getByTestId("fix-write-open").click();
     await page.getByTestId("fix-write-plan-repair").click();

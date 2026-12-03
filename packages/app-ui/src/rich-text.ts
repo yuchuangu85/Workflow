@@ -89,8 +89,9 @@ function escapeHtml(value: string): string {
 
 function markdownInline(value: string): string {
   const code: string[] = [];
-  let html = escapeHtml(value).replace(/`([^`\n]+)`/g, (_match, content: string) => {
-    const token = `__MX_CODE_${code.length}__`;
+  // Keep inline code opaque to emphasis and link parsing, without colliding with source text.
+  let html = escapeHtml(value).replace(/\uE000/g, "&#xE000;").replace(/`([^`\n]+)`/g, (_match, content: string) => {
+    const token = `\uE000${code.length}\uE000`;
     code.push(`<code>${content}</code>`);
     return token;
   });
@@ -104,7 +105,7 @@ function markdownInline(value: string): string {
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
     .replace(/_([^_\n]+)_/g, "<em>$1</em>");
-  return html.replace(/__MX_CODE_(\d+)__/g, (_match, index: string) => code[Number(index)] ?? "");
+  return html.replace(/\uE000(\d+)\uE000/g, (_match, index: string) => code[Number(index)] ?? "");
 }
 
 /** 将常用 Markdown 块转换为 HTML；原文先转义，最终仍经过 DOMPurify 白名单净化。 */

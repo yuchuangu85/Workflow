@@ -70,7 +70,7 @@ export const APPLICATION_SKILL_TOOL_DEFINITIONS: readonly LlmToolDefinition[] = 
   {
     name: "download_jira_logs",
     description:
-      "Use the host-native Jira downloader after loading the jira-log-downloader Skill. The Skill supplies intent only; credentials, URLs, and the output root remain host controlled.",
+      "Use the host bridge to the canonical jira-agent jira-log-downloader JSON Skill after activation. Credentials, URLs, and the output root remain host controlled; no alternative downloader is used.",
     inputSchema: {
       type: "object",
       properties: {
@@ -420,7 +420,7 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
               ...activation,
               instructions: [
                 activation.instructions,
-                "Host binding: do not execute bundled Python. Call download_jira_logs with this activationId and the requested defectId. The host owns Jira credentials, discovered URLs, the configured download root, streaming, and archive extraction.",
+                "Host binding: do not execute bundled Python via generic tools. Call download_jira_logs with this activationId and the requested defectId. The host invokes the canonical jira-agent download Skill in JSON mode with environment-only credentials, configured storage and progress. Raw attachments are retained; unsupported links and extraction are not silently handled by another downloader.",
               ].filter(Boolean).join("\n\n"),
               hostTools: ["download_jira_logs"],
             }
@@ -483,6 +483,9 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
           ...(typeof input.allowLargeFiles === "boolean" ? { allowLargeFiles: input.allowLargeFiles } : {}),
           ...(typeof input.extractArchives === "boolean" ? { extractArchives: input.extractArchives } : {}),
         });
+        if (record(result)?.status === "incomplete") {
+          return failed(call, "E_DOWNLOAD_INCOMPLETE", "jira-log-downloader finished with unavailable or incomplete files; no automatic replay", result);
+        }
         return {
           kind: "script",
           idempotent: false,
@@ -490,7 +493,9 @@ export class ApplicationSkillScopedToolExecutor implements ToolLoopExecutor {
           toolName: call.name,
           ok: true,
           output: result,
-          summary: `Jira logs for ${defectId.toUpperCase()} downloaded by the host-native interface`,
+          summary: input.listOnly === true
+            ? `Jira attachment inventory for ${defectId.toUpperCase()} listed; no download performed`
+            : `Jira logs for ${defectId.toUpperCase()} downloaded by the canonical jira-log-downloader Skill`,
         };
       }
 

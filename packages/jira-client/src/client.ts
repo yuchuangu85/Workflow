@@ -13,6 +13,7 @@ import type {
   JiraComment,
   JiraTicket,
   JiraTransition,
+  ManagedReleaseIssue,
   SearchPage,
   TransitionOutcome,
   JiraProjectPage, JiraStatus, JiraUser, JiraProject,
@@ -37,6 +38,13 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 function segment(value: string): string {
   if (typeof value !== "string" || !value.trim() || value === "." || value === ".." || [...value].some((character) => character.charCodeAt(0) < 32)) throw new TypedError("E_VALIDATION", "无效 Jira 资源标识");
   return encodeURIComponent(value);
+}
+function jsonObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+function nonblankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
 }
 function pageNumber(value: number | undefined, fallback: number, min: number, max: number): number {
   const number = value ?? fallback;
@@ -227,6 +235,42 @@ export class JiraRestClient {
       ticket.textareaFields = Object.fromEntries(textareaIds.map((id) => [id, fields?.[id] == null ? null : toAdf(fields[id] as JiraRichText)]));
     }
     return ticket;
+  }
+
+  async getManagedReleaseIssue(key: string, syncFieldId: string, options: JiraOperationOptions = {}): Promise<ManagedReleaseIssue> {
+    if (typeof syncFieldId !== "string" || !/^customfield_[0-9]+$/.test(syncFieldId)) {
+      throw new TypedError("E_VALIDATION", "Invalid managed release sync field ID");
+    }
+    const path = `/rest/api/3/issue/${segment(key)}?fields=status,issuetype,labels,assignee,${syncFieldId}&updateHistory=false`;
+    return this.withDeadline(options, async (scoped) => {
+      if (await this.deployment(scoped) !== "cloud") {
+        throw new TypedError("E_VALIDATION", "Managed release issue reads require Jira Cloud");
+      }
+      const raw = jsonObject(await this.request<unknown>("GET", path, undefined, scoped));
+      const fields = jsonObject(raw?.fields);
+      const status = jsonObject(fields?.status);
+      const issueType = jsonObject(fields?.issuetype);
+      const labels = fields?.labels;
+      const sync = fields?.[syncFieldId];
+      const assignee = fields?.assignee;
+      const syncOptionId = sync === null ? null : (jsonObject(sync)?.id ?? undefined);
+      const assigneeAccountId = assignee === null ? null : (jsonObject(assignee)?.accountId ?? undefined);
+      // These values also appear in native approval and must not be able to spoof its lines.
+      const visible = (value: unknown): value is string => nonblankString(value) && value.length <= 256 &&
+        !/[\u0000-\u001f\u007f-\u009f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069]/u.test(value); // eslint-disable-line no-control-regex
+      if (!raw || raw.key !== key || !visible(raw.id) ||
+          !visible(status?.id) || !visible(status?.name) ||
+          !visible(issueType?.id) || !visible(issueType?.name) ||
+          !Array.isArray(labels) || labels.length > 128 || !labels.every(visible) ||
+          (syncOptionId !== null && !visible(syncOptionId)) ||
+          (assigneeAccountId !== null && !visible(assigneeAccountId))) {
+        throw new TypedError("E_SERVER", "Jira returned incomplete or invalid managed release issue fields");
+      }
+      return {
+        key, issueId: raw.id, issueTypeId: issueType.id, issueType: issueType.name,
+        statusId: status.id, statusName: status.name, labels, syncOptionId, assigneeAccountId,
+      };
+    });
   }
 
   async search(jql: string, maxResults = 50, opts?: JiraOperationOptions): Promise<JiraTicket[]> {
@@ -464,7 +508,13 @@ export class JiraRestClient {
   }
 
   async transition(key: string, transitionId: string, fields: { resolution?: string; comment?: JiraRichText; fixVersions?: string[] },
-    opts: JiraOperationOptions & { approvalId?: string; pollAttempts?: number; pollIntervalMs?: number; expected?: ExpectedTransition } = {}): Promise<TransitionOutcome> {
+    opts: JiraOperationOptions & {
+      approvalId?: string; pollAttempts?: number; pollIntervalMs?: number; expected?: ExpectedTransition;
+      /** Owner-only precondition, after Jira metadata checks and before the write. */
+      beforeTransitionPost?: () => Promise<void>;
+      /** Owner-only acknowledgment of a successful POST, not confirmation of the resulting status. */
+      onTransitionAccepted?: () => void;
+    } = {}): Promise<TransitionOutcome> {
     const attempts = pageNumber(opts.pollAttempts, 3, 0, 30);
     const interval = pageNumber(opts.pollIntervalMs, 300, 0, 60000);
     if (opts.signal?.aborted) throw new TypedError("E_ABORTED", "Jira 操作已取消");
@@ -483,11 +533,20 @@ export class JiraRestClient {
           target.to.id !== opts.expected.toStatusId || target.requiredFields.length !== 0))
         throw new TypedError("E_CONFLICT", "流转及前置状态已改变，不符合精确授权");
       if (!before.statusId || before.statusId === target.to.id) throw new TypedError("E_CONFLICT", "无法可靠确认当前状态或同状态 transition，拒绝写入");
+      if (opts.beforeTransitionPost) {
+        scoped.signal?.throwIfAborted();
+        await opts.beforeTransitionPost();
+        scoped.signal?.throwIfAborted();
+      }
       try { await this.request("POST", "/rest/api/3/issue/" + segment(key) + "/transitions", body, scoped); }
       catch (error) {
         if (error instanceof TypedError && error.code === "E_ABORTED") throw new TypedError("E_ABORTED", "Jira 走单已取消，远端结果未知；不会自动重试");
         if (error instanceof TypedError && ["E_AUTH", "E_NOT_FOUND", "E_VALIDATION", "E_CONFLICT", "E_PERMISSION"].includes(error.code)) throw new TypedError(error.code, "Jira 走单失败；写操作未自动重试，请复核");
         throw new TypedError("E_TIMEOUT", "Jira 走单响应未确认，远端结果未知；不会自动重试");
+      }
+      if (opts.onTransitionAccepted) {
+        opts.onTransitionAccepted();
+        scoped.signal?.throwIfAborted();
       }
       for (let i = 0; i <= attempts; i++) {
         if (i > 0) await delay(interval, scoped.signal);

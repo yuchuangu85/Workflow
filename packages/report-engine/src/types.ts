@@ -9,6 +9,22 @@ export interface ReportData {
     updatedAt: string;
     lastError?: string;
   };
+  readOnlyAnalysis?: {
+    status: "pending" | "running" | "completed" | "blocked" | "interrupted";
+    reason?: string;
+    result?: {
+      report: string;
+      categories: string[];
+      evidence: Array<{ id: string; fileName: string; sha256?: string; lineCount?: number; line?: number }>;
+      mode: "offline" | "model";
+    };
+  };
+  repairValidation?: {
+    status: "planning" | "planned" | "applying" | "verified" | "failed" | "interrupted";
+    reason?: string;
+    plan?: { baseHead: string; patchSha256: string; paths: string[] };
+    verification?: { passed: boolean; workspaceId?: string; checks: Array<{ label: string; passed: boolean }> };
+  };
   ticket?: Record<string, unknown>;
   evidence?: Record<string, unknown>;
   hypotheses?: string[];

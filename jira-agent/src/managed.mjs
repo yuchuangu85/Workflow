@@ -1,5 +1,9 @@
 export { conversationAnswerPlan, renderConversationAnswer, offlineConversationAnswer } from "./conversation-answer.mjs";
 export { validateRepairProposal, generateRepairDiff, inspectRepairDiff } from "./repair-proposal.mjs";
+
+export function loadManagedRepairInstructions() {
+  return fs.readFileSync(new URL("../skills/jira-bugfix/SKILL.md", import.meta.url), "utf8");
+}
 import fs from "node:fs";
 import path from "node:path";
 import { analyzeRegisteredEvidence } from "./analysis.mjs";
@@ -83,6 +87,7 @@ const indicators = [
 function publicAnalysis(state, toId) {
   const parts = [];
   const categories = [];
+  const references = [];
   const observed = new Set();
   for (const {role, result} of state.analyses) {
     const label = role === "crash" ? "Crash" : "一般行为";
@@ -92,6 +97,7 @@ function publicAnalysis(state, toId) {
       const matches = indicators.filter(([pattern]) => citations.some(c => pattern.test(c.quote))).map(([,name]) => name);
       for (const name of matches) observed.add(name);
       const refs = citations.map(c => `${toId.get(c.path)}:${c.startLine}-${c.endLine}`);
+      references.push(...citations.map(c => ({ id: toId.get(c.path), line: c.startLine })));
       parts.push(`- ${label} 候选证据：${matches.join("、") || "未匹配公开诊断特征"} [${refs.join(", ")}]`);
     }
   }
@@ -99,10 +105,10 @@ function publicAnalysis(state, toId) {
   const timeline = project(state.reconstruction, toId).scenario.timeline.slice(0, 16);
   const report = [summary, ...parts, ...timeline.map((e,i) => `时间线条目 ${i+1} [${e.evidenceRefs.slice(0,8).join(", ")}]`),
     "限制：未独立验证源码归属、进程退出或真实设备复现；仅报告经核验的证据引用，不公开原始日志或模型自由文本。"].join("\n");
-  return { summary, report };
+  return { summary, report, categories: state.analyses.map(({role}) => role), references };
 }
 
-export async function analyzePreparedEvidence({ ticket, evidence, workRoot, signal, onProgress, invoke }) {
+export async function analyzePreparedEvidence({ ticket, evidence, workRoot, signal, onProgress, invoke, crashOnly = false }) {
   checkSignal(signal);
   if (!ticket || ticketKeyChecked(ticket.key) !== ticket.key || ![ticket.title,ticket.description].every(v => typeof v === "string" && Buffer.byteLength(v) <= 16 * 1024)
     || !Array.isArray(evidence) || !evidence.length || evidence.length > 32) fail("E_FIX_EVIDENCE");
@@ -165,6 +171,7 @@ export async function analyzePreparedEvidence({ ticket, evidence, workRoot, sign
           validate(result, schemas[role]);
         } catch { fail("E_FIX_MODEL"); }
         if (result.videoEvidence?.length || result.videoPaths?.length) fail("E_FIX_UNSUPPORTED");
+        if (crashOnly && role === "inspect" && (result.categories.length !== 1 || result.categories[0] !== "crash")) fail("E_FIX_UNSUPPORTED");
         return project(result, toFile);
       },
     });

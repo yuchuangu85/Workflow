@@ -4,7 +4,7 @@
 >
 > 版本：v1.0（设计基线）　状态：部分实现
 >
-> 实现校准（2026-09-15）：`@jira/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供 `jira-agent logs tail [--lines N] [-f]`。主进程已接入本地 FileSink、Electron crashReporter（永久禁用上传）和 watchdog。Electron preload 为请求生成 trace/correlation 元数据，安全 IPC 将 trace/task 传播到主进程并记录 Renderer IPC 边界；Renderer 结构化日志只能经受限 `logs.ingestRenderer` 写入 `renderer.log`。`logs.query`、实时 stream、左侧“日志查看”页面、过滤、span 树、属性展开和任务审计跳转均已接入。`diag.export` 已注册到 Electron IPC、设置页 UI 和 CLI，生成包含脱敏配置、数据库计数、日志尾部、环境、崩溃清单、manifest 与缺项列表的本地 ZIP。可选密码、OTLP、MCP 子进程完整 trace 注入和 CLI 高级过滤仍为 planned。
+> 实现校准（2026-09-15）：`@jira/shared-telemetry` 已提供 pino logger、脱敏/格式化、文件轮转、`AsyncLocalStorage` 上下文和 `withSpan`；CLI 已提供 `jira-agent logs tail [--lines N] [-f]`。主进程已接入本地 FileSink、Electron crashReporter（永久禁用上传）和 watchdog。Electron preload 为请求生成 trace/correlation 元数据，安全 IPC 将 trace/task 传播到主进程并记录 Renderer IPC 边界；Renderer 结构化日志只能经受限 `logs.ingestRenderer` 写入 `renderer.log`。`logs.query`、实时 stream、左侧“运行日志”页面、过滤、span 树、属性展开和任务审计跳转均已接入。`diag.export` 已注册到 Electron IPC、设置页 UI 和 CLI，生成包含脱敏配置、数据库计数、日志尾部、环境、崩溃清单、manifest 与缺项列表的本地 ZIP。可选密码、OTLP、MCP 子进程完整 trace 注入和 CLI 高级过滤仍为 planned。
 
 ---
 
@@ -228,7 +228,7 @@ const result = await withSpan("tool.source.locate", async (span) => {
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | 彩色控制台            | pnpm dev 时 pino-pretty：按级别着色、单行摘要、错误自动展开堆栈                                                               |
 | CLI（基础版已实现）   | 当前：`jira-agent logs tail [--lines N] [-f]`，读取日志目录内全部 `.log`；planned：`--module/--level/--task/--since` 高级过滤 |
-| 日志查看器（已实现） | 左侧“日志查看”入口支持历史查询、实时流、级别/logger/trace/task/文本/类型过滤、span 树、属性展开与任务审计跳转 |
+| 日志查看器（已实现） | 左侧“运行日志”入口支持历史查询、实时流、级别/logger/trace/task/文本/类型过滤、span 树、属性展开与任务审计跳转 |
 | 环境变量              | MX_AGENT_LOG_LEVEL=debug 一键全模块降级                                                                                       |
 
 ### 8.2 span 树视图

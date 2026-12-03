@@ -75,3 +75,54 @@ jira-agent fix write-status TASK_ID --follow --json
 ```
 
 `repositoryId` 为审阅 scope 的 `repository:` 后的指纹；`commitSha` 来自同任务实际提交；不要求提测单时 `testIssue` 为 `""`。`expiresAt` 是有效期截止时间。宿主只持有预置信任的公钥；CLI/GUI 没有签发、上传、替换签名或自报“已发布”的通道。签名测试 fixture 不构成真实交付凭据。
+
+
+## 任务中心第四期（独立于旧组合交付）
+
+分析流程中的第三期验证通过后，桌面 owner 可按顺序单独预览并批准「本地提交 → 保存修复记录 → 添加 Jira 评论」。默认关闭。由 owner 在**启动应用前**设置 `MX_AGENT_TASK_DELIVERY_POLICY` 为私有策略文件的绝对路径；它复用上方策略文件结构，但**只使用 `deliver` 授权**，不借用 `MX_AGENT_FIX_WRITE_POLICY`，不会执行 `transition`。策略固定一个工单、源仓库、允许文件、验证命令、提交作者、Jira Cloud origin 和写账号；允许范围须覆盖第三期审阅及验证的全部文件，验证命令与第三期一致。策略或预览变化需重新核验，首次发送后策略不允许在同一写入链中切换。Windows owner 目录需限制 ACL；不从 GUI 上传此文件或接收新的凭据。评论使用绑定站点的 `jira-fix-write-token`，不走 MCP；提交和记录无需联系 Jira。
+
+- **本地提交**：读回第三期签名验证凭证，核对源基线、补丁摘要、文件范围和隔离 tree。只在宿主隔离 Git 工作区创建提交；不改变源仓库 HEAD、暂存区或工作文件，不生成远端分支、不推送。回执含 SHA、父提交和 tree。
+- **修复记录**：读回该真实提交，将兼容 `bugfix-record` 的记录单独写到宿主管理的 `task-delivery-records`，不修改项目内 `doc/bugfix`；按记录标识和内容 SHA 核对，不覆盖已有文件。历史列名不表示走单。
+- **Jira 评论**：只接收显式选择的 `当前项目` 模板。预览即待发送正文，验证结果限于已执行的本地检查；不声称全量构建、设备验证或交付。发送后按原正文、账号与评论 ID 独立读回。非项目归属应使用独立评论流程，不借此提交链发送。
+- **重启和对账**：原生批准后、任何发送前先记持久化账本。崩溃、超时或缺少精确读回时保留 `unknown`；只能只读核对，不重发。和旧 `fix.write*` 同用账本数据库，在发送事务内检查工单/仓库屏障。第四期评论的发送许可由这条 SQLite 记录提供；不依赖 Windows 不支持的目录 `fsync`，也不改变旧入口的回执。已写但找不到精确回执时保持阻断，不删库或改任务绕过。第四期不走单。
+
+
+## 任务中心第五期（独立走单）
+
+「任务中心 → 分析流程 → 第五期 · 走单」是单独的桌面 owner 操作。第四期的本地提交、修复记录和 Jira 评论均有真实回执后，宿主还要核对隔离 Git 提交、原记录精确字节，以及同一账号已发评论的 ID 和原正文。默认不开放发送；不能从本地测试、隔离提交、签署人以外的界面输入或 Jira 状态推断组织已交付。不调用旧 `submit-resolve` 或独立 CLI，不推送，也不执行实际发布。
+
+**独立启用。** 启动前将 `MX_AGENT_TASK_RELEASE_POLICY` 指向 owner 私有物理目录内的绝对文件；POSIX 检查 UID/权限，Windows 检查 ACL。与源码仓库分开，不能从 GUI 上传。保留原 `MX_AGENT_TASK_DELIVERY_POLICY`，不要为了第五期改掉原已绑定的第四期配置。两者必须固定同一 Jira Cloud origin、写账号、工单及物理源码仓库。示例使用占位值，须替换为已授权、已从站点核实的实际 ID：
+
+```json
+{
+  "version": 1,
+  "exclusiveOwner": true,
+  "ticketKey": "LAUNCHER-12345",
+  "site": "https://example.invalid",
+  "writeAccountId": "owner-service-account",
+  "repository": "/srv/source/launcher",
+  "releasePublicKey": "<PEM Ed25519 public key>",
+  "issueTypeId": "71",
+  "issueType": "Defect_new",
+  "transitionId": "45",
+  "fromStatusId": "20",
+  "toStatusId": "30",
+  "toStatusName": "READY TO RELEASE",
+  "syncFieldId": "customfield_17854",
+  "syncYesOptionId": "30867"
+}
+```
+
+可信发布系统在真实交付后，在该策略旁写入 `<taskId>.task-release.json`。文件包含 `payload`（以下 **UTF-8 JSON 原始字节** 的标准 Base64）和 `signature`（该字节串 Ed25519 签名的标准 Base64）：
+
+```text
+{version:1, deliveryVerified:true, taskId, planId, ticketKey, site, repositoryId,
+ commitSha, recordId, recordSha256, commentId, bodySha256, releaseId,
+ testIssue, fromStatusId, toStatusId, transitionId, expiresAt}
+```
+
+`repositoryId` 是宿主绑定的源仓库指纹，不是仓库路径。可信发布系统可从宿主只读 `task.get.output.deliveryWorkflow` 取得 `planId`、`repositoryId` 及提交、记录、评论回执；签名内容必须与这些真实回执一致。`testIssue` 无关联时必须为 `""`；非 `LAUNCHER-` 目标必须在第五期策略里提供不同的 `testIssue` 和 `testStatusId`，宿主会读回其状态并将关联写入独立走单回执，不改写第四期原始记录或项目的 per-user 文件。`expiresAt` 为有效期内的 UTC ISO 时间；宿主只有公钥，不签发或自报交付成功。
+
+**受支持的工作流。** 从现场元数据核对单个准确可达的 transition，当前状态、目标、类型、权限及必填字段都要一致。`Defect_new` 目标为 `READY TO RELEASE`；`Defect`、`Bug` 目标为 `Verified_SW`，仅在它是当前可执行的单步转换时支持。输入中已有 `Launcher` 标签及已配置的 `Sync to Main=Yes` 选项才允许发送。发送不带附加字段；读回核对目标状态、工单身份、已有标签、同步选项、原处理人、评论和提测状态。需要多步、补字段、加标签、恢复被流程更改的处理人，或要求把提测单写回项目文件的组织流程不在此配置档内；不得用此操作代替这些动作。任一字段未读回均不显示“完成”。
+
+**部分完成和未知。** 必须在预览有效期内原生批准；批准后宿主最多用 3 分钟按原内容复核并尝试发送，实际发送仍要求独立签名凭证未过期。任何发送前都先持久化唯一发送许可及冻结的核对条件。POST 得到成功响应后，在开始状态轮询前落账；之后即使读回暂时失败，也可重启后只读核对。POST 响应丢失时，仅观察到 Jira 到达目标状态不证明是此操作完成，界面显示部分核验或未知；不会二次 POST。看不到原始回执或所需字段时保留阻断，不删账本、不换任务绕过。不接入共享 headless/CLI/MCP 的写入口。

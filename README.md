@@ -44,7 +44,27 @@ bash scripts/pack-cli.sh
 
 安装包输出到 `packages/app-main/release/`。`electron-builder` 已作为项目开发依赖固定版本；首次安装依赖或打包时仍可能下载对应平台的 Electron 与打包工具资源。
 
+Jira MCP 的服务器绑定和站点地址可在 **设置 → Jira MCP** 修改。站点地址使用实际 Jira 站点（可含部署上下文路径），不能填写 MCP 服务端接口地址；应用没有预设站点。保存后复用所选服务器的 `X-JIRA-URL` 配置并重建连接，MCP 服务端地址和 Token 保持不变。已有配置会自动回显；MCP 管理中的服务器编辑仍读写同一份地址，不创建重复配置。
+
+### AI 连接
+
+打开 **设置 → AI 连接**，选择 **Codex、Claude 或 Pi**。点「自动检测本地配置」自动填充能识别的模型和 API 地址；检测到可用的 API Key 时，保存连接即可将 Key 写入 Workflow 本机凭证库。也可手动填写连接名称、模型、API 地址、协议和 Key。保存后，可以先「测试已保存连接」，再启用为默认连接；无需重启，新建的常规工单任务和默认应用 Skill 调用会采用它。已经绑定连接快照的任务不会被切换到另一个 API；编辑或删除原连接时，后续发送会拒绝使用旧快照。
+
+- **Codex**：OpenAI Responses API；读取用户级 Codex 配置及受支持的 API Key。
+- **Claude**：Anthropic Messages API；读取用户级 Claude 配置及支持的 Anthropic 环境变量。
+- **Pi**：读取用户选定的模型提供商；仅支持可通过 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 连接的提供商。不会启动 Pi CLI。
+
+这三种连接使用 Workflow 自己的受控 Agent 与工具执行流程，不会继承外部 CLI 的 OAuth 登录、插件、Hooks 或权限。非回环地址仅允许 HTTPS，保存前须明确允许 Workflow 向所选地址发送任务数据；测试只发送一条固定提示，不发送 Jira、日志或源码。专用的 Jira 修复诊断连接仍按其独立策略配置。AI 设置写入需要桌面应用持有工作区宿主，不通过外部 CLI/MCP 发布配置操作。
+
+任务的 **N2 日志下载**统一调用 `jira-agent/skills/jira-log-downloader` 的受控 JSON 入口。需要可用的 Python；Jira 地址和 Vault 凭证由宿主读取当前设置，不能由模型指定，也不会回退通用 URL 下载器或另一套原生实现。GUI 展示真实文件/字节进度；完整文件保存到“设置 → 日志下载与管理”的目录后展示实际路径，并提供“打开日志文件夹”。部分失败保留证据并转人工，不自动重试或自动开始分析。受控模式不下载未授权外链、不自动解压；这些来源不会被冒充为下载成功。
+
 应用设置的“通用”模块支持简体中文与 English 即时切换，语言偏好保存在本地并在下次启动时恢复。渲染层使用 `i18next` + `react-i18next`，语言资源位于 `packages/app-ui/src/i18n/locales/`；新增文案时必须同时补齐 `zh-CN.json` 与 `en.json`。
+
+### 工单聊天
+
+点击窗口右上角的 **AI 聊天** 打开右侧面板。工单详情和分析流程会带入当前单号，其他页面可以手动输入单号。同一工单可建立多个会话；不同单号的会话和上下文独立保存在本机，关闭面板或重启后仍可查看。可按消息选择「设置 → AI 连接」中已保存的连接或填写该连接支持的模型 ID，不修改应用默认连接。
+
+回复逐步显示，生成时可停止；仅支持文本和 Markdown。聊天会把该会话内用于上下文的消息发送给本次所选连接，不会自动读取 Jira、日志或源码，也不会执行工具。历史存于应用工作区的 `ticket-chat/history.sqlite`，不随现有数据备份导出。
 
 ## 同一份 jira-agent 分析：GUI 和 CLI
 
@@ -93,7 +113,7 @@ jira-agent mcp serve
 jira-agent mcp list | add <json> | remove <id> | test <json>
 jira-agent logs tail [--lines N] [-f]
 jira-agent skill list | import <file> | export <id>
-jira-agent report export --format md|html --task <taskId> [--name <文件名>]
+jira-agent report export --task <taskId> [--format md|html] [--name <文件名>]
 ```
 
 目标兼容矩阵见 **docs/quality/performance-compatibility.md**（macOS 13+/Win10/11/Linux；工作区与 CLI 宿主 Node ≥22.5；Electron ≥37（内置 Node）；git ≥2.30）；完整平台与外部依赖矩阵尚未全部验证。`@jira/core-storage` 使用 `node:sqlite`，因此运行 app-main 或全 workspace 前应使用 Node 22.5+。
@@ -204,6 +224,22 @@ Agent 的自动/固定候选先经过宿主目录和 Profile 作用域筛选，�
 
 如果此前把 Token 直接写在 `mcp-servers.json` 的 `headers` 里，升级后首次启动会自动把它搬进凭证库并把该字段改成 `vault://` 引用，原值不丢；“编辑”弹窗对已填过的 Token 显示“已配置”和尾部掩码（如 `****wxyz`），输入框保持为空，留空即不修改，粘贴新值则替换。
 工单中心将查询分为两个区域：**MCP 查询**只显示一个自然语言输入框，原文交由 Jira MCP 的自然语言工具解释（模块/项目范围一律可选，即使 MCP 工具 Schema 把项目字段标为必填，客户端也不再本地拦截，缺省时直接省略该参数由 MCP 决定检索范围）；**Jira 条件查询**集中承载模块名称、关键字和结构化筛选条件，并生成 JQL。筛选、重复查找和增量拉取都依赖结构化条件，只在 Jira 条件查询区显示。增量拉取必须输入模块名称（内部作为 Jira 项目标识固定加入 JQL）；关键字和其他筛选条件均为可选。拉取过程中可安全停止：当前请求页会先保存到本地并持久化游标，后续点击增量拉取会从已保存进度继续。
+
+## 任务中心：Jira Agent 分析（只读）
+
+在工单列表或详情里选择「Jira Agent 分析（只读）」，到任务中心查看进度和报告。原有人工和自动修复入口保持不变。只读任务复用 Jira 日志目录和下载确认，分析时不会再次读取 Jira 附件正文，也不会修改源码、提交、评论或走单。
+
+常规任务和只读任务的 N3 日志分析使用选定的 AI 连接，常规任务遵守已绑定的 Profile 快照。支持在 AI 设置中配置的 Codex OpenAI Responses 工具调用连接，以及 Claude Agent SDK 或兼容的 Claude Anthropic API 连接。选择分析日志后直接由所选连接读取本任务选定的文件，不再弹出二次授权窗口。模型端点可能收到日志内容，Workflow 只保存文件引用和分析结论，不入库原始正文。两条路径互不回退。
+
+Codex 通过 `read_task_log` 按范围读取本次选定的 UTF-8 日志，不启动 CLI 或 shell；Claude 继续使用原生 `Read`。N3 将实际读到的有界连续首段交给仓库内 `jira-agent` 的分析入口：`inspect` → 专项分析 → `reconstruct`。识别到 ANR 时使用已固定的 `llm-anr` 适配器，无法执行所需专项时不降级为成功。报告仅包含核验通过的引用及分析范围，不会触发内核的 `repair`、`bugfix` 资料阶段或 Git/Jira 写入，也不等同于确认根因或真实设备复现。
+
+源码构建仍打包固定版本的 `jira-agent/skills/llm-anr`。N3 的委派入口不改变独立 `jira-fix-agent` 或 `fix.start` 的配置。
+
+关闭连接到独立宿主的窗口不会取消任务；重新连接后可查看同一任务和报告。若宿主重启且没有可核验的检查点，任务会标明中断，不自动重放下载或模型调用。
+
+完成上述只读分析后，可在**同一任务**选择「设置修复方案」。选择已配置的本地仓库和最多 8 个仓库相对源码文件；桌面宿主先确认向绑定到 loopback 的 Jira Fix 模型提供这些文件的 **Git HEAD 快照**，然后按 `jira-bugfix` 生成最小补丁。核对基线、范围、diff 和命令，再单独批准隔离应用并验证。新的提案会使此前验证失效。第三期不写原工作区、不提交、不推送、不改 Jira。
+
+第三期复用现有受限验证器：配置项 `workspace.validation.commands` 必须是绝对路径的原生 Node `--check 文件` 或受限 `javac`，覆盖所有实际改动文件。仅支持受控 JS/Java 文件，不启用 Gradle、自定义脚本或源码执行；通过只证明列出的隔离检查，**不等同于 Android 全量编译、设备复现或验收**。本机模型沿用 `MX_AGENT_FIX_MODEL_PROVIDER`、`MX_AGENT_FIX_MODEL_ORIGIN` 和 `vault://jira-fix-local-model` 的既有绑定；独立 headless 宿主不能替代桌面 owner 的原生确认。隔离副本存放在应用工作区的 `reviewed-repairs/<工作区 ID>/checkout`。
 
 ## GUI 自动执行
 

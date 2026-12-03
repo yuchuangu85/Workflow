@@ -61,6 +61,24 @@ function seedTicket(key: string): void {
 }
 
 describe("report handlers（S19）", () => {
+  it("previews live and persisted reports without an export file or export audit", async () => {
+    seedTicket("MX-200");
+    const runner = await registry.create("MX-200");
+    const taskId = runner.state.id;
+    const reportsRoot = path.join(dir, "preview-reports");
+    const deps = { audit, reportsRoot, tasks, tickets };
+    for (const source of [registry, { get: () => undefined }]) {
+      const h = createReportHandlers({ ...deps, registry: source });
+      const { markdown } = h.preview({ taskId });
+      expect(markdown).toContain("# MX-200 分析报告");
+      expect(markdown).toContain("## 3. 证据");
+      expect(() => h.preview({ taskId: " " })).toThrow("缺少任务 id");
+      expect(() => h.preview({ taskId: "missing" })).toThrow("任务不存在");
+    }
+    expect(fs.existsSync(reportsRoot)).toBe(false);
+    expect(audit.query({ action: "report.exported", taskId })).toHaveLength(0);
+  });
+
   it("export md：文件名默认 JIRA-KEY + 写盘 + 审计（验收）", async () => {
     seedTicket("MX-20");
     const runner = await registry.create("MX-20");
@@ -111,6 +129,35 @@ describe("report handlers（S19）", () => {
     expect(data.hypotheses).toBeDefined();
   });
 
+  it("默认导出 HTML，可持久化 Markdown，并保留单次格式覆盖", async () => {
+    seedTicket("MX-DEFAULT");
+    const runner = await registry.create("MX-DEFAULT");
+    const configFile = path.join(dir, "report-format-settings.json");
+    const reportsRoot = path.join(dir, "format-fallback");
+    const h = createReportHandlers({ registry, audit, reportsRoot, configFile });
+    const taskId = runner.state.id;
+
+    expect(h.getConfig()).toEqual({ root: reportsRoot, configured: false, format: "html" });
+    const html = h.export({ taskId });
+    expect(html.fileName).toBe("MX-DEFAULT-analysis-report.html");
+    expect(fs.readFileSync(html.path, "utf8")).toContain("<!DOCTYPE html>");
+    expect(h.saveConfig({ format: "md" })).toEqual({ root: reportsRoot, configured: false, format: "md" });
+    expect(JSON.parse(fs.readFileSync(configFile, "utf8")).workspace.reports.format).toBe("md");
+
+    const fresh = createReportHandlers({ registry, audit, reportsRoot, configFile });
+    const markdown = fresh.export({ taskId });
+    expect(markdown.fileName).toBe("MX-DEFAULT-analysis-report.md");
+    expect(fs.readFileSync(markdown.path, "utf8")).toContain("# MX-DEFAULT 分析报告");
+    expect(fresh.export({ taskId, format: "html" }).fileName).toBe(html.fileName);
+    expect(fresh.saveConfig({ root: reportsRoot }).format).toBe("md");
+    for (const format of ["pdf", "", null]) {
+      expect(() => fresh.saveConfig({ format })).toThrow(/报告格式/);
+      expect(() => fresh.export({ taskId, format })).toThrow(/报告格式/);
+    }
+    expect(fresh.getConfig().format).toBe("md");
+    expect(fresh.preview({ taskId }).markdown).toContain("# MX-DEFAULT 分析报告");
+  });
+
   it("读取并保存报告导出路径，导出默认使用已保存目录", async () => {
     seedTicket("MX-24");
     const runner = await registry.create("MX-24");
@@ -128,16 +175,18 @@ describe("report handlers（S19）", () => {
     expect(h.getConfig()).toEqual({
       root: path.join(dir, "fallback-reports"),
       configured: false,
+      format: "html",
     });
     expect(await h.selectDirectory()).toBe(configuredRoot);
     expect(h.saveConfig({ root: configuredRoot })).toEqual({
       root: configuredRoot,
       configured: true,
+      format: "html",
     });
     expect(JSON.parse(fs.readFileSync(configFile, "utf8"))).toMatchObject({
       workspace: { reports: { root: configuredRoot } },
     });
-    expect(h.getConfig()).toEqual({ root: configuredRoot, configured: true });
+    expect(h.getConfig()).toEqual({ root: configuredRoot, configured: true, format: "html" });
 
     const result = h.export({ taskId: runner.state.id, format: "md" });
     expect(result.path).toBe(path.join(configuredRoot, "MX-24", result.fileName));
@@ -160,7 +209,7 @@ it("报告导出拒绝任意目录和目录符号链接", async () => {
   const h = createReportHandlers({ registry, audit, reportsRoot: reportRoot });
   expect(() => h.export({ taskId: runner.state.id, format: "md", destDir: outside })).toThrow();
   fs.mkdirSync(reportRoot, { recursive: true });
-  fs.symlinkSync(outside, path.join(reportRoot, "escape"), "dir");
+  fs.symlinkSync(outside, path.join(reportRoot, "escape"), process.platform === "win32" ? "junction" : "dir");
   expect(() => h.export({ taskId: runner.state.id, format: "md", destDir: path.join(reportRoot, "escape") })).toThrow();
   expect(fs.readdirSync(outside)).toEqual([]);
 });

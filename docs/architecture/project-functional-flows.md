@@ -81,7 +81,7 @@ flowchart TD
     HAS_TOOLS -->|有| REVIEW
 ```
 
-内置 `offline-report` 包含 Python 工具、reference 和模板；`jira-log-downloader` 使用宿主原生 Jira 下载接口。两者由相同内置 Root 发现，但内置包没有隐式脚本信任。
+内置 `offline-report` 包含 Python 工具、reference 和模板；`jira-log-downloader` 经宿主固定桥接调用 `jira-agent` 的受控 JSON 下载入口，不使用另一套下载实现。两者由相同内置 Root 发现，但内置包没有隐式脚本信任。
 
 `applicationSkill.import` 的源路径是**宿主本机目录**，不是上传 ZIP、下载 URL 或任意目标路径。导入保留 `SKILL.md`、`skill.json`、脚本、references、assets、requirements 和二进制资源，校验后原子发布，拒绝符号/硬链接、路径逃逸、特殊文件及命名冲突，并执行数量/深度/大小限制。导入成功不等于信任、依赖准备或兼容任意运行环境。
 
@@ -137,7 +137,7 @@ GUI 下载或 CLI/MCP `readArtifact` 只接受该 Run 的宿主确认结果中�
 
 **两条 Jira 日志路径不能混同：**
 
-- Application Skill `jira-log-downloader` 通过内置 activation 调用宿主原生下载接口；SDK 映射为 `jira.downloadSkillLogs`，校验规范内置 ID、应用 Root、原始指令快照和 Profile 的 Jira/logs 数据边界。同名导入包不能冒充内置绑定；此路径不是执行包内脚本。
+- Application Skill `jira-log-downloader` 通过内置 activation 调用宿主固定桥接；SDK 映射为 `jira.downloadSkillLogs`，校验规范内置 ID、应用 Root、原始指令快照和 Profile 的 Jira/logs 数据边界。同名导入包不能冒充内置绑定。桥接只执行随应用打包并校验 SHA-256 的 `jira-agent/skills/jira-log-downloader` Python JSON 入口，不执行用户导入包的同名脚本，也不回退其他下载器。任务 N2 复用此入口并按已批准附件清单下载、推送真实进度；GUI 从宿主校验后的 `logLocation` 展示保存路径与打开文件夹动作。
 - 工单 N2 的 `log-download-agent` 在工单门禁授权下使用 `jira.listLogAttachments` 和 `jira.downloadLogs`，下载精确附件 ID，并返回任务私有日志产物。它不因 Application Skill 已导入/可调用而获得绕过门禁的权限。
 
 ## 5. 查询、取消、中断和恢复

@@ -54,7 +54,7 @@ A package without `skill.json` may provide instructions/resources, but does not
 acquire an executable Tool. Compatibility warnings distinguish that from failure.
 
 Built-in resources are shipped in both Electron resources and the relocatable CLI
-bundle. `jira-log-downloader` uses a host-native interface; `offline-report` is an
+bundle. `jira-log-downloader` uses a fixed host bridge to the packaged canonical Jira-agent Python JSON adapter (not an alternative native downloader); `offline-report` is an
 offline Python example that reads its bundled reference and template and produces
 an artifact. Built-ins do not receive implicit script trust.
 

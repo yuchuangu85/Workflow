@@ -29,7 +29,37 @@ function mdSection(n: number, title: string, body: string[]): string {
   return "#".repeat(n) + " " + title + "\n\n" + body.join("\n") + "\n";
 }
 
+function readOnlyReportLines(data: ReportData): string[] {
+  const analysis = data.readOnlyAnalysis!;
+  const status = { pending: "等待分析", running: "分析中", completed: "分析完成", blocked: "分析未完成", interrupted: "已中断" };
+  const result = analysis.result;
+  const delegated = result?.evidence.some(file => file.line !== undefined);
+  return [
+    `任务：${data.task.id} · ${status[analysis.status]} · 生成时间：${data.generatedAt}`,
+    "范围：本节为只读分析，不代表已经修复、提交或走单。",
+    ...(result ? [
+      `分类：${result.categories.join(", ")}`,
+      `执行方式：${delegated ? "Claude 委派分析" : result.mode === "offline" ? "离线证据摘要（未调用模型）" : "经授权的本机模型"}`,
+      result.report,
+      delegated ? "证据索引（Agent 返回的文件与行号）：" : "证据索引（引用行号对应本次已核验 UTF-8 文件）：",
+      ...result.evidence.map(file => file.line === undefined
+        ? `${file.id} → ${file.fileName}（${file.lineCount} 行，SHA-256: ${file.sha256}）`
+        : `${file.fileName}:${file.line}`),
+    ] : [analysis.reason ?? "报告尚无分析结论。"]),
+    ...(data.repairValidation ? ["## 第三期 · 隔离修复与验证",
+      `状态：${({ planning: "方案生成中", planned: "等待审阅", applying: "等待确认或验证中", verified: "已通过配置的隔离检查", failed: "未完成", interrupted: "已中断" } as const)[data.repairValidation.status]}`,
+      ...(data.repairValidation.plan ? [`基线：${data.repairValidation.plan.baseHead}`, `补丁 SHA-256：${data.repairValidation.plan.patchSha256}`,
+        `改动范围：${data.repairValidation.plan.paths.join(", ")}`] : []),
+      ...(data.repairValidation.reason ? [data.repairValidation.reason] : []),
+      ...(data.repairValidation.verification?.workspaceId ? [`隔离工作区：${data.repairValidation.verification.workspaceId}`] : []),
+      ...(data.repairValidation.verification?.checks.map(check => `${check.passed ? "通过" : "失败"}：${check.label}`) ?? []),
+      "验证仅涵盖列出的隔离检查，不证明设备复现、完整项目构建或发布；未附加提交、推送或 Jira 写入。",
+    ] : []),
+  ];
+}
+
 export function renderMarkdown(data: ReportData): string {
+  if (data.readOnlyAnalysis) return [`# ${data.ticketKey} Jira Agent 只读分析报告`, ...readOnlyReportLines(data)].join("\n\n") + "\n";
   const parts: string[] = [];
   parts.push("# " + data.ticketKey + " 分析报告");
   parts.push("");
@@ -140,6 +170,11 @@ function htmlSection(id: string, title: string, bodyHtml: string): string {
 }
 
 export function renderHtml(data: ReportData): string {
+  if (data.readOnlyAnalysis) {
+    const title = esc(`${data.ticketKey} Jira Agent 只读分析报告`);
+    return ['<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8">', `<title>${title}</title><h1>${title}</h1>`,
+      ...readOnlyReportLines(data).map(line => `<p>${esc(line).replace(/\n/g, "<br>")}</p>`), '</html>'].join("\n");
+  }
   const t = data.ticket ?? {};
   const ev = data.evidence ?? {};
   const c = data.commit ?? {};

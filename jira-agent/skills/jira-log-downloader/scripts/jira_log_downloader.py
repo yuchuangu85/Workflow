@@ -1096,6 +1096,26 @@ def validate_request(request: Any) -> None:
         value = limits.get(key) if isinstance(limits, dict) else None
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_SAFE_INTEGER:
             raise ValueError(f"limits.{key} must be a positive safe integer")
+    if "attachments" in request:
+        approved = request["attachments"]
+        if not isinstance(approved, list) or not 1 <= len(approved) <= 100:
+            raise ValueError("attachments must contain 1..100 approved items")
+        ids = set()
+        total = 0
+        for item in approved:
+            if not isinstance(item, dict) or set(item) != {"attachmentId", "filename", "sizeBytes"}:
+                raise ValueError("Invalid approved attachment fields")
+            identity, filename, size = item["attachmentId"], item["filename"], item["sizeBytes"]
+            if not isinstance(identity, str) or not ATTACHMENT_ID.fullmatch(identity) or identity in ids:
+                raise ValueError("Invalid or duplicate approved attachment identity")
+            if not isinstance(filename, str) or not filename or safe_name(filename) != filename:
+                raise ValueError("Invalid approved attachment filename")
+            if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= MAX_SAFE_INTEGER:
+                raise ValueError("Invalid approved attachment size")
+            ids.add(identity)
+            total += size
+        if total > MAX_SAFE_INTEGER:
+            raise ValueError("Approved attachment total exceeds safe integer range")
 
 
 def _directory_identity(directory: str):
@@ -1218,7 +1238,29 @@ def _link_label(link: str) -> str:
 
 
 def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[Dict[str, str]] = None,
-                  deadline: Optional[float] = None) -> Dict[str, Any]:
+                  deadline: Optional[float] = None, on_progress: Optional[Callable] = None) -> Dict[str, Any]:
+    """Download once; progress contains counters only, never attachment metadata."""
+    latest = {"stage": "inventory", "filesCompleted": 0, "totalFiles": 0,
+              "bytesDownloaded": 0, "totalBytes": 0}
+
+    def progress(stage, files_completed=0, total_files=0, byte_count=0, total_bytes=0):
+        latest.update(stage=stage, filesCompleted=files_completed, totalFiles=total_files,
+                      bytesDownloaded=byte_count, totalBytes=total_bytes)
+        if on_progress is not None:
+            on_progress(dict(latest))
+
+    try:
+        progress("inventory")
+        return _download_jira(request, fetch, env, deadline, progress)
+    except Exception:
+        latest["stage"] = "incomplete"
+        if on_progress is not None:
+            on_progress(dict(latest))
+        raise
+
+
+def _download_jira(request: Any, fetch: Optional[Callable], env: Optional[Dict[str, str]],
+                   deadline: Optional[float], progress: Callable) -> Dict[str, Any]:
     """Download one issue's log/video attachments into request["outputDir"]."""
     fetch = fetch or _skill_fetch
     env = os.environ if env is None else env
@@ -1228,7 +1270,10 @@ def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[
     _check_deadline(deadline)
     output_dir = request["outputDir"]
     limits = request["limits"]
-    check_directory = prepare_directory(output_dir)
+    approved = request.get("attachments")
+    # Legacy requests retain the pre-network directory safety check. Selected requests
+    # must reconcile the complete approval before creating any output directories.
+    check_directory = prepare_directory(output_dir) if approved is None else None
     key = request["ticketKey"]
     issue_url = f"{base}rest/api/2/issue/{quote(key, safe='')}?fields=summary,description,attachment"
     response = fetch(issue_url, {"authorization": authorization, "accept": "application/json"}, _check_deadline(deadline))
@@ -1249,11 +1294,34 @@ def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[
         attachments = []
     if not isinstance(attachments, list):
         raise DownloadError("Jira attachment inventory is invalid")
-    # Links in issue text are untrusted evidence, not executable download instructions.
-    description = fields.get("description")
-    links = dict.fromkeys(DESCRIPTION_LINK.findall(json.dumps(description if description is not None else "", ensure_ascii=False)))
-    for link in links:
-        unavailable.append({"name": _link_label(link), "reason": "Description links require an explicit external download Skill; not downloaded"})
+    if approved is not None:
+        selected = []
+        for item in approved:
+            matches = [entry for entry in attachments if isinstance(entry, dict)
+                       and str(entry.get("id", "")) == item["attachmentId"]]
+            if len(matches) != 1:
+                raise DownloadError("Approved attachment inventory is missing or ambiguous")
+            entry = matches[0]
+            size = entry.get("size")
+            if (entry.get("filename") != item["filename"] or isinstance(size, bool)
+                    or not isinstance(size, int) or size != item["sizeBytes"]):
+                raise DownloadError("Approved attachment inventory changed")
+            selected.append(entry)
+        attachments = selected
+        check_directory = prepare_directory(output_dir)
+    total_files = len(attachments)
+    total_bytes = min(MAX_SAFE_INTEGER, sum(entry["size"] for entry in attachments
+                      if isinstance(entry, dict) and isinstance(entry.get("size"), int)
+                      and not isinstance(entry["size"], bool) and 0 <= entry["size"] <= MAX_SAFE_INTEGER))
+    progress("downloading", 0, total_files, 0, total_bytes)
+    last_progress = time.monotonic()
+    # Explicit selection completeness covers only the approved attachment inventory.
+    # Description links remain in the host's source inventory and are never fetched.
+    if approved is None:
+        description = fields.get("description")
+        links = dict.fromkeys(DESCRIPTION_LINK.findall(json.dumps(description if description is not None else "", ensure_ascii=False)))
+        for link in links:
+            unavailable.append({"name": _link_label(link), "reason": "Description links require an explicit external download Skill; not downloaded"})
     for attachment in attachments:
         _check_deadline(deadline)
         filename = attachment.get("filename") if isinstance(attachment, dict) else None
@@ -1294,6 +1362,7 @@ def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[
         fd: Optional[int] = None
         data = None
         try:
+            progress("downloading", len(files), total_files, total, total_bytes)
             check_directory()
             if os.path.lexists(destination):
                 raise DownloadError("Destination already exists; evidence will not be overwritten")
@@ -1319,6 +1388,9 @@ def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[
                 received += len(chunk)
                 total += len(chunk)
                 _write_all(fd, chunk)
+                if time.monotonic() - last_progress >= 0.25:
+                    progress("downloading", len(files), total_files, total, total_bytes)
+                    last_progress = time.monotonic()
             if received == 0 or received != size:
                 raise DownloadError("Attachment byte count does not match Jira metadata; partial evidence retained")
             os.fsync(fd)
@@ -1346,12 +1418,25 @@ def download_jira(request: Any, fetch: Optional[Callable] = None, env: Optional[
                 os.close(fd)
             if data is not None:
                 data.close()
+            progress("downloading", len(files), total_files, total, total_bytes)
     if not files and not attachments:
         unavailable.append({"name": key, "reason": "No Jira attachments were returned"})
+    progress("incomplete" if unavailable else "completed", len(files), total_files, total, total_bytes)
     return {"ticket": ticket, "files": files, "unavailable": unavailable}
 
 
 def skill_main() -> int:
+    progress_lines = 0
+
+    def emit_progress(event):
+        nonlocal progress_lines
+        # Bound telemetry even for huge legacy inventories; reserve a terminal line.
+        terminal = event["stage"] in ("completed", "incomplete")
+        if progress_lines < 4095 or (terminal and progress_lines < 4096):
+            sys.stderr.write("jira-agent.progress " + json.dumps(event, ensure_ascii=True) + "\n")
+            sys.stderr.flush()
+            progress_lines += 1
+
     try:
         raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         if len(raw) > MAX_REQUEST_BYTES:
@@ -1362,7 +1447,8 @@ def skill_main() -> int:
         timeout_ms = (request.get("limits") or {}).get("timeoutMs", TOTAL_SECONDS * 1000)
         if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
             raise ValueError("Invalid download deadline")
-        result = download_jira(request, deadline=time.monotonic() + min(timeout_ms / 1000, TOTAL_SECONDS))
+        result = download_jira(request, deadline=time.monotonic() + min(timeout_ms / 1000, TOTAL_SECONDS),
+                               on_progress=emit_progress if os.environ.get("JIRA_AGENT_PROGRESS") == "1" else None)
     except Exception:  # noqa: BLE001 - never echo URLs or credentials from the failure
         sys.stderr.write("Jira download Skill failed; check explicit configuration, request, and connectivity. Existing evidence is retained.\n")
         return 1

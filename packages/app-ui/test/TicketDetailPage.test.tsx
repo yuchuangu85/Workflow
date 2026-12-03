@@ -147,6 +147,29 @@ describe("工单详情页描述渲染", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("该工单已有运行中的任务");
   });
 
+  it("只读入口将宿主拒绝显示为错误，不回退到旧流程", async () => {
+    const onOpenFlow = vi.fn();
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "ticket.get") return { ok: true, data: detail("纯文本描述") };
+      if (channel === "task.list") return { ok: true, data: [] };
+      if (channel === "task.create") {
+        return { ok: false, error: { code: "E_VALIDATION", message: "当前宿主不支持只读分析" } };
+      }
+      return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+    });
+    render(<TicketDetailPage bridge={{ invoke, on: () => () => undefined }}
+      ticketKey="MX-1" onBack={vi.fn()} onOpenFlow={onOpenFlow} />);
+
+    const button = await screen.findByRole("button", { name: "Jira Agent 分析（只读）" });
+    fireEvent.click(button);
+    expect((await screen.findByRole("alert")).textContent).toContain("当前宿主不支持只读分析");
+    expect(invoke.mock.calls.filter(([channel]) => channel === "task.create")).toEqual([
+      ["task.create", { key: "MX-1", execution: { mode: "analysis-only", commandId: expect.any(String) } }],
+    ]);
+    expect(invoke).not.toHaveBeenCalledWith("fix.start", expect.anything());
+    expect(onOpenFlow).not.toHaveBeenCalled();
+  });
+
   it("重试失败时展示明确错误并保留任务卡", async () => {
     const failedTask: TaskView = {
       taskId: "task-failed-error",

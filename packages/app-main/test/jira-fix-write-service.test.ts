@@ -135,6 +135,42 @@ describe("M3 durable native gates and write journal", () => {
     await service.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
+  it("honors Phase 4's durable barrier even on a different task with a pre-existing preview", async () => {
+    const preexisting = await plan("repair", "peer");
+    expect(preexisting.canExecute).toBe(true);
+    const db = new DatabaseSync(file);
+    try {
+      db.prepare(
+        `INSERT INTO task_delivery_step
+        (operation,task,plan,ticket,repo,effect,binding,policy,status,receipt)
+        VALUES (?,?,?,?,?,?,?,?,?,NULL)`,
+      ).run(
+        "phase4-op",
+        "task-center",
+        "repair-plan",
+        "MX-1",
+        "repo-1",
+        "comment",
+        sha("body"),
+        sha("policy"),
+        "unknown",
+      );
+      await expect(
+        service.execute(execute(preexisting, "cross-gate"), actor),
+      ).rejects.toMatchObject({
+        code: "E_GATE_REQUIRED",
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      db.prepare("UPDATE task_delivery_step SET status='completed' WHERE operation=?").run(
+        "phase4-op",
+      );
+      expect((await plan("repair", "peer")).canExecute).toBe(true);
+      expect((await plan("repair", "task")).canExecute).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
   it("G1, G2 and G4 are separate, concrete decisions; only the same task's completed receipts open a later stage", async () => {
     expect((await plan("deliver")).canExecute).toBe(false);
     expect((await plan("transition")).canExecute).toBe(false);

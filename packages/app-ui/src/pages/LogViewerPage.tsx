@@ -117,33 +117,45 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
   const [loading, setLoading] = useState(false);
   const [memoryWindowOffset, setMemoryWindowOffset] = useState(0);
   const [error, setError] = useState("");
+  const [transportError, setTransportError] = useState("");
   const initialQueryStarted = useRef(false);
   const queryRequest = useRef(0);
+  const queriesInFlight = useRef(0);
 
   const query = useCallback(
-    async (filters: LogFilters): Promise<void> => {
-      const requestId = queryRequest.current + 1;
-      queryRequest.current = requestId;
-      setLoading(true);
-      setError("");
-      setEntries([]);
-      const result = await bridge.invoke("logs.query", { filters, limit: DEFAULT_LIMIT });
-      if (requestId !== queryRequest.current) return;
-      if (result.ok) {
-        const data = result.data as LogQueryResult;
-        const queriedEntries = Array.isArray(data.entries) ? data.entries.filter(isLogEntry) : [];
-        // 保留查询期间到达的实时记录；按 id 去重后仍遵守页面上限。
-        setEntries((current) => mergeEntries(queriedEntries, current));
-        setStats({
-          truncated: Boolean(data.truncated),
-          scannedFiles: Number(data.scannedFiles) || 0,
-          scannedBytes: Number(data.scannedBytes) || 0,
-          invalidLines: Number(data.invalidLines) || 0,
-        });
-      } else {
-        setError(result.error?.message ?? t("日志查询失败"));
+    async (filters: LogFilters, options: { background?: boolean; isActive?: () => boolean } = {}): Promise<void> => {
+      const requestId = ++queryRequest.current;
+      const isCurrent = (): boolean => requestId === queryRequest.current && (options.isActive?.() ?? true);
+      queriesInFlight.current += 1;
+      if (!options.background) {
+        setLoading(true);
+        setError("");
+        setEntries([]);
       }
-      setLoading(false);
+      try {
+        const result = await bridge.invoke("logs.query", { filters, limit: DEFAULT_LIMIT });
+        if (!isCurrent()) return;
+        if (result.ok) {
+          const data = result.data as LogQueryResult;
+          const queriedEntries = Array.isArray(data.entries) ? data.entries.filter(isLogEntry) : [];
+          // Push queries preserve events received during the query; snapshots replace stale rows.
+          setEntries((current) => options.background ? mergeEntries([], queriedEntries) : mergeEntries(queriedEntries, current));
+          setError("");
+          setStats({
+            truncated: Boolean(data.truncated),
+            scannedFiles: Number(data.scannedFiles) || 0,
+            scannedBytes: Number(data.scannedBytes) || 0,
+            invalidLines: Number(data.invalidLines) || 0,
+          });
+        } else {
+          setError(result.error?.message ?? t("日志查询失败"));
+        }
+      } catch (error) {
+        if (isCurrent()) setError(error instanceof Error ? error.message : t("日志查询失败"));
+      } finally {
+        queriesInFlight.current -= 1;
+        if (isCurrent() && !options.background) setLoading(false);
+      }
     },
     [bridge, t],
   );
@@ -156,30 +168,61 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
 
   useEffect(() => {
     let active = true;
+    setTransportError("");
     let streamId = "";
-    const offEntry = bridge.on("logs.entry", (payload) => {
-      const event = payload as { streamIds?: unknown; entry?: unknown };
-      if (!streamId || !Array.isArray(event.streamIds) || !event.streamIds.includes(streamId)) return;
-      if (!isLogEntry(event.entry)) return;
-      setEntries((current) => mergeEntries(current, [event.entry as LogEntry]));
-    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let offEntry = (): void => undefined;
+    const poll = async (): Promise<void> => {
+      if (!active) return;
+      // One bounded query at a time, including initial/manual refreshes.
+      if (queriesInFlight.current === 0) {
+        await query(appliedFilters, { background: true, isActive: () => active });
+      }
+      if (active) timer = setTimeout(() => void poll(), 2000);
+    };
 
-    void bridge.invoke("logs.stream.subscribe", { filters: appliedFilters }).then((result) => {
+    const subscribe = async (): Promise<void> => {
+      const protocol = await bridge.invoke("protocol.version", {});
+      if (!active) return;
+      if (!protocol.ok) {
+        setTransportError(protocol.error?.message ?? t("实时日志订阅失败"));
+        return;
+      }
+      const eventMode = (protocol.data as { eventMode?: string } | undefined)?.eventMode;
+      if (eventMode === "snapshot") {
+        timer = setTimeout(() => void poll(), 2000);
+        return;
+      }
+      if (eventMode !== "push") {
+        setTransportError(t("日志刷新模式不可用，请更新 GUI"));
+        return;
+      }
+      offEntry = bridge.on("logs.entry", (payload) => {
+        const event = payload as { streamIds?: unknown; entry?: unknown };
+        if (!active || !streamId || !Array.isArray(event.streamIds) || !event.streamIds.includes(streamId)) return;
+        if (!isLogEntry(event.entry)) return;
+        setEntries((current) => mergeEntries(current, [event.entry as LogEntry]));
+      });
+      const result = await bridge.invoke("logs.stream.subscribe", { filters: appliedFilters });
       const candidate = (result.data as { streamId?: unknown } | undefined)?.streamId;
       if (!result.ok || typeof candidate !== "string") {
-        if (active && !result.ok) setError(result.error?.message ?? t("实时日志订阅失败"));
+        if (active && !result.ok) setTransportError(result.error?.message ?? t("实时日志订阅失败"));
         return;
       }
       streamId = candidate;
       if (!active) void bridge.invoke("logs.stream.unsubscribe", { streamId });
+    };
+    void subscribe().catch((error: unknown) => {
+      if (active) setTransportError(error instanceof Error ? error.message : t("实时日志订阅失败"));
     });
 
     return () => {
       active = false;
+      if (timer !== undefined) clearTimeout(timer);
       offEntry();
       if (streamId) void bridge.invoke("logs.stream.unsubscribe", { streamId });
     };
-  }, [appliedFilters, bridge, t]);
+  }, [appliedFilters, bridge, query, t]);
 
   const allRows = useMemo(() => buildLogDisplayRows(entries), [entries]);
   const memoryWindow = windowForMemoryPressure(allRows, memoryDegraded, memoryWindowOffset);
@@ -221,7 +264,7 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
   return (
     <section className="page log-viewer-page">
       <div className="page-toolbar">
-        <h2>{t("日志查看")}</h2>
+        <h2>{t("nav.runtime-logs")}</h2>
         <span className="toolbar-spacer">
           {stats && (
             <span className="muted log-query-stats">
@@ -284,7 +327,7 @@ export function LogViewerPage({ bridge, onOpenTask, memoryDegraded = false }: Pr
         </label>
       </div>
 
-      {error && <p className="error-message">{error}</p>}
+      {(error || transportError) && <p className="error-message" role="alert">{error || transportError}</p>}
       {memoryDegraded && allRows.length > MEMORY_PRESSURE_RENDER_LIMIT ? (
         <div className="settings-feedback" role="status">
           内存压力模式：当前显示 {memoryWindow.offset + 1}–{memoryWindow.offset + rows.length}，共 {allRows.length} 条日志。

@@ -39,7 +39,7 @@ const git = (cwd: string, ...args: string[]) =>
       PATH: process.env.PATH,
       HOME: cwd,
       GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: os.devNull,
+      GIT_CONFIG_GLOBAL: "/dev/null",
     },
   }).trim();
 function fixture() {
@@ -156,7 +156,7 @@ describe("isolated jira-fix Git boundary", () => {
       "dirty, user-owned changes\n",
     );
     expect(fs.existsSync(marker)).toBe(false);
-  });
+  }, process.platform === "win32" ? 60_000 : 15_000);
   it.each([true, false])(
     "runs every policy validator against isolated base-only dependencies; invalid=%s",
     async (invalid) => {

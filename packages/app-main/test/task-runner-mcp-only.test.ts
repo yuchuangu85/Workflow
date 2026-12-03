@@ -193,26 +193,12 @@ describe("仅配置 Jira MCP 时开始分析", () => {
     await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
     expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
-    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED");
-    expect(runner.pending?.gate).toBe("ROUTE_CONFIRM");
-    await runner.decide(runner.pending!.approvalId, "approve");
-    await waitFor(
-      () => runner.pending?.gate === "SOURCE_LOCATE_CONFIRM" || runner.state.phase === "FAILED",
-    );
-    expect(runner.state.phase).not.toBe("FAILED");
-    await runner.decide(runner.pending!.approvalId, "approve");
-    await waitFor(() => runner.pending?.gate === "G1" || runner.state.phase === "FAILED");
-
-    expect(runner.state.phase).not.toBe("FAILED");
+    await waitFor(() => runner.state.phase === "FAILED");
+    expect(runner.state.lastError).toContain("未配置日志分析 Agent");
     expect(runner.output.logDownloadMode).toBe("manual");
     expect(runner.output.logFiles).toContain("manual.log");
-    expect((runner.output.evidence as { summary: string }).summary).toContain("FATAL");
-    expect(taskLogs.rawLines(runner.state.id, "manual.log", { limit: 1 })).toMatchObject({
-      lines: [{ line: 1, text: "FATAL EXCEPTION: test" }],
-    });
-    expect(taskLogs.queryEvidence(runner.state.id).rows).toEqual(
-      expect.arrayContaining([expect.objectContaining({ type: "keyword", excerpt: "FATAL" })]),
-    );
+    expect(runner.output.logAnalysisResult).toBeUndefined();
+    expect(taskLogs.listTaskFiles(runner.state.id)).toEqual([]);
   });
 
   it("两个源都没有时给出可操作的错误，而不是静默失败", async () => {

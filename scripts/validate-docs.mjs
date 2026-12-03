@@ -182,11 +182,25 @@ const registeredHandlers = new Set(
 );
 // AgentRun has a strict shared operation registry installed by the composition root.
 // Count actual register() calls, not arbitrary schema names or documentation text.
-if (handlerSource.includes("registerAgentRunHandlers(ipcMain,")) {
+if (/registerAgentRunHandlers\(\s*ipcMain,/.test(handlerSource)) {
   const agentRunHandlerSource = read("packages/app-main/src/agent-run-ipc.ts");
   const agentRunChannelBlock = channelSource.split("agentRun:", 2)[1]?.split("},", 1)[0] ?? "";
   const names = new Map([...agentRunChannelBlock.matchAll(/(\w+):\s*"([^"]+)"/g)].map((match) => [match[1], match[2]]));
   for (const match of agentRunHandlerSource.matchAll(/register\(channels\.(\w+),/g)) {
+    const name = names.get(match[1]);
+    if (name) registeredHandlers.add(name);
+  }
+}
+// These desktop surfaces register typed channel maps from the composition root.
+for (const [register, filename, group, channelMap] of [
+  ["registerAiSettingsHandlers", "ai-settings.ts", "aiSettings", "AI_SETTINGS_CHANNELS"],
+  ["registerTicketChatHandlers", "ticket-chat.ts", "ticketChat", "TICKET_CHAT_CHANNELS"],
+]) {
+  if (!handlerSource.includes(`${register}(ipcMain,`)) continue;
+  const source = read(`packages/app-main/src/${filename}`);
+  const block = channelSource.split(`${group}:`, 2)[1]?.split("},", 1)[0] ?? "";
+  const names = new Map([...block.matchAll(/(\w+):\s*"([^"]+)"/g)].map((match) => [match[1], match[2]]));
+  for (const match of source.matchAll(new RegExp(`ipc\\.handle\\(\\s*${channelMap}\\.(\\w+),`, "g"))) {
     const name = names.get(match[1]);
     if (name) registeredHandlers.add(name);
   }

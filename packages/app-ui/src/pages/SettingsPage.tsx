@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { DEFAULT_REPORT_EXPORT_FORMAT } from "@jira/shared-ipc";
 import type {
   CaseCleanupConfirmationResponse,
   CaseCleanupCreateResponse,
@@ -11,14 +12,20 @@ import type {
   DataLifecycleStorageByteEstimateBasis,
   DataLifecycleStorageKind,
   DataLifecycleStorageSummary,
+  ReportExportFormat,
 } from "@jira/shared-ipc";
 import { useTranslation } from "react-i18next";
+import { AiSettingsPanel } from "../components/AiSettingsPanel";
+import { JiraMcpSettings } from "../components/JiraMcpSettings";
 import { readThemePreference, saveThemePreference, type ThemePreference } from "../theme";
-import type { IpcBridge, SchedulerJobStatus } from "../bridge";
+import { readMenuLabelsPreference, saveMenuLabelsPreference } from "../navigation-preference";
+import { reportApi, type IpcBridge, type SchedulerJobStatus } from "../bridge";
 import { changeAppLanguage, normalizeLanguage, type AppLanguage } from "../i18n";
 
 type SettingsModuleId =
   | "general"
+  | "jira-mcp"
+  | "ai-connections"
   | "source"
   | "integrations"
   | "logs"
@@ -34,9 +41,11 @@ const SETTINGS_MODULES: Array<{
   icon: string;
 }> = [
   { id: "general", label: "通用", description: "工作区与启动行为", icon: "⚙" },
+  { id: "jira-mcp", label: "Jira MCP", description: "服务器与站点地址", icon: "⌁" },
+  { id: "ai-connections", label: "AI 连接", description: "助手与 API 连接配置", icon: "✦" },
   { id: "source", label: "源码", description: "本地源码路径与定位", icon: "⌘" },
-  { id: "logs", label: "日志下载与管理", description: "下载路径与日志文件", icon: "▤" },
-  { id: "reports", label: "报告导出", description: "报告保存路径", icon: "▥" },
+  { id: "logs", label: "日志下载路径", description: "下载目录配置", icon: "▤" },
+  { id: "reports", label: "报告导出", description: "报告保存路径和默认格式", icon: "▥" },
   { id: "case-library", label: "案例库", description: "治理与使用指标", icon: "◫" },
   { id: "data", label: "数据与隐私", description: "本地数据、凭证与备份", icon: "▣" },
   { id: "advanced", label: "高级", description: "诊断与开发选项", icon: "⌁" },
@@ -140,6 +149,9 @@ interface SettingsPageProps {
   bridge?: IpcBridge;
   onNavigate?: (page: string) => void;
   initialModule?: SettingsModuleId;
+  onAiConnectionsChanged?: () => void;
+  showMenuLabels?: boolean;
+  onMenuLabelsChanged?: (visible: boolean) => void;
   onBackToFlow?: () => void;
 }
 
@@ -188,19 +200,6 @@ interface DownloadEngineStatus {
   description: string;
 }
 
-interface DownloadLogFile {
-  id: string;
-  ticketKey: string;
-  name: string;
-  relativePath: string;
-  size: number;
-  modifiedAt: string;
-}
-
-interface ReportConfig {
-  root: string;
-  configured: boolean;
-}
 
 interface ProjectConfigView {
   scope: "project";
@@ -228,6 +227,9 @@ export function SettingsPage({
   bridge,
   onNavigate,
   initialModule,
+  onAiConnectionsChanged,
+  showMenuLabels,
+  onMenuLabelsChanged,
   onBackToFlow,
 }: SettingsPageProps = {}): JSX.Element {
   const { t, i18n } = useTranslation();
@@ -241,6 +243,7 @@ export function SettingsPage({
   const [projectConfigMessage, setProjectConfigMessage] = useState("");
   const [projectConfigBusy, setProjectConfigBusy] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
+  const [localMenuLabels, setLocalMenuLabels] = useState(readMenuLabelsPreference);
   const [systemDark, setSystemDark] = useState(() =>
     typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -253,12 +256,13 @@ export function SettingsPage({
   const [sourceBusy, setSourceBusy] = useState(false);
   const [sourceAction, setSourceAction] = useState<string | null>(null);
   const [downloadLogRoot, setDownloadLogRoot] = useState("");
-  const [downloadLogs, setDownloadLogs] = useState<DownloadLogFile[]>([]);
-  const [selectedDownloadLogs, setSelectedDownloadLogs] = useState<Set<string>>(new Set());
   const [downloadLogMessage, setDownloadLogMessage] = useState("");
   const [downloadLogBusy, setDownloadLogBusy] = useState(false);
   const [downloadEngine, setDownloadEngine] = useState<DownloadEngineStatus | null>(null);
   const [reportRoot, setReportRoot] = useState("");
+  const [savedReportRoot, setSavedReportRoot] = useState("");
+  const [reportFormat, setReportFormat] = useState<ReportExportFormat>(DEFAULT_REPORT_EXPORT_FORMAT);
+  const [reportLoading, setReportLoading] = useState(false);
   const [reportMessage, setReportMessage] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
   const [dataBackupMessage, setDataBackupMessage] = useState("");
@@ -349,14 +353,11 @@ export function SettingsPage({
     let active = true;
     void Promise.all([
       bridge.invoke("logDownload.getConfig", {}),
-      bridge.invoke("logDownload.list", {}),
       bridge.invoke("download.engineStatus", {}),
-    ]).then(([configResult, filesResult, engineResult]) => {
+    ]).then(([configResult, engineResult]) => {
       if (!active) return;
       if (configResult.ok) setDownloadLogRoot((configResult.data as DownloadLogConfig).root);
       else setDownloadLogMessage(configResult.error?.message ?? "读取日志下载路径失败");
-      if (filesResult.ok) setDownloadLogs(filesResult.data as DownloadLogFile[]);
-      else setDownloadLogMessage(filesResult.error?.message ?? "读取已下载日志失败");
       if (engineResult.ok) setDownloadEngine(engineResult.data as DownloadEngineStatus);
     });
     return () => {
@@ -367,10 +368,16 @@ export function SettingsPage({
   useEffect(() => {
     if (activeModule !== "reports" || !bridge) return;
     let active = true;
-    void bridge.invoke("report.getConfig", {}).then((result) => {
+    setReportLoading(true);
+    void reportApi(bridge).getConfig().then(({ root, format }) => {
       if (!active) return;
-      if (result.ok) setReportRoot((result.data as ReportConfig).root);
-      else setReportMessage(result.error?.message ?? "读取报告导出路径失败");
+      setReportRoot(root);
+      setSavedReportRoot(root);
+      setReportFormat(format);
+    }, (err: unknown) => {
+      if (active) setReportMessage(err instanceof Error ? err.message : "读取报告导出设置失败");
+    }).finally(() => {
+      if (active) setReportLoading(false);
     });
     return () => {
       active = false;
@@ -549,13 +556,6 @@ export function SettingsPage({
     setSourceAction(null);
   };
 
-  const loadDownloadLogs = async (): Promise<void> => {
-    if (!bridge) return;
-    const result = await bridge.invoke("logDownload.list", {});
-    if (result.ok) setDownloadLogs(result.data as DownloadLogFile[]);
-    else setDownloadLogMessage(result.error?.message ?? "读取已下载日志失败");
-  };
-
   const saveDownloadLogRoot = async (): Promise<void> => {
     if (!bridge) return;
     setDownloadLogBusy(true);
@@ -564,44 +564,8 @@ export function SettingsPage({
     if (result.ok) {
       setDownloadLogRoot((result.data as DownloadLogConfig).root);
       setDownloadLogMessage("日志下载路径已保存");
-      setSelectedDownloadLogs(new Set());
-      await loadDownloadLogs();
     } else {
       setDownloadLogMessage(result.error?.message ?? "保存日志下载路径失败");
-    }
-    setDownloadLogBusy(false);
-  };
-
-  const toggleDownloadLog = (relativePath: string): void => {
-    setSelectedDownloadLogs((current) => {
-      const next = new Set(current);
-      if (next.has(relativePath)) next.delete(relativePath);
-      else next.add(relativePath);
-      return next;
-    });
-  };
-
-  const toggleAllDownloadLogs = (): void => {
-    setSelectedDownloadLogs((current) =>
-      current.size === downloadLogs.length
-        ? new Set()
-        : new Set(downloadLogs.map((file) => file.relativePath)),
-    );
-  };
-
-  const deleteSelectedDownloadLogs = async (): Promise<void> => {
-    if (!bridge || selectedDownloadLogs.size === 0) return;
-    setDownloadLogBusy(true);
-    setDownloadLogMessage("");
-    const paths = [...selectedDownloadLogs];
-    const result = await bridge.invoke("logDownload.delete", { paths });
-    if (result.ok) {
-      const deleted = (result.data as { deleted?: string[] }).deleted ?? paths;
-      setDownloadLogMessage(`已删除 ${deleted.length} 个日志文件`);
-      setSelectedDownloadLogs(new Set());
-      await loadDownloadLogs();
-    } else {
-      setDownloadLogMessage(result.error?.message ?? "删除日志文件失败");
     }
     setDownloadLogBusy(false);
   };
@@ -977,21 +941,33 @@ export function SettingsPage({
     setReportBusy(false);
   };
 
-  const saveReportRoot = async (): Promise<void> => {
+  const saveReportConfig = async (): Promise<void> => {
     if (!bridge) return;
     setReportBusy(true);
     setReportMessage("");
-    const result = await bridge.invoke("report.saveConfig", { root: reportRoot });
-    if (result.ok) {
-      setReportRoot((result.data as ReportConfig).root);
-      setReportMessage("报告导出路径已保存");
-    } else {
-      setReportMessage(result.error?.message ?? "保存报告导出路径失败");
+    try {
+      const { root, format } = await reportApi(bridge).saveConfig({
+        ...(reportRoot.trim() !== savedReportRoot ? { root: reportRoot } : {}),
+        format: reportFormat,
+      });
+      setReportRoot(root);
+      setSavedReportRoot(root);
+      setReportFormat(format);
+      setReportMessage("报告导出设置已保存");
+    } catch (err) {
+      setReportMessage(err instanceof Error ? err.message : "保存报告导出设置失败");
+    } finally {
+      setReportBusy(false);
     }
-    setReportBusy(false);
   };
 
   const renderModule = (): JSX.Element => {
+    if (activeModule === "jira-mcp") {
+      return <JiraMcpSettings bridge={bridge} />;
+    }
+    if (activeModule === "ai-connections") {
+      return <AiSettingsPanel bridge={bridge} onConnectionsChanged={onAiConnectionsChanged} />;
+    }
     if (activeModule === "source") {
       return (
         <section className="settings-view-card" aria-labelledby="source-heading">
@@ -1178,13 +1154,11 @@ export function SettingsPage({
     }
 
     if (activeModule === "logs") {
-      const allDownloadLogsSelected =
-        downloadLogs.length > 0 && selectedDownloadLogs.size === downloadLogs.length;
       return (
         <section className="settings-view-card" aria-labelledby="logs-heading">
           <div className="settings-view-heading">
-            <h3 id="logs-heading">日志下载与管理</h3>
-            <p>管理附件日志的下载目录和已下载日志文件。路径保存后，后续下载会立即使用新目录。</p>
+            <h3 id="logs-heading">日志下载路径</h3>
+            <p>{t("settings.log-download.help")}</p>
           </div>
           {downloadEngine && (
             <p className="settings-feedback" role="status" aria-label="下载引擎状态">
@@ -1219,50 +1193,8 @@ export function SettingsPage({
             >
               {downloadLogBusy ? "处理中…" : "保存日志下载路径"}
             </button>
-            <button type="button" disabled={downloadLogBusy} onClick={() => void loadDownloadLogs()}>
-              刷新日志列表
-            </button>
-            <button
-              type="button"
-              disabled={downloadLogBusy || selectedDownloadLogs.size === 0}
-              onClick={() => void deleteSelectedDownloadLogs()}
-            >
-              删除选中（{selectedDownloadLogs.size}）
-            </button>
           </div>
-          <div className="settings-row-list" aria-label="已下载日志文件">
-            {downloadLogs.length === 0 ? (
-              <p className="muted">当前下载路径下没有可管理的工单日志文件。</p>
-            ) : (
-              <>
-                <label className="settings-row">
-                  <input
-                    type="checkbox"
-                    aria-label="全选日志文件"
-                    checked={allDownloadLogsSelected}
-                    onChange={toggleAllDownloadLogs}
-                  />
-                  <strong>全选日志文件（{downloadLogs.length}）</strong>
-                </label>
-                {downloadLogs.map((file) => (
-                  <label className="settings-row" key={file.id}>
-                    <input
-                      type="checkbox"
-                      aria-label={`选择日志文件 ${file.relativePath}`}
-                      checked={selectedDownloadLogs.has(file.relativePath)}
-                      onChange={() => toggleDownloadLog(file.relativePath)}
-                    />
-                    <div>
-                      <strong>{file.name}</strong>
-                      <p>
-                        {file.ticketKey} · {file.relativePath} · {formatLogSize(file.size)} · {new Date(file.modifiedAt).toLocaleString()}
-                      </p>
-                    </div>
-                  </label>
-                ))}
-              </>
-            )}
-          </div>
+
 
         </section>
       );
@@ -1273,7 +1205,7 @@ export function SettingsPage({
         <section className="settings-view-card" aria-labelledby="reports-heading">
           <div className="settings-view-heading">
             <h3 id="reports-heading">报告导出</h3>
-            <p>配置导出报告的默认保存目录。目录需要已存在，报告会按工单编号自动分目录保存。</p>
+            <p>配置报告的默认保存目录和导出格式。目录需要已存在，报告会按工单编号自动分目录保存。</p>
           </div>
           <div className="settings-form">
             <label>
@@ -1281,9 +1213,22 @@ export function SettingsPage({
               <input
                 aria-label="报告导出路径"
                 value={reportRoot}
+                disabled={reportBusy || reportLoading}
                 placeholder="/Users/me/Documents/reports"
                 onChange={(event) => setReportRoot(event.target.value)}
               />
+            </label>
+            <label>
+              <span>默认导出格式</span>
+              <select
+                aria-label="默认导出格式"
+                value={reportFormat}
+                disabled={reportBusy || reportLoading}
+                onChange={(event) => setReportFormat(event.target.value === "md" ? "md" : "html")}
+              >
+                <option value="html">HTML</option>
+                <option value="md">Markdown</option>
+              </select>
             </label>
           </div>
           {reportMessage && (
@@ -1294,7 +1239,7 @@ export function SettingsPage({
           <div className="settings-actions">
             <button
               type="button"
-              disabled={reportBusy}
+              disabled={reportBusy || reportLoading}
               onClick={() => void selectReportDirectory()}
             >
               选择报告目录…
@@ -1302,10 +1247,10 @@ export function SettingsPage({
             <button
               type="button"
               className="primary"
-              disabled={reportBusy || !reportRoot.trim()}
-              onClick={() => void saveReportRoot()}
+              disabled={reportBusy || reportLoading || (!reportRoot.trim() && Boolean(savedReportRoot))}
+              onClick={() => void saveReportConfig()}
             >
-              {reportBusy ? "处理中…" : "保存报告导出路径"}
+              {reportBusy ? "处理中…" : "保存报告导出设置"}
             </button>
           </div>
         </section>
@@ -1718,6 +1663,26 @@ export function SettingsPage({
               <option value="zh-CN">简体中文</option>
               <option value="en">English</option>
             </select>
+          </div>
+          <div className="settings-row">
+            <div>
+              <label htmlFor="show-menu-labels"><strong>{t("显示左侧菜单文字")}</strong></label>
+              <p id="menu-labels-description">{t("关闭时仅显示图标，鼠标悬停可查看菜单名称。")}</p>
+            </div>
+            <input
+              id="show-menu-labels"
+              className="settings-switch"
+              type="checkbox"
+              role="switch"
+              aria-describedby="menu-labels-description"
+              checked={showMenuLabels ?? localMenuLabels}
+              onChange={(event) => {
+                const visible = event.target.checked;
+                setLocalMenuLabels(visible);
+                saveMenuLabelsPreference(visible);
+                onMenuLabelsChanged?.(visible);
+              }}
+            />
           </div>
         </div>
         <section className="settings-theme-section" aria-labelledby="appearance-heading">

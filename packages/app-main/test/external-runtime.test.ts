@@ -258,13 +258,19 @@ describe("external persistent application runtime", () => {
   it("exports persisted terminal reports through the same bounded report handler", async () => {
     const root = home();
     seed(root, { id: "archived-task", phase: "DONE" });
-    const host = await startHeadlessHost({ grants: { cli: ["control"] } });
+    const host = await startHeadlessHost({ grants: { cli: ["control", "configure"] } });
     cleanup.push(() => host.close());
-    const result = (await new ExternalHostClient(root, "cli").call("report.export", {
-      taskId: "archived-task",
-      format: "md",
-    })) as { path: string };
+    const client = new ExternalHostClient(root, "cli");
+    const request = { taskId: "archived-task" };
+    const html = (await client.call("report.export", request)) as { path: string };
+    expect(html.path).toMatch(/\.html$/);
+    expect(fs.readFileSync(html.path, "utf8")).toContain("<!DOCTYPE html>");
+    await expect(client.call("report.saveConfig", {})).rejects.toMatchObject({ code: "E_VALIDATION" });
+    await expect(client.call("report.saveConfig", { format: "pdf" })).rejects.toMatchObject({ code: "E_VALIDATION" });
+    await expect(client.call("report.saveConfig", { format: "md" })).resolves.toMatchObject({ format: "md" });
+    const result = (await client.call("report.export", request)) as { path: string };
     expect(result.path.startsWith(path.join(root, "reports"))).toBe(true);
+    expect(result.path).toMatch(/\.md$/);
     expect(fs.readFileSync(result.path, "utf8")).toContain(ticket.key);
   });
 

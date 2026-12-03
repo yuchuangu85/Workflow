@@ -47,6 +47,41 @@ describe("Provider/Profile model", () => {
     ).toThrow("apiKey 必须是 vault:// 引用");
   });
 
+  it("reopens native Responses profiles without losing their protocol or endpoint", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mx-responses-profile-"));
+    const file = path.join(dir, "profiles.json");
+    try {
+      const official = {
+        id: "official-responses",
+        kind: "api" as const,
+        protocol: "openai-responses" as const,
+        model: "reasoning-model",
+        apiKey: "vault://responses-key",
+      };
+      const proxy = {
+        ...official,
+        id: "proxy-responses",
+        baseUrl: "http://127.0.0.1:8787/v1",
+      };
+      const drafts = nativeProviderProfiles({ default: official.id, providers: [official, proxy] });
+      new ProviderProfileStore(file, drafts);
+      const reopened = new ProviderProfileStore(file);
+      for (const provider of [official, proxy]) {
+        const profile = reopened.resolveActive(provider.id);
+        expect(profile.transport).toBe("openai-responses");
+        expect(llmProviderFromProfile(profile)).toMatchObject(provider);
+        expect(llmProviderFromProfile(profile).baseUrl).toBe(
+          provider.id === proxy.id ? proxy.baseUrl : undefined,
+        );
+        expect(reopened.createSnapshot(provider.id).transport).toBe("openai-responses");
+      }
+    } finally {
+      // Only the two files created by the store/test are in this temporary directory.
+      fs.rmSync(file, { force: true });
+      fs.rmdirSync(dir);
+    }
+  });
+
   it("preserves configured CLI transport fields through profile conversion", () => {
     const provider = {
       id: "cli",

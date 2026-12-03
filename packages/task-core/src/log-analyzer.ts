@@ -7,6 +7,7 @@ import * as zlib from "node:zlib";
 import { pipeline } from "node:stream/promises";
 import { Transform, Writable } from "node:stream";
 import { TypedError } from "@jira/shared-ipc";
+import { isLogIdentity, logIdentityFromStat, type LogIdentity } from "./log-file-identity";
 import type { EvidenceBundle } from "@jira/agent-runtime";
 
 const SIGNAL_RE =
@@ -15,6 +16,7 @@ const FRAME_RE =
   /(?:^|[\s(])([A-Za-z0-9_/.$]{1,256}\.(?:kt|java|ts|tsx|swift|py|cpp|c|m|mm)):(\d+)/gm;
 const STREAM_OVERLAP_CHARS = 4 * 1024;
 const LEGACY_MAX_FILE_BYTES = 100 * 1024 * 1024;
+const TSD_HEADER = Buffer.from("%TSD-Header-###%", "ascii");
 /** Matches the TaskLogDao per-file guard with headroom for a segmentation marker. */
 const DEFAULT_MAX_RETAINED_BYTES = 256 * 1024;
 /** Kept below TaskLogDao's per-file line guard after any segmentation marker is added. */
@@ -70,12 +72,12 @@ export type LogEvidenceType = "exception" | "error" | "keyword" | "stack";
  */
 export interface LogArtifactDescriptor {
   directory: string;
-  dev: number;
-  ino: number;
+  dev: LogIdentity;
+  ino: LogIdentity;
   files: Array<{
     relativePath: string;
-    dev: number;
-    ino: number;
+    dev: LogIdentity;
+    ino: LogIdentity;
     size: number;
     sha256: string;
   }>;
@@ -158,15 +160,15 @@ interface CompletedFile {
 
 interface CanonicalLogRoot {
   realPath: string;
-  dev: number;
-  ino: number;
+  dev: LogIdentity;
+  ino: LogIdentity;
 }
 
 interface OpenedLogFile {
   descriptor: number;
   size: number;
-  dev: number;
-  ino: number;
+  dev: LogIdentity;
+  ino: LogIdentity;
 }
 
 class HardLogBudgetError extends TypedError {
@@ -618,6 +620,14 @@ async function extractFile(
   let input: fs.ReadStream | undefined;
   const sourceHash = expectedSha256 ? createHash("sha256") : undefined;
   try {
+    // Inspect the verified descriptor without advancing the stream or decoding ciphertext.
+    const header = Buffer.alloc(TSD_HEADER.length);
+    if (fs.readSync(descriptor, header, 0, header.length, 0) === header.length && header.equals(TSD_HEADER)) {
+      throw new TypedError(
+        "E_VALIDATION",
+        `日志文件受 TSD 加密保护：${path.basename(file)}。请使用企业授权方式导出可读取的日志后重试。`,
+      );
+    }
     input = fs.createReadStream(file, { fd: descriptor, autoClose: false });
     if (sourceHash) input.on("data", (chunk: string | Buffer) => { sourceHash.update(chunk); });
     if (!/\.gz$/i.test(file)) {
@@ -669,20 +679,20 @@ function isPathInside(root: string, candidate: string): boolean {
   );
 }
 
-function sameFileIdentity(left: fs.Stats, right: fs.Stats): boolean {
+function sameFileIdentity(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
 function canonicalLogRoot(directory: string): CanonicalLogRoot {
-  const entry = fs.lstatSync(directory);
+  const entry = fs.lstatSync(directory, { bigint: true });
   if (entry.isSymbolicLink()) throw new TypedError("E_VALIDATION", "日志目录不能是符号链接");
   if (!entry.isDirectory()) throw new TypedError("E_VALIDATION", "日志路径不是目录");
   const realPath = fs.realpathSync(directory);
-  const target = fs.statSync(realPath);
+  const target = fs.lstatSync(realPath, { bigint: true });
   if (!target.isDirectory() || !sameFileIdentity(entry, target)) {
     throw new TypedError("E_VALIDATION", "日志目录在分析期间发生变化");
   }
-  return { realPath, dev: target.dev, ino: target.ino };
+  return { realPath, ...logIdentityFromStat(target) };
 }
 
 function sameRoot(left: CanonicalLogRoot, right: CanonicalLogRoot): boolean {
@@ -700,7 +710,7 @@ function openReadableLogFile(
   if (!sameRoot(currentRoot, expectedRoot)) {
     throw new TypedError("E_VALIDATION", "日志目录在分析期间发生变化");
   }
-  const expected = fs.lstatSync(file);
+  const expected = fs.lstatSync(file, { bigint: true });
   if (expected.isSymbolicLink() || !expected.isFile()) {
     throw new TypedError("E_VALIDATION", "日志文件必须是任务目录内的普通文件");
   }
@@ -712,15 +722,16 @@ function openReadableLogFile(
   try {
     const noFollow = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
     descriptor = openSync(realFile, fs.constants.O_RDONLY | noFollow);
-    const opened = fs.fstatSync(descriptor);
+    const opened = fs.fstatSync(descriptor, { bigint: true });
     if (!opened.isFile() || !sameFileIdentity(expected, opened)) {
       throw new TypedError("E_VALIDATION", "日志文件在分析期间发生变化");
     }
+    const identity = logIdentityFromStat(opened);
     if (
       expectedFile &&
-      (opened.dev !== expectedFile.dev ||
-        opened.ino !== expectedFile.ino ||
-        opened.size !== expectedFile.size)
+      (identity.dev !== expectedFile.dev ||
+        identity.ino !== expectedFile.ino ||
+        opened.size !== BigInt(expectedFile.size))
     ) {
       throw new TypedError("E_VALIDATION", "私有日志 artifact 身份与下载快照不匹配");
     }
@@ -728,7 +739,7 @@ function openReadableLogFile(
     if (!sameRoot(rootAfterOpen, expectedRoot)) {
       throw new TypedError("E_VALIDATION", "日志目录在分析期间发生变化");
     }
-    return { descriptor, size: opened.size, dev: opened.dev, ino: opened.ino };
+    return { descriptor, size: Number(opened.size), ...identity };
   } catch (error) {
     if (descriptor !== undefined) fs.closeSync(descriptor);
     if (error instanceof TypedError) throw error;
@@ -774,8 +785,8 @@ function assertArtifactDescriptorShape(
     !artifact ||
     typeof artifact.directory !== "string" ||
     !path.isAbsolute(artifact.directory) ||
-    !Number.isSafeInteger(artifact.dev) ||
-    !Number.isSafeInteger(artifact.ino) ||
+    !isLogIdentity(artifact.dev) ||
+    !isLogIdentity(artifact.ino) ||
     !Array.isArray(artifact.files)
   ) {
     throw new TypedError("E_VALIDATION", "私有日志 artifact 快照无效");
@@ -790,8 +801,8 @@ function assertArtifactDescriptorShape(
       file.relativePath === ".." ||
       file.relativePath.startsWith("../") ||
       file.relativePath.includes("\\") ||
-      !Number.isSafeInteger(file.dev) ||
-      !Number.isSafeInteger(file.ino) ||
+      !isLogIdentity(file.dev) ||
+      !isLogIdentity(file.ino) ||
       !Number.isSafeInteger(file.size) ||
       file.size < 0 ||
       !/^[a-f0-9]{64}$/i.test(file.sha256) ||
@@ -842,12 +853,13 @@ function hashOpenedLogFile(
       if (count === 0) break;
       hash.update(buffer.subarray(0, count));
     }
-    const after = fs.fstatSync(opened.descriptor);
+    const after = fs.fstatSync(opened.descriptor, { bigint: true });
+    const identity = logIdentityFromStat(after);
     if (
       !after.isFile() ||
-      after.dev !== opened.dev ||
-      after.ino !== opened.ino ||
-      after.size !== opened.size
+      identity.dev !== opened.dev ||
+      identity.ino !== opened.ino ||
+      after.size !== BigInt(opened.size)
     ) {
       throw new TypedError("E_VALIDATION", "私有日志 artifact 在校验期间发生变化");
     }

@@ -1,8 +1,10 @@
+import { allowedDesktopPath } from "./desktop-open-path";
+import { readConfiguredDownloadRoot } from "./log-download-handlers";
 // Electron 主进程：窗口安全策略与 IPC 安全边界。
 import { app, BrowserWindow, crashReporter, dialog, ipcMain, powerMonitor, safeStorage, shell } from "electron";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TypedError } from "@jira/shared-ipc";
+import { CHANNELS, TypedError } from "@jira/shared-ipc";
 import { FileSink, createLogger, runWithTrace, setSpanEmitter, withSpan } from "@jira/shared-telemetry";
 import { registerIpcHandlers } from "./handlers";
 import { confirmFixDecision } from "./jira-fix-confirmation";
@@ -100,13 +102,6 @@ function createWindow(): void {
   else void win.loadFile(path.join(__dirname, "../../app-ui/dist/index.html"));
 }
 
-function isWithin(root: string, target: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
 
 function createBroadcast() {
   return createSecureBroadcast((topic, envelope) => {
@@ -187,7 +182,7 @@ async function startApplication(): Promise<void> {
   const rendererIpcMain = createDrainingIpcMain(secureIpcMain);
   runtimeState.renderer = rendererIpcMain;
   if (attachment) {
-    const localChannels = registerDesktopLocalIpcHandlers(rendererIpcMain);
+    const localChannels = registerDesktopLocalIpcHandlers(rendererIpcMain, true);
     registerAttachedHostIpcHandlers(rendererIpcMain, attachment, localChannels);
     createWindow();
     app.on("activate", () => {
@@ -235,6 +230,33 @@ async function startApplication(): Promise<void> {
       } catch (error) {
         logger.warn({ error, ...snapshot }, "Process memory report capture failed");
       }
+    },
+    confirmTaskJiraDelivery: async approval => {
+      const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+      if (!parent || parent.isDestroyed() || mcpShutdownStarted || approval.signal.aborted) return false;
+      const action = { commit: "创建本地提交", record: "保存 bugfix 记录", comment: "添加 Jira 评论", transition: "流转 Jira 工单" }[approval.effect];
+      const result = await dialog.showMessageBox(parent, {
+        type: "warning", title: approval.effect === "transition" ? "Jira Agent 第五期" : "Jira Agent 第四期", message: `只批准本次${action}？`,
+        detail: `${approval.reviewText}\n\n授权摘要：${approval.intentHash}`,
+        buttons: ["不执行", `批准${action}`], defaultId: 0, cancelId: 0, noLink: true, signal: approval.signal,
+      });
+      return result.response === 1 && !approval.signal.aborted && !mcpShutdownStarted;
+    },
+    confirmTaskJiraRepair: async approval => {
+      const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+      if (!parent || parent.isDestroyed() || mcpShutdownStarted || approval.signal.aborted) return false;
+      const signal = AbortSignal.any([approval.signal, AbortSignal.timeout(90_000)]);
+      const apply = approval.kind === "apply";
+      const result = await dialog.showMessageBox(parent, {
+        type: "warning", title: "Jira Agent 第三期",
+        message: apply ? "批准在隔离工作区应用这一份补丁并执行验证？" : "允许将所选版本的源码和分析摘要发送给指定本机模型？",
+        detail: [`工单：${approval.ticketKey} · 任务：${approval.taskId}`, `仓库：${approval.repositoryId}`, `基线：${approval.baseHead}`,
+          ...approval.paths, `摘要 SHA-256：${approval.digest}`,
+          ...(apply ? ["验证命令：", ...(approval.checks ?? []), "完整补丁：", approval.patch ?? ""] : [`目标：${approval.destination ?? "本机模型"}`]),
+          "本次不会提交、推送或写 Jira。"].join("\n"),
+        buttons: ["不执行", apply ? "批准应用并验证" : "仅允许本次生成"], defaultId: 0, cancelId: 0, noLink: true, signal,
+      });
+      return result.response === 1 && !signal.aborted && !mcpShutdownStarted;
     },
     confirmConversationModel: async approval => {
       const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
@@ -339,14 +361,6 @@ async function startApplication(): Promise<void> {
       });
       return result.canceled ? null : (result.filePaths[0] ?? null);
     },
-    selectSourceDirectory: async () => {
-      const result = await dialog.showOpenDialog({
-        title: "选择本地源码目录",
-        buttonLabel: "选择此目录",
-        properties: ["openDirectory", "createDirectory"],
-      });
-      return result.canceled ? null : (result.filePaths[0] ?? null);
-    },
     selectSkillDirectory: async () => {
       const result = await dialog.showOpenDialog({
         title: "选择 Skill 文件夹（包含 SKILL.md 或 skill.json）",
@@ -400,7 +414,7 @@ async function startApplication(): Promise<void> {
     path.join(appPaths.root, "application-skill-environments"),
     path.join(appPaths.root, "task-artifacts"),
   );
-  registerDesktopLocalIpcHandlers(handlerPort);
+  registerDesktopLocalIpcHandlers(rendererIpcMain);
   await owner.listen(externalOperations);
   createWindow();
   app.on("activate", () => {
@@ -409,22 +423,23 @@ async function startApplication(): Promise<void> {
   logger.info({ remoteCrashUpload: false }, "Main process ready");
 }
 
-function registerDesktopLocalIpcHandlers(port: IpcMainHandlePort): ReadonlySet<string> {
+function registerDesktopLocalIpcHandlers(port: IpcMainHandlePort, attached = false): ReadonlySet<string> {
   const appPaths = workspacePaths(agentHome());
-  port.handle("protocol.version", () => ({ transport: "electron", version: "v1" }));
+  port.handle("protocol.version", () => ({
+    transport: "electron",
+    version: "v1",
+    eventMode: attached ? "snapshot" : "push",
+  }));
   port.handle("app.openPath", async (_event, payload: unknown) => {
     const requested = (payload ?? {}) as { path?: unknown; reveal?: unknown };
     if (typeof requested.path !== "string" || !requested.path.trim()) {
       throw new TypedError("E_VALIDATION", "缺少要打开的文件路径");
     }
-    const target = path.resolve(requested.path.trim());
-    const allowedRoots = [appPaths.root, app.getPath("downloads"), app.getPath("userData")];
-    if (!allowedRoots.some((root) => isWithin(root, target))) {
-      throw new TypedError("E_PERMISSION", "只能打开应用工作区或用户明确下载目录中的文件");
-    }
-    if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
-      throw new TypedError("E_PERMISSION", "禁止打开符号链接路径");
-    }
+    const allowedRoots = [
+      appPaths.root, app.getPath("downloads"), app.getPath("userData"),
+      readConfiguredDownloadRoot(appPaths.userConfigFile, path.join(appPaths.root, "downloads")),
+    ];
+    const target = allowedDesktopPath(requested.path.trim(), allowedRoots);
     if (requested.reveal === true) {
       shell.showItemInFolder(target);
       return { ok: true as const };
@@ -433,7 +448,15 @@ function registerDesktopLocalIpcHandlers(port: IpcMainHandlePort): ReadonlySet<s
     if (error) throw new TypedError("E_SERVER", "打开路径失败", error);
     return { ok: true as const };
   });
-  return new Set(["protocol.version", "app.openPath"]);
+  port.handle(CHANNELS.repo.selectDirectory, async () => {
+    const result = await dialog.showOpenDialog({
+      title: "选择本地源码目录",
+      buttonLabel: "选择此目录",
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+  return new Set(["protocol.version", "app.openPath", CHANNELS.repo.selectDirectory]);
 }
 
 void app

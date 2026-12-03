@@ -1,14 +1,15 @@
 /// <reference lib="dom" />
+import { mainMenu, openMainNavigation } from "./main-navigation";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDatabase, TaskDao, TicketDao } from "@jira/core-storage";
 import { approvalPayloadHash, describeLogArtifacts, GateManager } from "@jira/task-core";
 import type { WorkflowReceiptPage } from "@jira/shared-ipc";
-import { _electron as electron, type ElectronApplication } from "playwright";
+import { _electron as electron, type ElectronApplication, type Locator } from "playwright";
 
 const repoRoot = path.resolve(process.cwd(), "../..");
 const packagesRoot = path.join(repoRoot, "packages");
@@ -19,7 +20,7 @@ interface ProtocolVersionResponse {
   kind: "res";
   requestId: string;
   ok: true;
-  data: { transport: "electron"; version: "v1" };
+  data: { transport: "electron"; version: "v1"; eventMode: "push" };
   meta: { ts: number };
 }
 
@@ -86,6 +87,24 @@ function assertFreshBuild(file: string, newestSourceMtime: number): void {
   );
 }
 
+async function assertCenteredSearch(toolbar: Locator, stacked: boolean): Promise<void> {
+  const toolbarBox = await toolbar.boundingBox();
+  const searchBox = await toolbar.locator(".search-control").boundingBox();
+  const statusBox = await toolbar.locator(".toolbar-status").boundingBox();
+  assert.ok(toolbarBox && searchBox && statusBox);
+
+  const toolbarCenter = toolbarBox.x + toolbarBox.width / 2;
+  const searchCenter = searchBox.x + searchBox.width / 2;
+  assert.ok(Math.abs(searchCenter - toolbarCenter) <= 1, "Search controls must be centered in the toolbar");
+  if (stacked) {
+    assert.ok(statusBox.y + statusBox.height <= searchBox.y, "Search must sit below the status controls");
+  } else {
+    assert.ok(searchBox.x + searchBox.width <= statusBox.x, "Status controls must sit to the right of search");
+    assert.ok(searchBox.y < statusBox.y + statusBox.height && statusBox.y < searchBox.y + searchBox.height,
+      "Search and status controls must share a row");
+  }
+}
+
 function smokeEnvironment(home: string): Record<string, string> {
   const environment: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -100,6 +119,7 @@ function smokeEnvironment(home: string): Record<string, string> {
     ...environment,
     HOME: home,
     MX_AGENT_HOME: path.join(home, "agent-home"),
+    CODEX_HOME: path.join(home, "fixture-codex"),
     XDG_CONFIG_HOME: path.join(home, "config"),
     XDG_CACHE_HOME: path.join(home, "cache"),
   };
@@ -215,6 +235,13 @@ async function run(): Promise<void> {
   const projectConfig = path.join(projectRoot, ".mx-jira-agent", "config.json");
   mkdirSync(path.dirname(projectConfig), { recursive: true });
   writeFileSync(projectConfig, JSON.stringify({ version: 1, logging: { retentionDays: 7 } }));
+  const fixtureCodex = path.join(home, "fixture-codex");
+  mkdirSync(fixtureCodex);
+  writeFileSync(path.join(fixtureCodex, "config.toml"), [
+    'model = "fixture-model"', 'model_provider = "fixture"', '[model_providers.fixture]',
+    'base_url = "http://127.0.0.1:1/v1"', 'wire_api = "responses"',
+    'requires_openai_auth = true', 'experimental_bearer_token = "fixture-smoke-not-a-real-key"',
+  ].join("\n"));
   seedReportTask(home);
   const downloadedLogDirectory = seedDownloadedLogTask(home);
   let application: ElectronApplication | undefined;
@@ -234,10 +261,37 @@ async function run(): Promise<void> {
       pathToFileURL(rendererEntry).href,
       "renderer did not load the built file:// entry",
     );
-    await page
-      .getByRole("navigation", { name: "主导航" })
-      .waitFor({ state: "visible", timeout: 45_000 });
+    const navigation = mainMenu(page);
+    await navigation.waitFor({ state: "visible", timeout: 45_000 });
     assert.equal(await page.title(), "Jira 故障自愈 Agent 客户端");
+    const toolbar = page.getByRole("banner");
+    await toolbar.getByRole("textbox", { name: "搜索框", exact: true }).waitFor({ state: "visible" });
+    await toolbar.getByRole("combobox", { name: "搜索域", exact: true }).waitFor({ state: "visible" });
+    assert.equal(await toolbar.getByText("Jira 故障自愈 Agent 客户端", { exact: true }).count(), 0);
+
+    const viewport = await page.evaluate(() => [innerWidth, innerHeight] as [number, number]);
+    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 720));
+    await page.waitForFunction(() => innerWidth === 1280 && innerHeight === 720);
+    await assertCenteredSearch(toolbar, false);
+    await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(820, 315));
+    await page.waitForFunction(() => innerWidth === 820 && innerHeight === 315);
+    await assertCenteredSearch(toolbar, true);
+    const sidebar = await page.locator(".app-sidebar").boundingBox();
+    const content = await page.getByRole("main").boundingBox();
+    const settingsInSidebar = navigation.getByRole("button", { name: "设置", exact: true });
+    const settingsBeforeScroll = await settingsInSidebar.boundingBox();
+    assert.ok(sidebar && content && settingsBeforeScroll);
+    assert.equal(sidebar.x, 0, "Navigation must start at the window's left edge");
+    assert.equal(sidebar.height, 315, "Navigation must span the height of the window");
+    assert.ok(content.x >= sidebar.width, "Content must not sit underneath navigation");
+    assert.ok(settingsBeforeScroll.y + settingsBeforeScroll.height <= 315, "Settings must remain visible");
+    assert.ok(await navigation.locator(".sidebar-nav-main").evaluate((group) => {
+      group.scrollTop = group.scrollHeight;
+      return group.scrollTop > 0;
+    }), "Primary navigation must scroll in a short window");
+    assert.deepEqual(await settingsInSidebar.boundingBox(), settingsBeforeScroll, "Settings must not move with the main group");
+    await application.evaluate(({ BrowserWindow }, [width, height]) => BrowserWindow.getAllWindows()[0].setContentSize(width, height), viewport);
+    await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, viewport);
 
     const externalCli = (...args: string[]) => spawnSync(process.execPath,
       [path.join(packagesRoot, "app-main/dist/cli.js"), ...args],
@@ -273,7 +327,7 @@ async function run(): Promise<void> {
     assert.equal(protocol.ok, true);
     assert.ok(protocol.requestId.length > 0);
     assert.ok(Number.isFinite(protocol.meta.ts));
-    assert.deepEqual(protocol.data, { transport: "electron", version: "v1" });
+    assert.deepEqual(protocol.data, { transport: "electron", version: "v1", eventMode: "push" });
 
     const projectConfig = (await page.evaluate(async (root): Promise<unknown> => {
       const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
@@ -346,14 +400,12 @@ async function run(): Promise<void> {
     const report = (await page.evaluate(async (): Promise<unknown> => {
       const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
       if (!bridge) throw new Error("typed preload bridge is unavailable");
-      return bridge.invoke("report.export", {
-        taskId: "e2e-report-task",
-        format: "md",
-      });
+      return bridge.invoke("report.export", { taskId: "e2e-report-task" });
     })) as { kind?: string; ok?: boolean; data?: { path?: string; fileName?: string } };
     assert.equal(report.ok, true);
-    assert.equal(report.data?.fileName, "MX-E2E-REPORT-analysis-report.md");
+    assert.equal(report.data?.fileName, "MX-E2E-REPORT-analysis-report.html");
     assert.ok(report.data?.path);
+    assert.match(readFileSync(report.data.path, "utf8"), /^<!DOCTYPE html>/);
 
     const lifecycle = (await page.evaluate(async (): Promise<unknown> => {
       const bridge = (globalThis as typeof globalThis & { mxBridge?: PreloadBridge }).mxBridge;
@@ -391,9 +443,29 @@ async function run(): Promise<void> {
     assert.ok(Array.isArray(lifecycle.manualCleanupPreview.inventory));
     assert.match(String(lifecycle.manualCleanupPreview.inventoryDigest), /^[a-f0-9]{64}$/);
 
-    const settings = page.getByRole("button", { name: "设置", exact: true });
+    const settings = (await openMainNavigation(page)).getByRole("button", { name: "设置", exact: true });
     await settings.click();
     await page.getByRole("heading", { name: "设置", exact: true }).waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "AI 聊天", exact: true }).click();
+    const chat = page.getByRole("complementary");
+    const modelSelect = chat.getByLabel("AI 连接和模型");
+    await modelSelect.getByRole("option", { name: "没有可用的 AI 连接" }).waitFor({ state: "attached" });
+    await page.locator("button.settings-module-button").filter({ hasText: "AI 连接" }).click();
+    await page.getByRole("button", { name: "自动检测本地配置", exact: true }).click();
+    await page.getByText(/检测到可导入的 API Key/).waitFor();
+    assert.equal(await page.getByLabel("连接名称", { exact: true }).inputValue(), "Codex");
+    assert.equal(await page.getByLabel("API Key", { exact: true }).inputValue(), "");
+    await page.getByRole("button", { name: "保存连接", exact: true }).click();
+    await page.getByText(/连接已保存，可在 AI 聊天中选择/).waitFor();
+    await modelSelect.getByRole("option", { name: "Codex · fixture-model" }).waitFor({ state: "attached" });
+    await chat.getByRole("button", { name: "关闭工单聊天", exact: true }).click();
+    await page.locator("button.settings-module-button").filter({ hasText: "报告导出" }).click();
+    const format = page.getByLabel("默认导出格式", { exact: true });
+    await page.getByRole("button", { name: "保存报告导出设置" }).waitFor();
+    assert.equal(await format.inputValue(), "html");
+    await format.selectOption("md");
+    await page.getByRole("button", { name: "保存报告导出设置" }).click();
+    await page.getByText("报告导出设置已保存", { exact: true }).waitFor();
     await page.locator("button.settings-module-button").filter({ hasText: "通用" }).click();
     await page.getByRole("heading", { name: "通用", exact: true }).waitFor({ state: "visible" });
     await page.getByText(projectRoot, { exact: false }).waitFor({ state: "visible" });
@@ -410,7 +482,8 @@ async function run(): Promise<void> {
     for (const [navigation, heading] of [
       ["任务中心", "任务中心"],
       ["历史归档", "历史归档"],
-      ["日志查看", "日志查看"],
+      ["运行日志", "运行日志"],
+      ["Jira 日志", "Jira 日志"],
       ["MCP 管理", "MCP 管理"],
       ["Skill 管理", "Skill 管理"],
       ["Agent 管理", "Agent 管理"],
@@ -470,7 +543,9 @@ async function run(): Promise<void> {
         await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 900));
         await page.getByRole("button", { name: /导出报告/ }).click();
         await page.getByRole("button", { name: "导出", exact: true }).click();
-        await page.getByText(/已导出:/).waitFor({ state: "visible" });
+        const exported = page.getByText(/已导出:.*MX-E2E-REPORT-analysis-report\.md/);
+        await exported.waitFor({ state: "visible" });
+        assert.match(readFileSync(path.join(home, "agent-home", "reports", "MX-E2E-REPORT", "MX-E2E-REPORT-analysis-report.md"), "utf8"), /^# MX-E2E-REPORT/);
         await page.getByRole("button", { name: "关闭", exact: true }).click();
         await page.getByRole("button", { name: /回列表/ }).click();
         await page.getByRole("heading", { name: "任务中心", exact: true }).waitFor({ state: "visible" });
@@ -488,8 +563,8 @@ async function run(): Promise<void> {
     });
     page = await application.firstWindow({ timeout: 45_000 });
     await page.waitForLoadState("domcontentloaded", { timeout: 45_000 });
-    await page.getByRole("navigation", { name: "主导航" }).waitFor({ state: "visible", timeout: 45_000 });
-    await page.getByRole("button", { name: "任务中心", exact: true }).click();
+    await mainMenu(page).waitFor({ state: "visible", timeout: 45_000 });
+    await (await openMainNavigation(page)).getByRole("button", { name: "任务中心", exact: true }).click();
     await page.getByRole("heading", { name: "任务中心", exact: true }).waitFor({ state: "visible" });
     await page.locator("tr").filter({ hasText: "MX-E2E-REPORT" }).waitFor({ state: "visible" });
     const restarted = externalCli(...receiptArgs);

@@ -220,6 +220,7 @@ it("binds jira-log-downloader to the fixed host-native interface only after acti
     "---\nname: jira-log-downloader\ndescription: Download Jira logs.\n---\n\nRun the bundled Python script.\n",
   );
   const calls: unknown[] = [];
+  let incomplete = false;
   const executor = new ApplicationSkillScopedToolExecutor(
     setup.activation,
     { run: async () => { throw new Error("Python runner must not be called"); } } as never,
@@ -228,7 +229,7 @@ it("binds jira-log-downloader to the fixed host-native interface only after acti
       jiraLogDownloader: {
         run: async (input) => {
           calls.push(input);
-          return { defectId: input.defectId.toUpperCase(), directory: "/downloads/0910_MX-9" };
+          return { defectId: input.defectId.toUpperCase(), directory: "/downloads/0910_MX-9", ...(incomplete ? { status: "incomplete" } : {}) };
         },
       },
     },
@@ -275,5 +276,13 @@ it("binds jira-log-downloader to the fixed host-native interface only after acti
     output: { defectId: "MX-9", directory: "/downloads/0910_MX-9" },
   });
   expect(calls).toEqual([{ defectId: "mx-9", listOnly: true, extractArchives: false }]);
+  incomplete = true;
+  await expect(executor.execute({
+    callId: "incomplete-native",
+    name: "download_jira_logs",
+    input: { activationId, defectId: "MX-9" },
+  }, context)).resolves.toMatchObject({ ok: false, errorCode: "E_DOWNLOAD_INCOMPLETE", retryable: false });
+  expect(calls).toHaveLength(2);
+
 });
 });

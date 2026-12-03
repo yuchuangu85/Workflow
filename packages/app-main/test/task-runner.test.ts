@@ -463,18 +463,25 @@ function createLogBudgetRegistry(
   options: {
     downloadedContent?: Buffer;
     logBytes?: { softLimit?: number; hardLimit?: number };
-    logLines?: { softLimit?: number; hardLimit?: number };
     prepareManualDirectory?: (directory: string, content: Buffer) => void;
+    deferManualDirectory?: boolean;
   } = {},
 ) {
   const taskLogs = new TaskLogDao(db);
+  const delegate = vi.fn(async (input: { files: readonly string[] }) => ({
+    summary: "Delegated evidence",
+    report: `Evidence at ${input.files[0]}:1`,
+    mode: "model" as const,
+    categories: ["crash"],
+    evidence: [{ id: `log:${input.files[0]}:1`, fileName: input.files[0]!, line: 1 }],
+  }));
   const downloadRoot = path.join(dir, `downloads-log-budget-${mode}-${ticketKey}`);
   const downloadedContent =
     options.downloadedContent ??
     Buffer.from(
       `HEAD-${mode}\n${`${"x".repeat(1023)}\n`.repeat(1_500)}FATAL EXCEPTION NullPointerException TAIL-${mode}\n`,
     );
-  if (mode === "manual") {
+  const prepareManualLogs = (): void => {
     const manualDir = path.join(downloadRoot, ticketKey);
     fs.mkdirSync(manualDir, { recursive: true });
     if (options.prepareManualDirectory) {
@@ -482,12 +489,13 @@ function createLogBudgetRegistry(
     } else {
       fs.writeFileSync(path.join(manualDir, "device.log"), downloadedContent);
     }
-  }
+  };
+  if (mode === "manual" && !options.deferManualDirectory) prepareManualLogs();
   const taskRegistry = new TaskRegistry(
     {
       tickets,
       tasks,
-      taskLogs,
+      readOnlyJiraAnalysis: delegate,
       cases,
       audit,
       gate: new GateManager(),
@@ -512,8 +520,8 @@ function createLogBudgetRegistry(
       workflow,
       downloadRoot,
       logAnalysisBudgetLimits: () => ({
-        logBytes: options.logBytes ?? { softLimit: 1_024 },
-        logLines: options.logLines ?? { softLimit: 100 },
+        logBytes: options.logBytes ?? {},
+        logLines: {},
       }),
       sourceRepositories: () => [{ id: "source-main", name: "测试源码", path: dir }],
       agentExecution: testAgentExecution,
@@ -535,29 +543,7 @@ function createLogBudgetRegistry(
     },
     { maxConcurrentTasks: 1 },
   );
-  return { registry: taskRegistry, taskLogs };
-}
-
-async function analyzeBudgetedLogs(mode: "automatic" | "manual") {
-  const ticketKey = mode === "automatic" ? "MX-911" : "MX-912";
-  const { registry: taskRegistry, taskLogs } = createLogBudgetRegistry(ticketKey, mode);
-  const runner = await taskRegistry.create(ticketKey);
-  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
-  await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
-  if (mode === "manual") {
-    await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
-    await runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" });
-  }
-  await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS");
-  await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
-  await waitFor(() => taskLogs.listTaskFiles(runner.state.id).length === 1);
-  const [file] = taskLogs.listTaskFiles(runner.state.id);
-  const first = taskLogs.rawLines(runner.state.id, file!.sourceFile, { limit: 10 })!;
-  const last = taskLogs.rawLines(runner.state.id, file!.sourceFile, {
-    offset: Math.max(0, file!.lineCount - 10),
-    limit: 10,
-  })!;
-  return { runner, file: file!, first, last, evidence: taskLogs.queryEvidence(runner.state.id) };
+  return { registry: taskRegistry, taskLogs, prepareManualLogs, delegate };
 }
 
 async function reachAutomaticLogAnalysis(taskRegistry: TaskRegistry, ticketKey: string) {
@@ -572,9 +558,7 @@ async function reachAutomaticLogAnalysis(taskRegistry: TaskRegistry, ticketKey: 
 async function reachManualLogAnalysis(taskRegistry: TaskRegistry, ticketKey: string) {
   const runner = await taskRegistry.create(ticketKey);
   await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
-  await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
-  await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
-  await runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" });
+  await runner.decide(runner.pending!.approvalId, "approve", { mode: "reuse" });
   await waitFor(() => runner.pending?.gate === "LOG_ANALYSIS" || runner.state.phase === "FAILED");
   return runner;
 }
@@ -877,28 +861,13 @@ describe("日志下载来源扫描", () => {
 });
 
 describe("TaskRunner（S17 全流程）", () => {
-  it.each([
-    {
-      label: "byte hard limit",
-      ticketKey: "MX-913",
-      content: Buffer.from("x".repeat(64)),
+  it("N3 在委派前检查日志字节硬上限，无需读取正文", async () => {
+    const ticketKey = "MX-913";
+    const { registry: taskRegistry, delegate } = createLogBudgetRegistry(ticketKey, "manual", {
+      downloadedContent: Buffer.from("x".repeat(64)),
       logBytes: { hardLimit: 32 },
-      logLines: {},
-    },
-    {
-      label: "line hard limit",
-      ticketKey: "MX-914",
-      content: Buffer.from("one\ntwo\nthree\n"),
-      logBytes: {},
-      logLines: { hardLimit: 2 },
-    },
-  ])("N3 手动日志 $label 保留 E_PAYLOAD_TOO_LARGE，且 N2 不预分析", async (fixture) => {
-    const { registry: taskRegistry } = createLogBudgetRegistry(fixture.ticketKey, "manual", {
-      downloadedContent: fixture.content,
-      logBytes: fixture.logBytes,
-      logLines: fixture.logLines,
     });
-    const runner = await reachManualLogAnalysis(taskRegistry, fixture.ticketKey);
+    const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
 
     expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
     expect(runner.state.nodeIndex).toBe(2);
@@ -913,6 +882,7 @@ describe("TaskRunner（S17 全流程）", () => {
         nodeIndex: 2,
         lastError: expect.stringMatching(/日志累计超过硬上限/),
       });
+      expect(delegate).not.toHaveBeenCalled();
     } finally {
       taskRegistry.resumeQueue();
       if (
@@ -930,7 +900,6 @@ describe("TaskRunner（S17 全流程）", () => {
     const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual", {
       downloadedContent: Buffer.from("x".repeat(64)),
       logBytes: { hardLimit: 1 },
-      logLines: {},
     });
     const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
 
@@ -950,7 +919,6 @@ describe("TaskRunner（S17 全流程）", () => {
     const ticketKey = "MX-921";
     const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "automatic", {
       logBytes: {},
-      logLines: {},
     });
     const runner = await reachAutomaticLogAnalysis(taskRegistry, ticketKey);
     const artifact = runner.output._logArtifact as { directory: string };
@@ -972,7 +940,6 @@ describe("TaskRunner（S17 全流程）", () => {
     const skipKey = "MX-922";
     const { registry: skipRegistry } = createLogBudgetRegistry(skipKey, "automatic", {
       logBytes: {},
-      logLines: {},
     });
     const skipRunner = await reachAutomaticLogAnalysis(skipRegistry, skipKey);
     const skippedArtifact = skipRunner.output._logArtifact as { directory: string };
@@ -983,7 +950,6 @@ describe("TaskRunner（S17 全流程）", () => {
     const abortKey = "MX-923";
     const { registry: abortRegistry } = createLogBudgetRegistry(abortKey, "automatic", {
       logBytes: {},
-      logLines: {},
     });
     const abortRunner = await reachAutomaticLogAnalysis(abortRegistry, abortKey);
     const abortedArtifact = abortRunner.output._logArtifact as { directory: string };
@@ -996,7 +962,6 @@ describe("TaskRunner（S17 全流程）", () => {
     const ticketKey = "MX-924";
     const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "automatic", {
       logBytes: {},
-      logLines: {},
     });
     const runner = await reachAutomaticLogAnalysis(taskRegistry, ticketKey);
     const artifact = runner.output._logArtifact as { directory: string };
@@ -1007,7 +972,6 @@ describe("TaskRunner（S17 全流程）", () => {
 
     const { registry: restarted } = createLogBudgetRegistry(ticketKey, "automatic", {
       logBytes: {},
-      logLines: {},
     });
     restarted.restorePersisted();
     const restored = restarted.byTicket(ticketKey)!;
@@ -1022,7 +986,8 @@ describe("TaskRunner（S17 全流程）", () => {
 
   it("N2 手动日志存在性校验拒绝没有合格文件的目录", async () => {
     const ticketKey = "MX-916";
-    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual", {
+    const { registry: taskRegistry, prepareManualLogs } = createLogBudgetRegistry(ticketKey, "manual", {
+      deferManualDirectory: true,
       prepareManualDirectory: (manualDir) => {
         fs.mkdirSync(path.join(manualDir, "nested", "archive.log"), { recursive: true });
         fs.writeFileSync(path.join(manualDir, "nested", "README.md"), "not a log");
@@ -1032,6 +997,7 @@ describe("TaskRunner（S17 全流程）", () => {
     await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
     await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+    prepareManualLogs();
 
     await expect(
       runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" }),
@@ -1042,11 +1008,12 @@ describe("TaskRunner（S17 全流程）", () => {
 
   it("N2 手动日志目录消失时保留 E_NOT_FOUND，而不是改写为 E_VALIDATION", async () => {
     const ticketKey = "MX-917";
-    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual");
+    const { registry: taskRegistry, prepareManualLogs } = createLogBudgetRegistry(ticketKey, "manual", { deferManualDirectory: true });
     const runner = await taskRegistry.create(ticketKey);
     await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
     await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+    prepareManualLogs();
 
     fs.rmSync(path.join(dir, `downloads-log-budget-manual-${ticketKey}`, ticketKey), {
       recursive: true,
@@ -1064,16 +1031,18 @@ describe("TaskRunner（S17 全流程）", () => {
     const external = path.join(dir, `external-logs-${ticketKey}`);
     fs.mkdirSync(external, { recursive: true });
     fs.writeFileSync(path.join(external, "external.log"), "FATAL external content");
-    const { registry: taskRegistry } = createLogBudgetRegistry(ticketKey, "manual", {
+    const { registry: taskRegistry, prepareManualLogs } = createLogBudgetRegistry(ticketKey, "manual", {
+      deferManualDirectory: true,
       prepareManualDirectory: (manualDir) => {
         fs.rmSync(manualDir, { recursive: true, force: true });
-        fs.symlinkSync(external, manualDir, "dir");
+        fs.symlinkSync(external, manualDir, process.platform === "win32" ? "junction" : "dir");
       },
     });
     const runner = await taskRegistry.create(ticketKey);
     await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD_DECISION");
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "download" });
     await waitFor(() => runner.pending?.gate === "LOG_DOWNLOAD");
+    prepareManualLogs();
 
     await expect(
       runner.decide(runner.pending!.approvalId, "approve", { mode: "manual" }),
@@ -1082,88 +1051,39 @@ describe("TaskRunner（S17 全流程）", () => {
     expect(runner.output.logFiles).toBeUndefined();
   });
 
-  it("N5 多文件证据仅引用实际包含信号的保留行", async () => {
-    const ticketKey = "MX-919";
-    const { registry: taskRegistry, taskLogs } = createLogBudgetRegistry(ticketKey, "manual", {
-      logBytes: {},
-      logLines: {},
-      prepareManualDirectory: (manualDir) => {
-        fs.writeFileSync(path.join(manualDir, "a.log"), "first file has no analyzer signal\n");
-        fs.writeFileSync(
-          path.join(manualDir, "b.log"),
-          [
-            "second file preface",
-            "still no signal",
-            "FATAL NullPointerException HTTP 503 at src/Main.java:42",
-          ].join("\n"),
-        );
-      },
+  it.each(["automatic", "manual"] as const)("N3 delegates %s logs without storing their bodies", async mode => {
+    const ticketKey = mode === "automatic" ? "MX-911" : "MX-912";
+    const { registry: taskRegistry, taskLogs, delegate } = createLogBudgetRegistry(ticketKey, mode, {
+      downloadedContent: Buffer.from("FATAL EXCEPTION: PRIVATE-SENTINEL\n"),
     });
-    const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
-
-    expect(runner.pending?.gate).toBe("LOG_ANALYSIS");
+    const runner = await (mode === "automatic" ? reachAutomaticLogAnalysis : reachManualLogAnalysis)(taskRegistry, ticketKey);
+    expect(delegate).not.toHaveBeenCalled();
+    const fileName = mode === "automatic" ? "budget-log.log" : "device.log";
+    const rawLog = "FATAL EXCEPTION: PRIVATE-SENTINEL\n";
+    // Extra runtime fields must never become part of the SQLite checkpoint.
+    const adapterResult = {
+      summary: "Delegated evidence",
+      report: "Evidence at line 1",
+      mode: "model" as const,
+      categories: ["crash"],
+      content: rawLog,
+      evidence: [{ id: `log:${fileName}:1`, fileName, line: 1, text: rawLog }],
+      routingEvidence: { summary: "Delegated evidence", refs: [`log:${fileName}`], rawLog },
+    };
+    delegate.mockResolvedValueOnce(adapterResult);
     await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
-    await waitFor(() => taskLogs.queryEvidence(runner.state.id).total === 4);
-
-    const rows = taskLogs.queryEvidence(runner.state.id).rows;
-    expect(rows).toHaveLength(4);
-    expect(rows).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ type: "exception", exceptionType: "NullPointerException" }),
-        expect.objectContaining({ type: "error", errorCode: "HTTP 503" }),
-        expect.objectContaining({ type: "keyword", excerpt: expect.stringContaining("FATAL") }),
-        expect.objectContaining({
-          type: "stack",
-          excerpt: expect.stringContaining("src/Main.java:42"),
-        }),
-      ]),
-    );
-    expect(rows.every((row) => row.sourceFile === "b.log" && row.line === 3)).toBe(true);
-    expect(rows).not.toContainEqual(expect.objectContaining({ sourceFile: "a.log", line: 1 }));
-  });
-
-  it("N5 持久化使用分析器提供的精确来源，不以子串猜测文件或行号", async () => {
-    const ticketKey = "MX-920";
-    const { registry: taskRegistry, taskLogs } = createLogBudgetRegistry(ticketKey, "manual", {
-      logBytes: {},
-      logLines: {},
-      prepareManualDirectory: (manualDir) => {
-        fs.writeFileSync(path.join(manualDir, "a.log"), "prefixMain.kt:42suffix\n");
-        fs.writeFileSync(path.join(manualDir, "b.log"), "at Main.kt:42\n");
-      },
+    await waitFor(() => runner.pending?.gate === "ROUTE_CONFIRM" || runner.state.phase === "FAILED");
+    expect(delegate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ files: [fileName], directory: expect.any(String) }));
+    expect(runner.state.phase).not.toBe("FAILED");
+    expect(taskLogs.listTaskFiles(runner.state.id)).toEqual([]);
+    const checkpoint = tasks.get(runner.state.id)!.output_json!;
+    expect(JSON.parse(checkpoint)).toMatchObject({
+      logFiles: [fileName],
+      logAnalysisResult: { summary: "Delegated evidence", evidence: [{ fileName, line: 1 }] },
+      evidence: { refs: [`log:${fileName}`] },
     });
-    const runner = await reachManualLogAnalysis(taskRegistry, ticketKey);
-
-    await runner.decide(runner.pending!.approvalId, "approve", { mode: "analyze" });
-    await waitFor(() => taskLogs.queryEvidence(runner.state.id).total === 2);
-
-    const mainFrame = taskLogs
-      .queryEvidence(runner.state.id)
-      .rows.find((row) => row.type === "stack" && row.excerpt === "Main.kt:42");
-    expect(mainFrame).toMatchObject({ sourceFile: "b.log", line: 1 });
+    expect(checkpoint).not.toContain("PRIVATE-SENTINEL");
   });
-
-  it("N5 自动与手动日志路径共用 aggregate 预算，并仅持久化有界片段", async () => {
-    const automatic = await analyzeBudgetedLogs("automatic");
-    const manual = await analyzeBudgetedLogs("manual");
-
-    for (const result of [automatic, manual]) {
-      expect(result.file).toMatchObject({ lineCount: expect.any(Number) });
-      expect(result.file.sourceFile).toMatch(/\.log$/);
-      expect(result.file.lineCount).toBeLessThanOrEqual(20_000);
-      expect(result.first.lines.map((line) => line.text).join("\n")).toContain("HEAD-");
-      expect(result.last.lines.map((line) => line.text).join("\n")).toContain("TAIL-");
-      expect(result.evidence.rows).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "exception", exceptionType: "NullPointerException" }),
-        ]),
-      );
-      expect(result.runner.output.evidence).toMatchObject({
-        summary: expect.stringContaining("软限"),
-      });
-    }
-    expect(automatic.file.lineCount).toBe(manual.file.lineCount);
-  }, 30_000);
   it("开始→自动节点→G1 等待方案审批", async () => {
     const searchRanked = vi.spyOn(cases, "searchRanked");
     const runner = await registry.create("MX-1");

@@ -23,9 +23,57 @@ Agent 使用同一脚本 `scripts/jira_log_downloader.py`，不传位置参数�
 - 获取真实工单标题、描述、附件清单，只下载与 Jira 同源的 HTTPS 日志/视频附件；
   启用 TLS 证书校验，拒绝重定向，按流式单文件、累计字节和时间预算执行。
 - 原始附件不覆盖、不解压、不跟随链接；哈希及解包由宿主登记，未完成文件不列入 `files`。
-- 正文外链、图片或不支持的附件进入 `unavailable`。原 CLI 支持 T盘不代表 JSON 模式
-  已获取这些外链；空附件仍返回真实工单信息，但不能据此宣称已完成日志分析。
+- 未提供 `attachments` 时，正文外链、图片或不支持的附件进入 `unavailable`；显式批准
+  模式仅对批准清单报告未完成项。原 CLI 支持 T盘不代表 JSON 模式已获取这些外链；
+  空附件仍返回真实工单信息，但不能据此宣称已完成日志分析。
 - 不再配置无效的 `legacyCli` 开关；无位置参数时的 JSON 模式才是宿主真实适配器。
+
+### GUI 宿主批准清单（可选）
+
+GUI 宿主只调用上述 canonical Python JSON 入口；不得调用位置参数 CLI、其他下载器或
+T盘 fallback。宿主可在请求中增加精确批准清单：
+
+```json
+"attachments": [
+  {"attachmentId": "12345", "filename": "main.log", "sizeBytes": 4096}
+]
+```
+
+- 提供时必须是 **1..100** 项的数组；每项仅包含上述三个字段。
+  `attachmentId` 必须是唯一字符串，匹配 `[A-Za-z0-9_-]{1,128}`。
+  `filename` 必须是非空、安全的单文件名（NFC、不含路径分隔符、控制字符、Windows
+  非法字符或尾部点/空格，UTF-8 最多 160 字节）；不静默清洗批准名称。
+  `sizeBytes` 必须是 0..`2^53-1` 的整数（不接受布尔值）；批准总字节数也不得超过该上限。
+- 在任何附件数据请求或输出写入前，一次核对**所有**请求 ID 的远端清单：每个 ID 必须
+  恰好匹配一项，且原始 filename、整数 size 与批准值完全一致。缺失、重复或变化时
+  fail closed，保持 stdout 为空并返回既有通用失败信息；不会先下载匹配的其他项。
+- 只处理批准 ID，按批准顺序下载；远端新增的未批准附件不会被下载。批准不绕过原有
+  格式、HTTPS 同源、字节/时间预算和文件安全检查；不支持的格式仍进入 `unavailable`。
+- 显式 `attachments` 的完成状态仅针对批准清单；无关正文 URL 不加入 `unavailable`，
+  不影响 `completed`，也不被请求。未选择的链接仍由 GUI 既有来源清单展示；返回的
+  ticket.description 保留原文，不据此声称已下载链接内容。
+- 不提供 `attachments` 时保留原有附件处理行为；空数组或 null 不是“下载全部”。
+  不支持外链、T盘、解包或自动重放；失败保留已完成文件及有界 partial 证据，不重试。
+
+### 可选进度（stderr，不改变 stdout）
+
+`download_jira(..., on_progress=callback)` 可接收只含计数的事件字典。
+仅当宿主环境变量 **`JIRA_AGENT_PROGRESS=1`** 时，`skill_main` 才向 stderr 逐行输出并
+flush，格式为 `jira-agent.progress ` 前缀加单 JSON：
+
+```text
+jira-agent.progress {"stage":"downloading","filesCompleted":1,"totalFiles":2,"bytesDownloaded":4096,"totalBytes":8192}
+```
+
+- `stage` 仅为 `inventory`、`downloading`、`completed` 或 `incomplete`。
+  inventory 初始计数为零，核对清单后公布总数；filesCompleted 只计已核验并发布的文件，
+  bytesDownloaded 为本次已接收且计入预算的累计字节，包含未完成 partial，不是磁盘扫描值。
+  totalFiles/totalBytes 只针对本次处理清单；旧请求总字节数上限为安全整数。
+- 每个文件开始/结束时报告，流内计数最多每 250 ms 报告一次；stderr 最多 4096 条进度行，
+  其中保留一条终态。存在 unavailable 或致命错误时为 incomplete，不宣称完整成功。
+- 事件不包含 URL、凭据、文件名、路径或原始正文；错误仍为既有通用 stderr 信息。
+  未启用时无进度输出；stdout 成功时始终只有一个 `{ticket,files,unavailable}` JSON，
+  致命失败时 stdout 为空。进度不改变保留 partial、不覆盖、不重放的下载语义。
 
 ## 独立 CLI 功能
 

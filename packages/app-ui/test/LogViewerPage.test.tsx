@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { IpcBridge } from "../src/bridge";
+import type { BridgeInvokeResult, IpcBridge } from "../src/bridge";
 import { buildLogDisplayRows, LogViewerPage, type LogEntry } from "../src/pages/LogViewerPage";
 
 const baseEntry: LogEntry = {
@@ -21,6 +21,7 @@ function createBridge(queryEntries: LogEntry[] = [baseEntry]): {
 } {
   const handlers = new Map<string, Set<(payload: unknown) => void>>();
   const invoke = vi.fn(async (channel: string) => {
+    if (channel === "protocol.version") return { ok: true, data: { eventMode: "push" } };
     if (channel === "logs.query") {
       return {
         ok: true,
@@ -53,6 +54,95 @@ function createBridge(queryEntries: LogEntry[] = [baseEntry]): {
 }
 
 describe("LogViewerPage", () => {
+  it.each([
+    { ok: false, error: { code: "E_PERMISSION", message: "capability negotiation denied" } },
+    { ok: true, data: { eventMode: "unknown" } },
+  ])("能力协商失败或模式无效时不尝试订阅: %j", async (protocol) => {
+    const { bridge, invoke } = createBridge();
+    const on = vi.fn(bridge.on);
+    const originalInvoke = bridge.invoke;
+    bridge.invoke = async (channel, payload) => channel === "protocol.version" ? protocol : originalInvoke(channel, payload);
+    bridge.on = on;
+    render(<LogViewerPage bridge={bridge} onOpenTask={vi.fn()} />);
+    await act(async () => {});
+    expect(invoke).not.toHaveBeenCalledWith("logs.stream.subscribe", expect.anything());
+    expect(on).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toContain(protocol.ok ? "日志刷新模式不可用" : "capability negotiation denied");
+  });
+
+  it("共享宿主使用有界串行查询而不订阅实时流，卸载后停止刷新", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolvePoll: (result: BridgeInvokeResult) => void = () => undefined;
+      const response = (message: string): BridgeInvokeResult => ({
+        ok: true,
+        data: { entries: [{ ...baseEntry, message }], truncated: false, scannedFiles: 1, scannedBytes: 64, invalidLines: 0 },
+      });
+      let queryCount = 0;
+      const invoke = vi.fn(async (channel: string): Promise<BridgeInvokeResult> => {
+        if (channel === "protocol.version") return { ok: true, data: { eventMode: "snapshot" } };
+        if (channel === "logs.query") {
+          queryCount += 1;
+          if (queryCount === 2) return new Promise((resolve) => { resolvePoll = resolve; });
+          return response("initial snapshot");
+        }
+        return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: `共享宿主未公开此 GUI 操作: ${channel}` } };
+      });
+      const { unmount } = render(<LogViewerPage bridge={{ invoke, on: vi.fn(() => () => undefined) }} onOpenTask={vi.fn()} />);
+      await act(async () => {});
+      expect(screen.getByText("initial snapshot")).toBeTruthy();
+      expect(invoke).not.toHaveBeenCalledWith("logs.stream.subscribe", expect.anything());
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(queryCount).toBe(2);
+      expect(invoke).toHaveBeenLastCalledWith("logs.query", { filters: {}, limit: 500 });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect(queryCount).toBe(2);
+      // Keep current content while a background query is pending, then replace the snapshot.
+      expect(screen.getByText("initial snapshot")).toBeTruthy();
+      await act(async () => { resolvePoll(response("updated snapshot")); });
+      expect(screen.queryByText("initial snapshot")).toBeNull();
+      expect(screen.getByText("updated snapshot")).toBeTruthy();
+      unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect(queryCount).toBe(2);
+      expect(invoke).not.toHaveBeenCalledWith("logs.stream.unsubscribe", expect.anything());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("共享宿主刷新沿用当前过滤条件并忽略切换过滤器前的查询结果", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveOld: (result: BridgeInvokeResult) => void = () => undefined;
+      let queryCount = 0;
+      const invoke = vi.fn(async (channel: string, payload: unknown): Promise<BridgeInvokeResult> => {
+        if (channel === "protocol.version") return { ok: true, data: { eventMode: "snapshot" } };
+        if (channel === "logs.query") {
+          queryCount += 1;
+          if (queryCount === 2) return new Promise((resolve) => { resolveOld = resolve; });
+          const text = (payload as { filters: { text?: string } }).filters.text;
+          return { ok: true, data: { entries: [{ ...baseEntry, message: text ?? "initial" }] } };
+        }
+        return { ok: false, error: { code: "E_CHANNEL_UNKNOWN", message: channel } };
+      });
+      const { unmount } = render(<LogViewerPage bridge={{ invoke, on: () => () => undefined }} onOpenTask={vi.fn()} />);
+      await act(async () => {});
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      fireEvent.change(screen.getByLabelText("文本"), { target: { value: "current filter" } });
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await act(async () => {});
+      await act(async () => { resolveOld({ ok: true, data: { entries: [{ ...baseEntry, message: "stale snapshot" }] } }); });
+      expect(screen.queryByText("stale snapshot")).toBeNull();
+      expect(screen.getByText("current filter")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(invoke).toHaveBeenLastCalledWith("logs.query", { filters: { text: "current filter" }, limit: 500 });
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("提交级别、logger、trace、task、文本和类型过滤", async () => {
     const { bridge, invoke } = createBridge();
     render(<LogViewerPage bridge={bridge} onOpenTask={vi.fn()} />);

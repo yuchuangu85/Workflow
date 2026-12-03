@@ -75,6 +75,11 @@ const CHANNELS = new Set([
   "task.resume",
   "task.retry",
   "task.approve",
+  "task.repairPlan",
+  "task.repairApply",
+  "task.deliveryPreview",
+  "task.deliveryExecute",
+  "task.deliveryReconcile",
   "task.overrideRoute",
   "task.queueCounts",
   "filter.save",
@@ -138,6 +143,20 @@ const CHANNELS = new Set([
   "applicationSkill.checkPython",
   "applicationSkill.prepareEnvironment",
   "applicationSkill.testTool",
+  "ticketChat.models",
+  "ticketChat.list",
+  "ticketChat.create",
+  "ticketChat.get",
+  "ticketChat.start",
+  "ticketChat.stop",
+  "ticketChat.rename",
+  "ticketChat.remove",
+  "aiSettings.get",
+  "aiSettings.detect",
+  "aiSettings.save",
+  "aiSettings.select",
+  "aiSettings.test",
+  "aiSettings.remove",
   "local-agent.discover",
   "local-agent.preview-import",
   "local-agent.import",
@@ -158,6 +177,7 @@ const CHANNELS = new Set([
   "report.getConfig",
   "report.saveConfig",
   "report.selectDirectory",
+  "report.preview",
   "report.export",
   "archive.list",
   "archive.get",
@@ -299,12 +319,12 @@ const bridge = {
     assertPayload(payload, MAX_IPC_PAYLOAD_BYTES, "IPC 请求载荷");
     const id = requestId();
     const record = payload as Record<string, unknown>;
-    const taskId = typeof record.taskId === "string" && record.taskId.length <= 256
-      ? record.taskId
-      : undefined;
-    const traceId = typeof record.traceId === "string" && record.traceId.length <= 256
-      ? record.traceId
-      : `ipc-${id}`;
+    const taskId =
+      typeof record.taskId === "string" && record.taskId.length <= 256 ? record.taskId : undefined;
+    const traceId =
+      typeof record.traceId === "string" && record.traceId.length <= 256
+        ? record.traceId
+        : `ipc-${id}`;
     return ipcRenderer.invoke(channel, {
       kind: "req",
       requestId: id,

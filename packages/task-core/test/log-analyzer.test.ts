@@ -53,6 +53,16 @@ describe("Log Analyzer（S13）", () => {
     expect(evidence.summary).toContain("FATAL");
   });
 
+  it.each(["device.txt", "device.log.gz"])("rejects a TSD-encrypted %s before parsing it", async (name) => {
+    const dir = temporaryDirectory();
+    fs.writeFileSync(path.join(dir, name), "%TSD-Header-###%\0FATAL EXCEPTION");
+
+    await expect(analyzeLogs(dir, {})).rejects.toMatchObject({
+      code: "E_VALIDATION",
+      message: expect.stringContaining(`日志文件受 TSD 加密保护：${name}`),
+    });
+  });
+
   it("拒绝指向外部目录的日志根符号链接", async () => {
     const parent = temporaryDirectory();
     const external = path.join(parent, "external");

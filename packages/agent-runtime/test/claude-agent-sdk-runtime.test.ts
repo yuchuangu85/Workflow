@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -56,6 +56,72 @@ function input(overrides: Record<string, unknown> = {}) {
 }
 
 describe("ClaudeAgentSdkRuntime", () => {
+  it("only grants native reads for unchanged approved logs and disables transcript persistence", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "claude-log-grant-")));
+    const file = join(root, "approved.log");
+    const other = join(root, "unapproved.log");
+    writeFileSync(file, "approved");
+    writeFileSync(other, "unapproved");
+    try {
+      const runtime = new ClaudeAgentSdkRuntime({ auth, configDirectory: root, clientFactory: async ({ options }) => {
+        const signal = new AbortController().signal;
+        expect(options.tools).toEqual(["Read"]);
+        expect(options.persistSession).toBe(false);
+        expect(options.settingSources).toEqual([]);
+        await expect(options.canUseTool("Read", { file_path: file }, { signal })).resolves.toMatchObject({ behavior: "allow" });
+        await expect(options.canUseTool("Read", { file_path: other }, { signal })).resolves.toMatchObject({ behavior: "deny" });
+        await expect(options.canUseTool("Bash", {}, { signal })).resolves.toMatchObject({ behavior: "deny" });
+        writeFileSync(file, "changed after approval");
+        await expect(options.canUseTool("Read", { file_path: file }, { signal })).resolves.toMatchObject({ behavior: "deny" });
+        return queryFrom([resultMessage()]);
+      } });
+      await expect(runtime.execute(input({ approvedLogFiles: [file], sandboxMode: "read-only" }))).resolves.toMatchObject({ status: "completed", readLogFiles: [] });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { content: "     1\tFATAL EXCEPTION", isError: false, readable: true },
+    { content: [{ type: "text", text: "     1\t%TSD-Header-###%" }], isError: false, readable: false },
+    { content: "opaque\0bytes", isError: false, readable: false },
+    { content: "Permission denied", isError: true, readable: false },
+  ])("only attests native Read results with readable content ($readable)", async ({ content, isError, readable }) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "claude-log-result-")));
+    const file = join(root, "approved.log");
+    writeFileSync(file, "log fixture");
+    try {
+      const runtime = new ClaudeAgentSdkRuntime({ auth, configDirectory: root, clientFactory: async () => queryFrom([
+        { type: "assistant", message: { content: [{ type: "tool_use", id: "read-1", name: "Read", input: { file_path: file } }] } },
+        { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-1", is_error: isError, content }] } },
+        resultMessage(),
+      ]) });
+      await expect(runtime.execute(input({ approvedLogFiles: [file], sandboxMode: "read-only" })))
+        .resolves.toMatchObject({ status: "completed", readLogFiles: readable ? [file] : [] });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("hands only an attested native Read page to the private evidence consumer", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "claude-managed-page-")));
+    const file = join(root, "approved.log");
+    writeFileSync(file, "fixture");
+    const onLogReadPage = vi.fn();
+    const onEvent = vi.fn();
+    const content = "PRIVATE-NATIVE-LOG";
+    try {
+      const runtime = new ClaudeAgentSdkRuntime({ auth, configDirectory: root, clientFactory: async ({ options }) => {
+        expect(options.persistSession).toBe(false);
+        return queryFrom([
+          { type: "assistant", message: { content: [{ type: "tool_use", id: "read-1", name: "Read", input: { file_path: file } }] } },
+          { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read-1", content }] },
+            tool_use_result: { type: "text", file: { filePath: file, content, startLine: 1, numLines: 1, totalLines: 1 } } },
+          resultMessage(),
+        ]);
+      } });
+      await runtime.execute(input({ approvedLogFiles: [file], sandboxMode: "read-only", privateSession: true, onLogReadPage, onEvent }));
+      expect(onLogReadPage).toHaveBeenCalledExactlyOnceWith({ file, startLine: 1, lines: [content] });
+      expect(JSON.stringify(onEvent.mock.calls)).not.toContain(content);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("starts a project-settings-only read-only session and maps result/session/usage events", async () => {
     const events: AgentRuntimeEvent[] = [];
     const clientFactory = vi.fn(({ options }) => {

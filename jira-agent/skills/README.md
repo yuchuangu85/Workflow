@@ -15,6 +15,8 @@
 9. [jira-comment](jira-comment/SKILL.md) 规定提交代码、保存 bugfix 记录后的独立评论阶段；宿主随后由 `jira-bugfix/scripts/comment_adapter.py` 执行，使用环境凭据、TLS、超时和真实 comment ID/正文 readback。旧 `jira-bugfix/scripts/bugfix_actions.py` CLI 继续独立提供 `add-comment`。
 10. 用户明确要求走单时才用 [jira-ready-to-release](jira-ready-to-release/SKILL.md) 的 `scripts/transition_adapter.py`。包内 `jira-ready-to-release/scripts/jira_actions.py` 和 `scripts/presets.json` 保留；适配器复用预设和本地提测单回写，不调用 `submit-resolve`。
 
+Workflow 任务中心的只读 ANR 节点使用 [`workflow-llm-anr`](workflow-llm-anr/README.md) 的固定版本本地 JSON 适配器。这不改变上述独立 CLI 的 `skills.anr.command` 契约。
+
 ## 人工确认
 
 `run` 只分析不改源码；用户确认原因后 `repair <run> --confirm` 修改并验证，不提交；用户确认修改后 `commit <run> --confirm` 才按提交、记录、评论顺序执行，其中评论遵循 [jira-comment](jira-comment/SKILL.md)。任何一步都不 push，也不自动走单。

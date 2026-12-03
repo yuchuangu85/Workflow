@@ -8,20 +8,35 @@ import {
 } from "@jira/core-config";
 import type { AppConfig, LlmConfig, Vault } from "@jira/core-config";
 import { createLlmToolLoopProvider } from "@jira/agent-runtime";
-import { LlmClient, type LlmAuditEvent, type LlmToolDefinition, type LlmUsageEvent } from "@jira/llm-client";
-import { CompositeToolExecutor, ToolboxRegistry, TOOLBOX_DEFINITIONS, type ToolboxAuditSink, type ToolboxPorts, type ToolboxResultStore, type ToolboxToolName } from "@jira/toolbox";
+import {
+  LlmClient,
+  type LlmAuditEvent,
+  type LlmToolDefinition,
+  type LlmUsageEvent,
+} from "@jira/llm-client";
+import {
+  CompositeToolExecutor,
+  ToolboxRegistry,
+  TOOLBOX_DEFINITIONS,
+  type ToolboxAuditSink,
+  type ToolboxPorts,
+  type ToolboxResultStore,
+  type ToolboxToolName,
+} from "@jira/toolbox";
 import {
   AgentSkillBlockedError,
   type AgentSkillRepairAction,
   type AgentToolLoopOptions,
   type AgentToolLoopScope,
 } from "./agent-service";
+import { ApplicationSkillRuntimeError } from "./application-skill-runtime";
 import {
-  ApplicationSkillRuntimeError,
-} from "./application-skill-runtime";
-import { createApplicationSkillServices, type ApplicationSkillServices } from "./application-skill-services";
+  createApplicationSkillServices,
+  type ApplicationSkillServices,
+} from "./application-skill-services";
 import { AppMainWorkflowGatewayRuntime } from "./workflow-gateway-runtime";
 import { readAppConfig } from "./app-config-store";
+import { isAiSettingsProfileId } from "./ai-settings";
 import {
   ApplicationSkillScopedToolExecutor,
   APPLICATION_SKILL_TOOL_DEFINITIONS,
@@ -32,6 +47,8 @@ import {
 function configuredLlm(config: AppConfig, configFile: string): LlmConfig | undefined {
   const llm = config.llm;
   if (!llm?.default?.trim() || !Array.isArray(llm.providers)) return undefined;
+  // The settings-selected profile is constructed as an isolated one-provider client.
+  if (isAiSettingsProfileId(llm.default)) return llm;
   const profileStore = new ProviderProfileStore(
     path.join(path.dirname(configFile), "provider-profiles.json"),
   );
@@ -39,7 +56,11 @@ function configuredLlm(config: AppConfig, configFile: string): LlmConfig | undef
   const importedProviders = profileStore
     .list()
     .filter(
-      (profile) => !nativeIds.has(profile.id) && profile.enabled && profile.runtime === "none",
+      (profile) =>
+        !nativeIds.has(profile.id) &&
+        !isAiSettingsProfileId(profile.id) &&
+        profile.enabled &&
+        profile.runtime === "none",
     )
     .flatMap((profile) => {
       try {
@@ -137,6 +158,7 @@ export function createConfiguredAgentToolLoop(
     const client = new LlmClient({
       providers: llm.providers,
       defaultProviderId: llm.default,
+      portableToolNames: isAiSettingsProfileId(llm.default),
       allowExternalApi: llm.allowExternalApi ?? false,
       allowedExternalOrigins: llm.allowedExternalOrigins,
       pricingUsdPerMillionTokens: llm.pricingUsdPerMillionTokens,
@@ -146,8 +168,8 @@ export function createConfiguredAgentToolLoop(
       onAudit: nativeTools.onLlmAudit,
       onUsage: nativeTools.onLlmUsage,
     });
-    const { activation, runtime, runner } = nativeTools.applicationSkills ??
-      createApplicationSkillServices(configFile, snapshotsRoot);
+    const { activation, runtime, runner } =
+      nativeTools.applicationSkills ?? createApplicationSkillServices(configFile, snapshotsRoot);
     const workflowGatewayRuntime = new AppMainWorkflowGatewayRuntime({
       toolbox: nativeTools.toolbox?.ports,
       skills: activation,
@@ -170,7 +192,10 @@ export function createConfiguredAgentToolLoop(
           allowedSkillIds: scope.allowedSkillIds,
           capabilityAuthority: scope.capabilityAuthority,
           advertisedSkills: scope.candidates,
-          restoredActivations: [...recoveredActivations(scope), ...(scope.restoredActivations ?? [])],
+          restoredActivations: [
+            ...recoveredActivations(scope),
+            ...(scope.restoredActivations ?? []),
+          ],
           jiraLogDownloader: nativeTools.jiraLogDownloader,
         });
         if (!nativeTools.toolbox) return applicationSkills;
@@ -185,7 +210,9 @@ export function createConfiguredAgentToolLoop(
             resultStore: nativeTools.toolbox.resultStore,
             ...(nativeTools.maxToolResultTokens?.() === undefined
               ? {}
-              : { maxResultBytes: Math.max(1, Math.floor(nativeTools.maxToolResultTokens()! * 4)) }),
+              : {
+                  maxResultBytes: Math.max(1, Math.floor(nativeTools.maxToolResultTokens()! * 4)),
+                }),
           }),
           applicationSkills,
         );

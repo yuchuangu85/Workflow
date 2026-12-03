@@ -34,6 +34,15 @@ describe("config schema 校验（S1）", () => {
   it("合法配置通过", () => {
     expect(validateConfig(valid)).toEqual([]);
   });
+  it("accepts a Responses provider with either the official default or a custom base URL", () => {
+    const { baseUrl, ...api } = valid.llm.providers[0];
+    const config = (provider: unknown) => ({ ...valid, llm: { ...valid.llm, providers: [provider] } });
+    const responses = { ...api, protocol: "openai-responses" };
+    expect(validateConfig(config(responses))).toEqual([]);
+    expect(validateConfig(config({ ...responses, baseUrl }))).toEqual([]);
+    expect(validateConfig(config({ ...responses, apiKey: "plaintext" }))).not.toEqual([]);
+    expect(validateConfig(config(api))).not.toEqual([]);
+  });
   it("未知字段严格拒绝并定位", () => {
     const issues = validateConfig({ ...valid, jira: { ...valid.jira, typoField: 1 } });
     expect(issues.length).toBeGreaterThan(0);

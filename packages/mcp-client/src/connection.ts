@@ -1,6 +1,6 @@
 // One connection generation owns its pending requests; reconnect never replays a tool call.
 import { EventEmitter } from "events";
-import { createLogger, redactText, withSpan } from "@jira/shared-telemetry";
+import { createLogger, redactObject, redactText, withSpan } from "@jira/shared-telemetry";
 import { TypedError } from "@jira/shared-ipc";
 import { HttpTransport } from "./transport/http";
 import { SseTransport } from "./transport/sse";
@@ -46,6 +46,29 @@ interface RequestOptions {
 }
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function toolErrorMessage(result: Record<string, unknown>): string {
+  const content = Array.isArray(result.content) ? result.content : [];
+  const details = content
+    .filter((item) => object(item) && item.type === "text" && typeof item.text === "string")
+    .map((item) => {
+      const text = (item as { text: string }).text;
+      try {
+        return JSON.stringify(redactObject(JSON.parse(text) as unknown));
+      } catch {
+        return text;
+      }
+    })
+    .join("; ");
+  const safe = redactText(details)
+    .replace(/\b(?:Bearer|Basic)\s+[^\s;,"']+/gi, "[REDACTED]")
+    .replace(/https?:\/\/[^\s<>"']+/gi, "[URL]")
+    .replace(/((?:authorization|api[_-]?key|token|password|secret|cookie)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;,]+)/gi, "$1[REDACTED]")
+    .replace(/\p{Cc}/gu, " ")
+    .trim()
+    .slice(0, 1000);
+  return `MCP 工具返回错误（不自动重放）${safe ? `: ${safe}` : ""}`;
 }
 
 export function createTransport(config: McpServerConfig): Transport {
@@ -107,7 +130,7 @@ export class McpConnection extends EventEmitter {
     if (this.state !== "READY") throw new TypedError("E_SERVER", "MCP 连接尚未就绪");
     const result = await this.request("tools/call", { name, arguments: args ?? {} }, options);
     if (!object(result)) throw new TypedError("E_SERVER", "MCP 工具回执格式无效");
-    if (result.isError) throw new TypedError("E_SERVER", "MCP 工具返回错误（不自动重放）");
+    if (result.isError) throw new TypedError("E_SERVER", toolErrorMessage(result));
     if (Array.isArray(result.content))
       return result.content
         .map((item: unknown) => (object(item) && typeof item.text === "string" ? item.text : ""))

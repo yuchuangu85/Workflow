@@ -1,8 +1,12 @@
-// 协议适配：OpenAI 兼容 / Anthropic Messages（HTTP，与官方 SDK 语义等价）。
+// 协议适配：OpenAI Chat Completions / Responses / Anthropic Messages。
+import { createHash } from "node:crypto";
+import { assertLoopbackBearerEndpoint, assertResolvedBearerToken } from "./anthropic-bearer";
 import { LlmTransportError, throwIfAborted } from "./errors";
+import { responseChunks, sseEvents } from "./stream";
 import type {
   ChatMessage,
   ChatUsage,
+  LlmProvider,
   LlmToolCall,
   LlmToolDefinition,
   LlmToolResult,
@@ -16,12 +20,15 @@ function responseModel(value: unknown): string | null {
   return value;
 }
 
+type HttpProvider = Pick<LlmProvider, "baseUrl" | "apiKey" | "credentialScheme" | "model" | "timeoutMs">;
+
 export interface ProviderCallInput {
-  provider: { baseUrl?: string; apiKey?: string; model?: string; timeoutMs?: number };
+  provider: HttpProvider;
   messages: ChatMessage[];
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  onDelta?: (delta: string) => void;
 }
 
 export interface ProviderCallOutput {
@@ -31,7 +38,7 @@ export interface ProviderCallOutput {
 }
 
 export interface ProviderToolCallInput {
-  provider: { baseUrl?: string; apiKey?: string; model?: string; timeoutMs?: number };
+  provider: HttpProvider;
   messages: readonly ToolChatMessage[];
   tools: readonly LlmToolDefinition[];
   temperature?: number;
@@ -246,13 +253,14 @@ function anthropicMessages(messages: readonly ToolChatMessage[]): Array<Record<s
   return out;
 }
 
-async function postJson(
+async function postHttp<T>(
   url: string,
   headers: Record<string, string>,
   body: unknown,
   timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<unknown> {
+  signal: AbortSignal | undefined,
+  read: (response: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   throwIfAborted(signal);
   const controller = new AbortController();
   let timedOut = false;
@@ -273,8 +281,9 @@ async function postJson(
       signal: controller.signal,
       redirect: "manual",
     });
+    throwIfAborted(controller.signal);
     if (!resp.ok) {
-      await resp.body?.cancel();
+      void resp.body?.cancel().catch(() => {});
       // Never include remote error text: servers may echo secrets or the full prompt.
       const retry = resp.status === 429 || resp.status >= 500;
       const retryAfter = resp.headers.get("retry-after");
@@ -291,25 +300,9 @@ async function postJson(
           : {}),
       });
     }
-    const reader = resp.body?.getReader();
-    if (!reader) throw new LlmTransportError("E_VALIDATION", "LLM response has no body");
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      size += next.value.length;
-      if (size > 8 * 1024 * 1024) {
-        await reader.cancel();
-        throw new LlmTransportError("E_VALIDATION", "LLM response exceeds size limit");
-      }
-      chunks.push(next.value);
-    }
-    try {
-      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-    } catch {
-      throw new LlmTransportError("E_VALIDATION", "LLM response is not valid JSON");
-    }
+    const result = await read(resp, controller.signal);
+    throwIfAborted(controller.signal);
+    return result;
   } catch (error) {
     throwIfAborted(signal);
     if (timedOut)
@@ -322,21 +315,215 @@ async function postJson(
   }
 }
 
+async function readJson(
+  response: Response,
+  signal: AbortSignal,
+  strictUtf8 = false,
+): Promise<unknown> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of responseChunks(response, signal)) chunks.push(chunk);
+  try {
+    const bytes = Buffer.concat(chunks);
+    const text = strictUtf8
+      ? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      : bytes.toString("utf8");
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new LlmTransportError("E_VALIDATION", "LLM response is not valid JSON");
+  }
+}
+
+function postJson(
+  url: string,
+  headers: Record<string, string>,
+  body: unknown,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return postHttp(url, headers, body, timeoutMs, signal, readJson);
+}
+
+type ChatProtocol = "chat-completions" | "responses" | "anthropic";
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function isStreamError(type: string): boolean {
+  return type === "error" || type === "response.failed" || type === "response.incomplete";
+}
+
+function streamFailure(): LlmTransportError {
+  return new LlmTransportError("E_SERVER", "LLM provider returned a stream error");
+}
+
+function emitDelta(onDelta: (delta: string) => void, delta: string, signal: AbortSignal): void {
+  throwIfAborted(signal);
+  try {
+    onDelta(delta);
+  } catch {
+    throw new LlmTransportError("E_VALIDATION", "LLM stream callback failed");
+  }
+  throwIfAborted(signal);
+}
+
+async function readChatStream(
+  response: Response,
+  protocol: ChatProtocol,
+  onDelta: (delta: string) => void,
+  parseJson: (raw: unknown) => ProviderCallOutput,
+  signal: AbortSignal,
+): Promise<ProviderCallOutput> {
+  const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (mediaType === "application/json" || mediaType?.endsWith("+json")) {
+    const raw = await readJson(response, signal, true);
+    const envelope = record(raw);
+    if (
+      envelope?.error != null ||
+      envelope?.type === "error" ||
+      mediaType === "application/problem+json"
+    )
+      throw streamFailure();
+    let result: ProviderCallOutput;
+    try {
+      result = parseJson(raw);
+    } catch {
+      throw new LlmTransportError("E_VALIDATION", "LLM stream JSON response invalid");
+    }
+    emitDelta(onDelta, result.content, signal);
+    return result;
+  }
+  if (mediaType !== "text/event-stream") {
+    void response.body?.cancel().catch(() => {});
+    throw new LlmTransportError("E_VALIDATION", "LLM stream response content type invalid");
+  }
+
+  const text: string[] = [];
+  let model: string | null = null;
+  let usage = usageFrom(undefined, "input_tokens", "output_tokens");
+  let inputTokens: unknown;
+  let outputTokens: unknown;
+  let stopped = false;
+  for await (const { event, data } of sseEvents(response, signal)) {
+    throwIfAborted(signal);
+    if (isStreamError(event)) throw streamFailure();
+    if (protocol === "chat-completions" && data.trim() === "[DONE]") {
+      stopped = true;
+      break;
+    }
+    let payload: Record<string, unknown> | undefined;
+    try {
+      payload = record(JSON.parse(data));
+    } catch {
+      // Fall through to the transport-owned error below.
+    }
+    if (!payload)
+      throw new LlmTransportError("E_VALIDATION", "LLM stream data is not a JSON object");
+    if (payload.error != null || (typeof payload.type === "string" && isStreamError(payload.type)))
+      throw streamFailure();
+    if (event && event !== "message" && typeof payload.type === "string" && event !== payload.type)
+      throw new LlmTransportError("E_VALIDATION", "LLM stream event type mismatch");
+    const type = payload.type ?? event;
+    let delta: unknown;
+    if (protocol === "chat-completions") {
+      if (payload.model != null) model = responseModel(payload.model);
+      if (payload.usage != null)
+        usage = usageFrom(payload.usage, "prompt_tokens", "completion_tokens");
+      const choices = Array.isArray(payload.choices) ? payload.choices : [];
+      const choice = choices.find((raw, i) => (record(raw)?.index ?? i) === 0);
+      delta = record(record(choice)?.delta)?.content;
+    } else if (protocol === "responses") {
+      if (type === "response.output_text.delta") delta = payload.delta;
+      if (type === "response.completed") {
+        const completed = record(payload.response);
+        if (
+          completed?.error != null ||
+          (completed?.status != null && completed.status !== "completed")
+        )
+          throw streamFailure();
+        model = responseModel(completed?.model);
+        usage = usageFrom(completed?.usage, "input_tokens", "output_tokens");
+        stopped = true;
+        break;
+      }
+    } else {
+      if (type === "message_start") {
+        const message = record(payload.message);
+        if (message?.error != null) throw streamFailure();
+        model = responseModel(message?.model);
+        const counts = record(message?.usage);
+        inputTokens = counts?.input_tokens;
+        outputTokens = counts?.output_tokens;
+      } else if (type === "message_delta") {
+        const counts = record(payload.usage);
+        inputTokens = counts?.input_tokens ?? inputTokens;
+        outputTokens = counts?.output_tokens ?? outputTokens;
+      } else if (type === "content_block_delta" && record(payload.delta)?.type === "text_delta") {
+        delta = record(payload.delta)?.text;
+      } else if (type === "message_stop") {
+        if (inputTokens !== undefined && outputTokens !== undefined)
+          usage = usageFrom({ inputTokens, outputTokens }, "inputTokens", "outputTokens");
+        stopped = true;
+        break;
+      }
+    }
+    if (typeof delta === "string" && delta) {
+      emitDelta(onDelta, delta, signal);
+      text.push(delta);
+    }
+  }
+  if (!stopped) throw new LlmTransportError("E_SERVER", "LLM stream ended before completion");
+  return { content: text.join(""), model, usage };
+}
+
+function postChatStream(
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  input: ProviderCallInput,
+  onDelta: (delta: string) => void,
+  protocol: ChatProtocol,
+  parseJson: (raw: unknown) => ProviderCallOutput,
+): Promise<ProviderCallOutput> {
+  return postHttp(
+    url,
+    { ...headers, accept: "text/event-stream, application/json" },
+    { ...body, stream: true },
+    input.provider.timeoutMs ?? 60000,
+    input.signal,
+    (response, signal) => readChatStream(response, protocol, onDelta, parseJson, signal),
+  );
+}
+
 export async function callOpenAiCompatible(input: ProviderCallInput): Promise<ProviderCallOutput> {
   const base = (input.provider.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "");
   const url = base.includes("/chat/completions") ? base : base + "/chat/completions";
-  const resp = (await postJson(
-    url,
-    { authorization: "Bearer " + (input.provider.apiKey ?? "") },
-    {
-      model: input.provider.model ?? "gpt-4o-mini",
-      messages: input.messages,
-      ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-      ...(input.maxTokens ? { max_tokens: input.maxTokens } : {}),
-    },
-    input.provider.timeoutMs ?? 60000,
-    input.signal,
-  )) as {
+  const headers = { authorization: "Bearer " + (input.provider.apiKey ?? "") };
+  const body = {
+    model: input.provider.model ?? "gpt-4o-mini",
+    messages: input.messages,
+    ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+    ...(input.maxTokens ? { max_tokens: input.maxTokens } : {}),
+  };
+  if (input.onDelta)
+    return postChatStream(
+      url,
+      headers,
+      body,
+      input,
+      input.onDelta,
+      "chat-completions",
+      parseOpenAiChat,
+    );
+  return parseOpenAiChat(
+    await postJson(url, headers, body, input.provider.timeoutMs ?? 60000, input.signal),
+  );
+}
+
+function parseOpenAiChat(raw: unknown): ProviderCallOutput {
+  const resp = raw as {
     choices?: Array<{ message?: { content?: string } }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number };
     model?: string;
@@ -395,27 +582,201 @@ export async function callOpenAiCompatibleToolTurn(
   };
 }
 
+// Host tools may use dotted names. Keep supported names intact and alias the rest on the wire only.
+export function portableToolAliases(tools: readonly LlmToolDefinition[]): Map<string, string> {
+  const names = new Set(tools.map((tool) => tool.name));
+  const aliases = new Map<string, string>();
+  for (const { name } of tools) {
+    if (aliases.has(name) || /^[A-Za-z0-9_-]{1,64}$/.test(name)) continue;
+    const prefix = name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+    const hash = createHash("sha256").update(name).digest("hex").slice(0, 16);
+    const candidate = `${prefix}_${hash}`;
+    let alias = candidate;
+    for (let i = 1; names.has(alias); i++) alias = `${candidate}_${i}`;
+    aliases.set(name, alias);
+    names.add(alias);
+  }
+  return aliases;
+}
+
+function openAiResponsesRequest(input: ProviderCallInput | ProviderToolCallInput) {
+  const url = new URL(input.provider.baseUrl ?? "https://api.openai.com/v1");
+  const basePath = url.pathname.replace(/\/+$/, "");
+  url.pathname = basePath.endsWith("/responses") ? basePath : basePath + "/responses";
+  const tools = "tools" in input ? input.tools : [];
+  const aliases = portableToolAliases(tools);
+  const hostNames = new Map([...aliases].map(([name, alias]) => [alias, name]));
+  const messages: Record<string, unknown>[] = [];
+  for (const message of input.messages) {
+    if (message.role === "tool") {
+      if (!message.toolResult) throw new Error("OpenAI Responses Tool Result 缺失");
+      messages.push({
+        type: "function_call_output",
+        call_id: message.toolResult.callId,
+        output: json(
+          toolResultPayload(message.toolResult),
+          "OpenAI Responses Tool Result 无法序列化",
+        ),
+      });
+      continue;
+    }
+    const toolCalls =
+      "toolCalls" in message && message.role === "assistant" ? message.toolCalls : undefined;
+    if (message.content || !toolCalls?.length)
+      messages.push({ role: message.role, content: message.content ?? "" });
+    for (const rawCall of toolCalls ?? []) {
+      const call = validToolCall(rawCall, "OpenAI Responses");
+      messages.push({
+        type: "function_call",
+        call_id: call.callId,
+        name: aliases.get(call.name) ?? call.name,
+        arguments: json(call.input, "OpenAI Responses Tool Call 参数无法序列化"),
+      });
+    }
+  }
+
+  const headers = { authorization: "Bearer " + (input.provider.apiKey ?? "") };
+  const body = {
+    model: input.provider.model ?? "gpt-4o-mini",
+    input: messages,
+    store: false,
+    ...(tools.length
+      ? {
+          tools: tools.map((tool) => ({
+            type: "function",
+            name: aliases.get(tool.name) ?? tool.name,
+            description: tool.description,
+            parameters: tool.inputSchema,
+            strict: false,
+          })),
+        }
+      : {}),
+    ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+    ...(input.maxTokens ? { max_output_tokens: input.maxTokens } : {}),
+  };
+  return { url: url.href, headers, body, hostNames };
+}
+
+async function requestOpenAiResponses(
+  input: ProviderCallInput | ProviderToolCallInput,
+): Promise<ProviderToolCallOutput> {
+  const { url, headers, body, hostNames } = openAiResponsesRequest(input);
+  const raw = await postJson(url, headers, body, input.provider.timeoutMs ?? 60000, input.signal);
+  return parseOpenAiResponses(raw, hostNames);
+}
+
+function parseOpenAiResponses(
+  raw: unknown,
+  hostNames: Map<string, string>,
+): ProviderToolCallOutput {
+  const response = object(raw, "OpenAI Responses 响应格式无效");
+  if (
+    (response.status !== undefined && response.status !== "completed") ||
+    response.error != null ||
+    !Array.isArray(response.output)
+  )
+    throw new Error("OpenAI Responses 未返回完整输出");
+
+  const text: string[] = [];
+  const calls: LlmToolCall[] = [];
+  for (const rawItem of response.output) {
+    const item = object(rawItem, "OpenAI Responses output item 格式无效");
+    if (item.type === "message") {
+      if (!Array.isArray(item.content))
+        throw new Error("OpenAI Responses message.content 格式无效");
+      for (const rawPart of item.content) {
+        const part = object(rawPart, "OpenAI Responses content part 格式无效");
+        if (part.type === "output_text")
+          text.push(stringField(part, "text", "OpenAI Responses 缺少 output_text.text"));
+      }
+    } else if (item.type === "function_call") {
+      if (item.status !== undefined && item.status !== "completed")
+        throw new Error("OpenAI Responses Tool Call 未完成");
+      const argumentsText = stringField(
+        item,
+        "arguments",
+        "OpenAI Responses Tool Call 缺少 arguments",
+      );
+      const call = validToolCall(
+        { callId: item.call_id, name: item.name, input: JSON.parse(argumentsText) as unknown },
+        "OpenAI Responses",
+      );
+      calls.push({ ...call, name: hostNames.get(call.name) ?? call.name });
+    }
+  }
+  if (!text.length && !calls.length) throw new Error("OpenAI Responses 缺少文本或 Tool Call");
+  return {
+    assistantText: text.join(""),
+    toolCalls: validateToolCalls(calls, "OpenAI Responses"),
+    finishReason: calls.length ? "tool_calls" : "stop",
+    model: responseModel(response.model),
+    usage: usageFrom(response.usage, "input_tokens", "output_tokens"),
+  };
+}
+
+export async function callOpenAiResponses(input: ProviderCallInput): Promise<ProviderCallOutput> {
+  if (!input.onDelta) return responsesChatOutput(await requestOpenAiResponses(input));
+  const { url, headers, body, hostNames } = openAiResponsesRequest(input);
+  return postChatStream(url, headers, body, input, input.onDelta, "responses", (raw) =>
+    responsesChatOutput(parseOpenAiResponses(raw, hostNames)),
+  );
+}
+
+function responsesChatOutput({
+  assistantText,
+  toolCalls,
+  model,
+  usage,
+}: ProviderToolCallOutput): ProviderCallOutput {
+  if (toolCalls.length) throw new Error("OpenAI Responses chat returned an unexpected Tool Call");
+  return { content: assistantText, model, usage };
+}
+
+export async function callOpenAiResponsesToolTurn(
+  input: ProviderToolCallInput,
+): Promise<ProviderToolCallOutput> {
+  return requestOpenAiResponses(input);
+}
+
+function anthropicHeaders(url: string, provider: HttpProvider): Record<string, string> {
+  const version = { "anthropic-version": "2023-06-01" };
+  if (provider.credentialScheme !== "bearer")
+    return { ...version, "x-api-key": provider.apiKey ?? "" };
+  // Also guard callers of the exported adapter and validate the actual request URL.
+  assertLoopbackBearerEndpoint(url);
+  assertResolvedBearerToken(provider.apiKey);
+  return { ...version, Authorization: `Bearer ${provider.apiKey}` };
+}
+
 export async function callAnthropic(input: ProviderCallInput): Promise<ProviderCallOutput> {
   const base = (input.provider.baseUrl ?? "https://api.anthropic.com").replace(/\/$/, "");
-  const url = base.includes("/v1/messages") ? base : base + "/v1/messages";
+  const url = base.endsWith("/v1/messages")
+    ? base
+    : base + (base.endsWith("/v1") ? "/messages" : "/v1/messages");
   const system = input.messages
     .filter((m) => m.role === "system")
     .map((m) => m.content)
     .join("\n");
   const others = input.messages.filter((m) => m.role !== "system");
-  const resp = (await postJson(
-    url,
-    { "x-api-key": input.provider.apiKey ?? "", "anthropic-version": "2023-06-01" },
-    {
-      model: input.provider.model ?? "claude-sonnet-4-5",
-      max_tokens: input.maxTokens ?? 4096,
-      ...(system ? { system } : {}),
-      ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-      messages: others.map((m) => ({ role: m.role, content: m.content })),
-    },
-    input.provider.timeoutMs ?? 60000,
-    input.signal,
-  )) as {
+  const headers = anthropicHeaders(url, input.provider);
+  const body = {
+    model: input.provider.model ?? "claude-sonnet-4-5",
+    max_tokens: input.maxTokens ?? 4096,
+    ...(system ? { system } : {}),
+    ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+    messages: others.map((m) => ({ role: m.role, content: m.content })),
+  };
+  if (input.onDelta)
+    return postChatStream(url, headers, body, input, input.onDelta, "anthropic", (raw) =>
+      parseAnthropicChat(raw, true),
+    );
+  return parseAnthropicChat(
+    await postJson(url, headers, body, input.provider.timeoutMs ?? 60000, input.signal),
+  );
+}
+
+function parseAnthropicChat(raw: unknown, strictText = false): ProviderCallOutput {
+  const resp = raw as {
     content?: Array<{ type: string; text?: string }>;
     usage?: { input_tokens?: number; output_tokens?: number };
     model?: string;
@@ -427,10 +788,12 @@ export async function callAnthropic(input: ProviderCallInput): Promise<ProviderC
     !resp.content.some((c) => c.type === "text" && typeof c.text === "string")
   )
     throw new LlmTransportError("E_VALIDATION", "Anthropic response missing text content");
-  const content = resp.content
-    .filter((c) => c.type === "text")
-    .map((c) => c.text ?? "")
-    .join("");
+  const content = strictText
+    ? textFromAnthropicBlocks(resp.content)
+    : resp.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text ?? "")
+        .join("");
   return {
     content,
     model: responseModel(resp.model),
@@ -442,7 +805,9 @@ export async function callAnthropicToolTurn(
   input: ProviderToolCallInput,
 ): Promise<ProviderToolCallOutput> {
   const base = (input.provider.baseUrl ?? "https://api.anthropic.com").replace(/\/$/, "");
-  const url = base.includes("/v1/messages") ? base : base + "/v1/messages";
+  const url = base.endsWith("/v1/messages")
+    ? base
+    : base + (base.endsWith("/v1") ? "/messages" : "/v1/messages");
   const system = input.messages
     .filter((message) => message.role === "system")
     .map((message) => message.content ?? "")
@@ -450,7 +815,7 @@ export async function callAnthropicToolTurn(
     .join("\n");
   const raw = await postJson(
     url,
-    { "x-api-key": input.provider.apiKey ?? "", "anthropic-version": "2023-06-01" },
+    anthropicHeaders(url, input.provider),
     {
       model: input.provider.model ?? "claude-sonnet-4-5",
       max_tokens: input.maxTokens ?? 4096,

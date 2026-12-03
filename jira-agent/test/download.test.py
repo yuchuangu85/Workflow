@@ -1,5 +1,6 @@
 import base64
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/jira-log-downloader/scripts/jira_log_downloader.py"
@@ -289,6 +291,196 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(result["ticket"]["description"], "Problem\ndetails\n")
         self.assertEqual(len(result["unavailable"]), 1)
         self.assertIn("No Jira attachments", result["unavailable"][0]["reason"])
+
+    def approve(self, request, *entries):
+        request["attachments"] = [{"attachmentId": entry["id"], "filename": entry["filename"],
+                                   "sizeBytes": entry["size"]} for entry in entries]
+
+    def test_downloads_only_exact_approved_ids_in_approval_order(self):
+        entries = [attachment("1", "main.log"), attachment("2", "second.log"), attachment("3", "movie.mp4")]
+        request, fetch = self.fixture(entries)
+        self.approve(request, entries[2], entries[0])
+        result = download.download_jira(request, fetch=fetch, env=ENV)
+        self.assertEqual([item["attachmentId"] for item in result["files"]], ["3", "1"])
+        self.assertEqual([url for url, _ in self.calls[1:]], [entries[2]["content"], entries[0]["content"]])
+        self.assertEqual(result["unavailable"], [])
+
+    def test_invalid_approval_is_rejected_before_network_or_writes(self):
+        request, fetch = self.fixture()
+        good = {"attachmentId": "1", "filename": "main.log", "sizeBytes": 3}
+        invalid = [None, {}, [], [good] * 101, [good, good], [None]]
+        invalid += [[{**good, "attachmentId": value}] for value in (True, 1, "", "../1", "a" * 129)]
+        invalid += [[{**good, "filename": value}] for value in (None, "", "../main.log", "a\\b.log", "a\n.log", "a" * 161)]
+        invalid += [[{**good, "sizeBytes": value}] for value in (True, -1, 1.5, "3", 2 ** 53)]
+        invalid += [[{**good, "url": "https://evil.example"}], [{"attachmentId": "1"}]]
+        for approved in invalid:
+            with self.subTest(approved=approved), self.assertRaises(ValueError):
+                download.download_jira({**request, "attachments": approved}, fetch=fetch, env=ENV)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(Path(request["outputDir"]).exists())
+
+    def test_approval_bounds_accept_100_and_reject_unsafe_aggregate(self):
+        request, fetch = self.fixture([attachment(str(i), "main.log", 0) for i in range(100)])
+        self.approve(request, *[attachment(str(i), "main.log", 0) for i in range(100)])
+        download.validate_request(request)
+        request["attachments"][0]["sizeBytes"] = download.MAX_SAFE_INTEGER
+        request["attachments"][1]["sizeBytes"] = 1
+        with self.assertRaises(ValueError):
+            download.download_jira(request, fetch=fetch, env=ENV)
+        self.assertEqual(self.calls, [])
+
+    def test_reconciles_all_selected_metadata_before_any_data_request_or_write(self):
+        approved = [attachment("1", "first.log"), attachment("2", "second.log")]
+        inventories = [[approved[0]], [approved[0], attachment("2", "changed.log")],
+                       [approved[0], attachment("2", "second.log", 4)],
+                       [approved[0], attachment("2", "second.log", True)],
+                       [approved[0], attachment("2", "second.log", 3.0)],
+                       [*approved, approved[1]], []]
+        for inventory in inventories:
+            self.calls = []
+            request, fetch = self.fixture(inventory)
+            self.approve(request, *approved)
+            events = []
+            with self.subTest(inventory=inventory), self.assertRaises(download.DownloadError):
+                download.download_jira(request, fetch=fetch, env=ENV, on_progress=events.append)
+            self.assertEqual(len(self.calls), 1)
+            self.assertFalse(Path(request["outputDir"]).exists())
+            self.assertEqual(events[-1]["stage"], "incomplete")
+
+    def test_approved_inventory_completes_despite_unrelated_description_url(self):
+        entry = attachment("1", "main.log")
+        description = "Documentation: https://docs.example/unrelated"
+        request, fetch = self.fixture([entry], description)
+        self.approve(request, entry)
+        events = []
+        result = download.download_jira(request, fetch=fetch, env=ENV, on_progress=events.append)
+        self.assertEqual(result["unavailable"], [])
+        self.assertEqual([item["attachmentId"] for item in result["files"]], ["1"])
+        self.assertEqual(result["ticket"]["description"], description)
+        self.assertEqual(events[-1], {"stage": "completed", "filesCompleted": 1, "totalFiles": 1,
+                                      "bytesDownloaded": 3, "totalBytes": 3})
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[1][0], entry["content"])
+        self.assertFalse(any("docs.example" in url for url, _ in self.calls))
+
+    def test_multifile_progress_streams_counters_without_sensitive_metadata(self):
+        entries = [attachment("1", "secret.log", 6), attachment("2", "private.mp4", 6)]
+        request, fetch = self.fixture(entries, "raw secret evidence https://jira.example/?token=private")
+        self.approve(request, *entries)
+        events = []
+
+        def streaming(url, headers, timeout):
+            return fetch(url, headers, timeout) if "/rest/api/2/issue/" in url else FakeResponse(chunks=[b"abc", b"def"])
+
+        with mock.patch.object(download.time, "monotonic", side_effect=range(1000)):
+            result = download.download_jira(request, fetch=streaming, env=ENV, on_progress=events.append)
+        self.assertEqual(len(result["files"]), 2)
+        self.assertEqual(result["unavailable"], [])
+        self.assertEqual(events[-1], {"stage": "completed", "filesCompleted": 2, "totalFiles": 2,
+                                      "bytesDownloaded": 12, "totalBytes": 12})
+        self.assertEqual(events[0]["stage"], "inventory")
+        self.assertTrue(any(event["bytesDownloaded"] == 3 and event["filesCompleted"] == 0 for event in events))
+        self.assertTrue(any(event["bytesDownloaded"] == 9 and event["filesCompleted"] == 1 for event in events))
+        self.assertEqual([event["bytesDownloaded"] for event in events], sorted(event["bytesDownloaded"] for event in events))
+        self.assertTrue(all(set(event) == set(events[-1]) for event in events))
+        self.assertNotRegex(json.dumps(events), "secret|private|https|fixture-only-token|authorization|path")
+
+    def test_progress_preserves_partial_failure_and_does_not_replay(self):
+        entries = [attachment("1", "first.log"), attachment("2", "second.log", 6)]
+        request, fetch = self.fixture(entries)
+        self.approve(request, *entries)
+        events = []
+        data_requests = []
+
+        def failing(url, headers, timeout):
+            if "/rest/api/2/issue/" in url:
+                return fetch(url, headers, timeout)
+            data_requests.append(url)
+            return FakeResponse(chunks=[b"abc"])
+
+        result = download.download_jira(request, fetch=failing, env=ENV, on_progress=events.append)
+        self.assertEqual([item["attachmentId"] for item in result["files"]], ["1"])
+        self.assertEqual(data_requests, [entry["content"] for entry in entries])
+        self.assertEqual(events[-1], {"stage": "incomplete", "filesCompleted": 1, "totalFiles": 2,
+                                      "bytesDownloaded": 6, "totalBytes": 9})
+        partials = list(Path(request["outputDir"]).glob(".partial-*"))
+        self.assertEqual(len(partials), 1)
+        self.assertEqual(partials[0].read_bytes(), b"abc")
+
+    def run_skill(self, request, fetch, progress=None):
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(request).encode("utf-8")), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = dict(ENV)
+        if progress is not None:
+            env["JIRA_AGENT_PROGRESS"] = progress
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(download, "_skill_fetch", side_effect=fetch), \
+                mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            code = download.skill_main()
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_skill_stdout_stays_single_json_and_progress_is_explicit_stderr_only(self):
+        for setting in (None, "0", "true", "1"):
+            with self.subTest(setting=setting):
+                self.calls = []
+                request, fetch = self.fixture([attachment("1", "main.log"), attachment("2", "second.log")])
+                request.update(protocol="jira-agent.skill.v1", role="download")
+                request["outputDir"] += str(setting)
+                code, stdout, stderr = self.run_skill(request, fetch, setting)
+                self.assertEqual(code, 0)
+                self.assertEqual(len(stdout.splitlines()), 1)
+                self.assertEqual(set(json.loads(stdout)), {"ticket", "files", "unavailable"})
+                if setting != "1":
+                    self.assertEqual(stderr, "")
+                    continue
+                prefix = "jira-agent.progress "
+                self.assertTrue(all(line.startswith(prefix) for line in stderr.splitlines()))
+                events = [json.loads(line[len(prefix):]) for line in stderr.splitlines()]
+                self.assertEqual(events[-1], {"stage": "completed", "filesCompleted": 2, "totalFiles": 2,
+                                              "bytesDownloaded": 6, "totalBytes": 6})
+                self.assertNotRegex(stderr, "https|fixture-only-token|main.log|second.log|TEST-12|path")
+
+    def test_skill_progress_output_is_bounded_and_reserves_terminal_event(self):
+        request, fetch = self.fixture()
+        request.update(protocol="jira-agent.skill.v1", role="download")
+
+        def noisy_download(request, deadline, on_progress):
+            event = {"stage": "downloading", "filesCompleted": 0, "totalFiles": 1,
+                     "bytesDownloaded": 0, "totalBytes": 3}
+            for _ in range(4200):
+                on_progress(event)
+            on_progress({**event, "stage": "incomplete"})
+            return {"ticket": {}, "files": [], "unavailable": []}
+
+        with mock.patch.object(download, "download_jira", side_effect=noisy_download):
+            code, stdout, stderr = self.run_skill(request, fetch, "1")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(stderr.splitlines()), 4096)
+        self.assertEqual(json.loads(stderr.splitlines()[-1][len("jira-agent.progress "):])["stage"], "incomplete")
+        self.assertEqual(len(stdout.splitlines()), 1)
+        self.assertEqual(self.calls, [])
+
+    def test_approved_unsupported_format_stays_unavailable_without_fallback(self):
+        entry = attachment("1", "picture.png")
+        request, fetch = self.fixture([entry])
+        self.approve(request, entry)
+        events = []
+        result = download.download_jira(request, fetch=fetch, env=ENV, on_progress=events.append)
+        self.assertEqual(result["files"], [])
+        self.assertEqual(result["unavailable"][0]["reason"], "Unsupported attachment format")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(events[-1]["stage"], "incomplete")
+
+    def test_skill_fatal_failure_keeps_generic_stderr_and_empty_stdout(self):
+        request, fetch = self.fixture([attachment("1", "changed.log")])
+        request.update(protocol="jira-agent.skill.v1", role="download")
+        self.approve(request, attachment("1", "secret.log"))
+        code, stdout, stderr = self.run_skill(request, fetch, "1")
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("Jira download Skill failed;", stderr)
+        self.assertNotRegex(stderr, "secret|changed|https|fixture-only-token|TEST-12|path")
+        self.assertEqual(len(self.calls), 1)
 
     def test_redirects_are_never_followed(self):
         self.assertIsNone(download._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))

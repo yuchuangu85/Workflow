@@ -1,5 +1,6 @@
 // Shipped renderer and CLI with disposable headless/desktop owners and loopback Jira/model fixtures.
 // The desktop scenario mocks only OS key protection and native dialog choices; no personal credentials.
+import { mainMenu, openMainNavigation } from "./main-navigation";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
@@ -185,9 +186,9 @@ async function smoke() {
     });
     const page = await app.firstWindow({ timeout: 20000 });
     page.setDefaultTimeout(12000);
-    await page.getByRole("navigation", { name: "主导航" }).waitFor();
+    await mainMenu(page).waitFor();
     assert.ok(page.url().startsWith("file://"));
-    await page.getByRole("button", { name: "任务中心", exact: true }).click();
+    await (await openMainNavigation(page)).getByRole("button", { name: "任务中心", exact: true }).click();
     await page.getByTestId("fix-open-" + taskId).click();
     await page.getByTestId("fix-chat-open").click();
     return page;

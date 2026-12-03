@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { Analyzer } from "@jira/agent-runtime";
+import type { Analyzer, ToolLoopProviderInput } from "@jira/agent-runtime";
 import type { LlmClient } from "@jira/llm-client";
 import { AgentService } from "../src/agent-service";
 
@@ -40,6 +40,27 @@ describe("P1 production Agent orchestration", () => {
     agents.save(manifest("second"));
     await expect(agents.analyze(input, ["first"])).rejects.toThrow(/accepts|移交/);
   });
+  it("reports the exact bounded tool that stopped an analysis without executing the fourth call", async () => {
+    const execute = vi.fn(async (call: { callId: string; name: string }) => ({
+      kind: "read" as const, callId: call.callId, toolName: call.name,
+      ok: true, summary: "truncated", output: { truncated: true },
+    }));
+    const nextTurn = vi.fn(async (turn: ToolLoopProviderInput) => ({
+      assistantText: "", finishReason: "tool_calls", toolCalls: [
+        { callId: `search-${turn.turn}-1`, name: "jira.search", input: { jql: "project = MX" } },
+        { callId: `search-${turn.turn}-2`, name: "jira.search", input: { jql: "project = MX" } },
+      ],
+    }));
+    const agents = service({ toolLoop: { provider: { nextTurn }, executor: { execute } } });
+    await expect(agents.analyze(input, ["business"])).rejects.toThrow(
+      "Agent Tool Loop 未完成: tool_call_limit（jira.search，每次运行最多 3 次）",
+    );
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(nextTurn.mock.calls[0]?.[0].messages[0]?.content).toContain(
+      "8 model turns total and 3 requests per tool name",
+    );
+  });
+
   it("denied tools never reach the host executor", async () => {
     const execute = vi.fn(); let turn = 0;
     const agents = service({ toolLoop: { provider: { nextTurn: async () => ++turn === 1

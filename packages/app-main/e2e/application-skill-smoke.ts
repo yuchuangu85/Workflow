@@ -1,4 +1,5 @@
 /// <reference lib="dom" />
+import { openMainNavigation } from "./main-navigation";
 import assert from "node:assert/strict";
 import {
   execFile,
@@ -349,7 +350,7 @@ async function run() {
     assert.equal(bridgeProof.launcher, "1");
     assert.equal(bridgeProof.status, 0);
     assert.match(bridgeProof.version, /^\d+\.\d+\.\d+$/);
-    await page.getByRole("navigation").getByRole("button", { name: /Skill/ }).click();
+    await (await openMainNavigation(page)).getByRole("button", { name: /Skill/ }).click();
     await page.getByLabel("宿主 Skill 目录").fill(source);
     await page.getByRole("button", { name: "导入完整 Skill", exact: true }).click();
     await page.getByText(/已导入 smoke-report/).waitFor();
@@ -486,7 +487,7 @@ async function run() {
     page = await application.firstWindow();
     lastPage = page;
     await page.waitForLoadState("domcontentloaded");
-    await page.getByRole("navigation").getByRole("button", { name: /Skill/ }).click();
+    await (await openMainNavigation(page)).getByRole("button", { name: /Skill/ }).click();
     const attached = object(await ipc(page, "applicationSkill.getRun", { id: invocation.id }));
     assert.equal(attached.status, "completed");
     assert.equal((await cli(["host", "status"])).kind, "headless");
@@ -529,7 +530,7 @@ async function run() {
     const receiptsBefore = capabilityPending.receipts as Json[];
     assert.ok(receiptsBefore?.some((receipt) => receipt.status === "needs_permission"));
     assert.ok(!receiptsBefore.some((receipt) => receipt.status === "executing" || receipt.status === "completed"), "A permission-pending Skill must not execute");
-    await page.getByRole("navigation").getByRole("button", { name: /Agent/ }).click();
+    await (await openMainNavigation(page)).getByRole("button", { name: /Agent/ }).click();
     const agentPanel = page.getByRole("region", { name: "Agent 运行与待办", exact: true });
     await agentPanel.getByRole("button", { name: "刷新运行", exact: true }).click();
     await agentPanel.getByText(agentRunId, { exact: true }).first().waitFor();

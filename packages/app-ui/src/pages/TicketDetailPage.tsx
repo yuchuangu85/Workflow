@@ -76,11 +76,11 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
     }
   }, [tickets, ticketKey, load]);
 
-  const startTask = useCallback(async (): Promise<void> => {
+  const startTask = useCallback(async (analysisOnly = false): Promise<void> => {
     setTaskAction("create");
     setError("");
     try {
-      const { taskId } = await tasks.create(ticketKey);
+      const { taskId } = await tasks.create(ticketKey, analysisOnly ? { mode: "analysis-only" } : undefined);
       onOpenFlow(taskId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -261,6 +261,9 @@ export function TicketDetailPage({ bridge, ticketKey, onBack, onOpenFlow }: Prop
                 onClick={() => void startTask()}
               >
                 {taskAction === "create" ? t("启动中…") : mainButton}
+              </button>
+              <button disabled={taskAction !== null} onClick={() => void startTask(true)}>
+                {t("execution.analysisOnly")}
               </button>
               <button disabled={taskAction !== null} onClick={() => setShowAutomatic(true)}>
                 {t("execution.automaticAction")}

@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { hasTaskDeliveryBarrier, setupTaskDeliveryLedger } from "./task-jira-delivery";
 import { approvalPayloadHash, GateManager } from "@jira/task-core";
 import {
   TypedError,
@@ -228,6 +229,7 @@ export class JiraFixWriteService {
         attempted INTEGER NOT NULL,owner TEXT NOT NULL,command TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS fix_effect_task ON fix_write_effect(task);
       CREATE INDEX IF NOT EXISTS fix_effect_barrier ON fix_write_effect(status,ticket,repo);`);
+    setupTaskDeliveryLedger(this.db);
     if (
       !this.db
         .prepare("PRAGMA table_info(fix_write_effect)")
@@ -332,7 +334,7 @@ export class JiraFixWriteService {
     };
   }
   private barrier(s: FixSnapshot, p: FixWritePrepared) {
-    return !!this.db
+    return hasTaskDeliveryBarrier(this.db, s.ticketKey, p.repoKey) || !!this.db
       .prepare(
         "SELECT 1 FROM fix_write_effect WHERE status IN ('outcome_unknown','executing','planned') AND (task=? OR ticket=? OR repo=?) LIMIT 1",
       )

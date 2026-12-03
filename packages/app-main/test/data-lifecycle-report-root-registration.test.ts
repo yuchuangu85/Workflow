@@ -45,7 +45,7 @@ describe("production report lifecycle wiring", () => {
       confirmManualCleanup: async () => true,
     });
     const reportConfig = await registered.get("report.getConfig")?.({}, {});
-    expect(reportConfig).toEqual({ root: externalReports, configured: true });
+    expect(reportConfig).toEqual({ root: externalReports, configured: true, format: "html" });
 
     const preview = await registered.get("dataLifecycle.manualCleanup.preview")?.({}, {}) as {
       candidateCount: number;

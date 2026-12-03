@@ -317,7 +317,7 @@ Jira 部署类型：`jira.deployment` 可选 `auto`（生产默认）、`cloud`�
 
 - 语义校验：id 唯一（三级覆盖同 id 深度合并）；bindTo=n16.transition 时必须提供 defaults.targetStatus 与 commentTemplate；variables 值必须存在于变量目录（**docs/contracts/skill-variable-catalog.md**）；model.provider ∈ llm.providers[].id。文件夹导入可把 Skill 根目录或子目录内的 `.py` 规范化为 `scripts`；最多 32 个、单文件 256 KiB、总计 1 MiB，拒绝符号链接和越界路径。脚本只作为 Agent 上下文资产，不自动执行。
 - 当前 `skillManifest.scripts` 是文件夹导入实验字段，只表示内联只读源码，不构成 Script Tool 授权。目标 Application Skill Runtime 将使用标准 Skill Package + `skill.json` + Snapshot，并在迁移后从 Node Skill Manifest 删除该实验字段；见 [`application-skill-runtime-design.md`](../architecture/application-skill-runtime-design.md)。
-- `budgets` 与 `dataLifecycle` 已属于当前 v1 Schema，并由类型、兼容迁移和 app-main 安全默认值共同约束；`dataLifecycle.rules` 可按 12 类生命周期对象覆盖 mode、retentionDays、maxBytes、keepLatest、recovery 等规则；不合法阈值或危险形状会拒绝生效。`workspace.downloads.root`、`workspace.reports.root` 与 `workspace.validation.commands` 也属于当前 v1 Schema；验证命令使用固定 argv，不经 shell 拼接。
+- `budgets` 与 `dataLifecycle` 已属于当前 v1 Schema，并由类型、兼容迁移和 app-main 安全默认值共同约束；`dataLifecycle.rules` 可按 12 类生命周期对象覆盖 mode、retentionDays、maxBytes、keepLatest、recovery 等规则；不合法阈值或危险形状会拒绝生效。`workspace.downloads.root`、`workspace.reports.root`、`workspace.reports.format`（`md` 或 `html`，未设置时默认 HTML）与 `workspace.validation.commands` 也属于当前 v1 Schema；验证命令使用固定 argv，不经 shell 拼接。
 
 ---
 

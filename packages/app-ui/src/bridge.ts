@@ -1,5 +1,5 @@
 // 类型化 IPC 桥（S15/S16）：ticket / filter 域封装（IPC 契约 §5.3/§5.5）。
-import { isIpcEnvelope } from "@jira/shared-ipc";
+import { DEFAULT_REPORT_EXPORT_FORMAT, isIpcEnvelope } from "@jira/shared-ipc";
 import type {
   ConversationCreate,
   ConversationList,
@@ -16,7 +16,15 @@ import type {
   FixControlReceipt,
   FixSnapshot,
   FixEventPage,
+  JiraTaskAnalysisView,
+  TaskAiProgress,
+  JiraTaskAnalysisResult,
+  ReportExportConfig,
+  ReportExportFormat,
   TaskAutomationView,
+  TaskDeliveryEffect,
+  TaskDeliveryPreview,
+  TaskDeliveryView,
   TaskExecutionOptions,
   TaskQueueResponse,
   TaskQueueSnapshot,
@@ -191,6 +199,23 @@ export interface TicketApi {
 /** 任务中心分组（UI §2 进行中/待验证/已完成/失败）。 */
 export type TaskGroup = "active" | "human" | "done" | "failed";
 
+export interface RepairWorkflowView {
+  status: "planning" | "planned" | "applying" | "verified" | "failed" | "interrupted";
+  progress?: TaskAiProgress;
+  plan?: {
+    id: string;
+    repositoryId: string;
+    baseHead: string;
+    paths: string[];
+    patch: string;
+    patchSha256: string;
+    summary: string;
+    validationCommands: string[];
+  };
+  verification?: { passed: boolean; checks: Array<{ label: string; passed: boolean }> };
+  reason?: string;
+}
+
 export interface TaskView {
   taskId: string;
   ticketKey: string;
@@ -201,7 +226,15 @@ export interface TaskView {
   updatedAt: string;
   lastError?: string;
   logLocation?: { directory: string; temporary: boolean } | null;
-  output: Record<string, unknown> & { automation?: TaskAutomationView };
+  output: Record<string, unknown> & {
+    automation?: TaskAutomationView;
+    repairWorkflow?: RepairWorkflowView;
+    deliveryWorkflow?: TaskDeliveryView;
+    analysisWorkflow?: JiraTaskAnalysisView;
+    logAnalysisResult?: JiraTaskAnalysisResult;
+    logAnalysisProgress?: TaskAiProgress;
+    repairProgress?: TaskAiProgress;
+  };
   pending: { approvalId: string; gate: string; payload: unknown } | null;
   group: TaskGroup;
   /** false = 只剩归档行（主进程重启后），仅可查看，不能暂停/恢复/中止/审批。 */
@@ -244,6 +277,11 @@ export interface TaskApi {
   list(filter?: { group?: string; ticketKey?: string }): Promise<TaskView[]>;
   queueCounts(): Promise<QueueCounts>;
   get(taskId: string): Promise<TaskView>;
+  repairPlan(payload: { taskId: string; repositoryId: string; paths: string[]; commandId: string }): Promise<unknown>;
+  repairApply(payload: { taskId: string; planId: string; commandId: string }): Promise<unknown>;
+  deliveryPreview(payload: { taskId: string; planId: string; effect: TaskDeliveryEffect; template?: "current-project" }): Promise<TaskDeliveryPreview>;
+  deliveryExecute(payload: { taskId: string; planId: string; effect: TaskDeliveryEffect; intentHash: string; commandId: string }): Promise<{ approved: boolean }>;
+  deliveryReconcile(payload: { taskId: string; planId: string; effect: TaskDeliveryEffect }): Promise<TaskDeliveryView>;
   receipts(taskId: string, options?: { cursor?: number; limit?: number }): Promise<WorkflowReceiptPage>;
   records(taskId: string): Promise<TaskRecordView[]>;
   timeline(taskId: string, options?: { afterId?: number; limit?: number }): Promise<TaskTimelinePage>;
@@ -263,8 +301,13 @@ export interface TaskApi {
 
 export function taskApi(bridge: IpcBridge): TaskApi {
   return {
-    create: (key, execution) =>
-      unwrap(bridge.invoke("task.create", { key, ...(execution ? { execution } : {}) })),
+    create: (key, execution) => {
+      const commandId = execution?.mode === "analysis-only" && execution.commandId === undefined
+        ? globalThis.crypto?.randomUUID?.()
+        : undefined;
+      const options = commandId ? { ...execution, commandId } : execution;
+      return unwrap(bridge.invoke("task.create", { key, ...(options ? { execution: options } : {}) }));
+    },
     takeOver: (taskId) => unwrap(bridge.invoke("task.takeOver", { taskId })),
     queue: (keys) => unwrap(bridge.invoke("task.queue", { keys })),
     moveToFront: (taskId) => unwrap(bridge.invoke("task.moveToFront", { taskId })),
@@ -276,6 +319,11 @@ export function taskApi(bridge: IpcBridge): TaskApi {
     list: (filter) => unwrap(bridge.invoke("task.list", filter ? { filter } : {})),
     queueCounts: () => unwrap(bridge.invoke("task.queueCounts", {})),
     get: (taskId) => unwrap(bridge.invoke("task.get", { taskId })),
+    repairPlan: (payload) => unwrap(bridge.invoke("task.repairPlan", payload)),
+    repairApply: (payload) => unwrap(bridge.invoke("task.repairApply", payload)),
+    deliveryPreview: (payload) => unwrap(bridge.invoke("task.deliveryPreview", payload)),
+    deliveryExecute: (payload) => unwrap(bridge.invoke("task.deliveryExecute", payload)),
+    deliveryReconcile: (payload) => unwrap(bridge.invoke("task.deliveryReconcile", payload)),
     receipts: (taskId, options) => unwrap(bridge.invoke("task.receipts", { taskId, ...options })),
     records: (taskId) => unwrap(bridge.invoke("task.records", { taskId })),
     timeline: (taskId, options) =>
@@ -505,16 +553,26 @@ export function duplicateApi(bridge: IpcBridge): DuplicateApi {
 }
 
 export interface ReportApi {
+  getConfig(): Promise<ReportExportConfig>;
+  saveConfig(payload: { root?: string; format?: ReportExportFormat }): Promise<ReportExportConfig>;
+  preview(taskId: string): Promise<{ markdown: string }>;
   export(payload: {
     taskId: string;
-    format: "md" | "html";
+    format: ReportExportFormat;
     fileName?: string;
     destDir?: string;
   }): Promise<{ path: string; fileName: string }>;
 }
 
+function normalizeReportConfig(config: ReportExportConfig): ReportExportConfig {
+  return { ...config, format: config?.format === "md" ? "md" : DEFAULT_REPORT_EXPORT_FORMAT };
+}
+
 export function reportApi(bridge: IpcBridge): ReportApi {
   return {
+    getConfig: () => unwrap<ReportExportConfig>(bridge.invoke("report.getConfig", {})).then(normalizeReportConfig),
+    saveConfig: (payload) => unwrap<ReportExportConfig>(bridge.invoke("report.saveConfig", payload)).then(normalizeReportConfig),
+    preview: (taskId) => unwrap(bridge.invoke("report.preview", { taskId })),
     export: (payload) => unwrap(bridge.invoke("report.export", payload)),
   };
 }

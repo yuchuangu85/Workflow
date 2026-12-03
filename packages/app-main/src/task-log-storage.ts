@@ -4,14 +4,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { Transform, type Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { describeLogArtifacts, type LogArtifactDescriptor } from "@jira/task-core";
+import { describeLogArtifacts, isLogIdentity, logIdentityFromStat, type LogArtifactDescriptor } from "@jira/task-core";
 import { TypedError } from "@jira/shared-ipc";
 
 const COPY_BUFFER_BYTES = 64 * 1024;
 const syncFile = promisify(fs.fsync);
 type DirectoryIdentity = Pick<LogArtifactDescriptor, "directory" | "dev" | "ino">;
 type LogFile = LogArtifactDescriptor["files"][number];
-type CopiedFile = { source: fs.Stats; copy: fs.Stats };
+type CopiedFile = { source: fs.BigIntStats; copy: fs.BigIntStats };
 
 function invalid(message: string): never {
   throw new TypedError("E_VALIDATION", `Task log storage: ${message}`);
@@ -28,7 +28,7 @@ function artifactSnapshot(value: unknown): LogArtifactDescriptor {
     typeof artifact.directory !== "string" ||
     !path.isAbsolute(artifact.directory) ||
     path.resolve(artifact.directory) !== artifact.directory ||
-    !integer(artifact.dev) || !integer(artifact.ino) || !Array.isArray(artifact.files)
+    !isLogIdentity(artifact.dev) || !isLogIdentity(artifact.ino) || !Array.isArray(artifact.files)
   ) invalid("invalid descriptor");
   const names = new Set<string>();
   const files = artifact.files.map((file) => {
@@ -39,7 +39,7 @@ function artifactSnapshot(value: unknown): LogArtifactDescriptor {
       [...file.relativePath].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127) ||
       /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(file.relativePath) ||
       Buffer.byteLength(file.relativePath) > 255 || !/\.(log|txt|gz)$/i.test(file.relativePath) ||
-      !integer(file.dev) || !integer(file.ino) || !integer(file.size) ||
+      !isLogIdentity(file.dev) || !isLogIdentity(file.ino) || !integer(file.size) ||
       typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(file.sha256)
     ) invalid("only flat, portable log filenames and valid file identities are supported");
     const name = file.relativePath.normalize("NFC").toLowerCase();
@@ -50,32 +50,32 @@ function artifactSnapshot(value: unknown): LogArtifactDescriptor {
   return { directory: artifact.directory, dev: artifact.dev, ino: artifact.ino, files };
 }
 
-function sameIdentity(actual: { dev: number; ino: number }, expected: { dev: number; ino: number }): boolean {
+function sameIdentity(actual: Pick<LogArtifactDescriptor, "dev" | "ino">, expected: Pick<LogArtifactDescriptor, "dev" | "ino">): boolean {
   return actual.dev === expected.dev && actual.ino === expected.ino;
 }
 
 function inspectDirectory(directory: string, expected?: DirectoryIdentity): DirectoryIdentity {
-  const stat = fs.lstatSync(directory);
+  const stat = fs.lstatSync(directory, { bigint: true });
   if (
     stat.isSymbolicLink() || !stat.isDirectory() || fs.realpathSync(directory) !== directory ||
-    (expected && !sameIdentity(stat, expected))
+    (expected && !sameIdentity(logIdentityFromStat(stat), expected))
   ) invalid("directory identity changed or contains a symlink");
-  return { directory, dev: stat.dev, ino: stat.ino };
+  return { directory, ...logIdentityFromStat(stat) };
 }
 
-function inspectFile(directory: string, expected: LogFile): fs.Stats {
+function inspectFile(directory: string, expected: LogFile): fs.BigIntStats {
   const filename = path.join(directory, expected.relativePath);
-  const stat = fs.lstatSync(filename);
+  const stat = fs.lstatSync(filename, { bigint: true });
   if (
-    stat.isSymbolicLink() || !stat.isFile() || !sameIdentity(stat, expected) ||
-    stat.size !== expected.size || fs.realpathSync(filename) !== filename
+    stat.isSymbolicLink() || !stat.isFile() || !sameIdentity(logIdentityFromStat(stat), expected) ||
+    stat.size !== BigInt(expected.size) || fs.realpathSync(filename) !== filename
   ) invalid("log file identity does not match descriptor");
   return stat;
 }
 
-function sameVersion(actual: fs.Stats, expected: fs.Stats): boolean {
-  return actual.isFile() && sameIdentity(actual, expected) && actual.size === expected.size &&
-    actual.mtimeMs === expected.mtimeMs && actual.ctimeMs === expected.ctimeMs;
+function sameVersion(actual: fs.BigIntStats, expected: fs.BigIntStats): boolean {
+  return actual.isFile() && sameIdentity(logIdentityFromStat(actual), logIdentityFromStat(expected)) && actual.size === expected.size &&
+    actual.mtimeNs === expected.mtimeNs && actual.ctimeNs === expected.ctimeNs;
 }
 
 async function closeCopyStream(stream: Readable | Writable | undefined, descriptor: number): Promise<void> {
@@ -107,11 +107,11 @@ async function copyLogFile(
   let reader: fs.ReadStream | undefined;
   let writer: fs.WriteStream | undefined;
   try {
-    if (!sameVersion(fs.fstatSync(input), before)) invalid("source changed while opening");
+    if (!sameVersion(fs.fstatSync(input, { bigint: true }), before)) invalid("source changed while opening");
     check();
     output = fs.openSync(to, fs.constants.O_WRONLY | fs.constants.O_CREAT |
       fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-    const target = fs.fstatSync(output);
+    const target = fs.fstatSync(output, { bigint: true });
     let bytes = 0;
     const hash = createHash("sha256");
     const verifier = new Transform({
@@ -136,11 +136,11 @@ async function copyLogFile(
     if (bytes !== file.size || hash.digest("hex") !== file.sha256.toLowerCase()) {
       invalid("source SHA-256 does not match descriptor");
     }
-    if (!sameVersion(fs.fstatSync(input), before) ||
+    if (!sameVersion(fs.fstatSync(input, { bigint: true }), before) ||
       !sameVersion(inspectFile(source.directory, file), before)) invalid("source changed during copy");
     await syncFile(output);
     check();
-    const copy = inspectFile(staging.directory, { ...file, dev: target.dev, ino: target.ino });
+    const copy = inspectFile(staging.directory, { ...file, ...logIdentityFromStat(target) });
     return { source: before, copy };
   } finally {
     try {

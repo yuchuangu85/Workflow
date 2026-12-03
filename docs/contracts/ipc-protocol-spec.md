@@ -100,6 +100,34 @@ interface IpcError {
 | vault.delete | { entry }                      | { ok }             | —                   |
 | vault.list   | {}                             | string[]           | 仅条目名            |
 
+### 5.2.1 AI 连接设置（桌面宿主）
+
+| Channel | Request | Response |
+| ------- | ------- | -------- |
+| `aiSettings.get` | `{}` | `{ selectedId, profiles[] }` |
+| `aiSettings.detect` | `{ agent }` | `{ agent, protocol, baseUrl, model?, hasApiKey, importToken?, warnings[] }` |
+| `aiSettings.save` | `{ id?, name, agent, protocol, baseUrl, model, apiKey?, importToken?, allowExternal? }` | 保存后的设置视图 |
+| `aiSettings.select` | `{ id: string \| null }` | 启用默认连接或退回原配置后的设置视图 |
+| `aiSettings.test` | `{ id }` | `{ ok: true }`；只发固定测试提示 |
+| `aiSettings.remove` | `{ id }` | 删除连接后的设置视图 |
+
+`detect` 只读取用户级配置。 对同一用户配置中显式绑定的本机回环网关，支持 Codex Responses 的 `experimental_bearer_token` 和 Claude 的 `ANTHROPIC_AUTH_TOKEN`；不执行凭据 helper、不导入 CLI 登录会话，也不借用其他地址的 Key。Claude 的认证方式由宿主随一次性句柄绑定，使用 `Authorization: Bearer`，不能由渲染器任意指定。自动读取的 Key 不跨 IPC，`importToken` 一次性使用、五分钟过期，并绑定原 Agent、协议及 API 地址。手动 Key 只允许作为保存请求写入，配置文件存 Vault 引用；响应不返回 Key 或 Vault 引用。非回环连接需要 HTTPS 与明确外发授权，并遵守已有 origin 允许列表。这组通道仅开放给持有宿主的可信桌面渲染进程，不是 CLI/MCP 公开操作。
+
+### 5.2.2 工单聊天
+
+| Channel | Request | Response |
+| ------- | ------- | -------- |
+| `ticketChat.models` | `{}` | `{ selectedId, models[] }`（已保存连接及各自模型，不含凭证） |
+| `ticketChat.list` | `{ ticketKey }` | 本机的该工单会话摘要 |
+| `ticketChat.create` | `{ ticketKey }` | 新会话与空消息列表 |
+| `ticketChat.get` | `{ ticketKey, sessionId }` | 会话与消息快照，含正在生成的公开文本 |
+| `ticketChat.start` | `{ ticketKey, sessionId, requestId, profileId, content, model? }` | 已持久化用户消息与正在生成的占位回复 |
+| `ticketChat.stop` | `{ ticketKey, sessionId, requestId }` | 停止指定回复后的会话快照 |
+| `ticketChat.rename` | `{ ticketKey, sessionId, title }` | 已重命名的会话快照 |
+| `ticketChat.remove` | `{ ticketKey, sessionId }` | `{ ok: true }` |
+
+`start` 按会话和请求 ID 去重，不自动重试或跨连接回退。仅将选中会话的有限历史与新消息发送给所选连接，不读取 Jira 或调用任何工具。正在生成时以 `get` 轮询增量累计的快照；主进程重启不会重放被中断的请求。附着桌面通过同一套 `read` / `control` 授权可调用；CLI、MCP 不公开这些聊天操作。
+
 ### 5.3 工单（ticket）
 
 | channel                    | 请求                                                           | 响应                                   | 说明                                                                                                                                                       |
@@ -167,6 +195,16 @@ interface IpcError {
 
 `task.list` 把内存 runner 与 `task_session` 归档行按 taskId 合并，runner 优先。主进程启动时会从
 `task_session` 恢复未完成且带人工 `pending` 的安全检查点（不自动续跑），因此例如
+`task.create({ key, execution: { mode: "analysis-only", commandId? } })` 启动可选的 Jira Agent 只读任务，控制权限即可创建，不能携带写入授权。重投同一工单和 `commandId` 返回原任务。它复用 N1–N3，用任务快照 `output.analysisWorkflow` 区分待分析、进度、完成、受阻和中断；`DONE` 仅代表只读任务已结束，不代表修复或走单。报告通过 `report.preview` / `report.export` 读取。同一任务不调用 `fix.start`，无可验证的宿主恢复检查点时不重放下载或模型调用。
+
+`task.repairPlan({taskId, repositoryId, paths, commandId})` 与 `task.repairApply({taskId, planId, commandId})` 仅适用于已完成的 Jira Agent 只读分析，分别需 `control`、`approve` 和独立的桌面 owner 原生确认。响应 `{accepted:true}` 仅表示接纳；从 `task.get.output.repairWorkflow` 读取状态、精确方案和验证结果。第二个操作只应用宿主已有、已审阅的补丁；不接受客户端提交新的 diff、验证命令或批准布尔值。重投不重放；宿主中断只显示 `interrupted`。仅隔离应用与验证，不调用提交、推送或 Jira 写入；新方案不继承旧验证结果。
+
+**第四期（仅可信桌面 owner）**：`task.deliveryPreview({taskId, planId, effect, template?})` 生成精确审阅文本及限时 `intentHash`；`effect` 仅支持 `commit`、`record`、`comment`，最后一项必须明确传 `template: "current-project"`。`task.deliveryExecute({taskId, planId, effect, intentHash, commandId})` 为单步申请原生确认，不接受 renderer 传入批准结果、提交 SHA 或评论正文。`{approved:true}` 只表示批准被持久化，不代表写入完成；`task.get.output.deliveryWorkflow` 提供每步的真实回执，`unknown` 只有 `task.deliveryReconcile({taskId, planId, effect})` 可以只读核对。三个入口不在外部操作目录中；附着到共享宿主的 UI 不能代批。
+
+**第五期（独立原生审批）**：同一路径另支持 `effect: "transition"`（不传 `template`）。只有同任务的前三份交付回执已核验，并且宿主验证了独立的组织交付签名后，才生成精确的单步走单预览。`deliveryExecute` 消费一次批准；`task.get.output.deliveryWorkflow.steps.transition` 会区分未知、部分核验和完成，并提供读回状态及字段。`deliveryReconcile` 只读 Jira，不发送流转请求；当前状态与目标相同不能单独证明原发送成功。外部 CLI/MCP、headless 和附着 UI 均不能代批。
+
+`LOG_DOWNLOAD_DECISION` 在当前 Jira 的下载目录非空时返回 `payload.existingLogs: { entryCount }`，此时只接受人工 `payload.mode: "reuse" | "redownload"`。`reuse` 保留目录并继续流程；`redownload` 在原有附件授权通过、目录快照仍匹配后才清空当前 Jira 的目录。缺失或空目录仍用原有的 `"download" | "skip"`。
+
 `LOG_DOWNLOAD_DECISION`、`SOURCE_LOCATE_CONFIRM` 等人工检查点仍返回 `TaskView.live=true`，流程页可以继续处理；FAILED 检查点也会恢复为可重试 runner；DONE、ABORTED
 或无可恢复人工检查点的历史行保持 `live=false`。`task.get` 使用同一套回退（runner 优先，退到归档行）；
 两边都没有该 taskId 时才抛 `E_NOT_FOUND`。控制类通道（`task.pause`/`resume`/`abort`/`retry`/`approve`）
@@ -217,10 +255,11 @@ interface IpcError {
 | applicationSkill.reviewTrust / grantTrust / revokeTrust                     | { skillId }                                             | trust grant                                                          | Root、Bundle Hash、能力和 Runtime 绑定的信任门禁                                   |
 | applicationSkill.checkPython / prepareEnvironment / testActivate / testTool | { skillId?/tool? }                                      | readiness / Tool result                                              | 受控 Runtime 与 Tool 验证；Tool Artifact 只返回 opaque handle、相对名和字节数      |
 | agent.setSkillBinding                                                       | { agentId, binding }                                    | { ok }                                                               | Agent 与 Application Skill 逻辑 ID 绑定                                            |
-| report.getConfig                                                            | {}                                                      | { root, configured }                                                 | 读取报告导出路径                                                                   |
-| report.saveConfig                                                           | { root }                                                | { root, configured }                                                 | 保存报告导出路径                                                                   |
+| report.getConfig                                                            | {}                                                      | { root, configured, format }                                         | 读取报告目录和默认格式                                                                   |
+| report.saveConfig                                                           | { root?, format? }（至少一项）                           | { root, configured, format }                                         | 保存报告目录或默认格式                                                                   |
 | report.selectDirectory                                                      | {}                                                      | string \| null                                                       | 调用系统目录选择器                                                                 |
-| report.export                                                               | { taskId, format: "md" \| "html", fileName?, destDir? } | { path, fileName }                                                   | 当前同步导出；destDir 必须位于允许的报告根目录内，外部 schema 暂未接受该字段            |
+| report.preview                                                              | { taskId }                                              | { markdown }                                                         | 读取当前或已持久化任务报告；不写文件，不记导出审计                                     |
+| report.export                                                               | { taskId, format?: "md" \| "html", fileName?, destDir? } | { path, fileName }                                                   | 省略格式则使用已保存设置，未配置时为 HTML；destDir 限允许的根目录，外部 schema 不接受该字段            |
 | repo.list / add / remove                                                    | { config? }                                             | repos / { ok }                                                       | 源码仓库配置                                                                       |
 | repo.sync                                                                   | { id, mode? }                                           | { jobId? }                                                           | 手动同步                                                                           |
 | index.build / index.clear / index.status                                    | { repoId, allowLargeVectors? } / { repoId } / { repoId? } | build totals / aggregate clear totals / { repoId: {...} }                         | 构建、按已启用仓库清理其可重建索引、读取索引状态；清理不接收路径或文件列表         |
@@ -385,12 +424,12 @@ packages/app-ui/src/bridge.ts        # 当前 UI 桥接接口
 `CHANNELS` 是协议常量全集，不代表所有 Channel 都已经注册。以下差异由文档校验脚本与
 `packages/app-main/src/handlers.ts` 的 `ipcMain.handle(...)` 注册点精确比较：
 
-- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.cancelRun, applicationSkill.checkPython, applicationSkill.getRun, applicationSkill.grantTrust, applicationSkill.import, applicationSkill.invoke, applicationSkill.list, applicationSkill.listProviders, applicationSkill.listRuns, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readArtifact, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.runEvents, applicationSkill.runTool, applicationSkill.saveProvider, applicationSkill.testActivate, applicationSkill.testTool, index.build, index.clear, index.status, protocol.version, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save
+- 常量中未注册 handler：app.notify, app.openPath, applicationSkill.cancelRun, applicationSkill.checkPython, applicationSkill.getRun, applicationSkill.grantTrust, applicationSkill.import, applicationSkill.invoke, applicationSkill.list, applicationSkill.listProviders, applicationSkill.listRuns, applicationSkill.load, applicationSkill.prepareEnvironment, applicationSkill.readArtifact, applicationSkill.readResource, applicationSkill.reviewTrust, applicationSkill.revokeTrust, applicationSkill.runEvents, applicationSkill.runTool, applicationSkill.saveProvider, applicationSkill.testActivate, applicationSkill.testTool, index.build, index.clear, index.status, protocol.version, repo.selectDirectory, repo.sync, skillRoot.catalog, skillRoot.delete, skillRoot.list, skillRoot.rescan, skillRoot.save
 - 已注册但未进入 CHANNELS：无
 - TOPICS 中尚无生产发送点：applicationSkill.catalogChanged, filter.applied, task.done
 - 已有生产发送点但未进入 TOPICS：无
 
-按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.getConfig`、`report.saveConfig`、`report.selectDirectory`、`report.export` 已注册；
+按域汇总：`ticket`、`task`、`filter`、`skill`、`mcp`、`jiraMcp`、`archive` 的常量项及 `report.getConfig`、`report.saveConfig`、`report.selectDirectory`、`report.preview`、`report.export` 已注册；
 `app` 仅注册 `app.getState`；`protocol`、`config`、`vault`、`repo`、`index`
 尚未注册；`diag.export` 已注册并由 Electron IPC 与 CLI 共用本地诊断导出实现。`scheduler.status` / `scheduler.setEnabled` 已注册，且仅暴露会话级任务控制。当前已有发送点的 Topic 为 `task.node`、`task.progress`、`task.state_changed`、
 `task.waiting_human`、`queue.changed`、`ticket.pulled`、`mcp.status_changed`、`scheduler.status_changed`、`scheduler.alert`。

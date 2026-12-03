@@ -69,7 +69,7 @@ export function createJiraFixLocalModel(
   audit: Pick<AuditWriter, "append">,
   vault: Pick<Vault, "get">,
 ):
-  | { profile: AgentProfileBinding; displayLabel: string; invoke: (request: ManagedSkillRequest) => Promise<unknown> }
+  | { profile: AgentProfileBinding; displayLabel: string; invoke: (request: Omit<ManagedSkillRequest, "role">) => Promise<unknown> }
   | undefined {
   const selected = binding(configFile);
   if (!selected) return undefined;
